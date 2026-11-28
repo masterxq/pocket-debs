@@ -1,0 +1,355 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Fri, 28 Nov 2026 23:59:00 +0100
+Subject: [PATCH] cellular: follow modems one by one, never a modem without its Modem interface
+Description:
+ ModemManagerQt emits modemRemoved while the modem is still in
+ ModemManager::modemDevices(), and the ModemDevice may have dropped its
+ Modem interface already. CellularModemList rebuilt every CellularModem
+ from modemDevices() on modemRemoved, so it created one for the removed
+ modem with a null Modem interface; CellularModem::uni() dereferenced it
+ (from the constructor through loadSimSlot()) and the process crashed
+ whenever ModemManager removed a modem object while running (SIM pulled
+ out, SIM hot swap reprobe, inhibited device).
+ .
+ CellularModemList now ignores the modem being removed and every modem
+ without a Modem interface, keeps the CellularModem of every modem that
+ stays (a modem announced again gets a new one), drops all modems when
+ ModemManager leaves the bus (ModemManagerQt forgets them without
+ announcing their removal) and deletes removed modems with deleteLater()
+ after the change has been announced, so QML delegates no longer see a
+ modem become null. CellularModem::uni() takes the path of the modem
+ object. Coroutines of CellularModem, CellularSim and
+ CellularConnectionProfile return when their object was deleted while a
+ D-Bus call was pending; setRoamingAllowed() no longer keeps a reference
+ into the profile list across the call.
+Forwarded: no
+License: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL (as the patched files)
+Last-Update: 2026-11-28
+---
+--- a/libs/cellular/cellularconnectionprofile.cpp
++++ b/libs/cellular/cellularconnectionprofile.cpp
+@@ -10,6 +10,7 @@
+ #include <KLocalizedString>
+ #include <NetworkManagerQt/Settings>
+ #include <QDBusReply>
++#include <QPointer>
+ 
+ using namespace Qt::Literals::StringLiterals;
+ 
+@@ -146,12 +147,23 @@ QCoro::Task<void> CellularConnectionProfile::setRoamingAllowed(int index, bool a
+ 
+     gsmSetting->setHomeOnly(!allowed);
+ 
++    // the profiles go away with their modem, and the list may change while the call is pending
++    const QString uni = connectionUni;
++    QPointer<CellularConnectionProfile> self{this};
+     QDBusReply<void> reply = co_await con->update(con->settings()->toMap());
++    if (!self) {
++        co_return;
++    }
+     if (!reply.isValid()) {
+-        qCWarning(PLASMA_NM_CELLULAR_LOG) << u"Error updating roaming for"_s << connectionUni << u":"_s << reply.error().message();
+-    } else {
+-        m_list[index].roamingAllowed = allowed;
+-        Q_EMIT dataChanged(createIndex(index, 0), createIndex(index, 0), {RoamingAllowed});
++        qCWarning(PLASMA_NM_CELLULAR_LOG) << u"Error updating roaming for"_s << uni << u":"_s << reply.error().message();
++        co_return;
++    }
++    for (int i = 0; i < m_list.count(); ++i) {
++        if (m_list[i].connectionUni == uni) {
++            m_list[i].roamingAllowed = allowed;
++            Q_EMIT dataChanged(createIndex(i, 0), createIndex(i, 0), {RoamingAllowed});
++            break;
++        }
+     }
+ }
+ 
+--- a/libs/cellular/cellularmodem.cpp
++++ b/libs/cellular/cellularmodem.cpp
+@@ -188,7 +188,8 @@ QString CellularModem::displayId() const
+ 
+ QString CellularModem::uni() const
+ {
+-    return m_mmInterface->uni();
++    // the path of the modem object, also known while its Modem interface is being removed
++    return m_mmModem ? m_mmModem->uni() : QString();
+ }
+ 
+ QString CellularModem::activeConnectionUni() const
+@@ -203,7 +204,12 @@ QCoro::Task<void> CellularModem::reset()
+ {
+     qCDebug(PLASMA_NM_CELLULAR_LOG) << "Resetting the modem...";
+ 
++    // the modem may be removed while the call is pending
++    QPointer<CellularModem> self{this};
+     QDBusReply<void> reply = co_await m_mmInterface->reset();
++    if (!self) {
++        co_return;
++    }
+ 
+     if (!reply.isValid()) {
+         qCDebug(PLASMA_NM_CELLULAR_LOG) << "Error resetting the modem:" << reply.error().message();
+@@ -594,7 +600,11 @@ QCoro::Task<void> CellularModem::activateProfile(const QString &connectionUni)
+     }
+ 
+     // despite the documentation saying otherwise, activateConnection seems to need the DBus path, not uuid of the connection
++    QPointer<CellularModem> self{this};
+     QDBusReply<QDBusObjectPath> reply = co_await NetworkManager::activateConnection(con->path(), m_nmModem->uni(), QString());
++    if (!self) {
++        co_return;
++    }
+     if (!reply.isValid()) {
+         qCWarning(PLASMA_NM_CELLULAR_LOG) << "Error activating connection:" << reply.error().message();
+         addError(i18n("Error activating connection: %1", reply.error().message()));
+@@ -635,7 +645,11 @@ QCoro::Task<void> CellularModem::addProfile(QString name, QString apn, QString u
+     ipv6Setting->setMethod(NetworkManager::Ipv6Setting::ConfigMethod::Automatic);
+     ipv6Setting->setInitialized(true);
+ 
++    QPointer<CellularModem> self{this};
+     QDBusReply<QDBusObjectPath> reply = co_await NetworkManager::addAndActivateConnection(settings->toMap(), m_nmModem->uni(), QString());
++    if (!self) {
++        co_return;
++    }
+     if (!reply.isValid()) {
+         qCWarning(PLASMA_NM_CELLULAR_LOG) << "Error adding connection:" << reply.error().message();
+         addError(i18n("Error adding connection: %1", reply.error().message()));
+@@ -652,7 +666,11 @@ QCoro::Task<void> CellularModem::removeProfile(const QString &connectionUni)
+         co_return;
+     }
+ 
++    QPointer<CellularModem> self{this};
+     QDBusReply<void> reply = co_await con->remove();
++    if (!self) {
++        co_return;
++    }
+     if (!reply.isValid()) {
+         qCWarning(PLASMA_NM_CELLULAR_LOG) << "Error removing connection:" << reply.error().message();
+         addError(i18n("Error removing connection: %1", reply.error().message()));
+@@ -689,7 +707,11 @@ QCoro::Task<void> CellularModem::updateProfile(QString connectionUni, QString na
+     ipv6Setting->setMethod(NetworkManager::Ipv6Setting::ConfigMethod::Automatic);
+     ipv6Setting->setInitialized(true);
+ 
++    QPointer<CellularModem> self{this};
+     QDBusReply<void> reply = co_await con->update(conSettings->toMap());
++    if (!self) {
++        co_return;
++    }
+     if (!reply.isValid()) {
+         qCWarning(PLASMA_NM_CELLULAR_LOG) << "Error updating connection settings for" << connectionUni << ":" << reply.error().message();
+         addError(i18n("Error updating connection settings for %1: %2.", connectionUni, reply.error().message()));
+--- a/libs/cellular/cellularmodemlist.cpp
++++ b/libs/cellular/cellularmodemlist.cpp
+@@ -19,10 +19,18 @@
+ CellularModemList::CellularModemList(QObject *parent)
+     : QObject{parent}
+ {
+-    updateModemList();
++    updateModemList(currentModemDevices());
+ 
+-    connect(ModemManager::notifier(), &ModemManager::Notifier::modemAdded, this, &CellularModemList::updateModemList);
+-    connect(ModemManager::notifier(), &ModemManager::Notifier::modemRemoved, this, &CellularModemList::updateModemList);
++    connect(ModemManager::notifier(), &ModemManager::Notifier::modemAdded, this, [this](const QString &uni) {
++        updateModemList(currentModemDevices(), uni);
++    });
++    connect(ModemManager::notifier(), &ModemManager::Notifier::modemRemoved, this, [this](const QString &uni) {
++        updateModemList(currentModemDevices(uni));
++    });
++    // ModemManagerQt forgets the modems of a ModemManager that leaves the bus without announcing their removal
++    connect(ModemManager::notifier(), &ModemManager::Notifier::serviceDisappeared, this, [this]() {
++        updateModemList({});
++    });
+     connect(SimIdentities::instance(), &SimIdentities::changed, this, &CellularModemList::updateDefaultModem);
+ 
+     // a modem that does not connect within two minutes is no longer shown as the one for mobile data
+@@ -246,31 +254,54 @@ QList<CellularSim *> CellularModemList::sims() const
+     return allSims;
+ }
+ 
+-void CellularModemList::updateModemList()
++ModemManager::ModemDevice::List CellularModemList::currentModemDevices(const QString &removedUni)
++{
++    // ModemManagerQt announces the removal of a modem while it still lists the modem, which by then may have lost its
++    // Modem interface already; a modem without that interface is not usable
++    ModemManager::ModemDevice::List devices;
++    for (const ModemManager::ModemDevice::Ptr &device : ModemManager::modemDevices()) {
++        if (device->uni() != removedUni && device->modemInterface()) {
++            devices.append(device);
++        }
++    }
++    return devices;
++}
++
++void CellularModemList::updateModemList(const ModemManager::ModemDevice::List &devices, const QString &announcedUni)
+ {
+-    // Clean up old modems
+-    m_dataModem = nullptr;
+-    m_defaultModem = nullptr;
+-    qDeleteAll(m_modemList);
+-    m_modemList.clear();
+-
+-    for (ModemManager::ModemDevice::Ptr device : ModemManager::modemDevices()) {
+-        ModemManager::Modem::Ptr modem = device->modemInterface();
+-
+-        qCDebug(PLASMA_NM_CELLULAR_LOG) << "Found modem:" << device->uni();
+-
+-        auto cellModem = new CellularModem(this, device, modem);
+-        connect(cellModem, &CellularModem::simsChanged, this, &CellularModemList::simsChanged);
+-        connect(cellModem, &CellularModem::mobileDataEnabledChanged, this, &CellularModemList::updateDataModem);
+-        connect(cellModem, &CellularModem::activeConnectionUniChanged, this, &CellularModemList::updateDataModem);
+-        connect(cellModem, &CellularModem::profilesChanged, this, &CellularModemList::updateDataModem);
+-        connect(cellModem, &CellularModem::simsChanged, this, &CellularModemList::updateDefaultModem);
+-        connect(cellModem, &CellularModem::simSlotChanged, this, &CellularModemList::updateDefaultModem);
+-        connect(cellModem, &CellularModem::errorOccurred, this, &CellularModemList::errorOccurred);
+-        // the SIM identifier of a new modem is known once its SIM is
+-        connect(cellModem, &CellularModem::simsChanged, this, &CellularModemList::updateDataModem);
+-        m_modemList.push_back(cellModem);
++    // a modem keeps its object as long as ModemManager keeps the modem; a modem announced again (it got a 3GPP or CDMA
++    // interface) gets a new object
++    QList<CellularModem *> modemList;
++    for (const ModemManager::ModemDevice::Ptr &device : devices) {
++        CellularModem *cellModem = nullptr;
++        if (device->uni() != announcedUni) {
++            for (auto modem : std::as_const(m_modemList)) {
++                if (modem->mmModemDevice() == device) {
++                    cellModem = modem;
++                    break;
++                }
++            }
++        }
++        if (!cellModem) {
++            qCDebug(PLASMA_NM_CELLULAR_LOG) << "Found modem:" << device->uni();
++            cellModem = createModem(device);
++        }
++        modemList.push_back(cellModem);
++    }
++
++    if (modemList == m_modemList) {
++        return;
++    }
++
++    CellularModem *const oldPrimaryModem = primaryModem();
++    const bool oldModemAvailable = modemAvailable();
++    QList<CellularModem *> removedModems;
++    for (auto modem : std::as_const(m_modemList)) {
++        if (!modemList.contains(modem)) {
++            removedModems.push_back(modem);
++        }
+     }
++    m_modemList = modemList;
+ 
+     if (m_modemList.empty()) {
+         qCDebug(PLASMA_NM_CELLULAR_LOG) << "No modems found.";
+@@ -280,9 +311,32 @@ void CellularModemList::updateModemList()
+     updateDefaultModem();
+ 
+     Q_EMIT modemsChanged();
+-    Q_EMIT primaryModemChanged();
+-    Q_EMIT dataModemChanged();
+-    Q_EMIT defaultModemChanged();
+-    Q_EMIT modemAvailableChanged();
++    if (primaryModem() != oldPrimaryModem) {
++        Q_EMIT primaryModemChanged();
++    }
++    if (modemAvailable() != oldModemAvailable) {
++        Q_EMIT modemAvailableChanged();
++    }
+     Q_EMIT simsChanged();
++
++    // users of the list (QML bindings, a pending call) may still refer to a removed modem until the event loop runs
++    for (auto modem : std::as_const(removedModems)) {
++        disconnect(modem, nullptr, this, nullptr);
++        modem->deleteLater();
++    }
++}
++
++CellularModem *CellularModemList::createModem(const ModemManager::ModemDevice::Ptr &device)
++{
++    auto cellModem = new CellularModem(this, device, device->modemInterface());
++    connect(cellModem, &CellularModem::simsChanged, this, &CellularModemList::simsChanged);
++    connect(cellModem, &CellularModem::mobileDataEnabledChanged, this, &CellularModemList::updateDataModem);
++    connect(cellModem, &CellularModem::activeConnectionUniChanged, this, &CellularModemList::updateDataModem);
++    connect(cellModem, &CellularModem::profilesChanged, this, &CellularModemList::updateDataModem);
++    connect(cellModem, &CellularModem::simsChanged, this, &CellularModemList::updateDefaultModem);
++    connect(cellModem, &CellularModem::simSlotChanged, this, &CellularModemList::updateDefaultModem);
++    connect(cellModem, &CellularModem::errorOccurred, this, &CellularModemList::errorOccurred);
++    // the SIM identifier of a new modem is known once its SIM is
++    connect(cellModem, &CellularModem::simsChanged, this, &CellularModemList::updateDataModem);
++    return cellModem;
+ }
+--- a/libs/cellular/cellularmodemlist.h
++++ b/libs/cellular/cellularmodemlist.h
+@@ -63,7 +63,11 @@ Q_SIGNALS:
+     void errorOccurred(const QString &message);
+ 
+ private:
+-    void updateModemList();
++    // the modems of ModemManager that have a Modem interface, without the one being removed
++    static ModemManager::ModemDevice::List currentModemDevices(const QString &removedUni = QString());
++    // takes over the given modems; announcedUni is a modem that ModemManagerQt announced (again)
++    void updateModemList(const ModemManager::ModemDevice::List &devices, const QString &announcedUni = QString());
++    CellularModem *createModem(const ModemManager::ModemDevice::Ptr &device);
+     void updateDataModem();
+     void updateDefaultModem();
+     void setRequestedDataSim(const QString &simIdentifier);
+--- a/libs/cellular/cellularsim.cpp
++++ b/libs/cellular/cellularsim.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include <KLocalizedString>
+ #include <QDBusReply>
++#include <QPointer>
+ 
+ using namespace Qt::Literals::StringLiterals;
+ 
+@@ -209,7 +210,12 @@ CellularModem *CellularSim::modem()
+ QCoro::Task<void> CellularSim::togglePinEnabled(const QString &pin)
+ {
+     bool isPinEnabled = pinEnabled();
++    // the SIM goes away with its modem, also while the call is pending
++    QPointer<CellularSim> self{this};
+     QDBusReply<void> reply = co_await m_mmSim->enablePin(pin, !isPinEnabled);
++    if (!self) {
++        co_return;
++    }
+     if (!reply.isValid()) {
+         qCWarning(PLASMA_NM_CELLULAR_LOG) << "Error toggling SIM lock to" << isPinEnabled << ":" << reply.error().message();
+         Q_EMIT errorOccurred(i18n("Error toggling SIM lock: %1", reply.error().message()));
+@@ -218,7 +224,12 @@ QCoro::Task<void> CellularSim::togglePinEnabled(const QString &pin)
+ 
+ QCoro::Task<void> CellularSim::changePin(const QString &oldPin, const QString &newPin)
+ {
++    // the SIM goes away with its modem, also while the call is pending
++    QPointer<CellularSim> self{this};
+     QDBusReply<void> reply = co_await m_mmSim->changePin(oldPin, newPin);
++    if (!self) {
++        co_return;
++    }
+     if (!reply.isValid()) {
+         qCWarning(PLASMA_NM_CELLULAR_LOG) << "Error changing the PIN:" << reply.error().message();
+         Q_EMIT errorOccurred(i18n("Error changing the PIN: %1", reply.error().message()));
+@@ -231,7 +242,12 @@ QCoro::Task<void> CellularSim::sendPin(const QString &pin)
+         co_return;
+     }
+ 
++    // the SIM goes away with its modem, also while the call is pending
++    QPointer<CellularSim> self{this};
+     QDBusReply<void> reply = co_await m_mmSim->sendPin(pin);
++    if (!self) {
++        co_return;
++    }
+     if (!reply.isValid()) {
+         qCWarning(PLASMA_NM_CELLULAR_LOG) << "Error sending the PIN:" << reply.error().message();
+         Q_EMIT errorOccurred(i18n("Error sending the PIN: %1", reply.error().message()));
+@@ -244,7 +260,12 @@ QCoro::Task<void> CellularSim::sendPuk(const QString &pin, const QString &puk)
+         co_return;
+     }
+ 
++    // the SIM goes away with its modem, also while the call is pending
++    QPointer<CellularSim> self{this};
+     QDBusReply<void> reply = co_await m_mmSim->sendPuk(pin, puk);
++    if (!self) {
++        co_return;
++    }
+     if (!reply.isValid()) {
+         qCWarning(PLASMA_NM_CELLULAR_LOG) << "Error sending the PUK:" << reply.error().message();
+         Q_EMIT errorOccurred(i18n("Error sending the PUK: %1", reply.error().message()));
