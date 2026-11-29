@@ -10,6 +10,10 @@
 # <ordner> ist der Ergebnisordner eines Laufs (CI: alle Artefakte <quelle>_<fassung>), er muss ALLE Pakete des
 # Laufs enthalten. Umgebung: CODEBERG_TOKEN (hochladen, aufraeumen), REGISTRY, REG_SUITE, REG_KOMPONENTE, REG_OHNE.
 #
+# Suite: jede Anfrage (Index, Hochladen, Loeschen) nennt REG_SUITE. Forgejo fuehrt eine Datei unter Suite und
+# Komponente (dieselbe Fassung eines Pakets kann in mehreren Suiten liegen), loescht und indiziert nur in der
+# genannten; ein Lauf sieht und loescht also nie Pakete einer anderen Suite.
+#
 # REG_OHNE: Muster von Paketnamen, die nicht in die Registry kommen (Debug-Symbole, Test- und Beispielprogramme:
 # gross und am Telefon nicht gebraucht). Liegt so ein Paket einer unserer Quellen noch dort, loescht aufraeumen es.
 #
@@ -62,10 +66,15 @@ stand() {
 	done
 }
 
-# Index der Registry: <paket> <fassung> <architektur> <quelle> <sha256>
+# Index der Registry: <paket> <fassung> <architektur> <quelle> <sha256>; leer, solange es die Suite nicht gibt
 index() {
-	rel=$(curl -fsS -m 60 "$REGISTRY/dists/$REG_SUITE/Release") || ende "Release der Registry nicht lesbar"
-	for a in $(printf '%s\n' "$rel" | sed -n 's/^Architectures: //p'); do
+	code=$(curl -sS -m 60 -o "$T/release" -w '%{http_code}' "$REGISTRY/dists/$REG_SUITE/Release") || code=000
+	case $code in
+	200) ;;
+	404) echo "Suite $REG_SUITE gibt es in der Registry noch nicht" >&2; return 0 ;;
+	*) ende "Release der Registry nicht lesbar (HTTP $code)" ;;
+	esac
+	for a in $(sed -n 's/^Architectures: //p' "$T/release"); do
 		curl -fsS -m 120 "$REGISTRY/dists/$REG_SUITE/$REG_KOMPONENTE/binary-$a/Packages" || ende "Packages ($a) nicht lesbar"
 		echo
 	done | awk '
