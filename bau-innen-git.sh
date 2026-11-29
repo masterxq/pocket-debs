@@ -20,7 +20,8 @@
 #           FEHLT_ERLAUBT_ALLE (fuer alle Rezepte des Repos, aus pakete.conf) BAUT_AUF_ALLE REPO_COMPONENT
 #           REPO_ORIGIN PATCH_ORDNER HUID HGID CCACHE_MAXSIZE
 # Vergleich: Dateilisten (ohne usr/share/doc) und Namen in Depends/Pre-Depends/Recommends jedes Binaerpakets, das die
-# Basisfassung in Debian fuer diese Architektur hat. Die Upstream-Fassungen (Debian und unsere) werden in Dateinamen
+# Basisfassung in Debian fuer diese Architektur hat (ein wegen neuer SONAME umbenanntes Bibliothekspaket mit seinem
+# alten Namen). Die Upstream-Fassungen (Debian und unsere) werden in Dateinamen
 # durch @V@ ersetzt (libfoo.so.6.7.4 und libfoo.so.6.8.80 gelten als gleich). Ein Paket, das Debian baut und wir
 # nicht, zaehlt als fehlende Datei "Paket <name>". Fehlendes ist ein Fehler, ausser es passt auf FEHLT_ERLAUBT oder
 # FEHLT_ERLAUBT_ALLE (erweiterte regulaere Ausdruecke); Neues wird nur vermerkt.
@@ -251,21 +252,49 @@ awk '/^--- debian\/.*symbols \(/ {p = $2; sub(/^debian\//, "", p); sub(/\.symbol
 	p != "" && /^\+#MISSING: / {n[p]++} END {for (q in n) print q ": " n[q] " Symbole der Debian-symbols-Datei entfallen (Liste in log/build.log)"}' \
 	$L/build.log | sort >> $V
 ls *.deb | sed 's/_.*//' | sort -u > $B/eigene-pakete.txt
+# Ein Bibliothekspaket mit neuer SONAME heisst anders (libfoo7 -> libfoo8): gleicher Name ohne die Nummer am Ende,
+# Debians Paket nicht mehr gebaut, unseres neu. Es wird mit Debians altem Paket verglichen (.so.<n> gleichgesetzt),
+# eine Abhaengigkeit, die nur so umbenannt ist, gilt als vorhanden.
+stamm() { printf '%s\n' "$1" | sed -E 's/([^.0-9])[0-9]+(t64)?$/\1/'; }
+: > $B/umbenannt.txt
 for p in $(comm -23 $B/debian-pakete.txt $B/eigene-pakete.txt); do
+	n= s=$(stamm "$p")
+	if [ "$s" != "$p" ]; then
+		for e in $(comm -13 $B/debian-pakete.txt $B/eigene-pakete.txt); do
+			[ "$e" != "$s" ] && [ "$(stamm "$e")" = "$s" ] && { n=$e; break; }
+		done
+	fi
+	if [ -n "$n" ]; then echo "$p $n" >> $B/umbenannt.txt; echo "$p -> $n: Paket umbenannt (neue SONAME)" >> $V; continue; fi
 	rest=$(echo "Paket $p" | erlaubt "$p")
 	[ -z "$rest" ] || { echo "$p FEHLT: Paket wird nicht mehr gebaut" >> $V; abw=1; }
 done
-for p in $(comm -13 $B/debian-pakete.txt $B/eigene-pakete.txt); do echo "$p: neues Paket (nicht in Debian $DEBIAN)" >> $V; done
+for p in $(comm -13 $B/debian-pakete.txt $B/eigene-pakete.txt); do
+	awk -v n="$p" '$2 == n {f = 1} END {exit !f}' $B/umbenannt.txt || echo "$p: neues Paket (nicht in Debian $DEBIAN)" >> $V
+done
 for d in $B/*.deb; do
-	p=$(dpkg-deb -f "$d" Package)
-	grep -qxF "$p" $B/debian-pakete.txt || continue
-	dv=$(apt-cache madison "$p" 2>/dev/null | awk -v v="$DEBIAN" '$3 == v || index($3, v "+b") == 1 {print $3}' | sort -V | tail -1)
+	p=$(dpkg-deb -f "$d" Package) ref=
+	if grep -qxF "$p" $B/debian-pakete.txt; then ref=$p; else ref=$(awk -v n="$p" '$2 == n {print $1}' $B/umbenannt.txt); fi
+	[ -n "$ref" ] || continue
+	dv=$(apt-cache madison "$ref" 2>/dev/null | awk -v v="$DEBIAN" '$3 == v || index($3, v "+b") == 1 {print $3}' | sort -V | tail -1)
 	if [ -z "$dv" ]; then echo "$p: Debian $DEBIAN nicht im Index, nicht verglichen" >> $V; continue; fi
-	(cd $T && apt-get download -q "$p=$dv" > /dev/null 2>&1) || { echo "$p: Debian $dv nicht ladbar, nicht verglichen" >> $V; continue; }
-	r=$(ls $T/${p}_*.deb)
-	dateien "$r" > $T/r.d; dateien "$d" > $T/e.d; namen "$r" > $T/r.n; namen "$d" > $T/e.n
+	(cd $T && apt-get download -q "$ref=$dv" > /dev/null 2>&1) || { echo "$p: Debian $dv nicht ladbar, nicht verglichen" >> $V; continue; }
+	r=$(ls $T/${ref}_*.deb)
+	so=; [ "$ref" = "$p" ] || so='s/\.so\.[0-9]+$/.so.@S@/'
+	dateien "$r" | sed -E "$so" | sort -u > $T/r.d; dateien "$d" | sed -E "$so" | sort -u > $T/e.d
+	namen "$r" > $T/r.n; namen "$d" > $T/e.n
 	rm -f "$r"
-	echo "$p: verglichen mit Debian $dv" >> $V
+	echo "$p: verglichen mit Debian $ref $dv" >> $V
+	# umbenannte Abhaengigkeiten (neue SONAME) aus beiden Listen nehmen
+	for m in $(comm -23 $T/r.n $T/e.n); do
+		s=$(stamm "$m"); [ "$s" != "$m" ] || continue
+		for x in $(comm -13 $T/r.n $T/e.n); do
+			[ "$x" != "$s" ] && [ "$(stamm "$x")" = "$s" ] || continue
+			echo "  $p: Abhaengigkeit $m -> $x (neue SONAME)" >> $V
+			{ grep -vxF "$m" $T/r.n || true; } > $T/r.n2; mv $T/r.n2 $T/r.n
+			{ grep -vxF "$x" $T/e.n || true; } > $T/e.n2; mv $T/e.n2 $T/e.n
+			break
+		done
+	done
 	fehlt=$({ comm -23 $T/r.d $T/e.d; comm -23 $T/r.n $T/e.n | sed 's/^/Abhaengigkeit /'; } | erlaubt "$p")
 	mehr=$(comm -13 $T/r.d $T/e.d; comm -13 $T/r.n $T/e.n | sed 's/^/Abhaengigkeit /')
 	[ -z "$mehr" ] || printf '%s\n' "$mehr" | sed "s|^|  $p mehr: |" >> $V
