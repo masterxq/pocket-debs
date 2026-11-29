@@ -2,6 +2,11 @@
 # pocket-debs: eigene Fassungen von Debian-Paketen fuer Telefone mit Mainline-Linux. Debian-Quellpaket holen und
 # pruefen, unsere Patches und Dateien anwenden, arm64-Pakete bauen, ins APT-Repository legen. Ein Einstieg, nicht
 # interaktiv. Laeuft auf amd64 (Bau unter qemu-user-binfmt) und nativ auf arm64.
+# Zwei Arten von Rezepten: Debian (DEBIAN= in paket.conf: Quellpaket der Suite plus Patches, Fassung
+# <debian>+pd<n>) und Git (GIT= und COMMIT= dazu: Quelltext eines Upstream-Commits mit der Paketierung des
+# Debian-Quellpakets, Fassung [<epoche>:]<git_fassung>.git<datum>.<commit>-0pd<n>; siehe bau-innen-git.sh).
+# Rezepte koennen in einem anderen Repository liegen (PAKETE_REZEPTE=<ordner> mit pakete.conf und <quelle>/paket.conf);
+# Dockerfile und bau-innen*.sh kommen immer von hier.
 #
 #   ./bau.sh bau <quelle...>|alle|image [--neu]   bauen und ins Repo legen; uebersprungen, wenn eine Fassung mit
 #                                                  gleichem Eingabeschluessel schon im Repo liegt (--neu erzwingt)
@@ -9,7 +14,11 @@
 #                                                  fertige Pakete aus der CI (GitHub Actions, Artefakt je Paket, gh)
 #                                                  pruefen und ins Repo legen, statt sie zu bauen
 #   ./bau.sh einlegen <ordner...>                 Ergebnisordner (PAKETE_ERGEBNIS oder ein CI-Artefakt) ins Repo
-#   ./bau.sh pruefen                              Debian-Fassung der Suite mit unserer Basis vergleichen (rc 3: neuer)
+#   ./bau.sh pruefen                              Debian-Fassung der Suite mit unserer Basis vergleichen (rc 3: neuer);
+#                                                  Git-Rezepte: dazu der Stand des Upstream-Zweigs (nur Meldung)
+#   ./bau.sh anheben <quelle...>|alle [<commit>]  Git-Rezepte: COMMIT auf den Kopf von GIT_ZWEIG (oder <commit>)
+#                                                  heben, GIT_DATUM, GIT_FASSUNG und REVISION=1 setzen; Rezepte,
+#                                                  die darauf bauen (BAUT_AUF), bekommen eine neue REVISION
 #   ./bau.sh nachziehen <quelle> [<fassung>] [--suite <suite>] [--uebernehmen]
 #                                                  neue Debian-Fassung holen, Patches darauf anwenden (ohne Bau);
 #                                                  --uebernehmen schreibt paket.conf und aufgefrischte Patches
@@ -18,13 +27,19 @@
 #   ./bau.sh namen alle|image                     Namen der Pakete (ohne Docker)
 #   ./bau.sh schluessel <quelle>                  Eingabeschluessel und seine Bestandteile (ohne Docker)
 #
-# alle = Pakete mit STATUS=aktiv, image = Pakete mit IMAGE_AN=1 (die ein Rootfs-Bau installiert).
+# alle = Pakete mit STATUS=aktiv, image = Pakete mit IMAGE_AN=1 (die ein Rootfs-Bau installiert). Mehrere Pakete
+# werden so gebaut, dass jedes nach den Paketen kommt, auf denen es baut (BAUT_AUF in paket.conf: Quellpakete dieses
+# Repos, deren Pakete der Bau aus dem eigenen Repo als Bauabhaengigkeit nimmt; ihre Schluessel gehen in den
+# Schluessel ein).
+# Architektur: ARCH in pakete.conf (Standard arm64), lokal ueberschreibbar mit PAKETE_ARCH (z. B. amd64 fuer eine
+# native Bauprobe auf amd64); eine andere Architektur als arm64 geht in den Schluessel ein.
 # Ausgaben unter $PAKETE_OUT (Standard: out/ in diesem Repo): dl/ (Debian-Quellen), bau/<quelle>/<fassung>/,
 # repo/ (reprepro, Suite wie in pakete.conf, arm64 + source; repo/stand/<quelle> = Fassung und Schluessel), nachziehen/.
 # Umgebung: PAKETE_OUT, PAKETE_ERGEBNIS (Ordner: Ergebnis jedes Baus zusaetzlich nach <ordner>/<quelle>/, fuer einlegen),
 #   PAKETE_STRENG=1 (gleiche Fassung mit anderem Inhalt ist ein Fehler statt einer Warnung),
 #   PAKETE_GPG_KEY (Schluessel zum Signieren des Repos) mit PAKETE_GNUPGHOME (Standard $GNUPGHOME bzw. ~/.gnupg),
 #   PAKETE_TIMEOUT (Sekunden je Containerlauf, Standard 21600), NICE (Standard 10),
+#   PAKETE_DOCKER_OPT (zusaetzliche Optionen fuer docker run des Baus, z. B. --cpuset-cpus=0-4 --memory=8g),
 #   PAKETE_CCACHE=0 (ohne Compiler-Cache bauen), PAKETE_CCACHE_MAX (Obergrenze je Paket, Standard 2G),
 #   PAKETE_TEST=<commit> (lokaler Testbau: Fassung <debian>+pd<n>~test.<7 Zeichen des Commits>; sie sortiert vor
 #   der Fassung aus main, apt ersetzt einen Testbau also durch den spaeteren Bau aus main. Geht nicht in den
@@ -34,12 +49,16 @@
 # Rueckgabe: 0 gut, 1 Fehler, 2 Aufruf, 3 neuere Debian-Fassung (pruefen) bzw. Patch-Konflikt (nachziehen).
 set -euo pipefail
 { # ganzes Skript als ein Block: bash liest es vor dem Start vollstaendig (Aenderungen waehrend eines Laufs schaden nicht)
-R=$(cd "$(dirname "$0")" && pwd)
+M=$(cd "$(dirname "$0")" && pwd)   # Baumaschinerie: Dockerfile, bau-innen*.sh
+R=$(cd "${PAKETE_REZEPTE:-$M}" && pwd)   # Rezepte: pakete.conf, <quelle>/paket.conf
 O=${PAKETE_OUT:-$R/out}
+ARCH=
+FEHLT_ERLAUBT_ALLE=
 . "$R/pakete.conf"
+ARCH=${PAKETE_ARCH:-${ARCH:-arm64}}
 TIMEOUT=${PAKETE_TIMEOUT:-21600}
 NI="nice -n ${NICE:-10}"
-BAUIMG=pocket-debs-bau-$SUITE-arm64
+BAUIMG=pocket-debs-bau-$SUITE-$ARCH
 REPOIMG=pocket-debs-repo-$SUITE
 fehler() { echo "FEHLER: $*" >&2; exit 1; }
 log() { echo "=== $(date +%H:%M:%S) $*"; }
@@ -52,28 +71,53 @@ else
 	APT_BASIS=$MIRROR; APT_OPT=
 fi
 
-# Bau-Images: fehlen sie, werden sie einmal gebaut (Sperre gegen parallele Aufrufe). Das Bau-Image ist immer arm64
-# (auf amd64 ueber qemu-user-binfmt, auf arm64 nativ), das Repo-Image hat die Architektur des Rechners.
+# Bau-Images: fehlen sie, werden sie einmal gebaut (Sperre gegen parallele Aufrufe). Das Bau-Image hat die
+# Architektur ARCH (arm64 auf amd64 ueber qemu-user-binfmt, sonst nativ), das Repo-Image die des Rechners.
 bild() {   # bild <name> [<docker-build-optionen...>]
 	local n=$1; shift
 	docker image inspect "$n" > /dev/null 2>&1 && return 0
 	( flock -w 3600 9 || true
 	  docker image inspect "$n" > /dev/null 2>&1 \
-		|| docker build -q "$@" --build-arg SUITE="$SUITE" -t "$n" "$R" > /dev/null ) 9>> "$O/.image.lock"
+		|| docker build -q "$@" --build-arg SUITE="$SUITE" -t "$n" "$M" > /dev/null ) 9>> "$O/.image.lock"
 }
-images() { bild "$BAUIMG" --platform linux/arm64; bild "$REPOIMG"; }
+images() { bild "$BAUIMG" --platform "linux/$ARCH"; bild "$REPOIMG"; }
 
-lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf
-	local q=$1
+lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf; ART=debian oder git
+	local q=$1 e
 	[ -f "$R/$q/paket.conf" ] || fehler "unbekanntes Paket $q ($R/$q/paket.conf fehlt)"
 	QUELLE= DEBIAN= DSC_SHA256= REVISION= OPTIONEN=nocheck PROFILE= BAUART=source,any IMAGE= IMAGE_AN=0 STATUS=aktiv DATEIEN_KOPF= CHANGELOG= PRUEFEN= FEHLT_ERLAUBT=
+	GIT= COMMIT= GIT_ZWEIG=master GIT_FASSUNG= GIT_DATUM= NATIV_FASSUNG= DEBIAN_PATCHES_AUS= BAUT_AUF=
 	. "$R/$q/paket.conf"
 	[ "$QUELLE" = "$q" ] || fehler "$q/paket.conf: QUELLE=$QUELLE passt nicht zum Ordner"
 	[ -n "$REVISION" ] || fehler "$q/paket.conf: REVISION fehlt"
 	OHNE_EPOCHE=${DEBIAN#*:}
-	FASSUNG=$DEBIAN+$VERSION_TAG$REVISION${PAKETE_TEST:+~test.${PAKETE_TEST:0:7}}
+	e=; case $DEBIAN in *:*) e=${DEBIAN%%:*}: ;; esac
+	if [ -n "$GIT" ]; then
+		# Git-Rezept: Upstream-Quelltext eines festen Commits, Paketierung aus dem Debian-Quellpaket DEBIAN.
+		# <git_fassung>.git<datum>.<commit> sortiert nach <git_fassung> und nach aelteren Commits; die ersten drei
+		# Teile bleiben Zahlen (dh_plasmaversionbase liest die dritte Stelle als Zahl).
+		ART=git
+		[[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || fehler "$q/paket.conf: COMMIT ist keine volle Commit-ID"
+		[[ $GIT_DATUM =~ ^[0-9]{8}$ ]] || fehler "$q/paket.conf: GIT_DATUM (JJJJMMTT) fehlt"
+		[[ $GIT_FASSUNG =~ ^[0-9][A-Za-z0-9.~]*$ ]] || fehler "$q/paket.conf: GIT_FASSUNG fehlt oder ist ungueltig"
+		[ -z "$NATIV_FASSUNG" ] || fehler "$q/paket.conf: GIT und NATIV_FASSUNG schliessen sich aus"
+		UPSTREAM_FASSUNG=$GIT_FASSUNG.git$GIT_DATUM.${COMMIT:0:7}
+		FASSUNG=$e$UPSTREAM_FASSUNG-0$VERSION_TAG$REVISION
+	elif [ -n "$NATIV_FASSUNG" ]; then
+		# natives Debian-Quellpaket unter eigener Fassung (deren Nummer Bedeutung hat, z. B. plasma-version), sonst
+		# wie ein Git-Rezept ohne Upstream-Quelltext; ~<tag><n> sortiert vor einer Debian-Fassung NATIV_FASSUNG
+		ART=git
+		[[ $NATIV_FASSUNG =~ ^[0-9][A-Za-z0-9.+]*$ ]] || fehler "$q/paket.conf: NATIV_FASSUNG ist ungueltig"
+		UPSTREAM_FASSUNG=
+		FASSUNG=$e$NATIV_FASSUNG~$VERSION_TAG$REVISION
+	else
+		ART=debian
+		FASSUNG=$DEBIAN+$VERSION_TAG$REVISION
+	fi
+	FASSUNG=$FASSUNG${PAKETE_TEST:+~test.${PAKETE_TEST:0:7}}
 	FASSUNG_DATEI=${FASSUNG#*:}
 	export QUELLE DEBIAN FASSUNG OPTIONEN PROFILE BAUART MAINTAINER SUITE CHANGELOG DATEIEN_KOPF FEHLT_ERLAUBT
+	export GIT COMMIT GIT_FASSUNG DEBIAN_PATCHES_AUS FEHLT_ERLAUBT_ALLE
 	POOL=$(pool "$QUELLE")
 }
 pool() { case $1 in lib?*) echo "main/${1:0:4}/$1" ;; *) echo "main/${1:0:1}/$1" ;; esac; }
@@ -126,17 +170,70 @@ quelle_holen() {
 	done
 }
 
+# ---------------- Upstream-Quelltext eines Git-Rezepts ----------------
+# Ein Bare-Repository je Quelle unter $O/git/ haelt die gebrauchten Commits (flach geholt); git prueft die Objekte
+# gegen ihre IDs, COMMIT in paket.conf legt den Inhalt also fest. git archive macht daraus das .orig.tar.xz.
+git_holen() {   # git_holen <ziel>: <ziel>/<quelle>_<upstream>.orig.tar.xz aus COMMIT
+	local g=$O/git/$QUELLE.git f=${QUELLE}_$UPSTREAM_FASSUNG.orig.tar.xz
+	[ -d "$g" ] || git init -q --bare "$g"
+	if ! git -C "$g" cat-file -e "$COMMIT^{commit}" 2> /dev/null; then
+		echo "hole $GIT $COMMIT"
+		timeout 1800 git -C "$g" fetch -q --depth 1 "$GIT" "$COMMIT" || fehler "$QUELLE: $COMMIT aus $GIT nicht ladbar"
+	fi
+	git -C "$g" archive --format=tar --prefix="$QUELLE-$UPSTREAM_FASSUNG/" "$COMMIT" | xz -6 -T1 > "$1/$f.part"
+	mv "$1/$f.part" "$1/$f"
+}
+
+# ---------------- Rezepte, die auf anderen bauen (BAUT_AUF) ----------------
+baut_auf_alle() {   # baut_auf_alle <quelle>: alle Rezepte, auf denen <quelle> mittelbar oder unmittelbar baut
+	local q b
+	declare -A gesehen=()
+	local offen
+	offen=$( (lade_conf "$1"; echo "$BAUT_AUF") )
+	while [ -n "${offen// /}" ]; do
+		set -- $offen
+		q=$1; shift; offen="$*"
+		[ -z "${gesehen[$q]:-}" ] || continue
+		[ "$q" != "$QUELLE" ] || fehler "BAUT_AUF: Kreis ueber $q"
+		gesehen[$q]=1
+		b=$( (lade_conf "$q"; echo "$BAUT_AUF") )
+		offen="$offen $b"
+	done
+	printf '%s\n' "${!gesehen[@]}" | LC_ALL=C sort | tr '\n' ' '
+}
+reihenfolge() {   # reihenfolge <quelle...>: dieselben Quellen, jede nach denen, auf denen sie baut (sofern gewaehlt)
+	local q b n fertig=" " rest="$*" weiter
+	while [ -n "${rest// /}" ]; do
+		weiter= n=0
+		for q in $rest; do
+			local bereit=1
+			for b in $( (lade_conf "$q"; echo "$BAUT_AUF") ); do
+				case " $* " in *" $b "*) case $fertig in *" $b "*) ;; *) bereit=0 ;; esac ;; esac
+			done
+			if [ $bereit = 1 ]; then echo "$q"; fertig="$fertig$q "; n=1; else weiter="$weiter $q"; fi
+		done
+		[ $n = 1 ] || fehler "BAUT_AUF: Kreis zwischen$weiter"
+		rest=$weiter
+	done
+}
+
 # ---------------- Eingabeschluessel ----------------
 # Alles, was das Ergebnis bestimmt: Suite/Spiegel/Snapshot, Rezept (pakete.conf, Dockerfile, bau-innen.sh), paket.conf
 # (Debian-Fassung, .dsc-Pruefsumme, Revision, Profile), Patches, zusaetzliche Dateien. Haengt nur von Dateien im Repo
 # ab (kein Docker noetig), deshalb auf jedem Rechner und in der CI derselbe Schluessel.
 # Nicht enthalten: bau.sh (Aufrufschicht), der Stand des Bau-Images und der Bauabhaengigkeiten im Spiegel zum
 # Bauzeitpunkt (fest nur mit SNAPSHOT); nach einem neuen Bau-Image mit --neu bauen.
+# Git-Rezepte: statt bau-innen.sh bau-innen-git.sh (COMMIT steht in paket.conf). BAUT_AUF: die Schluessel der
+# Pakete, auf denen das Rezept baut (ein neuer Stand dort baut es neu).
 schluessel_teile() {
-	local f
-	echo "suite=$SUITE snapshot=${SNAPSHOT:--} spiegel=$MIRROR"
-	(cd "$R" && sha256sum pakete.conf Dockerfile bau-innen.sh "$QUELLE/paket.conf" && { find "$QUELLE/patches" "$QUELLE/debian-patches" -maxdepth 1 -type f -name '*.patch' 2>/dev/null || true; } | LC_ALL=C sort | xargs -r sha256sum)
+	local f q a= innen=bau-innen.sh
+	[ "$ART" = debian ] || innen=bau-innen-git.sh
+	[ "$ARCH" = arm64 ] || a=" arch=$ARCH"
+	echo "suite=$SUITE snapshot=${SNAPSHOT:--} spiegel=$MIRROR$a"
+	(cd "$R" && sha256sum pakete.conf) && (cd "$M" && sha256sum Dockerfile "$innen") \
+		&& (cd "$R" && sha256sum "$QUELLE/paket.conf" && { find "$QUELLE/patches" "$QUELLE/debian-patches" -maxdepth 1 -type f -name '*.patch' 2>/dev/null || true; } | LC_ALL=C sort | xargs -r sha256sum)
 	dateien | while read -r f; do echo "$(sha256sum < "$R/$QUELLE/dateien/$f" | cut -d' ' -f1)  $f"; done
+	for q in $BAUT_AUF; do echo "baut_auf $q $( (lade_conf "$q"; schluessel) )"; done
 }
 schluessel() { schluessel_teile | sha256sum | cut -c1-16; }
 
@@ -159,7 +256,7 @@ repo() {   # repo <ordner> <reprepro-argumente...>: <ordner> ist im Container /e
 Origin: $REPO_ORIGIN
 Label: $REPO_LABEL
 Codename: $SUITE
-Architectures: arm64 source
+Architectures: $ARCH source
 Components: $REPO_COMPONENT
 Description: $REPO_DESCRIPTION
 $sign
@@ -217,22 +314,42 @@ bau() {   # bau <quelle> <neu 0|1>
 	log "$QUELLE $FASSUNG: bauen (Schluessel $K)"
 	quelle_holen
 	W=$O/bau/$QUELLE/$FASSUNG_DATEI
-	rm -rf "$W"; mkdir -p "$W/out" "$W/dateien"
+	rm -rf "$W"; mkdir -p "$W/out" "$W/dateien" "$W/orig"
 	dateien_kopieren "$W/dateien"
 	schluessel_teile > "$W/EINGABEN"
+	local innen=bau-innen.sh apt="deb $APT_OPT$APT_BASIS $SUITE main" eigen= alle=
+	if [ "$ART" = git ]; then
+		innen=bau-innen-git.sh
+		[ -z "$GIT" ] || git_holen "$W/orig"
+	fi
+	# Pakete aus dem eigenen Repo als Bauabhaengigkeit: jedes Rezept aus BAUT_AUF (auch mittelbar) muss mit seinem
+	# aktuellen Schluessel im Repo liegen; der Bau darf nur aus diesen Quellen etwas aus dem Repo nehmen.
+	if [ -n "$BAUT_AUF" ]; then
+		alle=$(baut_auf_alle "$QUELLE")
+		for q in $alle; do
+			( lade_conf "$q"; im_repo "$(schluessel)" ) \
+				|| fehler "$QUELLE baut auf $q: $q in seinem aktuellen Stand zuerst bauen (./bau.sh bau $q)"
+		done
+		eigen=$O/repo
+		apt="$apt
+deb [trusted=yes] file:/eigen $SUITE $REPO_COMPONENT"
+	fi
 	local t0=$SECONDS cc=
 	if [ "${PAKETE_CCACHE:-1}" != 0 ]; then mkdir -p "$O/ccache/$QUELLE"; cc="$O/ccache/$QUELLE"; fi
 	rc=0
-	timeout "$TIMEOUT" docker run --rm --platform linux/arm64 \
+	timeout "$TIMEOUT" docker run --rm --platform "linux/$ARCH" ${PAKETE_DOCKER_OPT:-} \
 		-e QUELLE -e DEBIAN -e FASSUNG -e MODUS=bau -e OPTIONEN -e PROFILE -e BAUART -e MAINTAINER -e SUITE -e CHANGELOG -e DATEIEN_KOPF -e FEHLT_ERLAUBT \
-		-e DATUM="$(datum)" -e APT_QUELLE="deb $APT_OPT$APT_BASIS $SUITE main" -e HUID="$(id -u)" -e HGID="$(id -g)" \
-		-v "$R:/pakete:ro" -v "$R/$QUELLE:/rezept:ro" -v "$D:/dl:ro" -v "$W/dateien:/dateien:ro" -v "$W/out:/out" \
+		-e GIT -e COMMIT -e GIT_FASSUNG -e DEBIAN_PATCHES_AUS -e FEHLT_ERLAUBT_ALLE -e BAUT_AUF_ALLE="$alle" \
+		-e PATCH_ORDNER="$REPO_LABEL" -e REPO_COMPONENT="$REPO_COMPONENT" -e REPO_ORIGIN="$REPO_ORIGIN" \
+		-e DATUM="$(datum)" -e APT_QUELLE="$apt" -e HUID="$(id -u)" -e HGID="$(id -g)" \
+		-v "$M:/pakete:ro" -v "$R/$QUELLE:/rezept:ro" -v "$D:/dl:ro" -v "$W/dateien:/dateien:ro" -v "$W/out:/out" \
+		-v "$W/orig:/orig:ro" ${eigen:+-v "$eigen:/eigen:ro"} \
 		${cc:+-v "$cc:/ccache" -e CCACHE_MAXSIZE="${PAKETE_CCACHE_MAX:-2G}"} \
-		"$BAUIMG" $NI sh /pakete/bau-innen.sh || rc=$?
+		"$BAUIMG" $NI sh "/pakete/$innen" || rc=$?
 	[ $rc = 0 ] || fehler "$QUELLE: Bau fehlgeschlagen (rc $rc, Logs in $W/out/log)"
 	local min=$(( (SECONDS - t0) / 60 )) cct=-
 	[ ! -f "$W/out/log/ccache.txt" ] || cct=$(sed -n 's/^ *Hits: *//p' "$W/out/log/ccache.txt" | head -1 | tr -d ' ')
-	echo "Bauzeit $min min, ccache-Treffer ${cct:--}"
+	echo "Bauzeit $min min, ccache-Treffer ${cct:--}${cc:+, ccache $(du -sh "$cc" | cut -f1)}"
 	# Pruefung aus paket.conf (Shell, laeuft im Ergebnisordner mit den .deb)
 	if [ -n "$PRUEFEN" ]; then
 		(cd "$W/out" && eval "$PRUEFEN") > "$W/pruefung.log" 2>&1 || { cat "$W/pruefung.log"; fehler "$QUELLE: PRUEFEN fehlgeschlagen"; }
@@ -249,6 +366,8 @@ bau() {   # bau <quelle> <neu 0|1>
 		echo "# $QUELLE $FASSUNG, gebaut $(date -u '+%F %T') UTC mit bau.sh auf $(uname -m)"
 		echo "schluessel=$K"
 		echo "pakete_commit=$(git -C "$R" describe --always --dirty 2>/dev/null || echo -)"
+		[ "$M" = "$R" ] || echo "maschinerie_commit=$(git -C "$M" describe --always --dirty 2>/dev/null || echo -)"
+		[ "$ARCH" = arm64 ] || echo "arch=$ARCH"
 		echo "bauimage=$BAUIMG $(docker image inspect -f '{{.Id}}' "$BAUIMG")"
 		echo "bauzeit_min=$min"
 		echo "ccache_treffer=${cct:--}"
@@ -267,7 +386,7 @@ bau() {   # bau <quelle> <neu 0|1>
 		cp -a "$E"/. "$PAKETE_ERGEBNIS/$QUELLE/"
 	fi
 	cp "$E/STAND" "$E/BUILDINFO" "$E/SHA256SUMS" "$W/"
-	find "$E" "$W/dateien" -delete
+	find "$E" "$W/dateien" "$W/orig" -delete
 	find "$W/out" -maxdepth 1 -type f \( -name '*.orig.tar.*' -o -name '*.orig-*.tar.*' -o -name '*.debian.tar.*' \) -delete
 	find "$O/bau/$QUELLE" -mindepth 1 -maxdepth 1 -type d ! -name "$FASSUNG_DATEI" -exec rm -rf {} +
 }
@@ -330,11 +449,86 @@ pruefen() {
 		lade_conf "$q"
 		if [ "$v" = - ]; then s="nicht in $SUITE"
 		elif [ "$v" = "$DEBIAN" ]; then s=aktuell
+		elif [ "$ART" = git ]; then s="Paketierung neuer: DEBIAN und DSC_SHA256 in $q/paket.conf von Hand heben"
 		elif dpkg --compare-versions "$v" gt "$DEBIAN"; then s="NEUER: ./bau.sh nachziehen $q"; rc=3
 		else s="aelter in Debian"; fi
+		# Git-Rezepte: Stand des Upstream-Zweigs (nur Meldung, kein rc 3)
+		if [ -n "$GIT" ]; then
+			local kopf
+			kopf=$(timeout 60 git ls-remote "$GIT" "refs/heads/$GIT_ZWEIG" 2> /dev/null | cut -c1-40)
+			if [ -z "$kopf" ]; then s="$s; $GIT_ZWEIG nicht abfragbar"
+			elif [ "$kopf" = "$COMMIT" ]; then s="$s; $GIT_ZWEIG unveraendert"
+			else s="$s; $GIT_ZWEIG jetzt ${kopf:0:7} (Pin ${COMMIT:0:7}): ./bau.sh anheben $q"; fi
+		fi
 		printf '%-14s %-22s %-22s %s\n' "$q" "$DEBIAN" "$v" "$s"
 	done < <(debian_fassung "$SUITE" $qs)
 	return $rc
+}
+
+# ---------------- Git-Rezepte auf einen neuen Upstream-Stand heben ----------------
+# Fassung aus der obersten CMakeLists.txt: PROJECT_VERSION, KF_VERSION, RELEASE_SERVICE_VERSION_MAJOR/MINOR/MICRO, VERSION
+# oder project(... VERSION x)
+cmake_fassung() {
+	python3 -I -c 'import re,sys
+t=sys.stdin.read()
+def s(n):
+    m=re.search(r"set\s*\(\s*"+n+r"\s+\"?([0-9][0-9.]*)\"?\s*\)",t)
+    return m and m.group(1)
+r=[s("RELEASE_SERVICE_VERSION_"+x) for x in ("MAJOR","MINOR","MICRO")]
+m=re.search(r"project\s*\([^)]*\bVERSION\s+\"?([0-9][0-9.]*)",t,re.I)
+v=s("PROJECT_VERSION") or s("KF_VERSION") or (all(r) and ".".join(r)) or s("VERSION") or (m and m.group(1))
+if not v: sys.exit(1)
+print(v)'
+}
+anheben_eins() {   # anheben_eins <quelle> [<commit>]: neuen Commit eintragen; rc 0 geaendert, 4 unveraendert
+	lade_conf "$1"
+	[ -n "$GIT" ] || fehler "$1 ist kein Git-Rezept"
+	local c=${2:-} g=$O/git/$QUELLE.git d v
+	[ -d "$g" ] || git init -q --bare "$g"
+	if [ -z "$c" ]; then
+		timeout 900 git -C "$g" fetch -q --depth 1 "$GIT" "refs/heads/$GIT_ZWEIG" || fehler "$QUELLE: $GIT_ZWEIG aus $GIT nicht ladbar"
+		c=$(git -C "$g" rev-parse FETCH_HEAD)
+	else
+		git -C "$g" cat-file -e "$c^{commit}" 2> /dev/null || timeout 900 git -C "$g" fetch -q --depth 1 "$GIT" "$c" \
+			|| fehler "$QUELLE: $c aus $GIT nicht ladbar (volle Commit-ID angeben)"
+		c=$(git -C "$g" rev-parse "$c^{commit}")
+	fi
+	if [ "$c" = "$COMMIT" ]; then echo "$QUELLE: unveraendert ${c:0:7}"; return 4; fi
+	d=$(TZ=UTC git -C "$g" log -1 --date=format-local:%Y%m%d --format=%cd "$c")
+	v=$(git -C "$g" show "$c:CMakeLists.txt" 2> /dev/null | cmake_fassung) \
+		|| fehler "$QUELLE: Fassung nicht aus CMakeLists.txt lesbar, COMMIT, GIT_DATUM und GIT_FASSUNG von Hand setzen"
+	sed -i -e "s|^COMMIT=.*|COMMIT=$c|" -e "s|^GIT_DATUM=.*|GIT_DATUM=$d|" -e "s|^GIT_FASSUNG=.*|GIT_FASSUNG=$v|" \
+		-e "s|^REVISION=.*|REVISION=1|" "$R/$QUELLE/paket.conf"
+	echo "$QUELLE: ${COMMIT:0:7} -> ${c:0:7} ($v, $d)"
+}
+anheben() {   # anheben <quelle...>|alle [<commit>]
+	local qs= c= a q f geaendert=" " rc
+	for a in "$@"; do
+		case $a in alle) for f in "$R"/*/paket.conf; do
+				q=$(basename "$(dirname "$f")"); ( lade_conf "$q"; [ -n "$GIT" ] && [ "$STATUS" = aktiv ] ) && qs="$qs $q"
+			done ;;
+			*) if [[ $a =~ ^[0-9a-f]{7,40}$ ]] && [ ! -d "$R/$a" ]; then c=$a; else qs="$qs $a"; fi ;;
+		esac
+	done
+	[ -n "${qs// /}" ] || hilfe
+	[ -z "$c" ] || [ "$(echo $qs | wc -w)" = 1 ] || fehler "ein <commit> nur zusammen mit genau einer Quelle"
+	for q in $qs; do
+		rc=0; ( anheben_eins "$q" $c ) || rc=$?
+		case $rc in 0) geaendert="$geaendert$q " ;; 4) ;; *) exit $rc ;; esac
+	done
+	# Rezepte, die auf einem geaenderten bauen und selbst nicht neu gepinnt wurden: neuer Schluessel bei gleicher
+	# Fassung, daher neue REVISION (eine veroeffentlichte Fassung wird nicht ersetzt)
+	for f in "$R"/*/paket.conf; do
+		q=$(basename "$(dirname "$f")")
+		case $geaendert in *" $q "*) continue ;; esac
+		for a in $( (lade_conf "$q"; [ -z "$BAUT_AUF" ] || baut_auf_alle "$q") ); do
+			case $geaendert in *" $a "*)
+				( lade_conf "$q"; sed -i "s|^REVISION=.*|REVISION=$((REVISION + 1))|" "$R/$q/paket.conf"
+				  echo "$q: REVISION $((REVISION + 1)) (baut auf $a)" )
+				break ;;
+			esac
+		done
+	done
 }
 
 nachziehen() {   # nachziehen <quelle> [<fassung>] [--suite <s>] [--uebernehmen]
@@ -345,6 +539,7 @@ nachziehen() {   # nachziehen <quelle> [<fassung>] [--suite <s>] [--uebernehmen]
 		shift
 	done
 	lade_conf "$q"
+	[ "$ART" = debian ] || fehler "$q ist ein Git-Rezept: DEBIAN und DSC_SHA256 (Paketierungsbasis) von Hand heben"
 	images
 	[ -n "$ziel" ] || ziel=$(debian_fassung "$s" "$q" | awk '{print $2}')
 	[ -n "$ziel" ] && [ "$ziel" != - ] || fehler "$q nicht in Debian $s"
@@ -441,7 +636,7 @@ case "$CMD" in
 		for a in $opt; do case $a in --neu) neu=1 ;; *) fehler "unbekannte Option $a" ;; esac; done
 		[ -n "${qs// /}" ] || { [ "$*" = image ] || [ "$*" = alle ] || hilfe; echo "keine Pakete fuer $*"; exit 0; }
 		images
-		for q in $qs; do ( bau "$q" "$neu" ); done
+		for q in $(reihenfolge $qs); do ( bau "$q" "$neu" ); done
 		;;
 	holen)
 		waehle "$@"
@@ -459,6 +654,7 @@ case "$CMD" in
 		;;
 	pruefen) pruefen ;;
 	nachziehen) [ $# -ge 1 ] || hilfe; nachziehen "$@" ;;
+	anheben) [ $# -ge 1 ] || hilfe; anheben "$@" ;;
 	liste) liste ;;
 	anlegen) [ $# -ge 1 ] || hilfe; anlegen "$@" ;;
 	namen) [ $# = 1 ] || hilfe; alle_pakete "$1" ;;
