@@ -41,13 +41,45 @@ build); `FEHLT_ERLAUBT` in `paket.conf` names files that are then missing on pur
 in `patches/aus/` are prepared but not applied. Every patch is under the license of the files it changes (named in
 its header). `STATUS=entwurf` marks drafts, which are only built on request.
 
+Layout of a git recipe (`GIT` and `COMMIT` in `paket.conf`, besides `DEBIAN` and `DSC_SHA256`): the upstream source
+of a fixed commit with the packaging (`debian/`) of the Debian source package `DEBIAN`, for building a development
+branch with Debian's packaging. `paket.conf` names the repository (`GIT`), the branch (`GIT_ZWEIG`, default
+`master`), the full commit ID (`COMMIT`), its commit date (`GIT_DATUM`, YYYYMMDD) and the upstream version at that
+commit (`GIT_FASSUNG`); `./bau.sh anheben` sets them. The version is `[<epoch>:]<upstream>.git<date>.<commit>-0pd<n>`
+with the epoch of the Debian package: it sorts above the Debian package and above older commits, and its first three
+parts stay numbers. The build (`bau-innen-git.sh`) makes the `.orig.tar.xz` from the commit with `git archive`
+(git checks the objects against their IDs, so the commit fixes the content), adds Debian's `debian/` and then, in this
+order: drops the Debian patches named in `DEBIAN_PATCHES_AUS`, applies `debian-patches/*.patch` to the packaging,
+applies the remaining Debian patches and our `dateien/` and `patches/` as in a Debian recipe, all without fuzz. A git
+tree without `po/` has no translations; then the build drops `usr/share/locale` from `debian/*.install` and does not
+expect translations. Every binary package is compared with Debian's package of the packaging base (file lists with
+the upstream versions in file names replaced, dependency names); a binary package Debian builds and we do not counts
+as missing file `Paket <name>`. Anything missing fails the build unless it matches `FEHLT_ERLAUBT` (or
+`FEHLT_ERLAUBT_ALLE` in `pakete.conf`, for all recipes of a repository); new files and packages are only listed in
+`vergleich.txt`. A native Debian package whose version has a meaning can be built under the version
+`<NATIV_FASSUNG>~pd<n>` in the same way, without upstream source.
+
+`BAUT_AUF` in `paket.conf` names recipes of the same repository whose packages the build takes as build dependencies
+from the own APT repository (`$PAKETE_OUT/repo`): they must be there with their current key, their keys go into the
+key of the recipe and `bau` builds them first. In a git recipe apt prefers the own repository only for the source
+packages of `BAUT_AUF` (also indirect ones), and a build that takes anything else from there fails. `./bau.sh anheben` gives every
+recipe that builds on a raised one a new `REVISION`, because its key changes while its version would not.
+
+The recipes can live in another repository that uses this one as build machinery (e.g. as a submodule):
+`PAKETE_REZEPTE=<folder>` points `bau.sh` to a folder with `pakete.conf` and the recipe folders, while `Dockerfile`
+and `bau-innen*.sh` always come from here. `ARCH` in `pakete.conf` (default `arm64`) selects the architecture of
+the build image and of the repository; `PAKETE_ARCH` overrides it for a local test build (e.g. `amd64`, natively on
+an amd64 host). An architecture other than `arm64` goes into the key.
+
 ## Build locally
 
 Needs Docker; on an amd64 host additionally qemu-user binfmt for arm64, on an arm64 host the build runs natively.
 One entry point, non-interactive (comments and messages of the scripts are in German):
 
     ./bau.sh bau <source...>|alle|image [--neu]   # build into the APT repository under $PAKETE_OUT (default out/)
-    ./bau.sh pruefen          # compares our base version with the Debian suite, exit 3 if Debian is newer
+    ./bau.sh pruefen          # compares our base version with the Debian suite, exit 3 if Debian is newer;
+                              # for git recipes also the head of the upstream branch (no exit 3)
+    ./bau.sh anheben <source...>|alle [<commit>]   # git recipes: move the pin to the branch head or <commit>
     ./bau.sh liste            # packages, versions, state in the repository
     ./bau.sh schluessel <source>   # input key of a package and what goes into it
 
@@ -56,12 +88,15 @@ package (the `.dsc` is checked against `DSC_SHA256` in `paket.conf`, all other f
 the patches without fuzz, builds in a throwaway `debian:<suite>` container for linux/arm64, compares every binary
 package with Debian's package of the same base version (file list without `usr/share/doc`, dependency names;
 anything missing fails the build, so a dependency that the build silently did not find cannot drop a feature) and
-adds source and binaries to a reprepro repository (`$PAKETE_OUT/repo`).
+adds source and binaries to a reprepro repository (`$PAKETE_OUT/repo`). `PAKETE_DOCKER_OPT` passes additional
+options to the build container, e.g. `--cpuset-cpus=0-4 --memory=8g` to limit CPUs (the build runs as many jobs as
+the container sees CPUs) and memory.
 
 A build is skipped when the repository already holds the package built from the same inputs; `--neu` forces it.
 The input key hashes the suite, mirror and snapshot, `pakete.conf`, `Dockerfile`, `bau-innen.sh`, the package's
 `paket.conf`, `patches/*.patch` and `dateien/`. It depends only on files in this repository, so it is the same on
-every machine and in CI. Not part of the key: `bau.sh` itself, the state of the build image and of the build
+every machine and in CI. For a git recipe `bau-innen-git.sh` takes the place of `bau-innen.sh` (the commit is in
+`paket.conf`), and the keys of the recipes in `BAUT_AUF` are added. Not part of the key: `bau.sh` itself, the state of the build image and of the build
 dependencies in the mirror at build time (pinned only with `SNAPSHOT` in `pakete.conf`); build with `--neu` after
 changing those.
 
