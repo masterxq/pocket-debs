@@ -1,0 +1,302 @@
+# Reusable workflow: builds the packages of a recipe repository natively on the GitHub arm64 runner, only those
+# whose inputs changed. Called by the workflow bau of this repository and by recipe repositories that use this one as
+# build machinery (submodule pocket-debs/, see the README):
+#
+#   pakete:
+#     uses: masterxq/pocket-debs/.github/workflows/pakete.yml@<commit of the submodule>
+#     permissions:
+#       contents: read
+#       actions: write
+#       pull-requests: read
+#     with:
+#       pakete: ${{ inputs.pakete || '' }}
+#       neu: ${{ inputs.neu == true }}
+#
+# The calling repository has ./bau.sh in its root (here bau.sh itself, in a recipe repository the wrapper that runs
+# pocket-debs/bau.sh with PAKETE_REZEPTE); checkouts include submodules.
+#
+# Change detection: ./bau.sh schluessel <source> hashes everything that determines a package (suite, mirror,
+# snapshot, pakete.conf, Dockerfile, bau-innen.sh, <source>/paket.conf, <source>/patches/*.patch, <source>/dateien/,
+# the keys of the recipes in BAUT_AUF). Each package's build result is kept in the Actions cache under
+# paket-<source>-<key>. A package whose key is in the cache is restored instead of built; every run still uploads
+# one artifact per package (<source>_<version>) and the complete APT repository (apt-repo), so a run always carries
+# all packages.
+# Stages: a recipe builds after the recipes in its BAUT_AUF (stage = 1 + highest stage among them; without BAUT_AUF
+# stage 1). Stage n starts when stage n-1 is done. A package that is built takes the packages of its BAUT_AUF (also
+# indirect ones) from the artifacts of the same run and puts them into its build repository; a package whose
+# dependency failed fails as well, the others of its stage still build.
+# Pull requests build the final version, the same main builds. A run on main cannot read the cache of a pull
+# request, so on a cache miss it takes over the artifact <source>_<version> of an earlier run of the repository
+# (the pull request before the merge, or an earlier run on main) whose STAND has the same key; it checks key and
+# SHA256SUMS and stores the result in its own cache. Only when there is no such artifact the package is built.
+# Cache entries not used for 7 days are evicted; a weekly scheduled run of the caller uses them all.
+# A package that is built gets its compiler cache (ccache) from the newest entry ccache-<source>-*, and the run
+# saves the updated cache under a new key, also after a failed build. "neu" builds without the caches and without
+# taking over artifacts.
+# After a run on main the job pflege deletes cache entries nobody reads any more (see there).
+name: pakete
+
+on:
+  workflow_call:
+    inputs:
+      pakete:
+        description: 'Additional packages besides the active ones (space separated)'
+        type: string
+        default: ''
+      neu:
+        description: 'Build without the caches and without taking over artifacts'
+        type: boolean
+        default: false
+    outputs:
+      matrix:
+        description: 'Plan: source, key, version, stage and build dependencies of every package of the run'
+        value: ${{ jobs.plan.outputs.matrix }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      stufe1: ${{ steps.plan.outputs.stufe1 }}
+      stufe2: ${{ steps.plan.outputs.stufe2 }}
+      stufe3: ${{ steps.plan.outputs.stufe3 }}
+      stufe4: ${{ steps.plan.outputs.stufe4 }}
+      stufe5: ${{ steps.plan.outputs.stufe5 }}
+      stufe6: ${{ steps.plan.outputs.stufe6 }}
+      stufe7: ${{ steps.plan.outputs.stufe7 }}
+      stufe8: ${{ steps.plan.outputs.stufe8 }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - id: plan
+        env:
+          EXTRA: ${{ inputs.pakete }}
+        run: |
+          set -eu
+          qs=$(./bau.sh namen alle)
+          for q in $EXTRA; do
+            [ -f "$q/paket.conf" ] || { echo "::error::unknown package $q"; exit 1; }
+            qs="$qs $q"
+          done
+          # <source> <key> <version> <BAUT_AUF...>
+          for q in $(printf '%s\n' $qs | awk '!s[$0]++'); do
+            ./bau.sh schluessel "$q" | awk -v q="$q" '$1 == "baut_auf" {b = b " " $2}
+              /^fassung=/ {f = substr($0, 9)} /^schluessel=/ {k = substr($0, 12)} END {print q, k, f b}'
+          done > plan.txt
+          python3 - <<'EOF'
+          import json, os, re, sys
+          plan = {}
+          for z in open('plan.txt'):
+              q, k, f, *b = z.split()
+              plan[q] = {'quelle': q, 'schluessel': k, 'fassung': f, 'baut_auf': b}
+          for q, p in plan.items():
+              fehlt = [b for b in p['baut_auf'] if b not in plan]
+              if fehlt:
+                  sys.exit(f"::error::{q} builds on {' '.join(fehlt)}, which is not part of this run")
+          def alle(q, weg=()):
+              if q in weg:
+                  sys.exit(f"::error::BAUT_AUF: cycle through {q}")
+              s = set()
+              for b in plan[q]['baut_auf']:
+                  s |= {b} | alle(b, weg + (q,))
+              return s
+          stufe = {}
+          def st(q):
+              if q not in stufe:
+                  stufe[q] = 1 + max((st(b) for b in plan[q]['baut_auf']), default=0)
+              return stufe[q]
+          eintraege = []
+          for q, p in plan.items():
+              eintraege.append({'quelle': q, 'schluessel': p['schluessel'], 'fassung': p['fassung'], 'stufe': st(q),
+                                # artifacts <source>_<version without epoch> of the recipes the build takes
+                                'braucht': ' '.join(sorted(f"{b}_{re.sub(r'^[0-9]+:', '', plan[b]['fassung'])}"
+                                                           for b in alle(q)))})
+          n = 8
+          if max(stufe.values()) > n:
+              sys.exit(f"::error::{max(stufe.values())} stages, the workflow has {n}")
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as o:
+              o.write(f"matrix={json.dumps(eintraege, separators=(',', ':'))}\n")
+              for i in range(1, n + 1):
+                  o.write(f"stufe{i}={json.dumps([e for e in eintraege if e['stufe'] == i], separators=(',', ':'))}\n")
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as o:
+              o.write('| stage | source | version | key |\n|---|---|---|---|\n')
+              for e in sorted(eintraege, key=lambda e: (e['stufe'], e['quelle'])):
+                  o.write(f"| {e['stufe']} | {e['quelle']} | {e['fassung']} | {e['schluessel']} |\n")
+          EOF
+
+  # one job per stage (a matrix cannot wait for its own entries); empty stages are skipped
+  stufe1:
+    needs: plan
+    if: ${{ needs.plan.outputs.stufe1 != '[]' }}
+    uses: ./.github/workflows/stufe.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      matrix: ${{ needs.plan.outputs.stufe1 }}
+      neu: ${{ inputs.neu }}
+  stufe2:
+    needs: [plan, stufe1]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.stufe2 != '[]' }}
+    uses: ./.github/workflows/stufe.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      matrix: ${{ needs.plan.outputs.stufe2 }}
+      neu: ${{ inputs.neu }}
+  stufe3:
+    needs: [plan, stufe2]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.stufe3 != '[]' }}
+    uses: ./.github/workflows/stufe.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      matrix: ${{ needs.plan.outputs.stufe3 }}
+      neu: ${{ inputs.neu }}
+  stufe4:
+    needs: [plan, stufe3]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.stufe4 != '[]' }}
+    uses: ./.github/workflows/stufe.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      matrix: ${{ needs.plan.outputs.stufe4 }}
+      neu: ${{ inputs.neu }}
+  stufe5:
+    needs: [plan, stufe4]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.stufe5 != '[]' }}
+    uses: ./.github/workflows/stufe.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      matrix: ${{ needs.plan.outputs.stufe5 }}
+      neu: ${{ inputs.neu }}
+  stufe6:
+    needs: [plan, stufe5]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.stufe6 != '[]' }}
+    uses: ./.github/workflows/stufe.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      matrix: ${{ needs.plan.outputs.stufe6 }}
+      neu: ${{ inputs.neu }}
+  stufe7:
+    needs: [plan, stufe6]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.stufe7 != '[]' }}
+    uses: ./.github/workflows/stufe.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      matrix: ${{ needs.plan.outputs.stufe7 }}
+      neu: ${{ inputs.neu }}
+  stufe8:
+    needs: [plan, stufe7]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.stufe8 != '[]' }}
+    uses: ./.github/workflows/stufe.yml
+    permissions:
+      contents: read
+      actions: read
+    with:
+      matrix: ${{ needs.plan.outputs.stufe8 }}
+      neu: ${{ inputs.neu }}
+
+  repo:
+    needs: [plan, stufe1, stufe2, stufe3, stufe4, stufe5, stufe6, stufe7, stufe8]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && !contains(needs.*.result, 'failure') }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: '*_*'
+          path: ${{ runner.temp }}/ergebnis
+      - name: APT repository
+        run: |
+          set -eu
+          export PAKETE_OUT=$RUNNER_TEMP/out
+          ./bau.sh einlegen "$RUNNER_TEMP"/ergebnis/*
+          mkdir -p "$RUNNER_TEMP/apt-repo"
+          cp -a "$PAKETE_OUT/repo/dists" "$PAKETE_OUT/repo/pool" "$PAKETE_OUT/repo/stand" "$RUNNER_TEMP/apt-repo/"
+          { echo '```'; ./bau.sh liste; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apt-repo
+          path: ${{ runner.temp }}/apt-repo/
+          retention-days: 30
+
+  # Cache upkeep after a run on main (a repository has 10 GB of cache; when it is full GitHub evicts entries that
+  # are still needed). Deletes the entries of closed pull requests and of deleted branches, all compiler caches
+  # but the newest per package and ref, and on main the results of active packages whose key is no longer current
+  # (an artifact of the old state can still be taken over). Drafts and removed packages expire after 7 days unused.
+  pflege:
+    needs: [plan, stufe1, stufe2, stufe3, stufe4, stufe5, stufe6, stufe7, stufe8]
+    if: ${{ always() && needs.plan.result == 'success' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PLAN: ${{ needs.plan.outputs.matrix }}
+    steps:
+      - name: prune the cache
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          R=repos/$GITHUB_REPOSITORY
+          gh api --paginate "$R/actions/caches?per_page=100" --jq '.actions_caches[]' > caches.json
+          gh api --paginate "$R/pulls?state=open&per_page=100" --jq '.[].number' > offen.txt
+          gh api --paginate "$R/branches?per_page=100" --jq '.[].name' > zweige.txt
+          python3 - > weg.tsv <<'EOF'
+          import json, os, re
+          caches = [json.loads(z) for z in open('caches.json') if z.strip()]
+          offen = set(open('offen.txt').read().split())
+          zweige = set(open('zweige.txt').read().split())
+          aktuell = {p['quelle']: p['schluessel'] for p in json.loads(os.environ['PLAN'])}
+          neueste = set()
+          for c in sorted(caches, key=lambda c: c['created_at'], reverse=True):
+              ref, key, grund = c['ref'], c['key'], None
+              pr = re.fullmatch(r'refs/pull/(\d+)/\w+', ref)
+              cc = re.fullmatch(r'ccache-(.+)-\d+-\d+', key)
+              pk = re.fullmatch(r'paket-(.+)-([0-9a-f]{16})', key)
+              if pr and pr.group(1) not in offen:
+                  grund = 'pull request closed'
+              elif ref.startswith('refs/heads/') and ref[11:] not in zweige:
+                  grund = 'branch deleted'
+              elif cc and (ref, cc.group(1)) in neueste:
+                  grund = 'older compiler cache'
+              elif cc:
+                  neueste.add((ref, cc.group(1)))
+              elif pk and ref == 'refs/heads/main' and aktuell.get(pk.group(1), pk.group(2)) != pk.group(2):
+                  grund = 'key no longer current'
+              if grund:
+                  print(c['id'], c['size_in_bytes'], ref, key, grund, sep='\t')
+          EOF
+          vorher=$(gh api "$R/actions/cache/usage" --jq '.active_caches_size_in_bytes')
+          { echo '| deleted cache entry | ref | MB | reason |'; echo '|---|---|---|---|'; } >> "$GITHUB_STEP_SUMMARY"
+          fehler=0
+          while IFS=$'\t' read -r id groesse ref key grund; do
+            if gh api -X DELETE "$R/actions/caches/$id" > /dev/null; then
+              echo "deleted $key ($ref, $grund)"
+              echo "| $key | $ref | $((groesse / 1048576)) | $grund |" >> "$GITHUB_STEP_SUMMARY"
+            else
+              fehler=1; echo "::warning::cache $id ($key, $ref) could not be deleted"
+            fi
+          done < weg.tsv
+          nachher=$(gh api "$R/actions/cache/usage" --jq '.active_caches_size_in_bytes')
+          echo "cache: $((vorher / 1048576)) MB before, $((nachher / 1048576)) MB after" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $fehler

@@ -104,12 +104,17 @@ changing those.
 
 `.github/workflows/bau.yml` builds natively on the `ubuntu-24.04-arm` runner, on every push to `main`, on pull
 requests, weekly and on request (Actions, "Run workflow": extra packages such as `mesa`, or a rebuild without
-cache).
+cache). The build itself is the reusable workflow `.github/workflows/pakete.yml` (plan, stages, APT repository
+artifact, cache upkeep), which a recipe repository calls from its own workflow at the commit of its `pocket-debs`
+submodule (the header of the workflow shows the call); `bau.yml` adds the publishing.
 
 - **Only changed packages are built.** A plan job computes the input key of every active package. The result of
   each build is stored in the Actions cache under `paket-<source>-<key>`; a package whose key is cached is restored
   instead of built. A change to a shared file (`pakete.conf`, `Dockerfile`, `bau-innen.sh`) changes every key and
-  rebuilds everything; a change below `<source>/` rebuilds that package only.
+  rebuilds everything; a change below `<source>/` rebuilds that package only (and the recipes that build on it).
+- **Stages.** A recipe builds after the recipes in its `BAUT_AUF`: the plan gives it the stage after the highest
+  one among them, and a stage starts when the one before is done. A package that is built takes the packages of
+  its `BAUT_AUF` (also indirect ones) from the artifacts of the same run.
 - **Every run carries all packages.** Each run uploads one artifact per package, named `<source>_<version>`
   (`.deb` files, source package, `STAND` with version and key, `BUILDINFO`, `SHA256SUMS`, patch and comparison
   results), and `apt-repo` with the complete repository (`dists/`, `pool/`, `stand/`).
@@ -168,7 +173,10 @@ smallest package of the run for each affected architecture; otherwise the index 
 Publishing is the reusable workflow `.github/workflows/registry.yml`. A fork that builds its own Debian package
 (e.g. `omacam`) calls it from its workflow for pushes to its main branch, so its package reaches the registry without
 a build in this repository; the cleanup then keeps one version of that package as well. The header of the workflow
-shows the call.
+shows the call. A recipe repository publishes to a suite of its own, `REG_SUITE` in its `pakete.conf` (the
+workflow refuses one without it, or with `testing`): its source packages can have the same names as ours, and the
+cleanup works per suite. Every request of `registry.sh` names the suite, and Forgejo keeps, indexes and removes a
+file per suite and component, so a run never touches the packages of another suite.
 
 Codeberg signs the index (`InRelease`) with the key of the registry; apt verifies it and, through the checksums in
 the index, every package. The packages themselves carry no signature (as in Debian). `registry.sh pruefen` checks

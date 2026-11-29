@@ -1,0 +1,139 @@
+# Reusable workflow: one stage of the workflow pakete (see there), a build job per package of the stage.
+name: stufe
+
+on:
+  workflow_call:
+    inputs:
+      matrix:
+        description: 'Packages of the stage (JSON list from the plan of the workflow pakete)'
+        type: string
+        required: true
+      neu:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  bau:
+    name: ${{ matrix.quelle }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.matrix) }}
+    env:
+      Q: ${{ matrix.quelle }}
+      K: ${{ matrix.schluessel }}
+      F: ${{ matrix.fassung }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # the changelog date is the commit time of the recipe (git log), so the history is needed
+          fetch-depth: 0
+          submodules: true
+      - name: paths
+        run: |
+          echo "PAKETE_OUT=$RUNNER_TEMP/out" >> "$GITHUB_ENV"
+          echo "PAKETE_ERGEBNIS=$RUNNER_TEMP/ergebnis" >> "$GITHUB_ENV"
+      - id: cache
+        if: ${{ !inputs.neu }}
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/ergebnis/${{ matrix.quelle }}
+          key: paket-${{ matrix.quelle }}-${{ matrix.schluessel }}
+      # Artifacts of forks are not taken: only runs whose head is this repository (pushed with write access).
+      - name: take over
+        id: uebernahme
+        if: ${{ steps.cache.outputs.cache-hit != 'true' && !inputs.neu }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          E=$PAKETE_ERGEBNIS/$Q
+          name=${Q}_$(printf %s "$F" | sed 's/^[0-9]*://')
+          gh api -X GET "repos/$GITHUB_REPOSITORY/actions/artifacts" -f name="$name" -f per_page=100 --jq \
+            '.artifacts | map(select((.expired | not) and .workflow_run.repository_id != null
+              and .workflow_run.head_repository_id == .workflow_run.repository_id))
+              | sort_by(.created_at) | reverse | .[:3][] | "\(.workflow_run.id) \(.id)"' > "$RUNNER_TEMP/kandidaten"
+          while read -r run art; do
+            rm -rf "$E"; mkdir -p "$E"
+            gh run download "$run" -R "$GITHUB_REPOSITORY" -n "$name" -D "$E" || { echo "$name: download from run $run failed"; continue; }
+            if grep -qx "schluessel=$K" "$E/STAND" && grep -qx "fassung=$F" "$E/STAND"; then
+              echo "$name: taken over from run $run (artifact $art)"
+              echo "lauf=$run" >> "$GITHUB_OUTPUT"; exit 0
+            fi
+            echo "$name: run $run built another state ($(sed -n 's/^schluessel=//p' "$E/STAND")), not taken"
+          done < "$RUNNER_TEMP/kandidaten"
+          rm -rf "$E"
+          echo "$name: no artifact with key $K, building"
+      # BAUT_AUF: the packages of the earlier stages from the artifacts of this run, into the build repository
+      - name: build dependencies
+        if: ${{ steps.cache.outputs.cache-hit != 'true' && !steps.uebernahme.outputs.lauf && matrix.braucht != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRAUCHT: ${{ matrix.braucht }}
+        run: |
+          set -eu
+          A=$RUNNER_TEMP/abh
+          for n in $BRAUCHT; do
+            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "$n" -D "$A/$n" \
+              || { echo "::error::$Q builds on $n, which this run did not produce"; exit 1; }
+          done
+          ./bau.sh einlegen "$A"/*
+          rm -rf "$A"
+      - name: ccache restore
+        if: ${{ steps.cache.outputs.cache-hit != 'true' && !steps.uebernahme.outputs.lauf && !inputs.neu }}
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/out/ccache/${{ matrix.quelle }}
+          key: ccache-${{ matrix.quelle }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-${{ matrix.quelle }}-
+      - name: build
+        if: ${{ steps.cache.outputs.cache-hit != 'true' && !steps.uebernahme.outputs.lauf }}
+        env:
+          PAKETE_TIMEOUT: '20400'
+          PAKETE_CCACHE_MAX: 1500M
+        run: ./bau.sh bau "$Q" --neu
+      - name: ccache save
+        if: ${{ always() && steps.cache.outputs.cache-hit != 'true' && !steps.uebernahme.outputs.lauf }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/out/ccache/${{ matrix.quelle }}
+          key: ccache-${{ matrix.quelle }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: check
+        id: check
+        run: |
+          set -eu
+          E=$PAKETE_ERGEBNIS/$Q
+          # the artifact is named after the version the package was built with (a cached one may differ from the plan)
+          echo "artefakt=${Q}_$(sed -n 's/^fassung=//p' "$E/STAND" | sed 's/^[0-9]*://')" >> "$GITHUB_OUTPUT"
+          grep -qx "schluessel=$K" "$E/STAND" || { echo "::error::$Q: key in STAND differs from $K"; exit 1; }
+          (cd "$E" && sha256sum -c --quiet SHA256SUMS)
+          how=built; [ "${{ steps.cache.outputs.cache-hit }}" != true ] || how="from cache"
+          [ -z "${{ steps.uebernahme.outputs.lauf }}" ] || how="from run ${{ steps.uebernahme.outputs.lauf }}"
+          { echo '| source | version | result | build time | ccache hits |'; echo '|---|---|---|---|---|'
+            echo "| $Q | $(sed -n 's/^fassung=//p' "$E/STAND") | $how | $(sed -n 's/^bauzeit_min=//p' "$E/BUILDINFO") min | $(sed -n 's/^ccache_treffer=//p' "$E/BUILDINFO") |"; } >> "$GITHUB_STEP_SUMMARY"
+      # also a result taken over from another run: the next run on this ref finds it in the cache
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/ergebnis/${{ matrix.quelle }}
+          key: paket-${{ matrix.quelle }}-${{ matrix.schluessel }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.check.outputs.artefakt }}
+          path: ${{ runner.temp }}/ergebnis/${{ matrix.quelle }}/
+          if-no-files-found: error
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: log-${{ matrix.quelle }}
+          path: ${{ runner.temp }}/out/bau/${{ matrix.quelle }}/
+          if-no-files-found: ignore
+          retention-days: 7
