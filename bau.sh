@@ -72,13 +72,15 @@ else
 fi
 
 # Bau-Images: fehlen sie, werden sie einmal gebaut (Sperre gegen parallele Aufrufe). Das Bau-Image hat die
-# Architektur ARCH (arm64 auf amd64 ueber qemu-user-binfmt, sonst nativ), das Repo-Image die des Rechners.
+# Architektur ARCH (arm64 auf amd64 ueber qemu-user-binfmt, sonst nativ), das Repo-Image die des Rechners. Das
+# Basis-Image kommt immer aus der Registry (--pull) in der verlangten Architektur, nicht vom lokalen Tag
+# debian:<suite>, der eine andere Architektur haben kann.
 bild() {   # bild <name> [<docker-build-optionen...>]
 	local n=$1; shift
 	docker image inspect "$n" > /dev/null 2>&1 && return 0
 	( flock -w 3600 9 || true
 	  docker image inspect "$n" > /dev/null 2>&1 \
-		|| docker build -q "$@" --build-arg SUITE="$SUITE" -t "$n" "$M" > /dev/null ) 9>> "$O/.image.lock"
+		|| docker build -q --pull "$@" --build-arg SUITE="$SUITE" -t "$n" "$M" > /dev/null ) 9>> "$O/.image.lock"
 }
 images() { bild "$BAUIMG" --platform "linux/$ARCH"; bild "$REPOIMG"; }
 
