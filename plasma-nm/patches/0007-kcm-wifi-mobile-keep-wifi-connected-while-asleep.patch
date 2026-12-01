@@ -1,0 +1,199 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Mon, 1 Dec 2026 19:00:00 +0100
+Subject: [PATCH] kcm_wifi_mobile: switch "Keep Wi-Fi connected while asleep"
+Description:
+ New switch on the More page of the Wi-Fi settings. On: NetworkManager keeps
+ the Wi-Fi connection while the phone sleeps (keep-connected-on-sleep) with
+ wake-on-WLAN, incoming data and a lost connection wake the phone. Off:
+ Wi-Fi disconnects before the sleep and reconnects after it.
+ .
+ The setting belongs to the system (NetworkManager configuration): the tool
+ /usr/lib/lisbon/wlan-schlaf prints it together with the wake-on-WLAN
+ support of the Wi-Fi devices ("an|aus ja|nein|unbekannt"), the systemd
+ units lisbon-wlan-schlaf@an.service and @aus.service change it (polkit
+ lets the local user start them). Without the tool or without wake-on-WLAN
+ support the switch is hidden. German translation of the new strings.
+Forwarded: no
+License: LGPL-2.0-or-later (as the patched files)
+---
+diff --git a/kcms/kcm_wifi_mobile/ui/MorePage.qml b/kcms/kcm_wifi_mobile/ui/MorePage.qml
+index 9754dbf..a105c72 100644
+--- a/kcms/kcm_wifi_mobile/ui/MorePage.qml
++++ b/kcms/kcm_wifi_mobile/ui/MorePage.qml
+@@ -25,5 +25,21 @@ FormCard.FormCardPage {
+                 checked = Qt.binding(() => kcm.connectionNotificationsEnabled);
+             }
+         }
++
++        FormCard.FormDelegateSeparator {
++            visible: keepConnectedInSleepSwitch.visible
++        }
++
++        FormCard.FormSwitchDelegate {
++            id: keepConnectedInSleepSwitch
++            visible: kcm.keepConnectedInSleepAvailable
++            text: i18n("Keep Wi-Fi connected while asleep")
++            description: i18n("Incoming data and a lost connection wake the phone. When off, Wi-Fi disconnects while the phone sleeps and reconnects when it wakes, which saves power.")
++            checked: kcm.keepConnectedInSleep
++            onCheckedChanged: {
++                kcm.keepConnectedInSleep = checked;
++                checked = Qt.binding(() => kcm.keepConnectedInSleep);
++            }
++        }
+     }
+ }
+diff --git a/kcms/kcm_wifi_mobile/wifisettings.cpp b/kcms/kcm_wifi_mobile/wifisettings.cpp
+index dfe25f6..e00d061 100644
+--- a/kcms/kcm_wifi_mobile/wifisettings.cpp
++++ b/kcms/kcm_wifi_mobile/wifisettings.cpp
+@@ -11,6 +11,15 @@
+ #include <KLocalizedString>
+ #include <KPluginFactory>
+ 
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusObjectPath>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++#include <QFileInfo>
++#include <QProcess>
++#include <QTimer>
++
+ #include <NetworkManagerQt/AccessPoint>
+ #include <NetworkManagerQt/ActiveConnection>
+ #include <NetworkManagerQt/Connection>
+@@ -27,11 +36,75 @@
+ 
+ K_PLUGIN_CLASS_WITH_JSON(WifiSettings, "kcm_mobile_wifi.json")
+ 
++// "Keep Wi-Fi connected while asleep": the system tool prints the setting and whether a Wi-Fi device supports
++// wake-on-WLAN ("<on|off> <yes|no|unknown>" as "an|aus ja|nein|unbekannt"); the systemd units
++// lisbon-wlan-schlaf@an/@aus.service change it (allowed by polkit for the local user)
++static const QString s_sleepTool = QStringLiteral("/usr/lib/lisbon/wlan-schlaf");
++
+ WifiSettings::WifiSettings(QObject *parent, const KPluginMetaData &metaData)
+     : KQuickConfigModule(parent, metaData)
+ {
+     setButtons({});
+     connect(&Configuration::self(), &Configuration::connectionNotificationsEnabledChanged, this, &WifiSettings::connectionNotificationsEnabledChanged);
++    readSleepState();
++}
++
++void WifiSettings::readSleepState()
++{
++    if (!QFileInfo(s_sleepTool).isExecutable()) {
++        return;
++    }
++    auto process = new QProcess(this);
++    connect(process, &QProcess::finished, this, [this, process](int exitCode, QProcess::ExitStatus exitStatus) {
++        process->deleteLater();
++        if (exitStatus != QProcess::NormalExit || exitCode != 0) {
++            return;
++        }
++        const QStringList state = QString::fromUtf8(process->readAllStandardOutput()).split(QLatin1Char(' '), Qt::SkipEmptyParts);
++        if (state.size() < 2) {
++            return;
++        }
++        m_keepConnectedInSleep = state.at(0) == QLatin1String("an");
++        m_sleepAvailable = state.at(1).trimmed() == QLatin1String("ja");
++        Q_EMIT keepConnectedInSleepChanged();
++    });
++    process->start(s_sleepTool, {QStringLiteral("status")});
++}
++
++bool WifiSettings::keepConnectedInSleepAvailable() const
++{
++    return m_sleepAvailable;
++}
++
++bool WifiSettings::keepConnectedInSleep() const
++{
++    return m_keepConnectedInSleep;
++}
++
++void WifiSettings::setKeepConnectedInSleep(bool enabled)
++{
++    if (!m_sleepAvailable || m_keepConnectedInSleep == enabled) {
++        return;
++    }
++    m_keepConnectedInSleep = enabled;
++    Q_EMIT keepConnectedInSleepChanged();
++
++    auto message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.systemd1"),
++                                                  QStringLiteral("/org/freedesktop/systemd1"),
++                                                  QStringLiteral("org.freedesktop.systemd1.Manager"),
++                                                  QStringLiteral("StartUnit"));
++    message << QStringLiteral("lisbon-wlan-schlaf@%1.service").arg(enabled ? QStringLiteral("an") : QStringLiteral("aus")) << QStringLiteral("replace");
++    message.setInteractiveAuthorizationAllowed(true);
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *call) {
++        call->deleteLater();
++        const QDBusPendingReply<QDBusObjectPath> reply = *call;
++        if (reply.isError()) {
++            qWarning() << "Keep Wi-Fi connected while asleep:" << reply.error().message();
++        }
++        // the unit is a short oneshot job; read back what it left
++        QTimer::singleShot(1500, this, &WifiSettings::readSleepState);
++    });
+ }
+ 
+ bool WifiSettings::connectionNotificationsEnabled() const
+diff --git a/kcms/kcm_wifi_mobile/wifisettings.h b/kcms/kcm_wifi_mobile/wifisettings.h
+index 3659143..23d83ee 100644
+--- a/kcms/kcm_wifi_mobile/wifisettings.h
++++ b/kcms/kcm_wifi_mobile/wifisettings.h
+@@ -14,6 +14,8 @@ class WifiSettings : public KQuickConfigModule
+     Q_OBJECT
+     Q_PROPERTY(bool connectionNotificationsEnabled READ connectionNotificationsEnabled WRITE setConnectionNotificationsEnabled NOTIFY
+                    connectionNotificationsEnabledChanged)
++    Q_PROPERTY(bool keepConnectedInSleepAvailable READ keepConnectedInSleepAvailable NOTIFY keepConnectedInSleepChanged)
++    Q_PROPERTY(bool keepConnectedInSleep READ keepConnectedInSleep WRITE setKeepConnectedInSleep NOTIFY keepConnectedInSleepChanged)
+ public:
+     WifiSettings(QObject *parent, const KPluginMetaData &metaData);
+     Q_INVOKABLE QVariantMap getConnectionSettings(const QString &connection, const QString &type);
+@@ -23,8 +25,19 @@ public:
+     bool connectionNotificationsEnabled() const;
+     void setConnectionNotificationsEnabled(bool enabled);
+ 
++    bool keepConnectedInSleepAvailable() const;
++    bool keepConnectedInSleep() const;
++    void setKeepConnectedInSleep(bool enabled);
++
+ Q_SIGNALS:
+     void connectionNotificationsEnabledChanged(bool enabled);
++    void keepConnectedInSleepChanged();
++
++private:
++    void readSleepState();
++
++    bool m_sleepAvailable = false;
++    bool m_keepConnectedInSleep = false;
+ };
+ 
+ #endif // WIFISETTINGS_H
+diff --git a/po/de/kcm_mobile_wifi.po b/po/de/kcm_mobile_wifi.po
+index 9fdee9f..b0295b4 100644
+--- a/po/de/kcm_mobile_wifi.po
++++ b/po/de/kcm_mobile_wifi.po
+@@ -105,6 +105,21 @@ msgstr "WLAN-Einstellungen"
+ msgid "Notifications for connection changes"
+ msgstr "Benachrichtigung bei Verbindungsänderungen"
+ 
++#: ui/MorePage.qml:37
++#, kde-format
++msgid "Keep Wi-Fi connected while asleep"
++msgstr "WLAN im Schlaf aktiv halten"
++
++#: ui/MorePage.qml:38
++#, kde-format
++msgid ""
++"Incoming data and a lost connection wake the phone. When off, Wi-Fi "
++"disconnects while the phone sleeps and reconnects when it wakes, which saves "
++"power."
++msgstr ""
++"Eingehende Daten und ein Verbindungsverlust wecken das Telefon. Aus: Das WLAN "
++"trennt im Schlaf und verbindet nach dem Aufwachen neu; das spart Energie."
++
+ #: ui/NetworkSettings.qml:15
+ #, kde-format
+ msgid "Add New Connection"
