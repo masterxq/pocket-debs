@@ -1,0 +1,166 @@
+Description: Go back to sleep when the consumer of a dark wakeup is done
+ New D-Bus method org.kde.Solid.PowerManagement.wakeupHandled(). After a
+ wakeup that left the display off (scheduled wakeup, network, biometric),
+ PowerDevil waits 30 s for user input and then suspends again. A consumer that
+ has done its work (e.g. the service that asked for the scheduled wakeup) calls
+ wakeupHandled() and the system suspends right away, provided the wakeup still
+ waits for user input (no full wakeup, no input since the resume), it was not
+ caused by an incoming call (telephony) and nothing inhibits an automatic
+ suspend. Otherwise the call does nothing and the idle time applies as before.
+Author: pocket-debs
+Forwarded: no
+License: GPL-2.0-or-later
+---
+diff --git a/daemon/actions/bundled/handlebuttonevents.cpp b/daemon/actions/bundled/handlebuttonevents.cpp
+index 5c13f00..ba9da78 100644
+--- a/daemon/actions/bundled/handlebuttonevents.cpp
++++ b/daemon/actions/bundled/handlebuttonevents.cpp
+@@ -46,8 +46,13 @@ HandleButtonEvents::HandleButtonEvents(QObject *parent)
+     // a full wakeup ends the wait for user input after a wakeup that left the display off: without it the device
+     // went back to sleep after the idle time even though the consumer of the wakeup had turned the display on
+     connect(core(), &Core::fullWakeupRequested, this, [this] {
++        m_darkWakeup = false;
+         unregisterIdleTimeouts();
+     });
++    connect(core(), &Core::wakeupHandledRequested, this, &HandleButtonEvents::onWakeupHandled);
++    connect(core()->suspendController(), &SuspendController::aboutToSuspend, this, [this] {
++        m_darkWakeup = false;
++    });
+ 
+     KActionCollection *actionCollection = new KActionCollection(this);
+     actionCollection->setComponentDisplayName(i18nc("Name for powerdevil shortcuts category", "Power Management"));
+@@ -136,6 +141,7 @@ void HandleButtonEvents::onIdleTimeout(std::chrono::milliseconds timeout)
+ {
+     if (timeout == s_minIdleTimeWithWakeups || timeout == s_minIdleTimeWithBiometricWakeup) {
+         qCDebug(POWERDEVIL) << "HandleButtonEvents going back to suspend on timeout";
++        m_darkWakeup = false;
+         processAction(m_sleepButtonAction);
+     }
+ }
+@@ -143,7 +149,29 @@ void HandleButtonEvents::onIdleTimeout(std::chrono::milliseconds timeout)
+ void HandleButtonEvents::onWakeupFromIdle()
+ {
+     qCDebug(POWERDEVIL) << "HandleButtonEvents cleaning up timer";
++    m_darkWakeup = false;
++    unregisterIdleTimeouts();
++}
++
++void HandleButtonEvents::onWakeupHandled()
++{
++    if (!m_darkWakeup) {
++        qCDebug(POWERDEVIL) << "HandleButtonEvents wakeup handled, but no wakeup waits for user input";
++        return;
++    }
++    // the dialer turns the display on for an incoming call, never cut its time short
++    if (core()->suspendController()->lastWakeupType() & SuspendController::WakeupSource::Telephony) {
++        qCDebug(POWERDEVIL) << "HandleButtonEvents wakeup handled, staying up for the telephony wakeup";
++        return;
++    }
++    if (PowerDevil::PolicyAgent::instance()->requirePolicyCheck(PowerDevil::PolicyAgent::InterruptSession) != PowerDevil::PolicyAgent::None) {
++        qCDebug(POWERDEVIL) << "HandleButtonEvents wakeup handled, suspend is inhibited";
++        return;
++    }
++    qCDebug(POWERDEVIL) << "HandleButtonEvents wakeup handled, going back to suspend";
++    m_darkWakeup = false;
+     unregisterIdleTimeouts();
++    processAction(m_sleepButtonAction);
+ }
+ 
+ void HandleButtonEvents::onLidClosedChanged(bool closed)
+@@ -288,6 +316,7 @@ void HandleButtonEvents::onResumeFromSuspend()
+     if (wakeupType == SuspendController::WakeupSources(SuspendController::WakeupSource::Biometric)) {
+         qCDebug(POWERDEVIL) << "HandleButtonEvents wakeupType" << wakeupType << "waiting for a match or user input now";
+         // a fingerprint match asks for a full wakeup (Core::onFingerprintVerifyStatus)
++        m_darkWakeup = true;
+         registerIdleTimeout(s_minIdleTimeWithBiometricWakeup);
+         registerIdleTimeout(1s);
+         return;
+@@ -298,6 +327,7 @@ void HandleButtonEvents::onResumeFromSuspend()
+         // set idle timeout of 30s, if we don't get any activity from user, we shut down
+         // This is also enough time for consumer of such wakeup events to register a user activity
+         // and wakeup system fully (DPMS on).
++        m_darkWakeup = true;
+         registerIdleTimeout(s_minIdleTimeWithWakeups);
+         // we register dummy timeout to provide a next onWakeupFromIdle event, which is provided only
+         // after an actual idle timeout has been reached, if we just have one timer, we will get it only
+diff --git a/daemon/actions/bundled/handlebuttonevents.h b/daemon/actions/bundled/handlebuttonevents.h
+index 5441806..1df3087 100644
+--- a/daemon/actions/bundled/handlebuttonevents.h
++++ b/daemon/actions/bundled/handlebuttonevents.h
+@@ -56,6 +56,7 @@ private Q_SLOTS:
+ private:
+     void processAction(PowerDevil::PowerButtonAction action);
+     void triggerAction(const QString &action, const QVariant &type);
++    void onWakeupHandled();
+ 
+     KScreen::ConfigPtr m_screenConfiguration;
+     PowerDevil::PowerButtonAction m_lidAction = PowerDevil::PowerButtonAction::NoAction;
+@@ -69,6 +70,9 @@ private:
+ 
+     std::optional<int> m_oldKeyboardBrightness;
+ 
++    // a wakeup that left the display off waits for user input; cleared by input, a full wakeup or a suspend
++    bool m_darkWakeup = false;
++
+     QTimer m_wakeupCheckTimer;
+     QTimer m_delayedDisplayHotunplugTimer;
+ };
+diff --git a/daemon/dbus/org.kde.Solid.PowerManagement.xml b/daemon/dbus/org.kde.Solid.PowerManagement.xml
+index 933a392..1ee7a35 100644
+--- a/daemon/dbus/org.kde.Solid.PowerManagement.xml
++++ b/daemon/dbus/org.kde.Solid.PowerManagement.xml
+@@ -76,6 +76,15 @@
+     <!-- this method can be used to wake system immediately from dpms off mode -->
+     <method name="wakeup" />
+ 
++    <!-- go back to sleep after a wakeup that left the display off -->
++    <!--
++    The consumer of a wakeup that did not turn on the display (scheduled wakeup, network) has done its work.
++    If the wakeup is still waiting for user input (no full wakeup, no user input since the resume), it was not
++    caused by an incoming call and nothing inhibits an automatic suspend, the system suspends now instead of
++    after the idle time of such wakeups. Otherwise nothing happens.
++    -->
++    <method name="wakeupHandled" />
++
+     <!-- clear previously registered wakeups -->
+     <!--
+     This method clears out the previously registered wakeups and takes a single argument which
+diff --git a/daemon/powerdevilcore.cpp b/daemon/powerdevilcore.cpp
+index feadce3..11bf690 100644
+--- a/daemon/powerdevilcore.cpp
++++ b/daemon/powerdevilcore.cpp
+@@ -1211,6 +1211,11 @@ void Core::wakeup()
+     }
+ }
+ 
++void Core::wakeupHandled()
++{
++    Q_EMIT wakeupHandledRequested();
++}
++
+ void Core::clearWakeup(int cookie)
+ {
+     // if we do not have any timeouts return from here
+diff --git a/daemon/powerdevilcore.h b/daemon/powerdevilcore.h
+index 464105d..404c12c 100644
+--- a/daemon/powerdevilcore.h
++++ b/daemon/powerdevilcore.h
+@@ -116,6 +116,7 @@ public Q_SLOTS:
+     // silent - true if silent wakeup is needed
+     uint scheduleWakeup(const QString &service, const QDBusObjectPath &path, qint64 timeout);
+     void wakeup();
++    void wakeupHandled();
+     void clearWakeup(int cookie);
+ 
+ Q_SIGNALS:
+@@ -124,6 +125,10 @@ Q_SIGNALS:
+      * A consumer of a wakeup that does not turn on the display asked for a full wakeup (wakeup())
+      */
+     void fullWakeupRequested();
++    /**
++     * The consumer of a wakeup that left the display off is done with it (wakeupHandled())
++     */
++    void wakeupHandledRequested();
+     void profileChanged(const QString &newProfile);
+     void configurationReloaded();
+     void batteryRemainingTimeChanged(qulonglong time);
