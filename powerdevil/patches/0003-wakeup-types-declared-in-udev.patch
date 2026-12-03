@@ -1,8 +1,12 @@
-Description: Wakeup type input, wakeups of unknown type in the journal
- A device declares the kind of its wakeups in the udev property
- POWERDEVIL_WAKEUP_TYPE. The new value "input" names a wakeup by the user
- through an input device such as the power key: the display turns on, as
- for a wakeup of unknown type, but the wakeup is known.
+Description: Wakeup types declared in udev, counted by events
+ A device can declare the kind of its wakeups in the udev property
+ POWERDEVIL_WAKEUP_TYPE: timer, powermanagement, network, telephony,
+ biometric (a fingerprint sensor) or input (a key such as the power key,
+ the display turns on). Such a device counts as wakeup source when its
+ event count rose during the sleep cycle: the wakeup count only counts
+ while user space uses /sys/power/wakeup_count, which systemd does not
+ do, so the detection of the wakeup source never matched. The driver of
+ a declared device reports wakeup events at it only for wakeups.
  .
  A wakeup of unknown type is written to the journal at info level with the
  wakeup sources that counted events during the sleep cycle and the wakeup
@@ -21,10 +25,14 @@ Forwarded: no
 License: GPL-2.0-or-later
 ---
 diff --git a/daemon/controllers/suspendcontroller.cpp b/daemon/controllers/suspendcontroller.cpp
-index b1c4d67..6da3efb 100644
+index f583cff..6da3efb 100644
 --- a/daemon/controllers/suspendcontroller.cpp
 +++ b/daemon/controllers/suspendcontroller.cpp
-@@ -128,6 +128,8 @@ void SuspendController::snapshotWakeupCounts(bool active)
+@@ -124,9 +124,12 @@ void SuspendController::snapshotWakeupCounts(bool active)
+     // clear out previously recorded values
+     if (active) {
+         m_wakeupCounts.clear();
++        m_eventCounts.clear();
      } else {
          m_lastWakeupSources.clear();
      }
@@ -33,7 +41,7 @@ index b1c4d67..6da3efb 100644
  
      // read all wakeups, if we are waking up, diff against previous values
      const QStringList wakeups = QDir(s_wakeupSysFsPath).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
-@@ -139,9 +141,9 @@ void SuspendController::snapshotWakeupCounts(bool active)
+@@ -138,9 +141,9 @@ void SuspendController::snapshotWakeupCounts(bool active)
          if (!file.open(QIODevice::ReadOnly)) {
              continue;
          }
@@ -46,28 +54,40 @@ index b1c4d67..6da3efb 100644
  
          // read wakeup count
          QFile countFile(wakeupDir.absoluteFilePath(u"wakeup_count"_s));
-@@ -162,13 +164,16 @@ void SuspendController::snapshotWakeupCounts(bool active)
+@@ -149,19 +152,43 @@ void SuspendController::snapshotWakeupCounts(bool active)
+             count = countFile.readAll().trimmed().toInt();
+         }
+ 
++        // read event count: wakeup_count only counts while user space uses /sys/power/wakeup_count, which
++        // systemd does not do. A device that declares its wakeup type in udev (POWERDEVIL_WAKEUP_TYPE) reports
++        // wakeup events only for wakeups, so any event of it during the sleep cycle counts.
++        QFile eventCountFile(wakeupDir.absoluteFilePath(u"event_count"_s));
++        int eventCount = 0;
++        if (eventCountFile.open(QIODevice::ReadOnly)) {
++            eventCount = eventCountFile.readAll().trimmed().toInt();
++        }
++
          // if the count after waking up is higher than before waking up,
          // then this wakeup source is responsible for the wakeup
          if (active) {
 -            m_wakeupCounts.insert(name, count);
--            m_eventCounts.insert(name, eventCount);
 +            m_wakeupCounts.insert(wakeup, count);
 +            m_eventCounts.insert(wakeup, eventCount);
          } else {
+-            if (m_wakeupCounts.value(name, 0) < count) {
+-                m_lastWakeupSources << wakeupDir.absoluteFilePath(u"device"_s);
 +            if (m_eventCounts.contains(wakeup) && m_eventCounts.value(wakeup) < eventCount) {
 +                eventSources << u"%1 (+%2)"_s.arg(name).arg(eventCount - m_eventCounts.value(wakeup));
 +            }
-             const QString devicePath = wakeupDir.absoluteFilePath(u"device"_s);
--            if (m_wakeupCounts.value(name, 0) < count) {
++            const QString devicePath = wakeupDir.absoluteFilePath(u"device"_s);
 +            if (m_wakeupCounts.value(wakeup, 0) < count) {
-                 m_lastWakeupSources << devicePath;
--            } else if (m_eventCounts.contains(name) && m_eventCounts.value(name) < eventCount
++                m_lastWakeupSources << devicePath;
 +            } else if (m_eventCounts.contains(wakeup) && m_eventCounts.value(wakeup) < eventCount
-                        && !m_udevClient->deviceBySysfsPath(devicePath).deviceProperty(u"POWERDEVIL_WAKEUP_TYPE"_s).toString().isEmpty()) {
-                 m_lastWakeupSources << devicePath;
++                       && !m_udevClient->deviceBySysfsPath(devicePath).deviceProperty(u"POWERDEVIL_WAKEUP_TYPE"_s).toString().isEmpty()) {
++                m_lastWakeupSources << devicePath;
              }
-@@ -177,6 +182,13 @@ void SuspendController::snapshotWakeupCounts(bool active)
+         }
+     }
  
      if (!active) {
          qCDebug(POWERDEVIL) << "Wakeup source of type" << lastWakeupType() << "resumed from sleep, devices:" << m_lastWakeupSources;
@@ -81,24 +101,46 @@ index b1c4d67..6da3efb 100644
      }
  }
  #endif
-@@ -197,6 +209,8 @@ SuspendController::WakeupSources SuspendController::lastWakeupType()
-             sources |= WakeupSource::Telephony;
-         } else if (declaredType == u"biometric"_s) {
-             sources |= WakeupSource::Biometric;
+@@ -171,7 +198,20 @@ SuspendController::WakeupSources SuspendController::lastWakeupType()
+     WakeupSources sources = WakeupSource::UnknownSource;
+     for (const QString &wakeupDevice : m_lastWakeupSources) {
+         UdevQt::Device device = m_udevClient->deviceBySysfsPath(wakeupDevice);
+-        if (device.subsystem() == u"power_supply"_s) {
++        const QString declaredType = device.deviceProperty(u"POWERDEVIL_WAKEUP_TYPE"_s).toString();
++        if (declaredType == u"timer"_s) {
++            sources |= WakeupSource::Timer;
++        } else if (declaredType == u"powermanagement"_s) {
++            sources |= WakeupSource::PowerManagement;
++        } else if (declaredType == u"network"_s) {
++            sources |= WakeupSource::Network;
++        } else if (declaredType == u"telephony"_s) {
++            sources |= WakeupSource::Telephony;
++        } else if (declaredType == u"biometric"_s) {
++            sources |= WakeupSource::Biometric;
 +        } else if (declaredType == u"input"_s) {
 +            sources |= WakeupSource::Input;
-         } else if (device.subsystem() == u"power_supply"_s) {
++        } else if (device.subsystem() == u"power_supply"_s) {
              sources |= WakeupSource::PowerManagement;
          } else if (device.subsystem() == u"rpmsg"_s) {
+             sources |= WakeupSource::Telephony;
 diff --git a/daemon/controllers/suspendcontroller.h b/daemon/controllers/suspendcontroller.h
-index 142e276..f9c45b0 100644
+index f63b851..f9c45b0 100644
 --- a/daemon/controllers/suspendcontroller.h
 +++ b/daemon/controllers/suspendcontroller.h
-@@ -35,6 +35,7 @@ public:
+@@ -34,6 +34,8 @@ public:
+         PowerManagement = 2,
          Network = 4,
          Telephony = 8,
-         Biometric = 16,
++        Biometric = 16,
 +        Input = 32,
      };
      Q_ENUM(WakeupSource)
  
+@@ -81,6 +83,7 @@ private:
+     void snapshotWakeupCounts(bool active);
+ #endif
+     QHash<QString, int> m_wakeupCounts;
++    QHash<QString, int> m_eventCounts;
+     QStringList m_lastWakeupSources;
+     UdevQt::Client *m_udevClient;
+ };
