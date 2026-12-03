@@ -1,0 +1,119 @@
+Description: Restart the idle timeouts when the system becomes active without user input
+ On Wayland KIdleTime gets its idle timeouts from ext_idle_notifier_v1: a
+ notification counts from its creation or from the last user input and,
+ once idle, reports idle again only after user input.
+ KIdleTime::simulateUserActivity() does nothing there. Where PowerDevil
+ relies on it (a resume, wakeup(), a profile reload after the AC adapter
+ changed, a change of the inhibition policies) an idle timeout that fired
+ before stays spent: after a wakeup without user input, for example a
+ notification that turned the display on through wakeup() after a suspend
+ on idle, the automatic suspend never came again until the next user input
+ (KDE bug 524577).
+ .
+ The core now registers the idle timeouts of all actions anew in these
+ places, so that the idle time counts from then. All timeouts are dropped
+ before any is registered again: KIdleTime shares one notification between
+ all timeouts of the same length and destroys it only with the last of
+ them, so dropping and registering action by action kept a spent
+ notification whenever two actions used the same length (by default the
+ dim timeout and the display-off timeout of a locked screen on a phone,
+ both 60 s). The loop on a change of the inhibitions uses the same
+ function.
+Author: pocket-debs
+Bug-KDE: https://bugs.kde.org/show_bug.cgi?id=524577
+Forwarded: no
+License: GPL-2.0-or-later
+---
+diff --git a/daemon/powerdevilcore.cpp b/daemon/powerdevilcore.cpp
+index e3929da..3c17312 100644
+--- a/daemon/powerdevilcore.cpp
++++ b/daemon/powerdevilcore.cpp
+@@ -139,20 +139,15 @@ void Core::onControllersReady()
+     connect(PowerDevil::PolicyAgent::instance(),
+             &PowerDevil::PolicyAgent::unavailablePoliciesChanged,
+             this,
+-            [](PowerDevil::PolicyAgent::RequiredPolicies newPolicies) {
++            [this](PowerDevil::PolicyAgent::RequiredPolicies newPolicies) {
+                 Q_UNUSED(newPolicies);
+                 KIdleTime::instance()->simulateUserActivity();
++                restartIdleTimeouts();
+             });
+     // Refresh action timers during inhibition change, to avoid timers reaching zero right after inhibitions end.
+     connect(PowerDevil::PolicyAgent::instance(), &PowerDevil::PolicyAgent::InhibitionsChanged, this, [this]() {
+         qCDebug(POWERDEVIL) << "Refreshing timers for actions on inhibitionsChanged";
+-        for (const QString &action : std::as_const(m_activeActions)) {
+-            const auto timeouts = m_actionPool[action]->m_registeredIdleTimeouts;
+-            m_actionPool[action]->unregisterIdleTimeouts();
+-            for (const auto &timeout : timeouts) {
+-                m_actionPool[action]->registerIdleTimeout(timeout);
+-            }
+-        }
++        restartIdleTimeouts();
+     });
+ 
+     // Bug 354250: Simulate user activity when session becomes inactive,
+@@ -366,8 +361,8 @@ void Core::loadProfile(bool force)
+ 
+         // Do we need to force a wakeup?
+         if (m_pendingWakeupEvent) {
+-            // Fake activity at this stage, when no timeouts are registered
+             onResumingFromIdle();
++            restartIdleTimeouts();
+             m_pendingWakeupEvent = false;
+         }
+     } else {
+@@ -1043,6 +1038,29 @@ void Core::onResumeFromSuspend() {
+     emitBatteryChargePercentNotification(percent, 1000);
+ 
+     m_batteryController->updateAcAdapterState();
++
++    // the idle time starts with the resume, whether or not the user woke the system
++    restartIdleTimeouts();
++}
++
++void Core::restartIdleTimeouts()
++{
++    // On Wayland an idle timeout counts from its registration or from the last user input, and once it has been
++    // reached it is reported again only after user input: KIdleTime::simulateUserActivity() cannot restart it.
++    // KIdleTime also shares one idle notification between all timeouts of the same length and destroys it only with
++    // the last of them, so all timeouts are dropped before any is registered again.
++    std::vector<std::pair<Action *, QList<std::chrono::milliseconds>>> timeouts;
++    for (const auto &[name, action] : m_actionPool) {
++        if (!action->m_registeredIdleTimeouts.isEmpty()) {
++            timeouts.emplace_back(action.get(), action->m_registeredIdleTimeouts);
++            action->unregisterIdleTimeouts();
++        }
++    }
++    for (const auto &[action, actionTimeouts] : timeouts) {
++        for (const auto &timeout : actionTimeouts) {
++            action->registerIdleTimeout(timeout);
++        }
++    }
+ }
+ 
+ void Core::readChargeThreshold()
+@@ -1201,6 +1219,7 @@ void Core::wakeup()
+ {
+     Q_EMIT fullWakeupRequested();
+     onResumingFromIdle();
++    restartIdleTimeouts();
+     PowerDevil::Action *helperAction = action(QStringLiteral("DPMSControl"));
+     if (helperAction) {
+         QVariantMap args;
+diff --git a/daemon/powerdevilcore.h b/daemon/powerdevilcore.h
+index 404c12c..6e11934 100644
+--- a/daemon/powerdevilcore.h
++++ b/daemon/powerdevilcore.h
+@@ -68,6 +68,12 @@ public:
+ 
+     void emitNotification(const QString &eventId, const QString &title, const QString &message, const QString &iconName);
+ 
++    /**
++     * Registers the idle timeouts of all actions anew, so that the idle time counts from now. Used where the
++     * system becomes active without user input (a resume, a wakeup request, a change of the inhibitions).
++     */
++    void restartIdleTimeouts();
++
+     enum class ChargeNotificationFlag {
+         None,
+         NotifyWhenAcPluggedIn,

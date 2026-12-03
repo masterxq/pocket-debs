@@ -1,0 +1,225 @@
+Description: A suspend rejected by logind is requested again instead of giving up
+ logind rejects a suspend while a block inhibitor exists, which PolicyAgent
+ learns about only asynchronously, or for other reasons PowerDevil does not
+ see. The suspend request carries no answer.
+ .
+ At the end of a dark wakeup HandleButtonEvents gave up after three
+ requests that did not lead to PrepareForSleep and left the system awake
+ until the next user input. It now keeps requesting the suspend: quickly
+ three times, then whenever an inhibition changes and every 30 s, with a
+ warning that lists the inhibitions. An inhibition that keeps the system
+ awake for 60 s after a dark wakeup is reported once.
+ .
+ A suspend on idle that logind rejected left SuspendSession with a spent
+ idle timeout, which reports again only after user input. When no
+ PrepareForSleep follows within 5 s, the idle timeouts are registered anew
+ and the idle time counts again.
+Author: pocket-debs
+Forwarded: no
+License: GPL-2.0-or-later
+---
+diff --git a/daemon/actions/bundled/handlebuttonevents.cpp b/daemon/actions/bundled/handlebuttonevents.cpp
+index 396a318..c8a497b 100644
+--- a/daemon/actions/bundled/handlebuttonevents.cpp
++++ b/daemon/actions/bundled/handlebuttonevents.cpp
+@@ -36,9 +36,13 @@ static constexpr std::chrono::milliseconds s_minIdleTimeWithBiometricWakeup = 5s
+ // handles the data takes a suspend inhibition within this time if it needs longer
+ static constexpr std::chrono::milliseconds s_minIdleTimeWithNetworkWakeup = 5s;
+ // logind rejects a suspend while a block inhibitor exists, which PolicyAgent learns about only asynchronously;
+-// a suspend request that did not lead to PrepareForSleep within this time is checked again
++// a suspend request that did not lead to PrepareForSleep within this time is made again
+ static constexpr std::chrono::milliseconds s_suspendAfterDarkWakeupCheck = 2s;
+-static constexpr int s_suspendAfterDarkWakeupAttempts = 3;
++static constexpr int s_suspendAfterDarkWakeupQuickAttempts = 3;
++// after the quick attempts the suspend is requested again whenever an inhibition changes and at this interval
++static constexpr std::chrono::milliseconds s_suspendAfterDarkWakeupRetry = 30s;
++// an inhibition that keeps the system awake after a dark wakeup for this long is reported
++static constexpr std::chrono::milliseconds s_suspendAfterDarkWakeupReport = 60s;
+ 
+ namespace PowerDevil::BundledActions
+ {
+@@ -71,7 +75,7 @@ HandleButtonEvents::HandleButtonEvents(QObject *parent)
+         endDarkWakeup();
+     });
+     m_suspendCheckTimer.setSingleShot(true);
+-    connect(&m_suspendCheckTimer, &QTimer::timeout, this, &HandleButtonEvents::suspendAfterDarkWakeup);
++    connect(&m_suspendCheckTimer, &QTimer::timeout, this, &HandleButtonEvents::checkSuspendRequest);
+ 
+     KActionCollection *actionCollection = new KActionCollection(this);
+     actionCollection->setComponentDisplayName(i18nc("Name for powerdevil shortcuts category", "Power Management"));
+@@ -166,6 +170,7 @@ void HandleButtonEvents::startDarkWakeup(std::chrono::milliseconds duration)
+ {
+     m_darkWakeup = true;
+     m_suspendWhenUninhibited = false;
++    m_suspendRequested = false;
+     m_suspendCheckTimer.stop();
+     m_darkWakeupTimer.start(duration);
+     // we register dummy timeout to provide a next onWakeupFromIdle event, which is provided only
+@@ -179,6 +184,9 @@ void HandleButtonEvents::endDarkWakeup()
+     m_darkWakeupTimer.stop();
+     m_suspendWhenUninhibited = true;
+     m_suspendAttempts = 0;
++    m_suspendRequested = false;
++    m_inhibitionsReported = false;
++    m_suspendCheckTimer.stop();
+     suspendAfterDarkWakeup();
+ }
+ 
+@@ -186,6 +194,7 @@ void HandleButtonEvents::cancelDarkWakeup()
+ {
+     m_darkWakeup = false;
+     m_suspendWhenUninhibited = false;
++    m_suspendRequested = false;
+     m_darkWakeupTimer.stop();
+     m_suspendCheckTimer.stop();
+     unregisterIdleTimeouts();
+@@ -200,24 +209,56 @@ bool HandleButtonEvents::suspendInhibited() const
+ 
+ void HandleButtonEvents::suspendAfterDarkWakeup()
+ {
+-    if (!m_suspendWhenUninhibited || m_suspendCheckTimer.isActive()) {
++    // a pending request is checked by m_suspendCheckTimer
++    if (!m_suspendWhenUninhibited || m_suspendRequested) {
+         return;
+     }
+-    // the sleep action is triggered explicitly and would bypass the inhibitions of applications
++    // the sleep action is triggered explicitly and would bypass the inhibitions of applications; a change of the
++    // inhibitions calls this again
+     if (suspendInhibited()) {
+         qCDebug(POWERDEVIL) << "HandleButtonEvents wakeup over, waiting for the suspend inhibition to end";
+-        return;
+-    }
+-    if (m_suspendAttempts >= s_suspendAfterDarkWakeupAttempts) {
+-        qCWarning(POWERDEVIL) << "HandleButtonEvents the system did not suspend after the wakeup, giving up";
+-        cancelDarkWakeup();
++        if (!m_inhibitionsReported && !m_suspendCheckTimer.isActive()) {
++            m_suspendCheckTimer.start(s_suspendAfterDarkWakeupReport);
++        }
+         return;
+     }
+     ++m_suspendAttempts;
++    m_suspendRequested = true;
+     m_suspendCheckTimer.start(s_suspendAfterDarkWakeupCheck);
+     processAction(m_sleepButtonAction);
+ }
+ 
++void HandleButtonEvents::checkSuspendRequest()
++{
++    if (!m_suspendWhenUninhibited) {
++        return;
++    }
++    if (!m_suspendRequested) {
++        if (suspendInhibited()) {
++            // still waiting for an inhibition after s_suspendAfterDarkWakeupReport
++            qCInfo(POWERDEVIL) << "HandleButtonEvents the system stays awake after the wakeup for the inhibitions"
++                               << PowerDevil::PolicyAgent::instance()->ListInhibitions();
++            m_inhibitionsReported = true;
++            return;
++        }
++        // the retry interval after a rejected request has passed
++        suspendAfterDarkWakeup();
++        return;
++    }
++    // the suspend was not carried out: logind rejected it, possibly for an inhibitor that PolicyAgent does not know
++    // yet. Never give up, the system would stay awake until the next user input.
++    m_suspendRequested = false;
++    if (m_suspendAttempts < s_suspendAfterDarkWakeupQuickAttempts) {
++        suspendAfterDarkWakeup();
++        return;
++    }
++    if (m_suspendAttempts == s_suspendAfterDarkWakeupQuickAttempts) {
++        qCWarning(POWERDEVIL) << "HandleButtonEvents the system did not suspend after the wakeup, requesting it again every" << s_suspendAfterDarkWakeupRetry
++                              << "and when an inhibition changes; inhibitions:" << PowerDevil::PolicyAgent::instance()->ListInhibitions();
++    }
++    m_suspendCheckTimer.start(s_suspendAfterDarkWakeupRetry);
++}
++
+ void HandleButtonEvents::onWakeupFromIdle()
+ {
+     qCDebug(POWERDEVIL) << "HandleButtonEvents cleaning up timer";
+diff --git a/daemon/actions/bundled/handlebuttonevents.h b/daemon/actions/bundled/handlebuttonevents.h
+index 3475701..95e9c67 100644
+--- a/daemon/actions/bundled/handlebuttonevents.h
++++ b/daemon/actions/bundled/handlebuttonevents.h
+@@ -58,6 +58,7 @@ private:
+     void triggerAction(const QString &action, const QVariant &type);
+     void onWakeupHandled();
+     void startDarkWakeup(std::chrono::milliseconds duration);
++    void checkSuspendRequest();
+     void endDarkWakeup();
+     void cancelDarkWakeup();
+     bool suspendInhibited() const;
+@@ -82,6 +83,9 @@ private:
+     bool m_suspendWhenUninhibited = false;
+     QTimer m_suspendCheckTimer;
+     int m_suspendAttempts = 0;
++    // a suspend was requested and PrepareForSleep has not followed yet
++    bool m_suspendRequested = false;
++    bool m_inhibitionsReported = false;
+ 
+     QTimer m_wakeupCheckTimer;
+     QTimer m_delayedDisplayHotunplugTimer;
+diff --git a/daemon/actions/bundled/suspendsession.cpp b/daemon/actions/bundled/suspendsession.cpp
+index 70069dd..a5afc45 100644
+--- a/daemon/actions/bundled/suspendsession.cpp
++++ b/daemon/actions/bundled/suspendsession.cpp
+@@ -28,6 +28,9 @@ K_PLUGIN_CLASS_WITH_JSON(PowerDevil::BundledActions::SuspendSession, "powerdevil
+ using namespace std::chrono_literals;
+ using namespace Qt::StringLiterals;
+ 
++// logind emits PrepareForSleep right when it accepts a suspend request
++static constexpr std::chrono::milliseconds s_idleSuspendCheck = 5s;
++
+ #ifdef Q_OS_LINUX
+ // true if the kernel uses s2idle for "mem" (the selected mode in /sys/power/mem_sleep is "[s2idle]")
+ static bool s2idleSelected()
+@@ -53,6 +56,18 @@ SuspendSession::SuspendSession(QObject *parent)
+ 
+     connect(core()->suspendController(), &SuspendController::aboutToSuspend, this, [this]() {
+         m_isAboutToSuspend = true;
++        m_idleSuspendCheckTimer.stop();
++    });
++    // logind rejects a suspend while a block inhibitor exists, which PolicyAgent learns about only asynchronously.
++    // The idle timeout that requested it has been reached and would be reported again only after user input: count
++    // the idle time again instead of staying awake until then.
++    m_idleSuspendCheckTimer.setSingleShot(true);
++    m_idleSuspendCheckTimer.setInterval(s_idleSuspendCheck);
++    connect(&m_idleSuspendCheckTimer, &QTimer::timeout, this, [this]() {
++        qCWarning(POWERDEVIL) << "The automatic suspend was not carried out, the idle time starts again; inhibitions:"
++                              << PolicyAgent::instance()->ListInhibitions();
++        m_fadeEffect->stop();
++        core()->restartIdleTimeouts();
+     });
+     connect(core()->suspendController(), &SuspendController::resumeFromSuspend, this, [this]() {
+         m_isAboutToSuspend = false;
+@@ -87,6 +102,9 @@ void SuspendSession::onIdleTimeout(std::chrono::milliseconds timeout)
+     } else {
+         QVariantMap args{{QStringLiteral("Type"), qToUnderlying(m_autoSuspendAction)}};
+         triggerImpl(args);
++        if (m_autoSuspendAction == PowerDevil::PowerButtonAction::Sleep || m_autoSuspendAction == PowerDevil::PowerButtonAction::Hibernate) {
++            m_idleSuspendCheckTimer.start();
++        }
+     }
+ }
+ 
+diff --git a/daemon/actions/bundled/suspendsession.h b/daemon/actions/bundled/suspendsession.h
+index 2a7277d..51c186a 100644
+--- a/daemon/actions/bundled/suspendsession.h
++++ b/daemon/actions/bundled/suspendsession.h
+@@ -10,6 +10,7 @@
+ #include <powerdevilenums.h>
+ 
+ #include <QScopedPointer>
++#include <QTimer>
+ 
+ namespace PowerDevil
+ {
+@@ -51,6 +52,8 @@ private:
+     PowerDevil::PowerButtonAction m_autoSuspendAction;
+     PowerDevil::SleepMode m_sleepMode = PowerDevil::SleepMode::SuspendToRam;
+     QScopedPointer<PowerDevil::KWinKScreenHelperEffect> m_fadeEffect;
++    // runs from an automatic suspend request until PrepareForSleep
++    QTimer m_idleSuspendCheckTimer;
+ };
+ 
+ }
