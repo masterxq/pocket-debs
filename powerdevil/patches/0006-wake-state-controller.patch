@@ -1,13 +1,11 @@
 Description: Wake state: one place decides about the display, dark periods and sleep
- On a phone the system woke without the user in many ways (a scheduled
- wakeup, data from the network, the modem, a fingerprint touch), and
- several places decided on their own when such a wakeup was over, whether
- the user was there and when to sleep: HandleButtonEvents ended a dark
- wakeup on the first input event even when the display stayed off, a
- consumer that called wakeupHandled() ended the wakeup for every other
- consumer of it, and after the display turned off the system stayed awake
- until the idle timeout of SuspendSession, which counts from the last
- input.
+ On a phone the system wakes without the user in many ways (a scheduled
+ wakeup, data from the network, the modem, a fingerprint touch). Upstream
+ HandleButtonEvents waited 30 s for input after a wakeup by a timer, the
+ network or the modem and ended the wait on the first input event even
+ when the display stayed off; nobody could end such a wakeup early, and
+ after the display turned off the system stayed awake until the idle
+ timeout of SuspendSession, which counts from the last input.
  .
  A new WakeStateController in the core keeps the wake state:
   - Awake: the display is on (the user, or a request for the display).
@@ -26,12 +24,18 @@ Description: Wake state: one place decides about the display, dark periods and s
  the compositor turns on for input, or that the shell turns off, is seen as
  well; input that does not turn the display on changes nothing. Only the
  declared dark wakeup types (timer, network, telephony, biometric) lead to
- Dark after a resume, anything else turns the display on.
+ Dark after a resume, anything else turns the display on. HandleButtonEvents
+ keeps only its lid handling.
  .
  A suspend request that logind rejects is made again a few times quickly,
- then on every change of the inhibitions and every 30 s. A dark period
- longer than 55 s names its consumers and inhibitions in the journal, and
- every transition is logged (category org.kde.powerdevil.wakestate, info).
+ then on every change of the inhibitions and every 30 s. When the kernel
+ aborted the suspend (/sys/power/suspend_stats: fail rose, success did not;
+ a wakeup became pending or a driver refused) and no wakeup source was
+ recorded, the display stays off and the suspend is requested again after
+ 2 s, after three failures in a row after 30 s; a failed suspend with a
+ wakeup source is handled like that wakeup. A dark period longer than 55 s
+ names its consumers and inhibitions in the journal, and every transition
+ is logged (category org.kde.powerdevil.wakestate, info).
  .
  New D-Bus interface org.kde.Solid.PowerManagement.WakeState on the
  object of the core: properties State (0 Awake, 1 Dark, 2 Suspending),
@@ -41,16 +45,21 @@ Description: Wake state: one place decides about the display, dark periods and s
  and PropertiesChanged; method requestDisplay(reason, timeout) turns the
  display on for at most timeout ms without input (0: the idle timeouts of
  the profile; wakeup() is requestDisplay("wakeup", 0)); method
- wakeupHandled(cookie) ends the scheduled wakeup of the caller. The
- existing wakeupHandled() ends the network consumer and the scheduled
- wakeups of its caller only, not those of others. A request for the
- display that arrives while the system suspends is done after the resume;
- a wakeupHandled() that arrives before the resume was reported (a
+ wakeupHandled(cookie) ends the scheduled wakeup of the caller. New method
+ wakeupHandled() on org.kde.Solid.PowerManagement ends the network consumer
+ and the scheduled wakeups of its caller, not those of others. A request
+ for the display that arrives while the system suspends is done after the
+ resume; a wakeupHandled() that arrives before the resume was reported (a
  scheduled wakeup fires as soon as the kernel resumed) ends the consumer
  when the resume is handled. A request with a timeout while the display
  is on for the user leaves the idle timeouts of the profile in charge.
  Without a display that turns off on idle, SuspendSession keeps its idle
  timeout.
+ .
+ The VerifyStatus signal of fprintd answers a touch of the fingerprint
+ sensor: a match requests the display, a rejected finger (no match, or a
+ scan to repeat) too unless the fingerprint configuration of the device
+ (/etc/lisbon/fingerabdruck.conf, WECKEN=dunkel) keeps it off.
 Author: pocket-debs
 Forwarded: no
 License: GPL-2.0-or-later
@@ -94,10 +103,19 @@ index 9f1fe1f..deabf5c 100644
      KF6::Notifications
      KF6::XmlGui
 diff --git a/daemon/actions/bundled/dpms.cpp b/daemon/actions/bundled/dpms.cpp
-index 795a39d..6aab712 100644
+index 1588192..97bd237 100644
 --- a/daemon/actions/bundled/dpms.cpp
 +++ b/daemon/actions/bundled/dpms.cpp
-@@ -138,6 +138,7 @@ void DPMS::turnOffOnIdleTimeout()
+@@ -68,6 +68,8 @@ DPMS::DPMS(QObject *parent)
+ 
+     connect(core()->suspendController(), &SuspendController::aboutToSuspend, this, &DPMS::onAboutToSuspend);
+     connect(core()->suspendController(), &SuspendController::resumeFromSuspend, this, &DPMS::onResumeFromSuspend);
++    // a request for the display (wakeup(), requestDisplay()): the display turns off again after the usual idle time
++    connect(core(), &Core::fullWakeupRequested, this, &DPMS::registerStandardIdleTimeout);
+ 
+     KActionCollection *actionCollection = new KActionCollection(this);
+     actionCollection->setComponentDisplayName(i18nc("Name for powerdevil shortcuts category", "Power Management"));
+@@ -135,6 +137,7 @@ void DPMS::turnOffOnIdleTimeout()
          setKeyboardBrightnessHelper(0);
      }
      if (isSupported()) {
@@ -105,7 +123,7 @@ index 795a39d..6aab712 100644
          m_dpms->switchMode(KScreen::Dpms::Off);
      }
  }
-@@ -262,23 +263,12 @@ void DPMS::onAboutToSuspend()
+@@ -259,20 +262,12 @@ void DPMS::onAboutToSuspend()
  void DPMS::onResumeFromSuspend()
  {
      m_isAboutToSuspend = false;
@@ -123,9 +141,6 @@ index 795a39d..6aab712 100644
 -        return;
 -    } else if (wakeupType & SuspendController::WakeupSource::Network) {
 -        qCDebug(POWERDEVIL) << "Wakeup was from network source, not turning on display, consumer will turn on if required";
--        return;
--    } else if (wakeupType & SuspendController::WakeupSource::Biometric) {
--        qCDebug(POWERDEVIL) << "Wakeup was from a biometric sensor, not turning on display, a fingerprint match turns it on";
 +
 +    // a wakeup by a timer, the modem, the network or a biometric sensor leaves the display off: the wake state
 +    // controller lets the system sleep again when the consumers of the wakeup are done, a consumer that wants the
@@ -136,208 +151,59 @@ index 795a39d..6aab712 100644
      }
      m_dpms->switchMode(KScreen::Dpms::On);
 diff --git a/daemon/actions/bundled/handlebuttonevents.cpp b/daemon/actions/bundled/handlebuttonevents.cpp
-index c8a497b..742756a 100644
+index 14f351d..742756a 100644
 --- a/daemon/actions/bundled/handlebuttonevents.cpp
 +++ b/daemon/actions/bundled/handlebuttonevents.cpp
-@@ -29,21 +29,6 @@
+@@ -29,8 +29,6 @@
  using namespace Qt::StringLiterals;
  using namespace std::chrono_literals;
  
 -static constexpr std::chrono::milliseconds s_minIdleTimeWithWakeups = 30s;
--// a touch on a biometric sensor is answered within a second; without a match the device goes back to sleep soon
--static constexpr std::chrono::milliseconds s_minIdleTimeWithBiometricWakeup = 5s;
--// a wakeup by the network alone (data for an application) has no consumer that ends it; the application that
--// handles the data takes a suspend inhibition within this time if it needs longer
--static constexpr std::chrono::milliseconds s_minIdleTimeWithNetworkWakeup = 5s;
--// logind rejects a suspend while a block inhibitor exists, which PolicyAgent learns about only asynchronously;
--// a suspend request that did not lead to PrepareForSleep within this time is made again
--static constexpr std::chrono::milliseconds s_suspendAfterDarkWakeupCheck = 2s;
--static constexpr int s_suspendAfterDarkWakeupQuickAttempts = 3;
--// after the quick attempts the suspend is requested again whenever an inhibition changes and at this interval
--static constexpr std::chrono::milliseconds s_suspendAfterDarkWakeupRetry = 30s;
--// an inhibition that keeps the system awake after a dark wakeup for this long is reported
--static constexpr std::chrono::milliseconds s_suspendAfterDarkWakeupReport = 60s;
 -
  namespace PowerDevil::BundledActions
  {
  HandleButtonEvents::HandleButtonEvents(QObject *parent)
-@@ -54,28 +39,6 @@ HandleButtonEvents::HandleButtonEvents(QObject *parent)
-     // We enforce no policies here - after all, we just call other actions - which have their policies.
-     setRequiredPolicies(PowerDevil::PolicyAgent::None);
-     connect(core()->lidController(), &LidController::lidClosedChanged, this, &HandleButtonEvents::onLidClosedChanged);
--    // a full wakeup ends the wait for user input after a wakeup that left the display off: without it the device
--    // went back to sleep after the idle time even though the consumer of the wakeup had turned the display on
--    connect(core(), &Core::fullWakeupRequested, this, &HandleButtonEvents::cancelDarkWakeup);
--    // the end of a dark wakeup waits for suspend inhibitions, including those not enforced yet (PolicyAgent
--    // enforces a new inhibition only after a delay)
--    connect(PowerDevil::PolicyAgent::instance(), &PowerDevil::PolicyAgent::unavailablePoliciesChanged, this, &HandleButtonEvents::suspendAfterDarkWakeup);
--    connect(PowerDevil::PolicyAgent::instance(), &PowerDevil::PolicyAgent::pendingPoliciesChanged, this, &HandleButtonEvents::suspendAfterDarkWakeup);
--    connect(core(), &Core::wakeupHandledRequested, this, &HandleButtonEvents::onWakeupHandled);
--    // KIdleTime keeps one idle timeout per duration and reports it once until the user is active again: a timeout
--    // left registered from an earlier wakeup would never fire for the next one, drop them before every suspend
--    connect(core()->suspendController(), &SuspendController::aboutToSuspend, this, &HandleButtonEvents::cancelDarkWakeup);
--
--    // the length of a dark wakeup counts from the resume: the idle timeouts of KIdleTime are registered anew by the
--    // core whenever an inhibition is enforced or released, which would restart it
--    m_darkWakeupTimer.setSingleShot(true);
--    m_darkWakeupTimer.setTimerType(Qt::PreciseTimer);
--    connect(&m_darkWakeupTimer, &QTimer::timeout, this, [this] {
--        qCDebug(POWERDEVIL) << "HandleButtonEvents going back to suspend on timeout";
--        endDarkWakeup();
--    });
--    m_suspendCheckTimer.setSingleShot(true);
--    connect(&m_suspendCheckTimer, &QTimer::timeout, this, &HandleButtonEvents::checkSuspendRequest);
- 
-     KActionCollection *actionCollection = new KActionCollection(this);
-     actionCollection->setComponentDisplayName(i18nc("Name for powerdevil shortcuts category", "Power Management"));
-@@ -160,126 +123,6 @@ void HandleButtonEvents::onProfileUnload()
+@@ -125,20 +123,6 @@ void HandleButtonEvents::onProfileUnload()
      m_powerButtonAction = PowerDevil::PowerButtonAction::NoAction;
  }
  
 -void HandleButtonEvents::onIdleTimeout(std::chrono::milliseconds timeout)
 -{
--    // the short idle timeout of a dark wakeup only makes the core report the next user input (onWakeupFromIdle)
--    Q_UNUSED(timeout);
--}
--
--void HandleButtonEvents::startDarkWakeup(std::chrono::milliseconds duration)
--{
--    m_darkWakeup = true;
--    m_suspendWhenUninhibited = false;
--    m_suspendRequested = false;
--    m_suspendCheckTimer.stop();
--    m_darkWakeupTimer.start(duration);
--    // we register dummy timeout to provide a next onWakeupFromIdle event, which is provided only
--    // after an actual idle timeout has been reached, so that user input ends the wait for it
--    registerIdleTimeout(1s);
--}
--
--void HandleButtonEvents::endDarkWakeup()
--{
--    m_darkWakeup = false;
--    m_darkWakeupTimer.stop();
--    m_suspendWhenUninhibited = true;
--    m_suspendAttempts = 0;
--    m_suspendRequested = false;
--    m_inhibitionsReported = false;
--    m_suspendCheckTimer.stop();
--    suspendAfterDarkWakeup();
--}
--
--void HandleButtonEvents::cancelDarkWakeup()
--{
--    m_darkWakeup = false;
--    m_suspendWhenUninhibited = false;
--    m_suspendRequested = false;
--    m_darkWakeupTimer.stop();
--    m_suspendCheckTimer.stop();
--    unregisterIdleTimeouts();
--}
--
--bool HandleButtonEvents::suspendInhibited() const
--{
--    PowerDevil::PolicyAgent *policyAgent = PowerDevil::PolicyAgent::instance();
--    return policyAgent->requirePolicyCheck(PowerDevil::PolicyAgent::InterruptSession) != PowerDevil::PolicyAgent::None
--        || (policyAgent->pendingPolicies() & PowerDevil::PolicyAgent::InterruptSession);
--}
--
--void HandleButtonEvents::suspendAfterDarkWakeup()
--{
--    // a pending request is checked by m_suspendCheckTimer
--    if (!m_suspendWhenUninhibited || m_suspendRequested) {
--        return;
+-    if (timeout == s_minIdleTimeWithWakeups) {
+-        qCDebug(POWERDEVIL) << "HandleButtonEvents going back to suspend on timeout";
+-        processAction(m_sleepButtonAction);
 -    }
--    // the sleep action is triggered explicitly and would bypass the inhibitions of applications; a change of the
--    // inhibitions calls this again
--    if (suspendInhibited()) {
--        qCDebug(POWERDEVIL) << "HandleButtonEvents wakeup over, waiting for the suspend inhibition to end";
--        if (!m_inhibitionsReported && !m_suspendCheckTimer.isActive()) {
--            m_suspendCheckTimer.start(s_suspendAfterDarkWakeupReport);
--        }
--        return;
--    }
--    ++m_suspendAttempts;
--    m_suspendRequested = true;
--    m_suspendCheckTimer.start(s_suspendAfterDarkWakeupCheck);
--    processAction(m_sleepButtonAction);
--}
--
--void HandleButtonEvents::checkSuspendRequest()
--{
--    if (!m_suspendWhenUninhibited) {
--        return;
--    }
--    if (!m_suspendRequested) {
--        if (suspendInhibited()) {
--            // still waiting for an inhibition after s_suspendAfterDarkWakeupReport
--            qCInfo(POWERDEVIL) << "HandleButtonEvents the system stays awake after the wakeup for the inhibitions"
--                               << PowerDevil::PolicyAgent::instance()->ListInhibitions();
--            m_inhibitionsReported = true;
--            return;
--        }
--        // the retry interval after a rejected request has passed
--        suspendAfterDarkWakeup();
--        return;
--    }
--    // the suspend was not carried out: logind rejected it, possibly for an inhibitor that PolicyAgent does not know
--    // yet. Never give up, the system would stay awake until the next user input.
--    m_suspendRequested = false;
--    if (m_suspendAttempts < s_suspendAfterDarkWakeupQuickAttempts) {
--        suspendAfterDarkWakeup();
--        return;
--    }
--    if (m_suspendAttempts == s_suspendAfterDarkWakeupQuickAttempts) {
--        qCWarning(POWERDEVIL) << "HandleButtonEvents the system did not suspend after the wakeup, requesting it again every" << s_suspendAfterDarkWakeupRetry
--                              << "and when an inhibition changes; inhibitions:" << PowerDevil::PolicyAgent::instance()->ListInhibitions();
--    }
--    m_suspendCheckTimer.start(s_suspendAfterDarkWakeupRetry);
 -}
 -
 -void HandleButtonEvents::onWakeupFromIdle()
 -{
 -    qCDebug(POWERDEVIL) << "HandleButtonEvents cleaning up timer";
--    cancelDarkWakeup();
--}
--
--void HandleButtonEvents::onWakeupHandled()
--{
--    if (!m_darkWakeup) {
--        qCDebug(POWERDEVIL) << "HandleButtonEvents wakeup handled, but no wakeup waits for user input";
--        return;
--    }
--    // the dialer turns the display on for an incoming call, never cut its time short
--    if (core()->suspendController()->lastWakeupType() & SuspendController::WakeupSource::Telephony) {
--        qCDebug(POWERDEVIL) << "HandleButtonEvents wakeup handled, staying up for the telephony wakeup";
--        return;
--    }
--    qCDebug(POWERDEVIL) << "HandleButtonEvents wakeup handled, going back to suspend";
--    endDarkWakeup();
+-    unregisterIdleTimeouts();
 -}
 -
  void HandleButtonEvents::onLidClosedChanged(bool closed)
  {
      if (closed) {
-@@ -417,26 +260,10 @@ void HandleButtonEvents::checkOutputs()
+@@ -276,25 +260,10 @@ void HandleButtonEvents::checkOutputs()
  
  void HandleButtonEvents::onResumeFromSuspend()
  {
 -    // We start with type of resume, if we find we don't like we ask it to suspend directly.
 -    const auto wakeupType = core()->suspendController()->lastWakeupType();
--    if (wakeupType == SuspendController::WakeupSources(SuspendController::WakeupSource::Biometric)) {
--        qCDebug(POWERDEVIL) << "HandleButtonEvents wakeupType" << wakeupType << "waiting for a match or user input now";
--        // a fingerprint match asks for a full wakeup (Core::onFingerprintVerifyStatus)
--        startDarkWakeup(s_minIdleTimeWithBiometricWakeup);
--        return;
--    }
 -    if (wakeupType & SuspendController::WakeupSource::Network || wakeupType & SuspendController::WakeupSource::Telephony
 -        || wakeupType & SuspendController::WakeupSource::Timer) {
 -        qCDebug(POWERDEVIL) << "HandleButtonEvents wakeupType" << wakeupType << "waiting for user input now";
--        // wait 30s, if we don't get any activity from user, we shut down
+-        // set idle timeout of 30s, if we don't get any activity from user, we shut down
 -        // This is also enough time for consumer of such wakeup events to register a user activity
--        // and wakeup system fully (DPMS on). A wakeup by the network alone gets a short time: an incoming
--        // call or a scheduled wakeup keeps the full time.
--        const bool networkOnly = !(wakeupType & (SuspendController::WakeupSource::Telephony | SuspendController::WakeupSource::Timer));
--        startDarkWakeup(networkOnly ? s_minIdleTimeWithNetworkWakeup : s_minIdleTimeWithWakeups);
+-        // and wakeup system fully (DPMS on).
+-        registerIdleTimeout(s_minIdleTimeWithWakeups);
+-        // we register dummy timeout to provide a next onWakeupFromIdle event, which is provided only
+-        // after an actual idle timeout has been reached, if we just have one timer, we will get it only
+-        // after system is idle 30s. Which would mean even if user interacts with system, it would not
+-        // notify action and we would not clear out idle timeout, this though is probably use-case that
+-        // should be integrated in KIdleTime, a way to setup a oneshot idle timeout which cancels on any
+-        // user activity.
+-        registerIdleTimeout(1s);
 +    // a wakeup that left the display off is up to the wake state controller
 +    if (core()->wakeStateController()->state() != WakeStateController::State::Awake) {
          return;
@@ -347,7 +213,7 @@ index c8a497b..742756a 100644
      m_wakeupCheckTimer.start(10s);
  }
 diff --git a/daemon/actions/bundled/handlebuttonevents.h b/daemon/actions/bundled/handlebuttonevents.h
-index 95e9c67..18da828 100644
+index 5441806..18da828 100644
 --- a/daemon/actions/bundled/handlebuttonevents.h
 +++ b/daemon/actions/bundled/handlebuttonevents.h
 @@ -34,8 +34,6 @@ Q_SIGNALS:
@@ -359,38 +225,6 @@ index 95e9c67..18da828 100644
  
  public Q_SLOTS:
      int lidAction() const;
-@@ -56,13 +54,6 @@ private Q_SLOTS:
- private:
-     void processAction(PowerDevil::PowerButtonAction action);
-     void triggerAction(const QString &action, const QVariant &type);
--    void onWakeupHandled();
--    void startDarkWakeup(std::chrono::milliseconds duration);
--    void checkSuspendRequest();
--    void endDarkWakeup();
--    void cancelDarkWakeup();
--    bool suspendInhibited() const;
--    void suspendAfterDarkWakeup();
- 
-     KScreen::ConfigPtr m_screenConfiguration;
-     PowerDevil::PowerButtonAction m_lidAction = PowerDevil::PowerButtonAction::NoAction;
-@@ -76,17 +67,6 @@ private:
- 
-     std::optional<int> m_oldKeyboardBrightness;
- 
--    // a wakeup that left the display off waits for user input; cleared by input, a full wakeup or a suspend
--    bool m_darkWakeup = false;
--    QTimer m_darkWakeupTimer;
--    // the dark wakeup is over: suspend as soon as no inhibition prevents it; cleared like m_darkWakeup
--    bool m_suspendWhenUninhibited = false;
--    QTimer m_suspendCheckTimer;
--    int m_suspendAttempts = 0;
--    // a suspend was requested and PrepareForSleep has not followed yet
--    bool m_suspendRequested = false;
--    bool m_inhibitionsReported = false;
--
-     QTimer m_wakeupCheckTimer;
-     QTimer m_delayedDisplayHotunplugTimer;
- };
 diff --git a/daemon/actions/bundled/suspendsession.cpp b/daemon/actions/bundled/suspendsession.cpp
 index a5afc45..055813c 100644
 --- a/daemon/actions/bundled/suspendsession.cpp
@@ -408,7 +242,7 @@ index a5afc45..055813c 100644
          registerIdleTimeout(m_idleTime);
      }
 diff --git a/daemon/controllers/suspendcontroller.cpp b/daemon/controllers/suspendcontroller.cpp
-index 6da3efb..a9eef70 100644
+index 6da3efb..bb8add0 100644
 --- a/daemon/controllers/suspendcontroller.cpp
 +++ b/daemon/controllers/suspendcontroller.cpp
 @@ -19,6 +19,7 @@
@@ -419,7 +253,39 @@ index 6da3efb..a9eef70 100644
  
  using namespace Qt::StringLiterals;
  
-@@ -127,6 +128,7 @@ void SuspendController::snapshotWakeupCounts(bool active)
+@@ -119,14 +120,39 @@ void SuspendController::slotLogin1PrepareForSleep(bool active)
+ }
+ 
+ #ifdef Q_OS_LINUX
++static qint64 readSuspendStat(const QString &name)
++{
++    QFile file(u"/sys/power/suspend_stats/"_s + name);
++    if (!file.open(QIODevice::ReadOnly)) {
++        return -1;
++    }
++    bool ok = false;
++    const qint64 value = file.readAll().trimmed().toLongLong(&ok);
++    return ok ? value : -1;
++}
++
+ void SuspendController::snapshotWakeupCounts(bool active)
+ {
++    if (active) {
++        m_suspendSuccess = readSuspendStat(u"success"_s);
++        m_suspendFail = readSuspendStat(u"fail"_s);
++        m_lastSuspendFailed = false;
++    } else {
++        const qint64 success = readSuspendStat(u"success"_s);
++        const qint64 fail = readSuspendStat(u"fail"_s);
++        m_lastSuspendFailed = m_suspendSuccess >= 0 && m_suspendFail >= 0 && success == m_suspendSuccess && fail > m_suspendFail;
++        if (m_lastSuspendFailed) {
++            qCInfo(POWERDEVIL) << "The system did not suspend in this sleep cycle (failed attempts:" << fail - m_suspendFail << ")";
++        }
++    }
++
+     // clear out previously recorded values
+     if (active) {
+         m_wakeupCounts.clear();
          m_eventCounts.clear();
      } else {
          m_lastWakeupSources.clear();
@@ -427,7 +293,7 @@ index 6da3efb..a9eef70 100644
      }
      // wakeup sources with events during the sleep cycle, reported for a wakeup of unknown type
      QStringList eventSources;
-@@ -173,9 +175,11 @@ void SuspendController::snapshotWakeupCounts(bool active)
+@@ -173,9 +199,11 @@ void SuspendController::snapshotWakeupCounts(bool active)
              const QString devicePath = wakeupDir.absoluteFilePath(u"device"_s);
              if (m_wakeupCounts.value(wakeup, 0) < count) {
                  m_lastWakeupSources << devicePath;
@@ -439,7 +305,7 @@ index 6da3efb..a9eef70 100644
              }
          }
      }
-@@ -229,4 +233,19 @@ QStringList SuspendController::wakeupDevices()
+@@ -229,4 +257,24 @@ QStringList SuspendController::wakeupDevices()
      return m_lastWakeupSources;
  }
  
@@ -453,6 +319,11 @@ index 6da3efb..a9eef70 100644
 +    return paths;
 +}
 +
++bool SuspendController::lastSuspendFailed() const
++{
++    return m_lastSuspendFailed;
++}
++
 +QStringList SuspendController::lastWakeupSourceNames() const
 +{
 +    return m_lastWakeupNames;
@@ -460,10 +331,10 @@ index 6da3efb..a9eef70 100644
 +
  #include "moc_suspendcontroller.cpp"
 diff --git a/daemon/controllers/suspendcontroller.h b/daemon/controllers/suspendcontroller.h
-index f9c45b0..6335155 100644
+index f9c45b0..bf623e1 100644
 --- a/daemon/controllers/suspendcontroller.h
 +++ b/daemon/controllers/suspendcontroller.h
-@@ -58,6 +58,11 @@ public:
+@@ -58,6 +58,16 @@ public:
  
      WakeupSources lastWakeupType();
      QStringList wakeupDevices();
@@ -472,23 +343,32 @@ index f9c45b0..6335155 100644
 +     */
 +    QStringList lastWakeupSourcePaths() const;
 +    QStringList lastWakeupSourceNames() const;
++    /**
++     * True if the kernel did not suspend in the last sleep cycle: a suspend attempt failed (a wakeup event aborted it,
++     * a device refused) and none succeeded (/sys/power/suspend_stats)
++     */
++    bool lastSuspendFailed() const;
  
  Q_SIGNALS:
      /**
-@@ -85,6 +90,7 @@ private:
+@@ -85,6 +95,11 @@ private:
      QHash<QString, int> m_wakeupCounts;
      QHash<QString, int> m_eventCounts;
      QStringList m_lastWakeupSources;
 +    QStringList m_lastWakeupNames;
++    // suspend_stats success and fail at the start of the sleep cycle
++    qint64 m_suspendSuccess = -1;
++    qint64 m_suspendFail = -1;
++    bool m_lastSuspendFailed = false;
      UdevQt::Client *m_udevClient;
  };
  
 diff --git a/daemon/controllers/wakestatecontroller.cpp b/daemon/controllers/wakestatecontroller.cpp
 new file mode 100644
-index 0000000..25f10cb
+index 0000000..98d0636
 --- /dev/null
 +++ b/daemon/controllers/wakestatecontroller.cpp
-@@ -0,0 +1,614 @@
+@@ -0,0 +1,632 @@
 +/*
 + *   SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
 + *
@@ -744,7 +624,7 @@ index 0000000..25f10cb
 +    setState(State::Suspending, reason);
 +}
 +
-+void WakeStateController::resumed(SuspendController::WakeupSources types, const QStringList &sources, const QStringList &names)
++void WakeStateController::resumed(SuspendController::WakeupSources types, const QStringList &sources, const QStringList &names, bool suspendFailed)
 +{
 +    resetSuspendRequest();
 +    m_consumers.clear();
@@ -767,6 +647,24 @@ index 0000000..25f10cb
 +    // finished it already
 +    const QSet<int> handled = std::exchange(m_handledWhileSuspending, {});
 +    const bool networkHandled = std::exchange(m_networkHandledWhileSuspending, false);
++
++    if (suspendFailed && types == SuspendController::WakeupSources(SuspendController::WakeupSource::UnknownSource)) {
++        // the kernel aborted the suspend (a wakeup event of an undeclared source, a device that refused) and nothing
++        // asks for the user: stay dark and suspend again, at first after a moment, then at the safety interval
++        ++m_failedSuspends;
++        addConsumer(u"retry"_s, m_failedSuspends <= s_suspendQuickAttempts ? s_suspendCheck : s_safetyInterval);
++        for (int cookie : std::as_const(m_firedWhileSuspending)) {
++            if (!handled.contains(cookie)) {
++                addConsumer(u"timer:%1"_s.arg(cookie), s_timerConsumer);
++            }
++        }
++        m_firedWhileSuspending.clear();
++        m_displayOn = false;
++        setState(State::Dark, u"suspend-failed"_s);
++        QTimer::singleShot(0, this, &WakeStateController::evaluate);
++        return;
++    }
++    m_failedSuspends = 0;
 +
 +    if (!darkWakeupTypes(types)) {
 +        m_firedWhileSuspending.clear();
@@ -1105,10 +1003,10 @@ index 0000000..25f10cb
 +#include "moc_wakestatecontroller.cpp"
 diff --git a/daemon/controllers/wakestatecontroller.h b/daemon/controllers/wakestatecontroller.h
 new file mode 100644
-index 0000000..5bdd411
+index 0000000..2c9cda9
 --- /dev/null
 +++ b/daemon/controllers/wakestatecontroller.h
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,197 @@
 +/*
 + *   SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
 + *
@@ -1190,7 +1088,7 @@ index 0000000..5bdd411
 +
 +    // from the core
 +    void aboutToSuspend();
-+    void resumed(SuspendController::WakeupSources types, const QStringList &sources, const QStringList &names);
++    void resumed(SuspendController::WakeupSources types, const QStringList &sources, const QStringList &names, bool suspendFailed);
 +    void scheduledWakeupFired(int cookie);
 +    void displayRequested(const QString &reason, std::chrono::milliseconds timeout);
 +    /**
@@ -1253,6 +1151,8 @@ index 0000000..5bdd411
 +    // wakeupHandled() calls that came before the resume was reported
 +    QSet<int> m_handledWhileSuspending;
 +    bool m_networkHandledWhileSuspending = false;
++    // sleep cycles in a row in which the kernel did not suspend
++    int m_failedSuspends = 0;
 +
 +    // a request for the display with a deadline: no input since it started
 +    QTimer m_requestTimer;
@@ -1304,11 +1204,38 @@ index 0000000..5bdd411
 +    Core *m_core;
 +};
 +}
+diff --git a/daemon/dbus/org.kde.Solid.PowerManagement.xml b/daemon/dbus/org.kde.Solid.PowerManagement.xml
+index 933a392..9616897 100644
+--- a/daemon/dbus/org.kde.Solid.PowerManagement.xml
++++ b/daemon/dbus/org.kde.Solid.PowerManagement.xml
+@@ -76,6 +76,14 @@
+     <!-- this method can be used to wake system immediately from dpms off mode -->
+     <method name="wakeup" />
+ 
++    <!-- the caller is done with a wakeup that left the display off -->
++    <!--
++    Ends the claim of a wakeup by the network and the scheduled wakeups of the caller on the current dark period
++    (org.kde.Solid.PowerManagement.WakeState); other claims (another scheduled wakeup, the modem) keep their time.
++    The system suspends once no claim and no inhibition is left.
++    -->
++    <method name="wakeupHandled" />
++
+     <!-- clear previously registered wakeups -->
+     <!--
+     This method clears out the previously registered wakeups and takes a single argument which
 diff --git a/daemon/powerdevilcore.cpp b/daemon/powerdevilcore.cpp
-index 3c17312..a7c71b7 100644
+index 0ed0d6a..4229ad8 100644
 --- a/daemon/powerdevilcore.cpp
 +++ b/daemon/powerdevilcore.cpp
-@@ -75,6 +75,9 @@ Core::Core(QObject *parent)
+@@ -36,6 +36,7 @@
+ #include <QDBusConnection>
+ #include <QDBusConnectionInterface>
+ #include <QDBusServiceWatcher>
++#include <QFile>
+ #include <QTimer>
+ 
+ #include <QDebug>
+@@ -74,6 +75,9 @@ Core::Core(QObject *parent)
  
      readChargeThreshold();
      readBatteryConservationMode();
@@ -1318,7 +1245,7 @@ index 3c17312..a7c71b7 100644
  }
  
  Core::~Core()
-@@ -87,6 +90,8 @@ Core::~Core()
+@@ -86,6 +90,8 @@ Core::~Core()
  void Core::loadCore()
  {
      m_suspendController = std::make_unique<SuspendController>();
@@ -1327,7 +1254,24 @@ index 3c17312..a7c71b7 100644
      m_batteryController = std::make_unique<BatteryController>();
      m_lidController = std::make_unique<LidController>();
      m_keyboardBrightnessController = std::make_unique<KeyboardBrightnessController>();
-@@ -870,6 +875,8 @@ void Core::onLidClosedChanged(bool closed)
+@@ -168,6 +174,16 @@ void Core::onControllersReady()
+     connect(PowerDevil::PolicyAgent::instance(), &PowerDevil::PolicyAgent::screenLockerActiveChanged, this, &Core::onScreenLockerActiveChanged);
+     connect(m_suspendController.get(), &SuspendController::resumeFromSuspend, this, &Core::onResumeFromSuspend);
+ 
++    // A verification result of fprintd answers a touch of the fingerprint sensor, which may have woken the system with
++    // the display left off: a match turns the display on, a rejected finger too unless the fingerprint configuration
++    // of the device keeps the display off for it.
++    QDBusConnection::systemBus().connect(u"net.reactivated.Fprint"_s,
++                                         QString(),
++                                         u"net.reactivated.Fprint.Device"_s,
++                                         u"VerifyStatus"_s,
++                                         this,
++                                         SLOT(onFingerprintVerifyStatus(QString, bool)));
++
+     // Initialize the action pool, which may also initialize profile-independent functionality
+     refreshActions();
+ 
+@@ -859,6 +875,8 @@ void Core::onLidClosedChanged(bool closed)
  
  void Core::onAboutToSuspend()
  {
@@ -1336,22 +1280,50 @@ index 3c17312..a7c71b7 100644
      if (m_globalSettings->pausePlayersOnSuspend()) {
          qCDebug(POWERDEVIL) << "Pausing all media players before sleep";
  
-@@ -1029,11 +1036,21 @@ void Core::onFingerprintVerifyStatus(const QString &result, bool done)
-                                          u"verify-remove-and-retry"_s};
-     if (result == u"verify-match"_s || (rejected.contains(result) && fingerprintRejectionWakesDisplay())) {
-         qCDebug(POWERDEVIL) << "Fingerprint result" << result << "turns the display on";
--        wakeup();
-+        requestDisplay(u"fingerprint"_s, std::chrono::milliseconds(0));
-     }
+@@ -990,7 +1008,50 @@ void Core::onScreenLockerActiveChanged(bool active)
+     emitBatteryChargePercentNotification(percent, 1000);
  }
  
++// WECKEN=dunkel in the fingerprint configuration of the device keeps the display off after a rejected finger
++static bool fingerprintRejectionWakesDisplay()
++{
++    QFile file(u"/etc/lisbon/fingerabdruck.conf"_s);
++    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
++        return true;
++    }
++    bool wake = true;
++    while (!file.atEnd()) {
++        const QByteArray line = file.readLine().trimmed();
++        if (line.startsWith("WECKEN=")) {
++            const QByteArray value = line.mid(7).split('#').constFirst().trimmed();
++            wake = value != "dunkel";
++        }
++    }
++    return wake;
++}
++
++void Core::onFingerprintVerifyStatus(const QString &result, bool done)
++{
++    Q_UNUSED(done)
++    static const QStringList rejected = {u"verify-no-match"_s,
++                                         u"verify-retry-scan"_s,
++                                         u"verify-swipe-too-short"_s,
++                                         u"verify-finger-not-centered"_s,
++                                         u"verify-remove-and-retry"_s};
++    if (result == u"verify-match"_s || (rejected.contains(result) && fingerprintRejectionWakesDisplay())) {
++        qCDebug(POWERDEVIL) << "Fingerprint result" << result << "turns the display on";
++        requestDisplay(u"fingerprint"_s, std::chrono::milliseconds(0));
++    }
++}
++
  void Core::onResumeFromSuspend() {
 +    // a scheduled wakeup that woke the system is handled before the wake state decides about the wakeup, so that its
 +    // owner becomes a consumer of it
 +    fireDueWakeups();
 +    m_wakeStateController->resumed(m_suspendController->lastWakeupType(),
 +                                   m_suspendController->lastWakeupSourcePaths(),
-+                                   m_suspendController->lastWakeupSourceNames());
++                                   m_suspendController->lastWakeupSourceNames(),
++                                   m_suspendController->lastSuspendFailed());
 +    if (const auto request = m_wakeStateController->takeDeferredDisplayRequest()) {
 +        requestDisplay(request->first, request->second);
 +    }
@@ -1359,7 +1331,7 @@ index 3c17312..a7c71b7 100644
      const int percent = currentChargePercent();
      emitBatteryChargePercentNotification(percent, 1000);
  
-@@ -1121,6 +1138,16 @@ SuspendController *Core::suspendController()
+@@ -1078,6 +1139,16 @@ SuspendController *Core::suspendController()
      return m_suspendController.get();
  }
  
@@ -1376,7 +1348,7 @@ index 3c17312..a7c71b7 100644
  BatteryController *Core::batteryController()
  {
      return m_batteryController.get();
-@@ -1140,6 +1167,8 @@ void Core::loadAllInactiveActions(const QString &previousProfile, const QString
+@@ -1097,6 +1168,8 @@ void Core::loadAllInactiveActions(const QString &previousProfile, const QString
      bool canSuspend = m_suspendController->canSuspend();
  
      PowerDevil::ProfileSettings profileSettings(newProfile, isMobile, isVM, canSuspend);
@@ -1385,7 +1357,7 @@ index 3c17312..a7c71b7 100644
  
      // Cool, now let's load the needed actions. Mark the ones as active that want to be loaded
      for (const auto &[id, action] : m_actionPool) {
-@@ -1206,8 +1235,9 @@ uint Core::scheduleWakeup(const QString &service, const QDBusObjectPath &path, q
+@@ -1163,8 +1236,9 @@ uint Core::scheduleWakeup(const QString &service, const QDBusObjectPath &path, q
  #ifndef Q_OS_LINUX
          sendErrorReply(QDBusError::NotSupported, u"Scheduled wakeups are available only on Linux platforms"_s);
  #else
@@ -1396,7 +1368,7 @@ index 3c17312..a7c71b7 100644
          qCDebug(POWERDEVIL) << "Received request to wakeup at " << QDateTime::fromSecsSinceEpoch(timeout);
          resetAndScheduleNextWakeup();
  #endif
-@@ -1217,6 +1247,16 @@ uint Core::scheduleWakeup(const QString &service, const QDBusObjectPath &path, q
+@@ -1174,6 +1248,17 @@ uint Core::scheduleWakeup(const QString &service, const QDBusObjectPath &path, q
  
  void Core::wakeup()
  {
@@ -1410,18 +1382,23 @@ index 3c17312..a7c71b7 100644
 +        return;
 +    }
 +    m_wakeStateController->displayRequested(reason, timeout);
-     Q_EMIT fullWakeupRequested();
++    Q_EMIT fullWakeupRequested();
      onResumingFromIdle();
      restartIdleTimeouts();
-@@ -1232,6 +1272,7 @@ void Core::wakeup()
- 
- void Core::wakeupHandled()
- {
-+    m_wakeStateController->wakeupHandled(dbusCaller());
-     Q_EMIT wakeupHandledRequested();
+     PowerDevil::Action *helperAction = action(QStringLiteral("DPMSControl"));
+@@ -1186,6 +1271,11 @@ void Core::wakeup()
+     }
  }
  
-@@ -1257,6 +1298,7 @@ void Core::clearWakeup(int cookie)
++void Core::wakeupHandled()
++{
++    m_wakeStateController->wakeupHandled(dbusCaller());
++}
++
+ void Core::clearWakeup(int cookie)
+ {
+     // if we do not have any timeouts return from here
+@@ -1208,6 +1298,7 @@ void Core::clearWakeup(int cookie)
          return;
      }
  
@@ -1429,7 +1406,7 @@ index 3c17312..a7c71b7 100644
      // reset timerfd
      resetAndScheduleNextWakeup();
  }
-@@ -1333,6 +1375,18 @@ void Core::timerfdEventHandler()
+@@ -1284,6 +1375,18 @@ void Core::timerfdEventHandler()
      msg << currentWakeup.cookie;
      // send it away
      QDBusConnection::sessionBus().call(msg, QDBus::NoBlock);
@@ -1449,7 +1426,7 @@ index 3c17312..a7c71b7 100644
  
  KeyboardBrightnessController *Core::keyboardBrightnessController()
 diff --git a/daemon/powerdevilcore.h b/daemon/powerdevilcore.h
-index 6e11934..d3672b2 100644
+index 0d380ae..0bfd8f6 100644
 --- a/daemon/powerdevilcore.h
 +++ b/daemon/powerdevilcore.h
 @@ -24,6 +24,7 @@
@@ -1495,7 +1472,23 @@ index 6e11934..d3672b2 100644
      BatteryController *batteryController();
      LidController *lidController();
      KeyboardBrightnessController *keyboardBrightnessController();
-@@ -155,6 +170,7 @@ private:
+@@ -122,10 +137,15 @@ public Q_SLOTS:
+     // silent - true if silent wakeup is needed
+     uint scheduleWakeup(const QString &service, const QDBusObjectPath &path, qint64 timeout);
+     void wakeup();
++    void wakeupHandled();
+     void clearWakeup(int cookie);
+ 
+ Q_SIGNALS:
+     void coreReady();
++    /**
++     * The display is turned on on request (wakeup(), requestDisplay()): the display idle timeout starts again
++     */
++    void fullWakeupRequested();
+     void profileChanged(const QString &newProfile);
+     void configurationReloaded();
+     void batteryRemainingTimeChanged(qulonglong time);
+@@ -146,6 +166,7 @@ private:
      void updateBatteryNotifications(int percent);
      void triggerCriticalBatteryAction();
      void cancelCriticalBatteryNotification();
@@ -1503,7 +1496,7 @@ index 6e11934..d3672b2 100644
  
      void readChargeThreshold();
      void readBatteryConservationMode();
-@@ -173,6 +189,8 @@ private:
+@@ -164,6 +185,8 @@ private:
      int m_chargeStopThreshold = 100;
  
      std::unique_ptr<SuspendController> m_suspendController;
@@ -1512,6 +1505,14 @@ index 6e11934..d3672b2 100644
      std::unique_ptr<BatteryController> m_batteryController;
      std::unique_ptr<LidController> m_lidController;
      std::unique_ptr<KeyboardBrightnessController> m_keyboardBrightnessController;
+@@ -227,6 +250,7 @@ private Q_SLOTS:
+     void timerfdEventHandler();
+     void onScreenLockerActiveChanged(bool active);
+     void onResumeFromSuspend();
++    void onFingerprintVerifyStatus(const QString &result, bool done);
+ };
+ 
+ }
 diff --git a/daemon/powerdevilsettingsdefaults.cpp b/daemon/powerdevilsettingsdefaults.cpp
 index 8981381..eabc6c9 100644
 --- a/daemon/powerdevilsettingsdefaults.cpp

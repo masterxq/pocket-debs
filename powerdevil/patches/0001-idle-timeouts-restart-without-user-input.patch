@@ -19,16 +19,84 @@ Description: Restart the idle timeouts when the system becomes active without us
  dim timeout and the display-off timeout of a locked screen on a phone,
  both 60 s). The loop on a change of the inhibitions uses the same
  function.
+ .
+ A suspend on idle that logind rejects (a block inhibitor PolicyAgent did
+ not know yet) left the idle timeout spent as well: when no PrepareForSleep
+ follows within 5 s, SuspendSession restarts the idle timeouts.
 Author: pocket-debs
 Bug-KDE: https://bugs.kde.org/show_bug.cgi?id=524577
 Forwarded: no
 License: GPL-2.0-or-later
 ---
+diff --git a/daemon/actions/bundled/suspendsession.cpp b/daemon/actions/bundled/suspendsession.cpp
+index 70a424d..f45f045 100644
+--- a/daemon/actions/bundled/suspendsession.cpp
++++ b/daemon/actions/bundled/suspendsession.cpp
+@@ -26,6 +26,9 @@ K_PLUGIN_CLASS_WITH_JSON(PowerDevil::BundledActions::SuspendSession, "powerdevil
+ using namespace std::chrono_literals;
+ using namespace Qt::StringLiterals;
+ 
++// logind emits PrepareForSleep right when it accepts a suspend request
++static constexpr std::chrono::milliseconds s_idleSuspendCheck = 5s;
++
+ namespace PowerDevil::BundledActions
+ {
+ SuspendSession::SuspendSession(QObject *parent)
+@@ -39,6 +42,18 @@ SuspendSession::SuspendSession(QObject *parent)
+ 
+     connect(core()->suspendController(), &SuspendController::aboutToSuspend, this, [this]() {
+         m_isAboutToSuspend = true;
++        m_idleSuspendCheckTimer.stop();
++    });
++    // logind rejects a suspend while a block inhibitor exists, which PolicyAgent learns about only asynchronously.
++    // The idle timeout that requested it has been reached and would be reported again only after user input: count
++    // the idle time again instead of staying awake until then.
++    m_idleSuspendCheckTimer.setSingleShot(true);
++    m_idleSuspendCheckTimer.setInterval(s_idleSuspendCheck);
++    connect(&m_idleSuspendCheckTimer, &QTimer::timeout, this, [this]() {
++        qCWarning(POWERDEVIL) << "The automatic suspend was not carried out, the idle time starts again; inhibitions:"
++                              << PolicyAgent::instance()->ListInhibitions();
++        m_fadeEffect->stop();
++        core()->restartIdleTimeouts();
+     });
+     connect(core()->suspendController(), &SuspendController::resumeFromSuspend, this, [this]() {
+         m_isAboutToSuspend = false;
+@@ -73,6 +88,9 @@ void SuspendSession::onIdleTimeout(std::chrono::milliseconds timeout)
+     } else {
+         QVariantMap args{{QStringLiteral("Type"), qToUnderlying(m_autoSuspendAction)}};
+         triggerImpl(args);
++        if (m_autoSuspendAction == PowerDevil::PowerButtonAction::Sleep || m_autoSuspendAction == PowerDevil::PowerButtonAction::Hibernate) {
++            m_idleSuspendCheckTimer.start();
++        }
+     }
+ }
+ 
+diff --git a/daemon/actions/bundled/suspendsession.h b/daemon/actions/bundled/suspendsession.h
+index 2a7277d..51c186a 100644
+--- a/daemon/actions/bundled/suspendsession.h
++++ b/daemon/actions/bundled/suspendsession.h
+@@ -10,6 +10,7 @@
+ #include <powerdevilenums.h>
+ 
+ #include <QScopedPointer>
++#include <QTimer>
+ 
+ namespace PowerDevil
+ {
+@@ -51,6 +52,8 @@ private:
+     PowerDevil::PowerButtonAction m_autoSuspendAction;
+     PowerDevil::SleepMode m_sleepMode = PowerDevil::SleepMode::SuspendToRam;
+     QScopedPointer<PowerDevil::KWinKScreenHelperEffect> m_fadeEffect;
++    // runs from an automatic suspend request until PrepareForSleep
++    QTimer m_idleSuspendCheckTimer;
+ };
+ 
+ }
 diff --git a/daemon/powerdevilcore.cpp b/daemon/powerdevilcore.cpp
-index e3929da..3c17312 100644
+index 6c23894..0ed0d6a 100644
 --- a/daemon/powerdevilcore.cpp
 +++ b/daemon/powerdevilcore.cpp
-@@ -139,20 +139,15 @@ void Core::onControllersReady()
+@@ -138,20 +138,15 @@ void Core::onControllersReady()
      connect(PowerDevil::PolicyAgent::instance(),
              &PowerDevil::PolicyAgent::unavailablePoliciesChanged,
              this,
@@ -52,7 +120,7 @@ index e3929da..3c17312 100644
      });
  
      // Bug 354250: Simulate user activity when session becomes inactive,
-@@ -366,8 +361,8 @@ void Core::loadProfile(bool force)
+@@ -355,8 +350,8 @@ void Core::loadProfile(bool force)
  
          // Do we need to force a wakeup?
          if (m_pendingWakeupEvent) {
@@ -62,7 +130,7 @@ index e3929da..3c17312 100644
              m_pendingWakeupEvent = false;
          }
      } else {
-@@ -1043,6 +1038,29 @@ void Core::onResumeFromSuspend() {
+@@ -1000,6 +995,29 @@ void Core::onResumeFromSuspend() {
      emitBatteryChargePercentNotification(percent, 1000);
  
      m_batteryController->updateAcAdapterState();
@@ -92,16 +160,16 @@ index e3929da..3c17312 100644
  }
  
  void Core::readChargeThreshold()
-@@ -1201,6 +1219,7 @@ void Core::wakeup()
+@@ -1157,6 +1175,7 @@ uint Core::scheduleWakeup(const QString &service, const QDBusObjectPath &path, q
+ void Core::wakeup()
  {
-     Q_EMIT fullWakeupRequested();
      onResumingFromIdle();
 +    restartIdleTimeouts();
      PowerDevil::Action *helperAction = action(QStringLiteral("DPMSControl"));
      if (helperAction) {
          QVariantMap args;
 diff --git a/daemon/powerdevilcore.h b/daemon/powerdevilcore.h
-index 404c12c..6e11934 100644
+index 95c8341..0d380ae 100644
 --- a/daemon/powerdevilcore.h
 +++ b/daemon/powerdevilcore.h
 @@ -68,6 +68,12 @@ public:
