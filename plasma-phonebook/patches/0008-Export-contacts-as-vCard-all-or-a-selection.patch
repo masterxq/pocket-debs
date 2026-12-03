@@ -1,0 +1,556 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 23:00:52 +0100
+Subject: [PATCH] Export contacts as vCard: all, or a selection
+Description:
+ A long press on a contact, or "Select contacts" in the menu, starts a
+ selection mode: a tap selects or deselects a contact, the header shows the
+ number of selected contacts with actions to select all listed contacts, to
+ export the selection and to end the selection. "Export all contacts" in
+ the menu exports every contact.
+ .
+ The export asks for a file and writes one vCard 3.0 per person, person by
+ person. A person merged from several contacts becomes one vCard with the
+ single fields of its first contact and the phone numbers, email and
+ messenger addresses of all its contacts. A contact whose data source does
+ not provide a vCard is written from the name, email addresses and phone
+ numbers every data source provides.
+ .
+ With the system-wide back navigation, back ends the selection before it
+ clears a search and before it leaves the page.
+Forwarded: no
+License: as the patched files (GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL, LGPL-2.0-or-later); new files contactexporter.* GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+Last-Update: 2026-12-03
+---
+ src/CMakeLists.txt          |   3 +-
+ src/contactexporter.cpp     | 201 ++++++++++++++++++++++++++++++++++++
+ src/contactexporter.h       |  44 ++++++++
+ src/qml/ContactListItem.qml |  15 +++
+ src/qml/ContactsPage.qml    | 145 ++++++++++++++++++++++++--
+ src/qml/Main.qml            |   6 ++
+ 6 files changed, 407 insertions(+), 7 deletions(-)
+ create mode 100644 src/contactexporter.cpp
+ create mode 100644 src/contactexporter.h
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 39555c9..ecc378b 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -2,6 +2,7 @@ add_executable(plasma-phonebook
+     main.cpp
+     contactcontroller.cpp
+     contactimporter.cpp
++    contactexporter.cpp
+ )
+ 
+ ecm_add_qml_module(plasma-phonebook URI org.kde.phonebook DEPENDENCIES "org.kde.contacts")
+@@ -34,7 +35,7 @@ target_include_directories(plasma-phonebook PRIVATE ${CMAKE_BINARY_DIR})
+ 
+ target_link_libraries(plasma-phonebook PRIVATE
+         Qt::Core Qt::Qml Qt::Quick Qt::Svg Qt::Widgets
+-        KF6::Contacts KF6::People KF6::I18n KF6::CoreAddons
++        KF6::Contacts KF6::People KF6::PeopleBackend KF6::I18n KF6::CoreAddons
+         KF6::ConfigCore KF6::ConfigGui
+ )
+ 
+diff --git a/src/contactexporter.cpp b/src/contactexporter.cpp
+new file mode 100644
+index 0000000..0a05d8a
+--- /dev/null
++++ b/src/contactexporter.cpp
+@@ -0,0 +1,201 @@
++/*
++ * SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#include "contactexporter.h"
++
++#include <algorithm>
++
++#include <QDir>
++#include <QFileDialog>
++#include <QSaveFile>
++#include <QStandardPaths>
++
++#include <KContacts/Addressee>
++#include <KContacts/VCardConverter>
++#include <KLocalizedString>
++#include <KPeople/PersonData>
++#include <KPeople/PersonPluginManager>
++#include <KPeopleBackend/AbstractContact>
++#include <KPeopleBackend/BasePersonsDataSource>
++#include <KPeopleBackend/ContactMonitor>
++#include <KPeople/PersonsModel>
++
++using namespace Qt::StringLiterals;
++
++ContactExporter::ContactExporter(QObject *parent)
++    : QObject(parent)
++{
++}
++
++ContactExporter::~ContactExporter() = default;
++
++QStringList ContactExporter::personUris(QAbstractItemModel *model) const
++{
++    QStringList uris;
++    if (!model) {
++        return uris;
++    }
++    const int rows = model->rowCount();
++    uris.reserve(rows);
++    for (int row = 0; row < rows; ++row) {
++        const QString uri = model->index(row, 0).data(KPeople::PersonsModel::PersonUriRole).toString();
++        if (!uri.isEmpty()) {
++            uris.append(uri);
++        }
++    }
++    return uris;
++}
++
++// A contact as its data source provides it. PersonData resolves a contact URI
++// to the person that contains it, so a single contact of a merged person is
++// only reachable through its data source.
++static KPeople::AbstractContact::Ptr contactOf(const QString &contactUri)
++{
++    KPeople::BasePersonsDataSource *source = KPeople::PersonPluginManager::dataSource(QUrl(contactUri).scheme());
++    if (!source) {
++        return {};
++    }
++    const auto monitor = source->contactMonitor(contactUri);
++    return monitor ? monitor->contact() : KPeople::AbstractContact::Ptr();
++}
++
++// The contact as its data source stores it if that is a vCard, otherwise built
++// from the properties every KPeople data source provides.
++static KContacts::Addressee contactAddressee(const KPeople::AbstractContact::Ptr &contact, const KContacts::VCardConverter &converter)
++{
++    if (!contact) {
++        return {};
++    }
++
++    const QByteArray vcard = contact->customProperty(KPeople::AbstractContact::VCardProperty).toByteArray();
++    if (!vcard.isEmpty()) {
++        const KContacts::Addressee addressee = converter.parseVCard(vcard);
++        if (!addressee.isEmpty()) {
++            return addressee;
++        }
++    }
++
++    KContacts::Addressee addressee;
++    const QString name = contact->customProperty(KPeople::AbstractContact::NameProperty).toString();
++    addressee.setFormattedName(name);
++    addressee.setNameFromString(name);
++    const QStringList emails = contact->customProperty(KPeople::AbstractContact::AllEmailsProperty).toStringList();
++    for (const QString &email : emails) {
++        addressee.addEmail(KContacts::Email(email));
++    }
++    const QStringList numbers = contact->customProperty(KPeople::AbstractContact::AllPhoneNumbersProperty).toStringList();
++    for (const QString &number : numbers) {
++        addressee.insertPhoneNumber(KContacts::PhoneNumber(number));
++    }
++    return addressee;
++}
++
++// One vCard per person. The contacts of a person merged from several contacts
++// are joined: name, photo and the other single fields of the first contact,
++// the phone numbers, email addresses and messenger addresses of all of them.
++static KContacts::Addressee personAddressee(const QString &personUri, const KContacts::VCardConverter &converter)
++{
++    const QStringList contactUris = KPeople::PersonData(personUri).contactUris();
++
++    KContacts::Addressee merged;
++    for (const QString &contactUri : contactUris) {
++        const KContacts::Addressee addressee = contactAddressee(contactOf(contactUri), converter);
++        if (addressee.isEmpty()) {
++            continue;
++        }
++        if (merged.isEmpty()) {
++            merged = addressee;
++            continue;
++        }
++        const KContacts::PhoneNumber::List numbers = addressee.phoneNumbers();
++        for (const KContacts::PhoneNumber &number : numbers) {
++            const KContacts::PhoneNumber::List known = merged.phoneNumbers();
++            const bool present = std::any_of(known.cbegin(), known.cend(), [&number](const KContacts::PhoneNumber &other) {
++                return other.normalizedNumber() == number.normalizedNumber();
++            });
++            if (!present) {
++                merged.insertPhoneNumber(number);
++            }
++        }
++        const KContacts::Email::List emails = addressee.emailList();
++        for (const KContacts::Email &email : emails) {
++            if (!merged.emails().contains(email.mail(), Qt::CaseInsensitive)) {
++                merged.addEmail(email);
++            }
++        }
++        const KContacts::Impp::List impps = addressee.imppList();
++        for (const KContacts::Impp &impp : impps) {
++            const KContacts::Impp::List known = merged.imppList();
++            const bool present = std::any_of(known.cbegin(), known.cend(), [&impp](const KContacts::Impp &other) {
++                return other.address() == impp.address();
++            });
++            if (!present) {
++                merged.insertImpp(impp);
++            }
++        }
++    }
++    return merged;
++}
++
++int ContactExporter::exportToFile(const QStringList &personUris, const QString &fileName)
++{
++    QSaveFile file(fileName);
++    if (!file.open(QIODevice::WriteOnly)) {
++        return -1;
++    }
++
++    // Written person by person, so that the photos of all contacts are never
++    // in memory at the same time.
++    const KContacts::VCardConverter converter;
++    int count = 0;
++    for (const QString &uri : personUris) {
++        const KContacts::Addressee addressee = personAddressee(uri, converter);
++        if (addressee.isEmpty()) {
++            continue;
++        }
++        if (file.write(converter.exportVCard(addressee, KContacts::VCardConverter::v3_0)) < 0) {
++            file.cancelWriting();
++            return -1;
++        }
++        ++count;
++    }
++    if (!file.commit()) {
++        return -1;
++    }
++    return count;
++}
++
++void ContactExporter::startExport(const QStringList &personUris)
++{
++    if (personUris.isEmpty()) {
++        return;
++    }
++
++    m_dialog = std::make_unique<QFileDialog>();
++    m_dialog->setAcceptMode(QFileDialog::AcceptSave);
++    m_dialog->setFileMode(QFileDialog::AnyFile);
++    m_dialog->setNameFilter(i18n("vCard (*.vcf)"));
++    m_dialog->setDefaultSuffix(u"vcf"_s);
++    const QString documents = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
++    m_dialog->setDirectory(documents.isEmpty() ? QDir::homePath() : documents);
++    m_dialog->selectFile(i18nc("file name of exported contacts, without extension", "contacts") + u".vcf"_s);
++
++    connect(m_dialog.get(), &QFileDialog::finished, this, [this, personUris](int result) {
++        const QStringList selectedFiles = m_dialog->selectedFiles();
++        m_dialog.release()->deleteLater();
++        if (result != QDialog::Accepted || selectedFiles.isEmpty()) {
++            return;
++        }
++        const QString fileName = selectedFiles.constFirst();
++        const int count = exportToFile(personUris, fileName);
++        if (count < 0) {
++            Q_EMIT failed(i18n("Could not write %1", fileName));
++        } else {
++            Q_EMIT exported(count, fileName);
++        }
++    });
++    m_dialog->open();
++}
+diff --git a/src/contactexporter.h b/src/contactexporter.h
+new file mode 100644
+index 0000000..810c319
+--- /dev/null
++++ b/src/contactexporter.h
+@@ -0,0 +1,44 @@
++/*
++ * SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#pragma once
++
++#include <QAbstractItemModel>
++#include <QObject>
++#include <QQmlEngine>
++#include <QStringList>
++
++#include <memory>
++
++class QFileDialog;
++
++class ContactExporter : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++
++public:
++    explicit ContactExporter(QObject *parent = nullptr);
++    ~ContactExporter() override;
++
++    // The person URIs of all rows of a model of persons (KPeople::PersonsModel
++    // or a proxy of it).
++    Q_INVOKABLE QStringList personUris(QAbstractItemModel *model) const;
++
++    // Asks for a file and writes the persons to it as vCards.
++    Q_INVOKABLE void startExport(const QStringList &personUris);
++
++    // Writes the persons to a local file as vCards (version 3.0). Returns the
++    // number of contacts written, or -1 if the file could not be written.
++    static int exportToFile(const QStringList &personUris, const QString &fileName);
++
++Q_SIGNALS:
++    void exported(int count, const QString &fileName);
++    void failed(const QString &message);
++
++private:
++    std::unique_ptr<QFileDialog> m_dialog;
++};
+diff --git a/src/qml/ContactListItem.qml b/src/qml/ContactListItem.qml
+index 3a76f15..9f86b60 100644
+--- a/src/qml/ContactListItem.qml
++++ b/src/qml/ContactListItem.qml
+@@ -19,6 +19,10 @@ Delegates.RoundedItemDelegate {
+ 
+     property string name
+     property alias imageProviderUri: avatar.source
++    property bool selectionMode: false
++    property bool selected: false
++
++    highlighted: selected
+ 
+     contentItem: RowLayout {
+         spacing: Kirigami.Units.largeSpacing
+@@ -39,5 +43,16 @@ Delegates.RoundedItemDelegate {
+             level: Kirigami.Settings.isMobile ? 3 : 5
+             Layout.fillWidth: true
+         }
++
++        Loader {
++            active: listItem.selectionMode
++            visible: active
++            sourceComponent: Controls.CheckBox {
++                // Shows the selection; a tap toggles it like a tap on the row.
++                checkable: false
++                checked: listItem.selected
++                onClicked: listItem.clicked()
++            }
++        }
+     }
+ }
+diff --git a/src/qml/ContactsPage.qml b/src/qml/ContactsPage.qml
+index f3aaa84..46bbf72 100644
+--- a/src/qml/ContactsPage.qml
++++ b/src/qml/ContactsPage.qml
+@@ -21,6 +21,63 @@ Kirigami.ScrollablePage {
+     title: i18n("Phonebook")
+     globalToolBarStyle: Kirigami.ApplicationHeaderStyle.None
+ 
++    // Selection mode: tapping a contact selects it instead of opening it.
++    property bool selecting: false
++    // Selected person URIs as keys; selectionRevision changes with every change.
++    property var selectedUris: ({})
++    property int selectedCount: 0
++    property int selectionRevision: 0
++
++    function isSelected(uri) {
++        return root.selectionRevision >= 0 && root.selectedUris[uri] === true
++    }
++
++    function setSelected(uri, selected) {
++        if (selected === root.isSelected(uri)) {
++            return
++        }
++        if (selected) {
++            root.selectedUris[uri] = true
++            root.selectedCount++
++        } else {
++            delete root.selectedUris[uri]
++            root.selectedCount--
++        }
++        root.selectionRevision++
++    }
++
++    function toggleSelected(uri) {
++        root.setSelected(uri, !root.isSelected(uri))
++        if (root.selectedCount === 0) {
++            root.selecting = false
++        }
++    }
++
++    function selectAll() {
++        const uris = exporter.personUris(filterModel)
++        for (const uri of uris) {
++            root.setSelected(uri, true)
++        }
++    }
++
++    function endSelection() {
++        root.selecting = false
++        root.selectedUris = {}
++        root.selectedCount = 0
++        root.selectionRevision++
++    }
++
++    function exportSelected() {
++        exporter.startExport(Object.keys(root.selectedUris))
++    }
++
++    Connections {
++        target: exporter
++        function onExported() {
++            root.endSelection()
++        }
++    }
++
+     titleDelegate: ColumnLayout {
+         Kirigami.AbstractApplicationHeader {
+             id: applicationHeader
+@@ -35,6 +92,7 @@ Kirigami.ScrollablePage {
+ 
+                 Kirigami.SearchField {
+                     id: searchField
++                    visible: !root.selecting
+                     Layout.fillWidth: true
+                     onTextChanged: filterModel.setFilterFixedString(text)
+ 
+@@ -51,6 +109,7 @@ Kirigami.ScrollablePage {
+                 }
+ 
+                 Controls.ToolButton {
++                    visible: !root.selecting
+                     icon.name: "overflow-menu"
+                     onClicked: {
+                         optionsDrawerLoader.active = true
+@@ -92,19 +151,83 @@ Kirigami.ScrollablePage {
+                         }
+                     }
+                 }
++
++                // Selection mode, in place of the search field.
++                Loader {
++                    active: root.selecting
++                    visible: active
++                    Layout.fillWidth: true
++                    Layout.fillHeight: true
++                    sourceComponent: RowLayout {
++                        // Back ends the selection first (before a search
++                        // that is active behind it).
++                        BackHandler {
++                            active: root.isCurrentPage
++                            onTriggered: root.endSelection()
++                        }
++
++                        Controls.ToolButton {
++                            icon.name: "dialog-cancel"
++                            text: i18n("End selection")
++                            display: Controls.AbstractButton.IconOnly
++                            onClicked: root.endSelection()
++                        }
++
++                        Kirigami.Heading {
++                            Layout.fillWidth: true
++                            level: 2
++                            text: i18np("%1 selected", "%1 selected", root.selectedCount)
++                            elide: Text.ElideRight
++                        }
++
++                        Controls.ToolButton {
++                            icon.name: "edit-select-all"
++                            text: i18n("Select all")
++                            display: Controls.AbstractButton.IconOnly
++                            onClicked: root.selectAll()
++                        }
++
++                        Controls.ToolButton {
++                            icon.name: "document-export"
++                            text: i18n("Export selected contacts")
++                            display: Controls.AbstractButton.IconOnly
++                            enabled: root.selectedCount > 0
++                            onClicked: root.exportSelected()
++                        }
++                    }
++                }
+             }
+         }
+     }
+ 
+-    actions: Kirigami.Action {
+-        icon.name: "document-import"
+-        text: i18n("Import contacts")
+-        onTriggered: {
+-            importer.startImport()
++    actions: [
++        Kirigami.Action {
++            icon.name: "document-import"
++            text: i18n("Import contacts")
++            onTriggered: {
++                importer.startImport()
++            }
++        },
++        Kirigami.Action {
++            icon.name: "document-export"
++            text: i18n("Export all contacts")
++            enabled: contactsList.count > 0
++            onTriggered: {
++                exporter.startExport(exporter.personUris(contactsModel))
++            }
++        },
++        Kirigami.Action {
++            icon.name: "edit-select"
++            text: i18n("Select contacts")
++            enabled: contactsList.count > 0
++            onTriggered: {
++                root.selecting = true
++            }
+         }
+-    }
++    ]
+ 
+     ActionButton {
++        visible: !root.selecting
+         parent: overlay
+         x: root.width - width - margin
+         y: root.height - height - pageStack.globalToolBar.preferredHeight - margin
+@@ -152,13 +275,23 @@ Kirigami.ScrollablePage {
+             height: Kirigami.Units.gridUnit * 3
+             name: model && model.display
+             imageProviderUri: model && model.photoImageProviderUri
++            selectionMode: root.selecting
++            selected: root.isSelected(model.personUri)
+ 
+             onClicked: {
++                if (root.selecting) {
++                    root.toggleSelected(model.personUri)
++                    return
++                }
+                 pageStack.push(Qt.resolvedUrl("DetailPage.qml"), {
+                     personUri: model.personUri
+                 })
+                 ContactController.lastPersonUri = model.personUri;
+             }
++            onPressAndHold: {
++                root.selecting = true
++                root.setSelected(model.personUri, true)
++            }
+         }
+     }
+ }
+diff --git a/src/qml/Main.qml b/src/qml/Main.qml
+index d9c0ece..c402436 100644
+--- a/src/qml/Main.qml
++++ b/src/qml/Main.qml
+@@ -34,4 +34,10 @@ Kirigami.ApplicationWindow {
+     ContactImporter {
+         id: importer
+     }
++
++    ContactExporter {
++        id: exporter
++        onExported: (count, fileName) => root.showPassiveNotification(i18np("Exported 1 contact to %2", "Exported %1 contacts to %2", count, fileName))
++        onFailed: message => root.showPassiveNotification(message)
++    }
+ }
