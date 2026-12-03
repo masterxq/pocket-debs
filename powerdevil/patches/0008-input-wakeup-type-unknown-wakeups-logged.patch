@@ -1,0 +1,104 @@
+Description: Wakeup type input, wakeups of unknown type in the journal
+ A device declares the kind of its wakeups in the udev property
+ POWERDEVIL_WAKEUP_TYPE. The new value "input" names a wakeup by the user
+ through an input device such as the power key: the display turns on, as
+ for a wakeup of unknown type, but the wakeup is known.
+ .
+ A wakeup of unknown type is written to the journal at info level with the
+ wakeup sources that counted events during the sleep cycle and the wakeup
+ interrupt from /sys/power/pm_wakeup_irq, so that the source can be found
+ and declared.
+ .
+ The counts of the wakeup sources are kept per entry of the wakeup class
+ instead of per name. Names are not unique: a driver may register its own
+ wakeup source under the name of a network interface that has one too
+ (ccmni0 twice on MT6785 phones), and the name was read only up to the
+ first space ("WLAN interrupt", "WLAN timeout" all became "WLAN"). The
+ counts of such sources overwrote each other, so a wakeup could be
+ attributed wrongly or not at all.
+Author: pocket-debs
+Forwarded: no
+License: GPL-2.0-or-later
+---
+diff --git a/daemon/controllers/suspendcontroller.cpp b/daemon/controllers/suspendcontroller.cpp
+index b1c4d67..6da3efb 100644
+--- a/daemon/controllers/suspendcontroller.cpp
++++ b/daemon/controllers/suspendcontroller.cpp
+@@ -128,6 +128,8 @@ void SuspendController::snapshotWakeupCounts(bool active)
+     } else {
+         m_lastWakeupSources.clear();
+     }
++    // wakeup sources with events during the sleep cycle, reported for a wakeup of unknown type
++    QStringList eventSources;
+ 
+     // read all wakeups, if we are waking up, diff against previous values
+     const QStringList wakeups = QDir(s_wakeupSysFsPath).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+@@ -139,9 +141,9 @@ void SuspendController::snapshotWakeupCounts(bool active)
+         if (!file.open(QIODevice::ReadOnly)) {
+             continue;
+         }
+-        QString name;
+-        QTextStream stream(&file);
+-        stream >> name;
++        // several wakeup sources may share a name (a driver's own source and that of its device, or names that
++        // differ only after a space), the counts are kept per entry of the wakeup class
++        const QString name = QString::fromUtf8(file.readAll().trimmed());
+ 
+         // read wakeup count
+         QFile countFile(wakeupDir.absoluteFilePath(u"wakeup_count"_s));
+@@ -162,13 +164,16 @@ void SuspendController::snapshotWakeupCounts(bool active)
+         // if the count after waking up is higher than before waking up,
+         // then this wakeup source is responsible for the wakeup
+         if (active) {
+-            m_wakeupCounts.insert(name, count);
+-            m_eventCounts.insert(name, eventCount);
++            m_wakeupCounts.insert(wakeup, count);
++            m_eventCounts.insert(wakeup, eventCount);
+         } else {
++            if (m_eventCounts.contains(wakeup) && m_eventCounts.value(wakeup) < eventCount) {
++                eventSources << u"%1 (+%2)"_s.arg(name).arg(eventCount - m_eventCounts.value(wakeup));
++            }
+             const QString devicePath = wakeupDir.absoluteFilePath(u"device"_s);
+-            if (m_wakeupCounts.value(name, 0) < count) {
++            if (m_wakeupCounts.value(wakeup, 0) < count) {
+                 m_lastWakeupSources << devicePath;
+-            } else if (m_eventCounts.contains(name) && m_eventCounts.value(name) < eventCount
++            } else if (m_eventCounts.contains(wakeup) && m_eventCounts.value(wakeup) < eventCount
+                        && !m_udevClient->deviceBySysfsPath(devicePath).deviceProperty(u"POWERDEVIL_WAKEUP_TYPE"_s).toString().isEmpty()) {
+                 m_lastWakeupSources << devicePath;
+             }
+@@ -177,6 +182,13 @@ void SuspendController::snapshotWakeupCounts(bool active)
+ 
+     if (!active) {
+         qCDebug(POWERDEVIL) << "Wakeup source of type" << lastWakeupType() << "resumed from sleep, devices:" << m_lastWakeupSources;
++        if (lastWakeupType() == WakeupSource::UnknownSource) {
++            // the kernel names the interrupt that woke the system (CONFIG_PM_SLEEP_DEBUG)
++            QFile wakeupIrqFile(u"/sys/power/pm_wakeup_irq"_s);
++            const QByteArray wakeupIrq = wakeupIrqFile.open(QIODevice::ReadOnly) ? wakeupIrqFile.readAll().trimmed() : QByteArray();
++            qCInfo(POWERDEVIL) << "Resumed from sleep by a wakeup of unknown type, wakeup sources with events:" << eventSources
++                               << "wakeup interrupt:" << (wakeupIrq.isEmpty() ? "unknown" : wakeupIrq.constData());
++        }
+     }
+ }
+ #endif
+@@ -197,6 +209,8 @@ SuspendController::WakeupSources SuspendController::lastWakeupType()
+             sources |= WakeupSource::Telephony;
+         } else if (declaredType == u"biometric"_s) {
+             sources |= WakeupSource::Biometric;
++        } else if (declaredType == u"input"_s) {
++            sources |= WakeupSource::Input;
+         } else if (device.subsystem() == u"power_supply"_s) {
+             sources |= WakeupSource::PowerManagement;
+         } else if (device.subsystem() == u"rpmsg"_s) {
+diff --git a/daemon/controllers/suspendcontroller.h b/daemon/controllers/suspendcontroller.h
+index 142e276..f9c45b0 100644
+--- a/daemon/controllers/suspendcontroller.h
++++ b/daemon/controllers/suspendcontroller.h
+@@ -35,6 +35,7 @@ public:
+         Network = 4,
+         Telephony = 8,
+         Biometric = 16,
++        Input = 32,
+     };
+     Q_ENUM(WakeupSource)
+ 
