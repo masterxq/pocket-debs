@@ -44,7 +44,13 @@ Description: Wake state: one place decides about the display, dark periods and s
  wakeupHandled(cookie) ends the scheduled wakeup of the caller. The
  existing wakeupHandled() ends the network consumer and the scheduled
  wakeups of its caller only, not those of others. A request for the
- display that arrives while the system suspends is done after the resume.
+ display that arrives while the system suspends is done after the resume;
+ a wakeupHandled() that arrives before the resume was reported (a
+ scheduled wakeup fires as soon as the kernel resumed) ends the consumer
+ when the resume is handled. A request with a timeout while the display
+ is on for the user leaves the idle timeouts of the profile in charge.
+ Without a display that turns off on idle, SuspendSession keeps its idle
+ timeout.
 Author: pocket-debs
 Forwarded: no
 License: GPL-2.0-or-later
@@ -479,10 +485,10 @@ index f9c45b0..6335155 100644
  
 diff --git a/daemon/controllers/wakestatecontroller.cpp b/daemon/controllers/wakestatecontroller.cpp
 new file mode 100644
-index 0000000..5063648
+index 0000000..f3acc43
 --- /dev/null
 +++ b/daemon/controllers/wakestatecontroller.cpp
-@@ -0,0 +1,580 @@
+@@ -0,0 +1,613 @@
 +/*
 + *   SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
 + *
@@ -507,6 +513,8 @@ index 0000000..5063648
 +#include <QLoggingCategory>
 +
 +#include <time.h>
++
++#include <utility>
 +
 +using namespace Qt::StringLiterals;
 +using namespace std::chrono_literals;
@@ -639,10 +647,10 @@ index 0000000..5063648
 +    const auto autoSuspend = static_cast<PowerButtonAction>(profileSettings.autoSuspendAction());
 +    const std::chrono::milliseconds suspendIdle = std::chrono::seconds(profileSettings.autoSuspendIdleTimeoutSec());
 +    m_suspendWhenDark = profileSettings.suspendWhenDisplayOff() && autoSuspend == PowerButtonAction::Sleep && suspendIdle > 0ms;
++    const std::chrono::milliseconds displayIdle = std::chrono::seconds(profileSettings.turnOffDisplayIdleTimeoutSec());
++    m_displayOffOnIdle = profileSettings.turnOffDisplayWhenIdle() && displayIdle > 0ms;
 +    if (m_suspendWhenDark) {
-+        const std::chrono::milliseconds displayIdle = std::chrono::seconds(profileSettings.turnOffDisplayIdleTimeoutSec());
-+        const bool displayOffOnIdle = profileSettings.turnOffDisplayWhenIdle() && displayIdle > 0ms;
-+        m_afterDisplayOff = displayOffOnIdle ? std::max(suspendIdle - displayIdle, std::chrono::milliseconds(0)) : suspendIdle;
++        m_afterDisplayOff = m_displayOffOnIdle ? std::max(suspendIdle - displayIdle, std::chrono::milliseconds(0)) : suspendIdle;
 +    } else {
 +        m_afterDisplayOff = -1ms;
 +    }
@@ -658,8 +666,9 @@ index 0000000..5063648
 +
 +bool WakeStateController::suspendsWhenDark() const
 +{
-+    // without DPMS the display state is never seen, the idle timeout of SuspendSession has to suspend
-+    return m_suspendWhenDark && m_dpms->isSupported();
++    // without DPMS the display state is never seen, and a display that does not turn off on idle never makes the
++    // system dark: the idle timeout of SuspendSession has to suspend
++    return m_suspendWhenDark && m_displayOffOnIdle && m_dpms->isSupported();
 +}
 +
 +void WakeStateController::setState(State state, const QString &reason)
@@ -730,6 +739,8 @@ index 0000000..5063648
 +    m_consumerTimer.stop();
 +    m_requestTimer.stop();
 +    m_firedWhileSuspending.clear();
++    m_handledWhileSuspending.clear();
++    m_networkHandledWhileSuspending = false;
 +    setState(State::Suspending, reason);
 +}
 +
@@ -752,6 +763,11 @@ index 0000000..5063648
 +        {u"boottime"_s, qulonglong(boottime.tv_sec) * 1000000ULL + qulonglong(boottime.tv_nsec / 1000)},
 +    };
 +
++    // a scheduled wakeup fires as soon as the kernel resumed, before logind reports the resume: its owner may have
++    // finished it already
++    const QSet<int> handled = std::exchange(m_handledWhileSuspending, {});
++    const bool networkHandled = std::exchange(m_networkHandledWhileSuspending, false);
++
 +    if (!darkWakeupTypes(types)) {
 +        m_firedWhileSuspending.clear();
 +        // the DPMS action turns the display on
@@ -760,7 +776,7 @@ index 0000000..5063648
 +    }
 +
 +    using WS = SuspendController::WakeupSource;
-+    if (types & WS::Network) {
++    if ((types & WS::Network) && !networkHandled) {
 +        addConsumer(u"network"_s, s_networkConsumer);
 +    }
 +    if (types & WS::Telephony) {
@@ -775,7 +791,9 @@ index 0000000..5063648
 +            addConsumer(u"timer"_s, s_timerConsumer);
 +        }
 +        for (int cookie : std::as_const(m_firedWhileSuspending)) {
-+            addConsumer(u"timer:%1"_s.arg(cookie), s_timerConsumer);
++            if (!handled.contains(cookie)) {
++                addConsumer(u"timer:%1"_s.arg(cookie), s_timerConsumer);
++            }
 +        }
 +    }
 +    m_firedWhileSuspending.clear();
@@ -830,6 +848,11 @@ index 0000000..5063648
 +{
 +    resetSuspendRequest();
 +    m_consumerTimer.stop();
++    if (timeout > 0ms && m_state == State::Awake && !m_requestTimer.isActive()) {
++        // the display is on for the user already: the idle timeouts of the profile stay in charge
++        qCDebug(WAKESTATE) << "wakestate: display requested by" << reason << "while awake for" << m_reason;
++        return;
++    }
 +    if (timeout > 0ms) {
 +        // the consumers of the dark period stay: without input the system returns to it
 +        m_requestTimer.start(timeout);
@@ -983,6 +1006,17 @@ index 0000000..5063648
 +{
 +    // the network consumer and the scheduled wakeups of the caller; another consumer of the same wakeup (an alarm,
 +    // an incoming call) keeps its time
++    if (m_state == State::Suspending) {
++        m_networkHandledWhileSuspending = true;
++        for (int cookie : std::as_const(m_firedWhileSuspending)) {
++            if (!caller.isEmpty() && m_wakeupOwners.value(cookie) == caller) {
++                m_wakeupOwners.remove(cookie);
++                m_handledWhileSuspending.insert(cookie);
++            }
++        }
++        qCDebug(WAKESTATE).noquote() << "wakestate: wakeup handled by" << caller << "before the resume was reported";
++        return;
++    }
 +    bool removed = m_consumers.remove(u"network"_s) > 0;
 +    for (auto it = m_consumers.begin(); it != m_consumers.end();) {
 +        if (it.key().startsWith(u"timer:"_s)) {
@@ -1009,6 +1043,11 @@ index 0000000..5063648
 +        return;
 +    }
 +    m_wakeupOwners.remove(cookie);
++    if (m_state == State::Suspending) {
++        m_handledWhileSuspending.insert(cookie);
++        qCDebug(WAKESTATE) << "wakestate: scheduled wakeup" << cookie << "handled by" << caller << "before the resume was reported";
++        return;
++    }
 +    const bool removed = m_consumers.remove(name) > 0;
 +    qCDebug(WAKESTATE).noquote() << "wakestate: scheduled wakeup" << cookie << "handled by" << caller << (removed ? "" : "(nothing to end)") << describe();
 +    evaluate();
@@ -1065,10 +1104,10 @@ index 0000000..5063648
 +#include "moc_wakestatecontroller.cpp"
 diff --git a/daemon/controllers/wakestatecontroller.h b/daemon/controllers/wakestatecontroller.h
 new file mode 100644
-index 0000000..3730e25
+index 0000000..5bdd411
 --- /dev/null
 +++ b/daemon/controllers/wakestatecontroller.h
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,195 @@
 +/*
 + *   SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
 + *
@@ -1083,6 +1122,7 @@ index 0000000..3730e25
 +#include <QMap>
 +#include <QObject>
 +#include <QScopedPointer>
++#include <QSet>
 +#include <QTimer>
 +#include <QVariantMap>
 +
@@ -1203,11 +1243,15 @@ index 0000000..3730e25
 +
 +    // the profile: time after the display turned off, or no suspend by this controller
 +    bool m_suspendWhenDark = false;
++    bool m_displayOffOnIdle = false;
 +    std::chrono::milliseconds m_afterDisplayOff{-1};
 +
 +    // scheduled wakeups: owner (D-Bus service) per cookie, cookies that fired while the system was suspending
 +    QHash<int, QString> m_wakeupOwners;
 +    QList<int> m_firedWhileSuspending;
++    // wakeupHandled() calls that came before the resume was reported
++    QSet<int> m_handledWhileSuspending;
++    bool m_networkHandledWhileSuspending = false;
 +
 +    // a request for the display with a deadline: no input since it started
 +    QTimer m_requestTimer;
