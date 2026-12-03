@@ -1,0 +1,1309 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 23:34:47 +0100
+Subject: [PATCH] Add data sources with address books and contact lookup
+Description:
+ BasePersonsDataSourceV3 lets a writable data source keep its contacts in
+ several address books, for example one per account, and look contacts up
+ by phone number or email address without loading all of them.
+ .
+ - AddressBook describes an address book: id (a URI with the source id as
+   scheme), name, account, icon and whether it is read-only.
+ - AbstractContact::AddressBookProperty names the address book of a contact
+   and, in the properties of a new contact, the address book to add it to.
+ - PersonPluginManager::addressBooks() and defaultAddressBook() list the
+   address books of all sources; addContact() adds the contact to the given
+   or the default address book, never to another source;
+   createContact() also returns the URI of the new contact.
+ - PersonPluginManager::findContacts() asks every source. Sources without
+   own lookup are searched in their loaded contacts, comparing phone numbers
+   by their trailing digits; the contacts stay loaded for further lookups.
+ - The sources signal changed address books and changed contacts, so
+   that callers of findContacts() can drop cached results.
+ - The QML PersonPluginManager offers the same.
+ .
+ KF6People now links KF6PeopleBackend publicly, since its headers use
+ AddressBook.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files; new files the same)
+Last-Update: 2026-12-03
+---
+ autotests/personpluginmanagertest.cpp  | 216 +++++++++++++++++++++++++
+ src/CMakeLists.txt                     |   2 +-
+ src/backends/CMakeLists.txt            |   2 +
+ src/backends/abstractcontact.cpp       |   1 +
+ src/backends/abstractcontact.h         |   9 ++
+ src/backends/addressbook.cpp           | 113 +++++++++++++
+ src/backends/addressbook.h             | 162 +++++++++++++++++++
+ src/backends/basepersonsdatasource.cpp |  47 ++++++
+ src/backends/basepersonsdatasource.h   | 103 ++++++++++++
+ src/backends/contactmatching_p.h       | 105 ++++++++++++
+ src/declarative/peopleqmlplugin.cpp    |  31 ++++
+ src/declarative/peopleqmlplugin.h      |  29 ++++
+ src/personpluginmanager.cpp            | 119 +++++++++++++-
+ src/personpluginmanager.h              |  53 +++++-
+ 14 files changed, 986 insertions(+), 6 deletions(-)
+ create mode 100644 src/backends/addressbook.cpp
+ create mode 100644 src/backends/addressbook.h
+ create mode 100644 src/backends/contactmatching_p.h
+
+diff --git a/autotests/personpluginmanagertest.cpp b/autotests/personpluginmanagertest.cpp
+index f28a8a2..f623b5d 100644
+--- a/autotests/personpluginmanagertest.cpp
++++ b/autotests/personpluginmanagertest.cpp
+@@ -93,6 +93,69 @@ protected:
+         return new FakeMonitor(m_contacts);
+     }
+ };
++
++// Source with address books; uses the default lookup of BasePersonsDataSourceV3
++class FakeAddressBookSource : public BasePersonsDataSourceV3
++{
++    Q_OBJECT
++public:
++    FakeAddressBookSource(const QString &id, const QList<AddressBook> &books, const QMap<QString, AbstractContact::Ptr> &contacts = {})
++        : BasePersonsDataSourceV3(nullptr)
++        , m_id(id)
++        , m_books(books)
++        , m_contacts(contacts)
++    {
++    }
++
++    QString sourcePluginId() const override
++    {
++        return m_id;
++    }
++
++    QList<AddressBook> addressBooks() const override
++    {
++        return m_books;
++    }
++
++    QString createContact(const QVariantMap &properties) override
++    {
++        m_added << properties;
++        return m_id + QStringLiteral(":/") + QString::number(m_added.size());
++    }
++
++    bool deleteContact(const QString &) override
++    {
++        return false;
++    }
++
++    QString m_id;
++    QList<AddressBook> m_books;
++    QMap<QString, AbstractContact::Ptr> m_contacts;
++    QList<QVariantMap> m_added;
++    int m_monitorsCreated = 0;
++
++protected:
++    AllContactsMonitor *createAllContactsMonitor() override
++    {
++        ++m_monitorsCreated;
++        return new FakeMonitor(m_contacts);
++    }
++};
++
++AddressBook book(const QString &id, bool readOnly = false)
++{
++    AddressBook b(id);
++    b.setName(id);
++    b.setReadOnly(readOnly);
++    return b;
++}
++
++AbstractContact::Ptr contact(const QVariantMap &properties)
++{
++    return AbstractContact::Ptr(new FakeContact(properties));
++}
++
++const QVariantMap s_newContact{{AbstractContact::VCardProperty, QByteArray("BEGIN:VCARD\r\nVERSION:3.0\r\nFN:X\r\nEND:VCARD\r\n")}};
+ }
+ 
+ class PersonPluginManagerTest : public QObject
+@@ -101,6 +164,14 @@ class PersonPluginManagerTest : public QObject
+ private Q_SLOTS:
+     void addContactToOneSource();
+     void deleteContact();
++    void addressBooks();
++    void defaultAddressBook();
++    void addContactToAddressBook();
++    void addContactToDefaultAddressBook();
++    void createContact();
++    void findContacts_data();
++    void findContacts();
++    void findContactsKeepsMonitor();
+ };
+ 
+ void PersonPluginManagerTest::addContactToOneSource()
+@@ -128,6 +199,151 @@ void PersonPluginManagerTest::deleteContact()
+     QVERIFY(!PersonPluginManager::deleteContact(QStringLiteral("c:/1")));
+ }
+ 
++void PersonPluginManagerTest::addressBooks()
++{
++    auto v2 = new FakeWritableSource(QStringLiteral("a"));
++    auto x = new FakeAddressBookSource(QStringLiteral("x"), {book(QStringLiteral("x:/1")), book(QStringLiteral("x:/2"), true)});
++    auto b = new FakeAddressBookSource(QStringLiteral("b"), {book(QStringLiteral("b:/main"))});
++    PersonPluginManager::setDataSourcePlugins({{QStringLiteral("x"), x}, {QStringLiteral("a"), v2}, {QStringLiteral("b"), b}});
++
++    const QList<AddressBook> books = PersonPluginManager::addressBooks();
++    QCOMPARE(books.size(), 3);
++    QCOMPARE(books.at(0).id(), QStringLiteral("b:/main"));
++    QCOMPARE(books.at(0).sourceId(), QStringLiteral("b"));
++    QCOMPARE(books.at(1).id(), QStringLiteral("x:/1"));
++    QCOMPARE(books.at(2), book(QStringLiteral("x:/2"), true));
++    QVERIFY(books.at(2).isReadOnly());
++    QVERIFY(!AddressBook().isValid());
++}
++
++void PersonPluginManagerTest::defaultAddressBook()
++{
++    auto readOnly = new FakeAddressBookSource(QStringLiteral("a"), {book(QStringLiteral("a:/1"), true)});
++    auto x = new FakeAddressBookSource(QStringLiteral("x"), {book(QStringLiteral("x:/ro"), true), book(QStringLiteral("x:/rw"))});
++    PersonPluginManager::setDataSourcePlugins({{QStringLiteral("a"), readOnly}, {QStringLiteral("x"), x}});
++    QCOMPARE(PersonPluginManager::defaultAddressBook(), QStringLiteral("x:/rw"));
++
++    PersonPluginManager::setDataSourcePlugins({{QStringLiteral("v"), new FakeWritableSource(QStringLiteral("v"))}});
++    QCOMPARE(PersonPluginManager::defaultAddressBook(), QString());
++}
++
++void PersonPluginManagerTest::addContactToAddressBook()
++{
++    auto v2 = new FakeWritableSource(QStringLiteral("a"));
++    auto x = new FakeAddressBookSource(QStringLiteral("x"), {book(QStringLiteral("x:/1")), book(QStringLiteral("x:/2"))});
++    auto y = new FakeAddressBookSource(QStringLiteral("y"), {book(QStringLiteral("y:/1"))});
++    PersonPluginManager::setDataSourcePlugins({{QStringLiteral("a"), v2}, {QStringLiteral("x"), x}, {QStringLiteral("y"), y}});
++
++    QVariantMap properties = s_newContact;
++    properties.insert(AbstractContact::AddressBookProperty, QStringLiteral("y:/1"));
++    QVERIFY(PersonPluginManager::addContact(properties));
++    QCOMPARE(y->m_added, QList<QVariantMap>{properties});
++    QVERIFY(x->m_added.isEmpty());
++    QVERIFY(v2->m_added.isEmpty());
++
++    // an address book of a source that is not loaded: nothing is added anywhere
++    properties.insert(AbstractContact::AddressBookProperty, QStringLiteral("z:/1"));
++    QVERIFY(!PersonPluginManager::addContact(properties));
++    QCOMPARE(y->m_added.size(), 1);
++    QVERIFY(x->m_added.isEmpty());
++    QVERIFY(v2->m_added.isEmpty());
++}
++
++void PersonPluginManagerTest::addContactToDefaultAddressBook()
++{
++    auto v2 = new FakeWritableSource(QStringLiteral("a"));
++    auto x = new FakeAddressBookSource(QStringLiteral("x"), {book(QStringLiteral("x:/ro"), true), book(QStringLiteral("x:/rw"))});
++    PersonPluginManager::setDataSourcePlugins({{QStringLiteral("a"), v2}, {QStringLiteral("x"), x}});
++
++    QVERIFY(PersonPluginManager::addContact(s_newContact));
++    QVERIFY(v2->m_added.isEmpty());
++    QCOMPARE(x->m_added.size(), 1);
++    QCOMPARE(x->m_added.first().value(AbstractContact::AddressBookProperty).toString(), QStringLiteral("x:/rw"));
++    QCOMPARE(x->m_added.first().value(AbstractContact::VCardProperty), s_newContact.value(AbstractContact::VCardProperty));
++}
++
++void PersonPluginManagerTest::createContact()
++{
++    auto v2 = new FakeWritableSource(QStringLiteral("a"));
++    auto x = new FakeAddressBookSource(QStringLiteral("x"), {book(QStringLiteral("x:/1"))});
++    PersonPluginManager::setDataSourcePlugins({{QStringLiteral("a"), v2}, {QStringLiteral("x"), x}});
++
++    QCOMPARE(PersonPluginManager::createContact(s_newContact), QStringLiteral("x:/1"));
++    QCOMPARE(x->m_added.first().value(AbstractContact::AddressBookProperty).toString(), QStringLiteral("x:/1"));
++
++    // sources without address books cannot return the new URI
++    QVariantMap properties = s_newContact;
++    properties.insert(AbstractContact::AddressBookProperty, QStringLiteral("a:/"));
++    QCOMPARE(PersonPluginManager::createContact(properties), QString());
++    QVERIFY(v2->m_added.isEmpty());
++
++    PersonPluginManager::setDataSourcePlugins({{QStringLiteral("a"), new FakeWritableSource(QStringLiteral("a"))}});
++    QCOMPARE(PersonPluginManager::createContact(s_newContact), QString());
++}
++
++void PersonPluginManagerTest::findContacts_data()
++{
++    QTest::addColumn<QString>("property");
++    QTest::addColumn<QString>("value");
++    QTest::addColumn<QStringList>("uris");
++
++    const QString phone = AbstractContact::PhoneNumberProperty;
++    const QString email = AbstractContact::EmailProperty;
++    QTest::newRow("international") << phone << QStringLiteral("+49 151 1234567") << QStringList{QStringLiteral("a:/1"), QStringLiteral("x:/1")};
++    QTest::newRow("national") << phone << QStringLiteral("0151/1234567") << QStringList{QStringLiteral("a:/1"), QStringLiteral("x:/1")};
++    QTest::newRow("00 prefix") << phone << QStringLiteral("0049 151 1234567") << QStringList{QStringLiteral("a:/1"), QStringLiteral("x:/1")};
++    QTest::newRow("second number") << phone << QStringLiteral("+43 664 7654321") << QStringList{QStringLiteral("x:/1")};
++    // without a country, a number in national format matches the same number in every country
++    QTest::newRow("other country") << phone << QStringLiteral("+44 151 1234567") << QStringList{QStringLiteral("x:/1")};
++    QTest::newRow("too short suffix") << phone << QStringLiteral("234567") << QStringList();
++    QTest::newRow("short number") << phone << QStringLiteral("112") << QStringList{QStringLiteral("x:/2")};
++    QTest::newRow("short number other") << phone << QStringLiteral("2112") << QStringList();
++    QTest::newRow("email") << email << QStringLiteral("Anna@Example.org") << QStringList{QStringLiteral("a:/1"), QStringLiteral("x:/2")};
++    QTest::newRow("email other") << email << QStringLiteral("anna@example.com") << QStringList();
++    QTest::newRow("empty") << phone << QString() << QStringList();
++    QTest::newRow("name") << AbstractContact::NameProperty << QStringLiteral("Bert") << QStringList{QStringLiteral("x:/1")};
++}
++
++void PersonPluginManagerTest::findContacts()
++{
++    QFETCH(QString, property);
++    QFETCH(QString, value);
++    QFETCH(QStringList, uris);
++
++    // contacts of a source without own lookup
++    auto a = new FakeWritableSource(QStringLiteral("a"),
++                                    {{QStringLiteral("a:/1"),
++                                      contact({{AbstractContact::NameProperty, QStringLiteral("Anna")},
++                                               {AbstractContact::PhoneNumberProperty, QStringLiteral("+491511234567")},
++                                               {AbstractContact::EmailProperty, QStringLiteral("anna@example.org")}})}});
++    // contacts of a source with address books, using the default lookup
++    auto x = new FakeAddressBookSource(
++        QStringLiteral("x"),
++        {book(QStringLiteral("x:/1"))},
++        {{QStringLiteral("x:/1"),
++          contact({{AbstractContact::NameProperty, QStringLiteral("Bert")},
++                   {AbstractContact::AllPhoneNumbersProperty, QVariantList{QStringLiteral("(0151) 123 45 67"), QStringLiteral("+43 664 7654321")}}})},
++         {QStringLiteral("x:/2"),
++          contact({{AbstractContact::NameProperty, QStringLiteral("Emergency")},
++                   {AbstractContact::PhoneNumberProperty, QStringLiteral("112")},
++                   {AbstractContact::AllEmailsProperty, QStringList{QStringLiteral("other@example.net"), QStringLiteral(" ANNA@example.org")}}})}});
++    PersonPluginManager::setDataSourcePlugins({{QStringLiteral("a"), a}, {QStringLiteral("x"), x}});
++
++    QCOMPARE(PersonPluginManager::findContacts(property, value), uris);
++}
++
++void PersonPluginManagerTest::findContactsKeepsMonitor()
++{
++    auto x = new FakeAddressBookSource(QStringLiteral("x"),
++                                       {book(QStringLiteral("x:/1"))},
++                                       {{QStringLiteral("x:/1"), contact({{AbstractContact::PhoneNumberProperty, QStringLiteral("+491511234567")}})}});
++    PersonPluginManager::setDataSourcePlugins({{QStringLiteral("x"), x}});
++
++    QCOMPARE(PersonPluginManager::findContacts(AbstractContact::PhoneNumberProperty, QStringLiteral("01511234567")).size(), 1);
++    QCOMPARE(PersonPluginManager::findContacts(AbstractContact::PhoneNumberProperty, QStringLiteral("01511234567")).size(), 1);
++    QCOMPARE(x->m_monitorsCreated, 1);
++}
++
+ QTEST_GUILESS_MAIN(PersonPluginManagerTest)
+ 
+ #include "personpluginmanagertest.moc"
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 3bfcf8c..d162016 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -53,11 +53,11 @@ target_sources(KF6People PRIVATE
+ target_link_libraries (KF6People
+                     PUBLIC
+                         Qt6::Gui
++                        KF6::PeopleBackend
+                     PRIVATE
+                         Qt6::Sql
+                         KF6::I18n
+                         KF6::CoreAddons
+-                        KF6::PeopleBackend
+ )
+ 
+ if(HAVE_QTDBUS)
+diff --git a/src/backends/CMakeLists.txt b/src/backends/CMakeLists.txt
+index 52be46e..114b5d6 100644
+--- a/src/backends/CMakeLists.txt
++++ b/src/backends/CMakeLists.txt
+@@ -10,6 +10,7 @@ set_target_properties(KF6PeopleBackend PROPERTIES
+ target_sources(KF6PeopleBackend PRIVATE
+     contactmonitor.cpp
+     abstractcontact.cpp
++    addressbook.cpp
+     basepersonsdatasource.cpp
+     allcontactsmonitor.cpp
+     defaultcontactmonitor.cpp
+@@ -47,6 +48,7 @@ ecm_generate_headers(KPeopleBackend_CamelCase_HEADERS
+     HEADER_NAMES
+         AbstractContact
+         AbstractEditableContact
++        AddressBook
+         AbstractPersonAction
+         AllContactsMonitor
+         BasePersonsDataSource
+diff --git a/src/backends/abstractcontact.cpp b/src/backends/abstractcontact.cpp
+index 0530e2c..b763e06 100644
+--- a/src/backends/abstractcontact.cpp
++++ b/src/backends/abstractcontact.cpp
+@@ -17,6 +17,7 @@ const QString AbstractContact::AllEmailsProperty = QStringLiteral("all-email");
+ const QString AbstractContact::PictureProperty = QStringLiteral("picture");
+ const QString AbstractContact::VCardProperty = QStringLiteral("vcard");
+ const QString AbstractContact::GroupsProperty = QStringLiteral("all-groups");
++const QString AbstractContact::AddressBookProperty = QStringLiteral("addressBook");
+ 
+ AbstractContact::AbstractContact()
+ {
+diff --git a/src/backends/abstractcontact.h b/src/backends/abstractcontact.h
+index f0d9bbf..2987dad 100644
+--- a/src/backends/abstractcontact.h
++++ b/src/backends/abstractcontact.h
+@@ -78,6 +78,15 @@ public:
+     /*! QByteArray with the raw vcard information */
+     static const QString VCardProperty;
+ 
++    /*!
++     * String property with the id of the address book the contact belongs to.
++     *
++     * Also used in the properties of a new contact to choose its address book.
++     * \sa KPeople::AddressBook
++     * \since 6.33
++     */
++    static const QString AddressBookProperty;
++
+     /*!
+      * Generic method to access a random contact property
+      *
+diff --git a/src/backends/addressbook.cpp b/src/backends/addressbook.cpp
+new file mode 100644
+index 0000000..56684c1
+--- /dev/null
++++ b/src/backends/addressbook.cpp
+@@ -0,0 +1,113 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++*/
++
++#include "addressbook.h"
++
++#include <QUrl>
++
++using namespace KPeople;
++
++class KPeople::AddressBookPrivate : public QSharedData
++{
++public:
++    QString id;
++    QString name;
++    QString accountId;
++    QString accountName;
++    QString iconName;
++    bool readOnly = false;
++};
++
++AddressBook::AddressBook()
++    : d(new AddressBookPrivate)
++{
++}
++
++AddressBook::AddressBook(const QString &id)
++    : d(new AddressBookPrivate)
++{
++    d->id = id;
++}
++
++AddressBook::AddressBook(const AddressBook &other) = default;
++AddressBook::AddressBook(AddressBook &&other) noexcept = default;
++AddressBook::~AddressBook() = default;
++AddressBook &AddressBook::operator=(const AddressBook &other) = default;
++AddressBook &AddressBook::operator=(AddressBook &&other) noexcept = default;
++
++bool AddressBook::operator==(const AddressBook &other) const
++{
++    return d == other.d
++        || (d->id == other.d->id && d->name == other.d->name && d->accountId == other.d->accountId && d->accountName == other.d->accountName
++            && d->iconName == other.d->iconName && d->readOnly == other.d->readOnly);
++}
++
++bool AddressBook::isValid() const
++{
++    return !d->id.isEmpty();
++}
++
++QString AddressBook::id() const
++{
++    return d->id;
++}
++
++QString AddressBook::sourceId() const
++{
++    return QUrl(d->id).scheme();
++}
++
++QString AddressBook::name() const
++{
++    return d->name;
++}
++
++void AddressBook::setName(const QString &name)
++{
++    d->name = name;
++}
++
++QString AddressBook::accountId() const
++{
++    return d->accountId;
++}
++
++void AddressBook::setAccountId(const QString &accountId)
++{
++    d->accountId = accountId;
++}
++
++QString AddressBook::accountName() const
++{
++    return d->accountName;
++}
++
++void AddressBook::setAccountName(const QString &accountName)
++{
++    d->accountName = accountName;
++}
++
++QString AddressBook::iconName() const
++{
++    return d->iconName;
++}
++
++void AddressBook::setIconName(const QString &iconName)
++{
++    d->iconName = iconName;
++}
++
++bool AddressBook::isReadOnly() const
++{
++    return d->readOnly;
++}
++
++void AddressBook::setReadOnly(bool readOnly)
++{
++    d->readOnly = readOnly;
++}
++
++#include "moc_addressbook.cpp"
+diff --git a/src/backends/addressbook.h b/src/backends/addressbook.h
+new file mode 100644
+index 0000000..e5eb999
+--- /dev/null
++++ b/src/backends/addressbook.h
+@@ -0,0 +1,162 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++*/
++
++#ifndef KPEOPLE_ADDRESSBOOK_H
++#define KPEOPLE_ADDRESSBOOK_H
++
++#include <QList>
++#include <QObject>
++#include <QSharedDataPointer>
++#include <QString>
++
++#include <kpeoplebackend/kpeoplebackend_export.h>
++
++namespace KPeople
++{
++class AddressBookPrivate;
++
++/*!
++ * \class KPeople::AddressBook
++ * \inmodule KPeopleBackend
++ * \inheaderfile KPeopleBackend/AddressBook
++ *
++ * \brief A collection of contacts inside a data source.
++ *
++ * A data source may keep its contacts in several address books, for example one
++ * for the contacts stored on the device and one for each collection of an online
++ * account. Applications use the address books to let the user choose where a new
++ * contact is stored.
++ *
++ * The id of an address book is a URI whose scheme is the id of its data source,
++ * like the URIs of the contacts of that source (e.g. \c{mysource:/addressbook/1}).
++ *
++ * \sa BasePersonsDataSourceV3
++ * \since 6.33
++ */
++class KPEOPLEBACKEND_EXPORT AddressBook
++{
++    Q_GADGET
++    /*!
++     * \property KPeople::AddressBook::id
++     */
++    Q_PROPERTY(QString id READ id)
++    /*!
++     * \property KPeople::AddressBook::name
++     */
++    Q_PROPERTY(QString name READ name)
++    /*!
++     * \property KPeople::AddressBook::accountId
++     */
++    Q_PROPERTY(QString accountId READ accountId)
++    /*!
++     * \property KPeople::AddressBook::accountName
++     */
++    Q_PROPERTY(QString accountName READ accountName)
++    /*!
++     * \property KPeople::AddressBook::iconName
++     */
++    Q_PROPERTY(QString iconName READ iconName)
++    /*!
++     * \property KPeople::AddressBook::readOnly
++     */
++    Q_PROPERTY(bool readOnly READ isReadOnly)
++
++public:
++    /*!
++     * Creates an invalid address book
++     */
++    AddressBook();
++
++    /*!
++     * Creates an address book with the given \a id
++     */
++    explicit AddressBook(const QString &id);
++
++    AddressBook(const AddressBook &other);
++    AddressBook(AddressBook &&other) noexcept;
++    ~AddressBook();
++    AddressBook &operator=(const AddressBook &other);
++    AddressBook &operator=(AddressBook &&other) noexcept;
++
++    /*!
++     * Returns whether both address books have the same id and the same properties
++     */
++    bool operator==(const AddressBook &other) const;
++
++    /*!
++     * Returns whether the address book has an id
++     */
++    bool isValid() const;
++
++    /*!
++     * Returns the id of the address book, a URI with the id of the data source as scheme
++     */
++    QString id() const;
++
++    /*!
++     * Returns the id of the data source of the address book, the scheme of id()
++     */
++    QString sourceId() const;
++
++    /*!
++     * Returns the user visible name of the address book
++     */
++    QString name() const;
++
++    /*!
++     * Sets the user visible \a name of the address book
++     */
++    void setName(const QString &name);
++
++    /*!
++     * Returns an id of the account the address book belongs to, unique within the
++     * data source. Address books of the same account have the same account id.
++     * Empty if the data source has no accounts.
++     */
++    QString accountId() const;
++
++    /*!
++     * Sets the \a accountId of the account the address book belongs to
++     */
++    void setAccountId(const QString &accountId);
++
++    /*!
++     * Returns the user visible name of the account the address book belongs to
++     */
++    QString accountName() const;
++
++    /*!
++     * Sets the user visible \a accountName
++     */
++    void setAccountName(const QString &accountName);
++
++    /*!
++     * Returns the name of an icon for the address book or its account
++     */
++    QString iconName() const;
++
++    /*!
++     * Sets the name of an icon for the address book or its account to \a iconName
++     */
++    void setIconName(const QString &iconName);
++
++    /*!
++     * Returns whether contacts can not be added to or changed in the address book
++     */
++    bool isReadOnly() const;
++
++    /*!
++     * Sets whether the address book is \a readOnly
++     */
++    void setReadOnly(bool readOnly);
++
++private:
++    QSharedDataPointer<AddressBookPrivate> d;
++};
++
++}
++
++#endif
+diff --git a/src/backends/basepersonsdatasource.cpp b/src/backends/basepersonsdatasource.cpp
+index ce23acd..d9bf325 100644
+--- a/src/backends/basepersonsdatasource.cpp
++++ b/src/backends/basepersonsdatasource.cpp
+@@ -8,6 +8,7 @@
+ #include "basepersonsdatasource.h"
+ 
+ #include "backends/abstractcontact.h"
++#include "contactmatching_p.h"
+ #include "defaultcontactmonitor_p.h"
+ 
+ using namespace KPeople;
+@@ -67,4 +68,50 @@ BasePersonsDataSourceV2::BasePersonsDataSourceV2(QObject *parent, const QVariant
+ {
+ }
+ 
++class KPeople::BasePersonsDataSourceV3Private
++{
++public:
++    // Kept for findContacts(), so that the contacts are not loaded again for every lookup
++    AllContactsMonitorPtr lookupMonitor;
++};
++
++BasePersonsDataSourceV3::BasePersonsDataSourceV3(QObject *parent, const QVariantList &args)
++    : BasePersonsDataSourceV2(parent, args)
++    , d(new BasePersonsDataSourceV3Private)
++{
++}
++
++BasePersonsDataSourceV3::~BasePersonsDataSourceV3() = default;
++
++QString BasePersonsDataSourceV3::defaultAddressBook() const
++{
++    const QList<AddressBook> books = addressBooks();
++    for (const AddressBook &book : books) {
++        if (!book.isReadOnly()) {
++            return book.id();
++        }
++    }
++    return QString();
++}
++
++bool BasePersonsDataSourceV3::addContact(const QVariantMap &properties)
++{
++    return !createContact(properties).isEmpty();
++}
++
++QStringList BasePersonsDataSourceV3::findContacts(const QString &property, const QString &value)
++{
++    if (!d->lookupMonitor) {
++        d->lookupMonitor = allContactsMonitor();
++    }
++    return ContactMatching::findContacts(d->lookupMonitor->contacts(), property, value);
++}
++
++bool BasePersonsDataSourceV3::moveContact(const QString &uri, const QString &addressBook)
++{
++    Q_UNUSED(uri)
++    Q_UNUSED(addressBook)
++    return false;
++}
++
+ #include "moc_basepersonsdatasource.cpp"
+diff --git a/src/backends/basepersonsdatasource.h b/src/backends/basepersonsdatasource.h
+index ff29547..06d1a2b 100644
+--- a/src/backends/basepersonsdatasource.h
++++ b/src/backends/basepersonsdatasource.h
+@@ -11,14 +11,18 @@
+ #include <QObject>
+ #include <QVariant>
+ 
++#include <memory>
++
+ #include <kpeoplebackend/kpeoplebackend_export.h>
+ 
++#include "addressbook.h"
+ #include "allcontactsmonitor.h"
+ #include "contactmonitor.h"
+ 
+ namespace KPeople
+ {
+ class BasePersonsDataSourcePrivate;
++class BasePersonsDataSourceV3Private;
+ 
+ // This is a QObject for KPluginFactory
+ /*!
+@@ -95,5 +99,104 @@ public:
+     virtual bool deleteContact(const QString &uri) = 0;
+ };
+ 
++/*!
++ * \class KPeople::BasePersonsDataSourceV3
++ * \inmodule KPeopleBackend
++ * \inheaderfile KPeopleBackend/BasePersonsDataSource
++ *
++ * \brief A writable data source with address books and indexed lookup.
++ *
++ * Data sources that keep their contacts in several address books (for example one per
++ * account) implement this class. Applications list the address books through
++ * PersonPluginManager::addressBooks() and pass the id of the chosen one in the
++ * AbstractContact::AddressBookProperty of a new contact.
++ *
++ * \since 6.33
++ */
++class KPEOPLEBACKEND_EXPORT BasePersonsDataSourceV3 : public BasePersonsDataSourceV2
++{
++    Q_OBJECT
++public:
++    /*!
++     *
++     */
++    BasePersonsDataSourceV3(QObject *parent, const QVariantList &args = QVariantList());
++    ~BasePersonsDataSourceV3() override;
++
++    /*!
++     * Returns the address books of this data source, including read-only ones.
++     *
++     * The scheme of their ids is the id of this data source.
++     *
++     * \sa addressBooksChanged()
++     */
++    virtual QList<AddressBook> addressBooks() const = 0;
++
++    /*!
++     * Returns the id of the address book new contacts are added to when no address book is
++     * given, or an empty string if no address book can take new contacts.
++     *
++     * The default implementation returns the first address book that is not read-only.
++     */
++    virtual QString defaultAddressBook() const;
++
++    /*!
++     * Creates a contact from \a properties and returns its URI, or an empty string on failure.
++     *
++     * The contact is described by its vCard in AbstractContact::VCardProperty. If
++     * \a properties contain AbstractContact::AddressBookProperty, the contact is added to that
++     * address book, otherwise to defaultAddressBook(). The source must not add the contact
++     * to a different address book than the one given.
++     */
++    virtual QString createContact(const QVariantMap &properties) = 0;
++
++    /*!
++     * Creates a contact from \a properties, see createContact().
++     *
++     * Returns whether the contact was created.
++     */
++    bool addContact(const QVariantMap &properties) override;
++
++    /*!
++     * Returns the URIs of the contacts whose \a property matches \a value.
++     *
++     * For AbstractContact::PhoneNumberProperty a contact matches when one of its phone numbers
++     * is the same number as \a value; sources may compare normalized numbers (for example
++     * in E.164 format). For AbstractContact::EmailProperty a contact matches when one of its
++     * email addresses equals \a value, ignoring case. Other properties are compared as strings.
++     *
++     * The default implementation searches the contacts of allContactsMonitor(), comparing
++     * phone numbers by their trailing digits, and keeps that monitor alive for later lookups.
++     * Sources that can look contacts up without loading all of them should reimplement it.
++     */
++    virtual QStringList findContacts(const QString &property, const QString &value);
++
++    /*!
++     * Moves the contact with \a uri to the address book with the id \a addressBook.
++     *
++     * The URI of the contact stays the same.
++     *
++     * Returns whether the contact was moved. The default implementation returns false.
++     */
++    virtual bool moveContact(const QString &uri, const QString &addressBook);
++
++Q_SIGNALS:
++    /*!
++     * Emitted when address books were added or removed, or their properties changed.
++     */
++    void addressBooksChanged();
++
++    /*!
++     * Emitted when the contacts with \a uris were added, changed or removed, whether or not
++     * an AllContactsMonitor exists. Lets users of findContacts() drop cached results
++     * without loading all contacts. An empty list means that any contact may have changed.
++     */
++    void contactsChanged(const QStringList &uris);
++
++private:
++    Q_DISABLE_COPY(BasePersonsDataSourceV3)
++    std::unique_ptr<BasePersonsDataSourceV3Private> const d;
++};
++
+ }
+ #endif // BASE_PERSONS_DATA_SOURCE_H
+diff --git a/src/backends/contactmatching_p.h b/src/backends/contactmatching_p.h
+new file mode 100644
+index 0000000..a97995a
+--- /dev/null
++++ b/src/backends/contactmatching_p.h
+@@ -0,0 +1,105 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++*/
++
++#ifndef KPEOPLE_CONTACTMATCHING_P_H
++#define KPEOPLE_CONTACTMATCHING_P_H
++
++#include <QMap>
++#include <QStringList>
++
++#include "abstractcontact.h"
++
++// Lookup of contacts by property for data sources that do not index their contacts.
++// Header only: used by KPeopleBackend (default of BasePersonsDataSourceV3::findContacts())
++// and by KPeople (sources without lookup support).
++namespace KPeople::ContactMatching
++{
++// Fewest trailing digits two different spellings of a number must share, as in the
++// loose number comparison of phone systems; shorter numbers have to be equal.
++constexpr qsizetype MinMatchDigits = 7;
++
++// Digits of a phone number without the leading zeros of an international (00) or
++// national (0) prefix
++inline QString significantDigits(const QString &number)
++{
++    QString digits;
++    digits.reserve(number.size());
++    for (const QChar c : number) {
++        const int value = c.digitValue();
++        if (value >= 0) {
++            digits.append(QLatin1Char(char('0' + value)));
++        }
++    }
++    qsizetype zeros = 0;
++    while (zeros < digits.size() && digits.at(zeros) == QLatin1Char('0')) {
++        ++zeros;
++    }
++    return digits.mid(zeros);
++}
++
++// Whether two phone numbers are likely the same number written differently,
++// e.g. "+49 151 1234567" and "0151/1234567"
++inline bool phoneNumbersMatch(const QString &a, const QString &b)
++{
++    const QString da = significantDigits(a);
++    const QString db = significantDigits(b);
++    if (da.isEmpty() || db.isEmpty()) {
++        return false;
++    }
++    if (da == db) {
++        return true;
++    }
++    const QString &shorter = da.size() < db.size() ? da : db;
++    const QString &longer = da.size() < db.size() ? db : da;
++    return shorter.size() >= MinMatchDigits && longer.endsWith(shorter);
++}
++
++inline QStringList propertyValues(const AbstractContact::Ptr &contact, const QString &allKey, const QString &key)
++{
++    QStringList values = contact->customProperty(allKey).toStringList();
++    if (values.isEmpty()) {
++        const QString value = contact->customProperty(key).toString();
++        if (!value.isEmpty()) {
++            values << value;
++        }
++    }
++    return values;
++}
++
++inline bool contactMatches(const AbstractContact::Ptr &contact, const QString &property, const QString &value)
++{
++    if (property == AbstractContact::PhoneNumberProperty || property == AbstractContact::AllPhoneNumbersProperty) {
++        const QStringList numbers = propertyValues(contact, AbstractContact::AllPhoneNumbersProperty, AbstractContact::PhoneNumberProperty);
++        return std::any_of(numbers.cbegin(), numbers.cend(), [&value](const QString &number) {
++            return phoneNumbersMatch(number, value);
++        });
++    }
++    if (property == AbstractContact::EmailProperty || property == AbstractContact::AllEmailsProperty) {
++        const QString wanted = value.trimmed();
++        const QStringList emails = propertyValues(contact, AbstractContact::AllEmailsProperty, AbstractContact::EmailProperty);
++        return std::any_of(emails.cbegin(), emails.cend(), [&wanted](const QString &email) {
++            return email.trimmed().compare(wanted, Qt::CaseInsensitive) == 0;
++        });
++    }
++    return contact->customProperty(property).toString() == value;
++}
++
++inline QStringList findContacts(const QMap<QString, AbstractContact::Ptr> &contacts, const QString &property, const QString &value)
++{
++    QStringList uris;
++    if (value.isEmpty()) {
++        return uris;
++    }
++    for (auto it = contacts.cbegin(); it != contacts.cend(); ++it) {
++        if (it.value() && contactMatches(it.value(), property, value)) {
++            uris << it.key();
++        }
++    }
++    return uris;
++}
++}
++
++#endif
+diff --git a/src/declarative/peopleqmlplugin.cpp b/src/declarative/peopleqmlplugin.cpp
+index 85d5936..af73ced 100644
+--- a/src/declarative/peopleqmlplugin.cpp
++++ b/src/declarative/peopleqmlplugin.cpp
+@@ -9,6 +9,37 @@
+ 
+ #include "avatarimageprovider.h"
+ 
++#include <KPeopleBackend/BasePersonsDataSource>
++
++DeclarativePersonPluginManager::DeclarativePersonPluginManager(QObject *parent)
++    : QObject(parent)
++{
++    const auto sources = KPeople::PersonPluginManager::dataSourcePlugins();
++    for (auto source : sources) {
++        if (auto v3 = qobject_cast<KPeople::BasePersonsDataSourceV3 *>(source)) {
++            connect(v3, &KPeople::BasePersonsDataSourceV3::addressBooksChanged, this, &DeclarativePersonPluginManager::addressBooksChanged);
++            connect(v3, &KPeople::BasePersonsDataSourceV3::contactsChanged, this, &DeclarativePersonPluginManager::contactsChanged);
++        }
++    }
++}
++
++QVariantList DeclarativePersonPluginManager::addressBooks() const
++{
++    QVariantList ret;
++    const auto books = KPeople::PersonPluginManager::addressBooks();
++    for (const KPeople::AddressBook &book : books) {
++        ret << QVariantMap{
++            {QStringLiteral("id"), book.id()},
++            {QStringLiteral("name"), book.name()},
++            {QStringLiteral("accountId"), book.accountId()},
++            {QStringLiteral("accountName"), book.accountName()},
++            {QStringLiteral("iconName"), book.iconName()},
++            {QStringLiteral("readOnly"), book.isReadOnly()},
++        };
++    }
++    return ret;
++}
++
+ void PeopleQMLPlugin::initializeEngine(QQmlEngine *engine, const char *uri)
+ {
+     Q_ASSERT(uri == QByteArrayLiteral("org.kde.people"));
+diff --git a/src/declarative/peopleqmlplugin.h b/src/declarative/peopleqmlplugin.h
+index 2e60fe4..aebaa58 100644
+--- a/src/declarative/peopleqmlplugin.h
++++ b/src/declarative/peopleqmlplugin.h
+@@ -12,6 +12,7 @@
+ #include <QQmlExtensionPlugin>
+ 
+ #include "personsmodel.h"
++#include <KPeople/Global>
+ #include <KPeople/PersonPluginManager>
+ #include <actions.h>
+ #include <personactionsmodel_p.h>
+@@ -24,6 +25,8 @@ class DeclarativePersonPluginManager : public QObject
+     QML_NAMED_ELEMENT(PersonPluginManager)
+ 
+ public:
++    explicit DeclarativePersonPluginManager(QObject *parent = nullptr);
++
+     Q_SCRIPTABLE bool addContact(const QVariantMap &properties)
+     {
+         return KPeople::PersonPluginManager::addContact(properties);
+@@ -32,6 +35,32 @@ public:
+     {
+         return KPeople::PersonPluginManager::deleteContact(uri);
+     }
++
++    // Returns the URI of the new contact or an empty string
++    Q_SCRIPTABLE QString createContact(const QVariantMap &properties)
++    {
++        return KPeople::PersonPluginManager::createContact(properties);
++    }
++
++    // List of {id, name, accountId, accountName, iconName, readOnly}
++    Q_SCRIPTABLE QVariantList addressBooks() const;
++
++    Q_SCRIPTABLE QString defaultAddressBook() const
++    {
++        return KPeople::PersonPluginManager::defaultAddressBook();
++    }
++    Q_SCRIPTABLE QStringList findContacts(const QString &property, const QString &value)
++    {
++        return KPeople::PersonPluginManager::findContacts(property, value);
++    }
++    Q_SCRIPTABLE QString personUriForContact(const QString &contactUri)
++    {
++        return KPeople::personUriForContact(contactUri);
++    }
++
++Q_SIGNALS:
++    void addressBooksChanged();
++    void contactsChanged(const QStringList &uris);
+ };
+ 
+ namespace ActionType
+diff --git a/src/personpluginmanager.cpp b/src/personpluginmanager.cpp
+index cbde5b2..57000f7 100644
+--- a/src/personpluginmanager.cpp
++++ b/src/personpluginmanager.cpp
+@@ -5,7 +5,9 @@
+ */
+ 
+ #include "personpluginmanager.h"
++#include "backends/abstractcontact.h"
+ #include "backends/basepersonsdatasource.h"
++#include "backends/contactmatching_p.h"
+ 
+ #include "kpeople_debug.h"
+ 
+@@ -15,6 +17,7 @@
+ #include <QMap>
+ #include <QMutex>
+ #include <QMutexLocker>
++#include <QUrl>
+ 
+ using namespace KPeople;
+ 
+@@ -28,6 +31,11 @@ public:
+     void loadDataSourcePlugins();
+     // All data sources by source id, loading the plugins first if needed
+     QMap<QString, BasePersonsDataSource *> sources();
++    // The data source that a contact with these properties is added to, and the address book in it
++    BasePersonsDataSourceV2 *targetSource(const QVariantMap &properties, QString *addressBook);
++    // Contacts of sources without own lookup, kept for findContacts()
++    AllContactsMonitorPtr lookupMonitor(const QString &sourceId, BasePersonsDataSource *source);
++    QHash<QString, AllContactsMonitorPtr> lookupMonitors;
+ 
+     bool m_autoloadDataSourcePlugins = true;
+     bool m_loadedDataSourcePlugins = false;
+@@ -42,6 +50,7 @@ PersonPluginManagerPrivate::PersonPluginManagerPrivate()
+ 
+ PersonPluginManagerPrivate::~PersonPluginManagerPrivate()
+ {
++    lookupMonitors.clear();
+     qDeleteAll(dataSourcePlugins);
+ }
+ 
+@@ -80,6 +89,58 @@ QMap<QString, BasePersonsDataSource *> PersonPluginManagerPrivate::sources()
+     return ret;
+ }
+ 
++static QString defaultAddressBookOf(const QMap<QString, BasePersonsDataSource *> &sources)
++{
++    for (auto p : sources) {
++        if (auto v3 = qobject_cast<BasePersonsDataSourceV3 *>(p)) {
++            const QString book = v3->defaultAddressBook();
++            if (!book.isEmpty()) {
++                return book;
++            }
++        }
++    }
++    return QString();
++}
++
++BasePersonsDataSourceV2 *PersonPluginManagerPrivate::targetSource(const QVariantMap &properties, QString *addressBook)
++{
++    const auto all = sources();
++    *addressBook = properties.value(AbstractContact::AddressBookProperty).toString();
++    if (addressBook->isEmpty()) {
++        *addressBook = defaultAddressBookOf(all);
++    }
++    if (!addressBook->isEmpty()) {
++        // Never fall back to another source: the contact would end up where the user did not want it
++        return dynamic_cast<BasePersonsDataSourceV2 *>(all.value(QUrl(*addressBook).scheme()));
++    }
++    for (auto p : all) {
++        if (auto v2 = dynamic_cast<BasePersonsDataSourceV2 *>(p)) {
++            return v2;
++        }
++    }
++    return nullptr;
++}
++
++AllContactsMonitorPtr PersonPluginManagerPrivate::lookupMonitor(const QString &sourceId, BasePersonsDataSource *source)
++{
++    {
++        QMutexLocker locker(&m_mutex);
++        if (dataSourcePlugins.value(sourceId) != source) {
++            return AllContactsMonitorPtr();
++        }
++        if (const AllContactsMonitorPtr monitor = lookupMonitors.value(sourceId)) {
++            return monitor;
++        }
++    }
++    // created without the lock held, the source may load its contacts here
++    const AllContactsMonitorPtr monitor = source->allContactsMonitor();
++    QMutexLocker locker(&m_mutex);
++    if (dataSourcePlugins.value(sourceId) == source) {
++        lookupMonitors.insert(sourceId, monitor);
++    }
++    return monitor;
++}
++
+ void PersonPluginManager::setAutoloadDataSourcePlugins(bool autoloadDataSourcePlugins)
+ {
+     s_instance->m_autoloadDataSourcePlugins = autoloadDataSourcePlugins;
+@@ -92,12 +153,14 @@ void PersonPluginManager::addDataSource(const QString &sourceId, BasePersonsData
+         qCWarning(KPEOPLE_LOG) << "Attempting to load data source that is already loaded, overriding!";
+         s_instance->dataSourcePlugins[sourceId]->deleteLater();
+     }
++    s_instance->lookupMonitors.remove(sourceId);
+     s_instance->dataSourcePlugins.insert(sourceId, source);
+ }
+ 
+ void PersonPluginManager::setDataSourcePlugins(const QHash<QString, BasePersonsDataSource *> &dataSources)
+ {
+     QMutexLocker locker(&s_instance->m_mutex);
++    s_instance->lookupMonitors.clear();
+     qDeleteAll(s_instance->dataSourcePlugins);
+     s_instance->dataSourcePlugins = dataSources;
+     s_instance->m_loadedDataSourcePlugins = true;
+@@ -125,13 +188,63 @@ bool KPeople::PersonPluginManager::addContact(const QVariantMap &properties)
+ {
+     // The contact goes to one source only: with several writable sources, adding it to
+     // each of them would create the same contact several times.
++    QString addressBook;
++    BasePersonsDataSourceV2 *source = s_instance->targetSource(properties, &addressBook);
++    if (!source) {
++        return false;
++    }
++    if (addressBook.isEmpty()) {
++        return source->addContact(properties);
++    }
++    QVariantMap withAddressBook = properties;
++    withAddressBook.insert(AbstractContact::AddressBookProperty, addressBook);
++    return source->addContact(withAddressBook);
++}
++
++QString KPeople::PersonPluginManager::createContact(const QVariantMap &properties)
++{
++    QString addressBook;
++    auto source = qobject_cast<BasePersonsDataSourceV3 *>(s_instance->targetSource(properties, &addressBook));
++    if (!source || addressBook.isEmpty()) {
++        return QString();
++    }
++    QVariantMap withAddressBook = properties;
++    withAddressBook.insert(AbstractContact::AddressBookProperty, addressBook);
++    return source->createContact(withAddressBook);
++}
++
++QList<AddressBook> KPeople::PersonPluginManager::addressBooks()
++{
++    QList<AddressBook> books;
+     const auto sources = s_instance->sources();
+     for (auto p : sources) {
+-        if (auto v2 = dynamic_cast<BasePersonsDataSourceV2 *>(p)) {
+-            return v2->addContact(properties);
++        if (auto v3 = qobject_cast<BasePersonsDataSourceV3 *>(p)) {
++            books << v3->addressBooks();
++        }
++    }
++    return books;
++}
++
++QString KPeople::PersonPluginManager::defaultAddressBook()
++{
++    return defaultAddressBookOf(s_instance->sources());
++}
++
++QStringList KPeople::PersonPluginManager::findContacts(const QString &property, const QString &value)
++{
++    QStringList uris;
++    if (value.isEmpty()) {
++        return uris;
++    }
++    const auto sources = s_instance->sources();
++    for (auto it = sources.cbegin(); it != sources.cend(); ++it) {
++        if (auto v3 = qobject_cast<BasePersonsDataSourceV3 *>(it.value())) {
++            uris << v3->findContacts(property, value);
++        } else if (const AllContactsMonitorPtr monitor = s_instance->lookupMonitor(it.key(), it.value())) {
++            uris << ContactMatching::findContacts(monitor->contacts(), property, value);
+         }
+     }
+-    return false;
++    return uris;
+ }
+ 
+ bool KPeople::PersonPluginManager::deleteContact(const QString &uri)
+diff --git a/src/personpluginmanager.h b/src/personpluginmanager.h
+index 16829a4..4c3ba46 100644
+--- a/src/personpluginmanager.h
++++ b/src/personpluginmanager.h
+@@ -11,8 +11,11 @@
+ #include <kpeople/kpeople_export.h>
+ 
+ #include <QHash>
++#include <QStringList>
+ #include <QVariant>
+ 
++#include <kpeoplebackend/addressbook.h>
++
+ namespace KPeople
+ {
+ class AbstractPersonAction;
+@@ -71,8 +74,10 @@ public:
+     /*!
+      * Creates a contact with the specified \a properties
+      *
+-     * The contact is added to one writable data source only. Without further
+-     * information this is the first one by source id.
++     * The contact is described by its vCard in AbstractContact::VCardProperty and added
++     * to one data source only: to the address book given in
++     * AbstractContact::AddressBookProperty, otherwise to defaultAddressBook(), otherwise
++     * to the first writable data source by source id.
+      *
+      * Returns if it could be done successfully
+      *
+@@ -87,6 +92,50 @@ public:
+      * \since 5.62
+      */
+     static bool deleteContact(const QString &uri);
++
++    /*!
++     * Creates a contact with the specified \a properties like addContact(), in a data source
++     * with address books (BasePersonsDataSourceV3).
++     *
++     * Returns the URI of the new contact, or an empty string if it could not be created.
++     *
++     * \since 6.33
++     */
++    static QString createContact(const QVariantMap &properties);
++
++    /*!
++     * Returns the address books of all data sources that have address books
++     * (BasePersonsDataSourceV3), ordered by source id.
++     *
++     * \since 6.33
++     */
++    static QList<AddressBook> addressBooks();
++
++    /*!
++     * Returns the id of the address book that addContact() and createContact() use when no
++     * address book is given: the default address book of the first data source by source id
++     * that has one. Returns an empty string if there is none.
++     *
++     * \since 6.33
++     */
++    static QString defaultAddressBook();
++
++    /*!
++     * Returns the URIs of the contacts of all data sources whose \a property matches \a value.
++     *
++     * Supported are AbstractContact::PhoneNumberProperty (one of the phone numbers of the
++     * contact is the same number as \a value) and AbstractContact::EmailProperty (one of the
++     * email addresses equals \a value, ignoring case); other properties are compared as strings.
++     *
++     * Data sources with address books (BasePersonsDataSourceV3) answer from their own index.
++     * For other sources all their contacts are loaded once and kept for later lookups;
++     * phone numbers are then compared by their trailing digits.
++     *
++     * Use KPeople::personUriForContact() to get the person of a contact.
++     *
++     * \since 6.33
++     */
++    static QStringList findContacts(const QString &property, const QString &value);
+ };
+ }
+ 
+-- 
+2.53.0
+
