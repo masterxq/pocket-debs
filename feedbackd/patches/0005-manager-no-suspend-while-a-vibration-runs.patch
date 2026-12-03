@@ -1,23 +1,25 @@
 From: pocket-debs <masterxq@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 18:10:00 +0100
-Subject: [PATCH] manager: no suspend while a sound or a vibration plays
+Subject: [PATCH] manager: no suspend while a vibration runs
 Description:
- A suspend cut a notification sound or vibration short, for example when
- the phone woke up with the display off for a message and went back to
- sleep as soon as the application was done. The ringing of an incoming
- call could be cut the same way.
+ A suspend cut a vibration short and could leave the motor running, for
+ example when the phone woke up with the display off for a message and
+ went back to sleep as soon as the application was done. The vibration
+ of an incoming call could be cut the same way.
  .
- While an event has a running sound or vibra feedback, the manager now
- holds a block inhibitor of logind for sleep and releases it when the
- last such event ends. LED feedbacks, which may run until the user looks
- at the phone, do not keep the system awake.
+ While a vibra feedback runs, the manager now holds a block inhibitor of
+ logind for sleep and releases it when the last one ends. Sounds are
+ streams of the sound server; holding the system awake for a playback is
+ left to the session, which does it for every stream, not only for those
+ of feedbackd. LED feedbacks, which may run until the user looks at the
+ phone, do not keep the system awake.
 Author: masterxq <masterxq@users.noreply.github.com>
 Forwarded: no
 License: GPL-3.0-or-later (as the patched files)
-Last-Update: 2026-12-02
+Last-Update: 2026-12-03
 ---
 diff --git a/src/fbd-feedback-manager.c b/src/fbd-feedback-manager.c
-index 21b5463..00afa50 100644
+index 21b5463..662609d 100644
 --- a/src/fbd-feedback-manager.c
 +++ b/src/fbd-feedback-manager.c
 @@ -23,9 +23,12 @@
@@ -37,9 +39,9 @@ index 21b5463..00afa50 100644
    /* Sound feedbacks started for events */
    GSList                  *sound_feedbacks;
  
-+  /* Events with a running sound or vibra feedback; while there are any a
-+   * block inhibitor of logind keeps the system from suspending */
-+  GHashTable              *audible_events;
++  /* Running vibra feedbacks; while there are any a block inhibitor of
++   * logind keeps the system from suspending */
++  GHashTable              *vibra_feedbacks;
 +  GDBusConnection         *system_bus;
 +  GCancellable            *inhibit_cancel;
 +  int                      sleep_inhibitor;
@@ -48,7 +50,7 @@ index 21b5463..00afa50 100644
    /* Hardware interaction */
    GUdevClient             *client;
    FbdDevVibra             *vibra;
-@@ -189,6 +200,101 @@ init_devices (FbdFeedbackManager *self)
+@@ -189,6 +200,117 @@ init_devices (FbdFeedbackManager *self)
    }
  }
  
@@ -83,20 +85,21 @@ index 21b5463..00afa50 100644
 +    return;
 +  }
 +  self->sleep_inhibitor = fd;
-+  g_debug ("Suspend inhibited while feedback plays");
++  g_debug ("Suspend inhibited while a vibration runs");
 +  /* The feedback may have ended meanwhile */
 +  update_sleep_inhibitor (self);
 +}
 +
 +/*
-+ * A suspend would cut a sound or a vibration short (and might leave the
-+ * motor running): hold a block inhibitor of logind while one plays. LED
++ * A suspend would cut a vibration short and might leave the motor running:
++ * hold a block inhibitor of logind while one runs. Sounds are streams of
++ * the sound server, which the session holds awake for every playback; LED
 + * patterns may run until the user looks and do not keep the system awake.
 + */
 +static void
 +update_sleep_inhibitor (FbdFeedbackManager *self)
 +{
-+  gboolean needed = g_hash_table_size (self->audible_events) > 0;
++  gboolean needed = g_hash_table_size (self->vibra_feedbacks) > 0;
 +
 +  if (!needed && self->sleep_inhibitor >= 0) {
 +    close (self->sleep_inhibitor);
@@ -125,7 +128,7 @@ index 21b5463..00afa50 100644
 +                                            "org.freedesktop.login1.Manager",
 +                                            "Inhibit",
 +                                            g_variant_new ("(ssss)", "sleep", "feedbackd",
-+                                                           "Feedback is playing", "block"),
++                                                           "A vibration runs", "block"),
 +                                            G_VARIANT_TYPE ("(h)"),
 +                                            G_DBUS_CALL_FLAGS_NONE,
 +                                            -1,
@@ -136,42 +139,58 @@ index 21b5463..00afa50 100644
 +}
 +
 +
-+static gboolean
-+event_is_audible (FbdEvent *event)
++static void
++on_vibra_feedback_ended (FbdFeedbackManager *self, FbdFeedbackBase *feedback)
 +{
++  if (g_hash_table_remove (self->vibra_feedbacks, feedback))
++    update_sleep_inhibitor (self);
++}
++
++
++static void
++watch_vibra_feedbacks (FbdFeedbackManager *self, FbdEvent *event)
++{
++  gboolean added = FALSE;
++
 +  for (GSList *l = fbd_event_get_feedbacks (event); l; l = l->next) {
-+    if (FBD_IS_FEEDBACK_SOUND (l->data) || FBD_IS_FEEDBACK_VIBRA (l->data))
-+      return TRUE;
++    if (!FBD_IS_FEEDBACK_VIBRA (l->data) || fbd_feedback_get_ended (l->data))
++      continue;
++    g_hash_table_add (self->vibra_feedbacks, l->data);
++    g_signal_connect_object (l->data, "ended", G_CALLBACK (on_vibra_feedback_ended), self,
++                             G_CONNECT_SWAPPED);
++    added = TRUE;
 +  }
-+  return FALSE;
++  if (added)
++    update_sleep_inhibitor (self);
 +}
 +
 +
  static void
  on_event_feedbacks_ended (FbdFeedbackManager *self, FbdEvent *event)
  {
-@@ -211,6 +317,9 @@ on_event_feedbacks_ended (FbdFeedbackManager *self, FbdEvent *event)
+@@ -210,6 +332,13 @@ on_event_feedbacks_ended (FbdFeedbackManager *self, FbdEvent *event)
+                                           fbd_event_get_end_reason (event));
  
    g_debug ("All feedbacks for event %d finished", event_id);
-   g_hash_table_remove (self->events, GUINT_TO_POINTER (event_id));
 +
-+  if (g_hash_table_remove (self->audible_events, GUINT_TO_POINTER (event_id)))
-+    update_sleep_inhibitor (self);
++  /* The feedbacks go with the event */
++  for (GSList *l = fbd_event_get_feedbacks (event); l; l = l->next) {
++    if (g_hash_table_remove (self->vibra_feedbacks, l->data))
++      update_sleep_inhibitor (self);
++  }
++
+   g_hash_table_remove (self->events, GUINT_TO_POINTER (event_id));
  }
  
- static void
-@@ -552,6 +661,10 @@ fbd_feedback_manager_handle_trigger_feedback (LfbGdbusFeedback      *object,
-                              (GCallback) on_event_feedbacks_ended,
+@@ -553,6 +682,7 @@ fbd_feedback_manager_handle_trigger_feedback (LfbGdbusFeedback      *object,
                               self,
                               G_CONNECT_SWAPPED);
-+    if (event_is_audible (event)) {
-+      g_hash_table_add (self->audible_events, GUINT_TO_POINTER (event_id));
-+      update_sleep_inhibitor (self);
-+    }
      fbd_event_run_feedbacks (event);
++    watch_vibra_feedbacks (self, event);
      watch_client (self, invocation);
    } else {
-@@ -622,6 +735,15 @@ fbd_feedback_manager_dispose (GObject *object)
+     g_hash_table_remove (self->events, GUINT_TO_POINTER (event_id));
+@@ -622,6 +752,15 @@ fbd_feedback_manager_dispose (GObject *object)
  {
    FbdFeedbackManager *self = FBD_FEEDBACK_MANAGER (object);
  
@@ -182,16 +201,16 @@ index 21b5463..00afa50 100644
 +    self->sleep_inhibitor = -1;
 +  }
 +  g_clear_object (&self->system_bus);
-+  g_clear_pointer (&self->audible_events, g_hash_table_destroy);
++  g_clear_pointer (&self->vibra_feedbacks, g_hash_table_destroy);
 +
    g_clear_object (&self->haptic_manager);
    g_clear_object (&self->vibra_feedback);
    g_slist_free_full (self->sound_feedbacks, g_object_unref);
-@@ -678,6 +800,9 @@ fbd_feedback_manager_init (FbdFeedbackManager *self)
+@@ -678,6 +817,9 @@ fbd_feedback_manager_init (FbdFeedbackManager *self)
                                           g_str_equal,
                                           g_free,
                                           free_client_watch);
-+  self->audible_events = g_hash_table_new (g_direct_hash, g_direct_equal);
++  self->vibra_feedbacks = g_hash_table_new (g_direct_hash, g_direct_equal);
 +  self->inhibit_cancel = g_cancellable_new ();
 +  self->sleep_inhibitor = -1;
  }
