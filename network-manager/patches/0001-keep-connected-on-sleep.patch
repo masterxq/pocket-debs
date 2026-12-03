@@ -1,0 +1,142 @@
+Description: Devices that keep their connection across system sleep
+ New device setting keep-connected-on-sleep (NetworkManager.conf, [device]
+ sections). A hardware device with it set is not taken down before a system
+ suspend and not taken down after the resume, also when it has wake-on-LAN or
+ wake-on-WLAN enabled. NetworkManager otherwise disconnects every hardware
+ device before a suspend and reconnects it after the resume.
+ .
+ Meant for devices that stay powered while the system sleeps and wake it on
+ incoming traffic, such as the modem of a phone: with ModemManager in quick
+ suspend/resume mode the bearer stays up, incoming data wakes the system and
+ the connection is there right after the resume.
+ .
+ Such a device is checked for autoconnect after the resume: when it lost its
+ connection while the system slept (e.g. the network ended the modem's
+ bearer), autoconnect could not start then, and unlike the other devices it is
+ not managed anew on wake.
+Author: pocket-debs
+Forwarded: no
+License: GPL-2.0-or-later
+---
+diff --git a/man/NetworkManager.conf.xml b/man/NetworkManager.conf.xml
+index 6a8de8d..c9ce783 100644
+--- a/man/NetworkManager.conf.xml
++++ b/man/NetworkManager.conf.xml
+@@ -1391,6 +1391,27 @@ managed=1
+             </para>
+           </listitem>
+         </varlistentry>
++        <varlistentry id="keep-connected-on-sleep">
++          <term><varname>keep-connected-on-sleep</varname></term>
++          <listitem>
++            <para>
++              A boolean value indicating whether the device keeps its
++              connection while the system sleeps. By default, NetworkManager
++              disconnects all hardware devices before a system suspend and
++              reconnects them after resume. A device with
++              <literal>keep-connected-on-sleep</literal> set to
++              <literal>yes</literal> is left untouched across the suspend,
++              also when it has wake-on-LAN or wake-on-WLAN enabled. This is
++              meant for devices that stay powered during the suspend and
++              wake the system on incoming traffic, such as the modem of a
++              phone (with ModemManager in quick suspend/resume mode).
++              After the resume the device is checked for autoconnect,
++              in case it lost its connection while the system slept.
++              Software devices are not affected; they are never taken down
++              for a suspend. Defaults to <literal>no</literal>.
++            </para>
++          </listitem>
++        </varlistentry>
+         <varlistentry id="allowed-connections">
+           <term><varname>allowed-connections</varname></term>
+           <listitem>
+diff --git a/src/core/nm-config.c b/src/core/nm-config.c
+index 85e36ac..e5f28f0 100644
+--- a/src/core/nm-config.c
++++ b/src/core/nm-config.c
+@@ -896,6 +896,7 @@ static const ConfigGroup config_groups[] = {
+                              NM_CONFIG_KEYFILE_KEY_DEVICE_MANAGED,
+                              NM_CONFIG_KEYFILE_KEY_DEVICE_SRIOV_NUM_VFS,
+                              NM_CONFIG_KEYFILE_KEY_DEVICE_KEEP_CONFIGURATION,
++                             NM_CONFIG_KEYFILE_KEY_DEVICE_KEEP_CONNECTED_ON_SLEEP,
+                              NM_CONFIG_KEYFILE_KEY_DEVICE_ALLOWED_CONNECTIONS,
+                              NM_CONFIG_KEYFILE_KEY_DEVICE_WIFI_BACKEND,
+                              NM_CONFIG_KEYFILE_KEY_DEVICE_WIFI_SCAN_RAND_MAC_ADDRESS,
+diff --git a/src/core/nm-manager.c b/src/core/nm-manager.c
+index 31b6c25..2aba28c 100644
+--- a/src/core/nm-manager.c
++++ b/src/core/nm-manager.c
+@@ -2320,6 +2320,19 @@ device_is_wake_on_lan(NMPlatform *platform, NMDevice *device)
+     return nm_platform_link_get_wake_on_lan(platform, ifindex);
+ }
+ 
++static gboolean
++device_keeps_connection_on_sleep(NMDevice *device)
++{
++    if (nm_device_is_software(device))
++        return FALSE;
++    return nm_config_data_get_device_config_boolean_by_device(
++        NM_CONFIG_GET_DATA,
++        NM_CONFIG_KEYFILE_KEY_DEVICE_KEEP_CONNECTED_ON_SLEEP,
++        device,
++        FALSE,
++        TRUE);
++}
++
+ static void
+ remove_device(NMManager *self, NMDevice *device, gboolean quitting)
+ {
+@@ -7385,6 +7398,14 @@ do_sleep_wake(NMManager *self, gboolean sleeping_changed)
+                       nm_device_get_ip_iface(device));
+                 continue;
+             }
++            /* Devices configured to keep their connection stay up across the system
++             * sleep; incoming traffic wakes the system through them. */
++            if (suspending && device_keeps_connection_on_sleep(device)) {
++                _LOGD(LOGD_SUSPEND,
++                      "sleep: device %s keeps its connection, skipping",
++                      nm_device_get_ip_iface(device) ?: nm_device_get_iface(device));
++                continue;
++            }
+ 
+             _handle_device_takedown(self, device, suspending, FALSE);
+         }
+@@ -7403,7 +7424,8 @@ do_sleep_wake(NMManager *self, gboolean sleeping_changed)
+                 /* Belatedly take down Wake-on-LAN devices; ideally we wouldn't have to do this
+                  * but for now it's the only way to make sure we re-check their connectivity.
+                  */
+-                if (device_is_wake_on_lan(priv->platform, device))
++                if (device_is_wake_on_lan(priv->platform, device)
++                    && !device_keeps_connection_on_sleep(device))
+                     nm_device_set_unmanaged_by_flags(device,
+                                                      NM_UNMANAGED_MANAGER_DISABLED,
+                                                      NM_UNMAN_FLAG_OP_SET_UNMANAGED,
+@@ -7480,6 +7502,16 @@ do_sleep_wake(NMManager *self, gboolean sleeping_changed)
+     }
+ 
+     nm_manager_update_state(self);
++
++    /* A device that kept its connection may have lost it while the system
++     * slept. Autoconnect does not run while asleep and the device is not
++     * re-managed on wake, so check it now. */
++    if (waking_from_suspend && !manager_is_disabled(self)) {
++        c_list_for_each_entry (device, &priv->devices_lst_head, devices_lst) {
++            if (device_keeps_connection_on_sleep(device))
++                nm_manager_device_recheck_auto_activate_schedule(self, device);
++        }
++    }
+ }
+ 
+ static void
+diff --git a/src/libnm-base/nm-config-base.h b/src/libnm-base/nm-config-base.h
+index 07e3fe3..27b15dc 100644
+--- a/src/libnm-base/nm-config-base.h
++++ b/src/libnm-base/nm-config-base.h
+@@ -68,6 +68,7 @@
+ #define NM_CONFIG_KEYFILE_KEY_DEVICE_CHECK_CONNECTIVITY         "check-connectivity"
+ #define NM_CONFIG_KEYFILE_KEY_DEVICE_SRIOV_NUM_VFS              "sriov-num-vfs"
+ #define NM_CONFIG_KEYFILE_KEY_DEVICE_KEEP_CONFIGURATION         "keep-configuration"
++#define NM_CONFIG_KEYFILE_KEY_DEVICE_KEEP_CONNECTED_ON_SLEEP    "keep-connected-on-sleep"
+ #define NM_CONFIG_KEYFILE_KEY_DEVICE_ALLOWED_CONNECTIONS        "allowed-connections"
+ #define NM_CONFIG_KEYFILE_KEY_DEVICE_WIFI_BACKEND               "wifi.backend"
+ #define NM_CONFIG_KEYFILE_KEY_DEVICE_WIFI_SCAN_RAND_MAC_ADDRESS "wifi.scan-rand-mac-address"
