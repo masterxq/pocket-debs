@@ -1,0 +1,381 @@
+Description: wakeup_count before every suspend, without blocking the daemon
+ The helper wrote /sys/power/wakeup_count only for s2idle, and SuspendSession
+ waited for it in a nested event loop. Without the protocol the kernel ignores
+ wakeup events of drivers during the suspend: a key press, a network packet or
+ a modem message that arrives after the decision to suspend is handled only
+ after the next wakeup.
+ .
+ The helper now takes the count for every sleep mode. It reads wakeup_count
+ with a time limit (a wakeup event in progress: "busy"), writes it back (an
+ event in between: "changed") and leaves it alone when a kernel wakeup source
+ has been active for long ("stuck"), as the protocol would then hold back
+ every suspend. SuspendSession runs it asynchronously before the suspend; when
+ a wakeup event is pending it asks again after 1 s, at most three times, and
+ drops the suspend when the wake state changed or user input came meanwhile.
+ Stuck and pending sources are logged by name.
+Author: pocket-debs
+Forwarded: no
+License: GPL-2.0-or-later
+---
+diff --git a/daemon/actions/bundled/suspendsession.cpp b/daemon/actions/bundled/suspendsession.cpp
+index 055813c..d9a15b8 100644
+--- a/daemon/actions/bundled/suspendsession.cpp
++++ b/daemon/actions/bundled/suspendsession.cpp
+@@ -6,8 +6,6 @@
+ 
+ #include "suspendsession.h"
+ 
+-#include <QFile>
+-
+ #include <PowerDevilProfileSettings.h>
+ #include <powerdevil_debug.h>
+ #include <powerdevilcore.h>
+@@ -32,14 +30,22 @@ using namespace Qt::StringLiterals;
+ static constexpr std::chrono::milliseconds s_idleSuspendCheck = 5s;
+ 
+ #ifdef Q_OS_LINUX
+-// true if the kernel uses s2idle for "mem" (the selected mode in /sys/power/mem_sleep is "[s2idle]")
+-static bool s2idleSelected()
++// the wakeup count helper waits this long for a wakeup event in progress to end
++static constexpr std::chrono::milliseconds s_wakeupCountWait = 2s;
++// a kernel wakeup source active this long counts as stuck: the suspend goes ahead without the wakeup count
++static constexpr std::chrono::milliseconds s_wakeupSourceStuck = 10s;
++// a suspend held back by a wakeup event is requested again after this time, at most this often in a row
++static constexpr std::chrono::milliseconds s_wakeupCountRetry = 1s;
++static constexpr int s_wakeupCountAttempts = 3;
++
++static QString describeWakeupSources(const QVariant &sources)
+ {
+-    QFile memSleep(QStringLiteral("/sys/power/mem_sleep"));
+-    if (!memSleep.open(QIODevice::ReadOnly)) {
+-        return true;
++    QStringList res;
++    const QVariantMap map = sources.toMap();
++    for (auto it = map.cbegin(); it != map.cend(); ++it) {
++        res << u"%1 (%2 ms)"_s.arg(it.key()).arg(it.value().toLongLong());
+     }
+-    return memSleep.readAll().contains("[s2idle]");
++    return res.join(u", "_s);
+ }
+ #endif
+ 
+@@ -57,7 +63,15 @@ SuspendSession::SuspendSession(QObject *parent)
+     connect(core()->suspendController(), &SuspendController::aboutToSuspend, this, [this]() {
+         m_isAboutToSuspend = true;
+         m_idleSuspendCheckTimer.stop();
++        m_wakeupCountRetryTimer.stop();
++    });
++#ifdef Q_OS_LINUX
++    m_wakeupCountRetryTimer.setSingleShot(true);
++    m_wakeupCountRetryTimer.setInterval(s_wakeupCountRetry);
++    connect(&m_wakeupCountRetryTimer, &QTimer::timeout, this, [this]() {
++        takeWakeupCount(m_wakeupCountArgs);
+     });
++#endif
+     // logind rejects a suspend while a block inhibitor exists, which PolicyAgent learns about only asynchronously.
+     // The idle timeout that requested it has been reached and would be reported again only after user input: count
+     // the idle time again instead of staying awake until then.
+@@ -87,6 +101,10 @@ SuspendSession::~SuspendSession() = default;
+ void SuspendSession::onWakeupFromIdle()
+ {
+     m_fadeEffect->stop();
++    // user input while the wakeup count was taken: the suspend it was taken for is no longer wanted
++    if (m_wakeupCountJob || m_wakeupCountRetryTimer.isActive()) {
++        m_wakeupCountCancelled = true;
++    }
+ }
+ 
+ void SuspendSession::onIdleTimeout(std::chrono::milliseconds timeout)
+@@ -127,18 +145,19 @@ void SuspendSession::triggerImpl(const QVariantMap &args)
+         }
+ 
+ #ifdef Q_OS_LINUX
+-        // the helper only writes wakeup_count for s2idle; starting it for any other sleep mode costs a D-Bus
+-        // activation and a polkit check on every suspend for nothing
+-        if (s2idleSelected()) {
+-            KAuth::Action wakeupCountAction(QStringLiteral("org.kde.powerdevil.wakeupsourcehelper.setwakeupcount"));
+-            wakeupCountAction.setHelperId(QStringLiteral("org.kde.powerdevil.wakeupsourcehelper"));
+-
+-            KAuth::ExecuteJob *job = wakeupCountAction.execute();
+-            if (!job->exec()) {
+-                // For now do not abort the suspend here,
+-                // if something wrong happened kernel will abort sleep anyway
+-                qCWarning(POWERDEVIL) << "Failed to write wakeup_count:" << job->errorString();
+-            }
++        // wakeup_count first, for every sleep mode: a wakeup event from now on aborts the suspend in the kernel
++        // instead of waiting for the next wakeup. Asynchronous, as the helper may wait for an event in progress.
++        if (m_wakeupCountJob || m_wakeupCountRetryTimer.isActive()) {
++            qCDebug(POWERDEVIL) << "Not suspending again, the wakeup count is being taken";
++            return;
++        }
++        if (!args.value(u"WakeupCountTaken"_s).toBool()) {
++            m_wakeupCountArgs = args;
++            m_wakeupCountAttempts = 0;
++            m_wakeupCountCancelled = false;
++            m_wakeupCountSequence = core()->wakeStateController()->sequence();
++            takeWakeupCount(args);
++            return;
+         }
+ #endif
+     }
+@@ -183,6 +202,51 @@ void SuspendSession::triggerImpl(const QVariantMap &args)
+     }
+ }
+ 
++#ifdef Q_OS_LINUX
++void SuspendSession::takeWakeupCount(const QVariantMap &args)
++{
++    ++m_wakeupCountAttempts;
++    KAuth::Action wakeupCountAction(QStringLiteral("org.kde.powerdevil.wakeupsourcehelper.setwakeupcount"));
++    wakeupCountAction.setHelperId(QStringLiteral("org.kde.powerdevil.wakeupsourcehelper"));
++    wakeupCountAction.setArguments({
++        {u"maxWait"_s, qlonglong(s_wakeupCountWait.count())},
++        {u"stuckAfter"_s, qlonglong(s_wakeupSourceStuck.count())},
++    });
++    KAuth::ExecuteJob *job = wakeupCountAction.execute();
++    m_wakeupCountJob = job;
++    connect(job, &KJob::result, this, [this, job, args]() {
++        m_wakeupCountJob = nullptr;
++        if (m_wakeupCountCancelled || core()->wakeStateController()->sequence() != m_wakeupCountSequence) {
++            qCDebug(POWERDEVIL) << "Not suspending, the wake state changed while the wakeup count was taken";
++            return;
++        }
++        if (job->error()) {
++            // without the protocol, as before
++            qCWarning(POWERDEVIL) << "Failed to write wakeup_count:" << job->errorString();
++        } else {
++            const QVariantMap data = job->data();
++            const QString result = data.value(u"result"_s).toString();
++            if (result == u"stuck"_s) {
++                qCWarning(POWERDEVIL).noquote() << "Suspending without wakeup_count, wakeup sources active for long:"
++                                                << describeWakeupSources(data.value(u"stuck"_s));
++            } else if (result == u"busy"_s || result == u"changed"_s) {
++                const bool again = m_wakeupCountAttempts < s_wakeupCountAttempts;
++                qCInfo(POWERDEVIL).noquote() << "Not suspending yet, a wakeup event" << (result == u"busy"_s ? u"is in progress"_s : u"came in"_s)
++                                             << (again ? u"(trying again);"_s : u"(giving up);"_s) << describeWakeupSources(data.value(u"active"_s));
++                if (again) {
++                    m_wakeupCountRetryTimer.start();
++                }
++                return;
++            }
++        }
++        QVariantMap taken = args;
++        taken[u"WakeupCountTaken"_s] = true;
++        triggerImpl(taken);
++    });
++    job->start();
++}
++#endif
++
+ bool SuspendSession::loadAction(const PowerDevil::ProfileSettings &profileSettings)
+ {
+     m_sleepMode = static_cast<PowerDevil::SleepMode>(profileSettings.sleepMode());
+diff --git a/daemon/actions/bundled/suspendsession.h b/daemon/actions/bundled/suspendsession.h
+index 51c186a..860fe82 100644
+--- a/daemon/actions/bundled/suspendsession.h
++++ b/daemon/actions/bundled/suspendsession.h
+@@ -9,8 +9,12 @@
+ #include <powerdevilaction.h>
+ #include <powerdevilenums.h>
+ 
++#include <QPointer>
+ #include <QScopedPointer>
+ #include <QTimer>
++#include <QVariantMap>
++
++class KJob;
+ 
+ namespace PowerDevil
+ {
+@@ -46,6 +50,11 @@ Q_SIGNALS:
+ private Q_SLOTS:
+     void triggerSuspendSession(PowerDevil::PowerButtonAction action);
+ 
++private:
++#ifdef Q_OS_LINUX
++    void takeWakeupCount(const QVariantMap &args);
++#endif
++
+ private:
+     std::chrono::milliseconds m_idleTime{0};
+     bool m_isAboutToSuspend = false;
+@@ -54,6 +63,14 @@ private:
+     QScopedPointer<PowerDevil::KWinKScreenHelperEffect> m_fadeEffect;
+     // runs from an automatic suspend request until PrepareForSleep
+     QTimer m_idleSuspendCheckTimer;
++    // wakeup_count before every suspend: the running helper, the request it is taken for, the attempts so far,
++    // the wake state it was started in and whether user input came in the meantime
++    QPointer<KJob> m_wakeupCountJob;
++    QVariantMap m_wakeupCountArgs;
++    int m_wakeupCountAttempts = 0;
++    quint64 m_wakeupCountSequence = 0;
++    bool m_wakeupCountCancelled = false;
++    QTimer m_wakeupCountRetryTimer;
+ };
+ 
+ }
+diff --git a/daemon/wakeupsourcehelper.cpp b/daemon/wakeupsourcehelper.cpp
+index 42a9eeb..2731c45 100644
+--- a/daemon/wakeupsourcehelper.cpp
++++ b/daemon/wakeupsourcehelper.cpp
+@@ -10,67 +10,120 @@
+ 
+ #include <QDir>
+ #include <QFile>
+-#include <QRegularExpression>
++
++#include <cerrno>
++#include <csignal>
++#include <cstring>
++#include <fcntl.h>
++#include <sys/time.h>
++#include <unistd.h>
+ 
+ using namespace Qt::StringLiterals;
+ 
+ static const QString s_wakeupCountSysFsPath = QStringLiteral("/sys/power/wakeup_count");
+-static const QString s_memSleepModeSysFsPath = QStringLiteral("/sys/power/mem_sleep");
++static const QString s_wakeupSourcesSysFsPath = QStringLiteral("/sys/class/wakeup");
++
++// the alarm only interrupts the blocking read of wakeup_count
++static void onAlarm(int)
++{
++}
++
++// the kernel wakeup sources that are active right now, with the time in ms since they became active
++static QVariantMap activeWakeupSources()
++{
++    QVariantMap active;
++    const QDir dir(s_wakeupSourcesSysFsPath);
++    const QStringList entries = dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
++    for (const QString &entry : entries) {
++        QFile activeTime(dir.filePath(entry + u"/active_time_ms"_s));
++        if (!activeTime.open(QIODevice::ReadOnly)) {
++            continue;
++        }
++        const qlonglong ms = activeTime.readAll().trimmed().toLongLong();
++        if (ms <= 0) {
++            continue;
++        }
++        QFile nameFile(dir.filePath(entry + u"/name"_s));
++        const QString name = nameFile.open(QIODevice::ReadOnly) ? QString::fromUtf8(nameFile.readAll().trimmed()) : entry;
++        active.insert(name, ms);
++    }
++    return active;
++}
+ 
+ WakeupSourceHelper::WakeupSourceHelper(QObject *parent)
+     : QObject(parent)
+ {
+ }
+ 
++// The wakeup_count protocol of the kernel: read the count once no wakeup event is in progress and write it back.
++// A wakeup event after that aborts the next suspend instead of being lost until the following wakeup. The reply
++// carries "result": "written"; "busy" when a wakeup event was still in progress after maxWait ms; "changed" when one
++// came between reading and writing; "stuck" (nothing written) when a wakeup source has been active for stuckAfter ms
++// or longer, as the protocol would hold back every suspend then. "active" or "stuck" name the sources with the
++// time in ms since they became active.
+ ActionReply WakeupSourceHelper::setwakeupcount(const QVariantMap &args)
+ {
+-    Q_UNUSED(args)
++    const int maxWait = args.value(u"maxWait"_s, 2000).toInt();
++    const qlonglong stuckAfter = args.value(u"stuckAfter"_s, 10000).toLongLong();
+ 
+-    // First check if current suspend mode is s2idle, then only proceed further
+-    QFile memSleepFile(s_memSleepModeSysFsPath);
+-    if (!memSleepFile.open(QIODevice::ReadOnly)) {
+-        auto reply = ActionReply::HelperErrorReply();
+-        reply.setErrorDescription(QStringLiteral("Failed to get current sleep mode, skipping wakeup source helper"));
+-        return reply;
+-    }
+-
+-    QString sleepMode;
+-    QTextStream memSleepStream(&memSleepFile);
+-
+-    // text will be in form of "s2idle [deep]", we want to check current mode.
+-    QRegularExpression re(uR"(\[(\w+)\])"_s);
+-    QRegularExpressionMatch match = re.match(memSleepStream.readLine());
+-    if (match.hasMatch()) {
+-        sleepMode = match.captured(1);
+-    }
++    ActionReply reply = ActionReply::SuccessReply();
+ 
+-    if (sleepMode != QLatin1StringView("s2idle")) {
+-        // Since currently there are platform bugs with deep mode
+-        // let's skip writing wakeup count.
+-        return ActionReply::SuccessReply();
++    QVariantMap stuck;
++    const QVariantMap active = activeWakeupSources();
++    for (auto it = active.cbegin(); it != active.cend(); ++it) {
++        if (it.value().toLongLong() >= stuckAfter) {
++            stuck.insert(it.key(), it.value());
++        }
+     }
+-
+-    QFile wakeupFile(s_wakeupCountSysFsPath);
+-    // If wakeup_count can not be opened, it may mean something is running suspend already
+-    if (!wakeupFile.open(QIODevice::ReadWrite)) {
+-        auto reply = ActionReply::HelperErrorReply();
+-        reply.setErrorDescription(QStringLiteral("Failed to open wakeup_count, suspend maybe already in progress"));
++    if (!stuck.isEmpty()) {
++        reply.addData(u"result"_s, u"stuck"_s);
++        reply.addData(u"stuck"_s, stuck);
+         return reply;
+     }
+ 
+-    // Read current wakeup count
+-    int wakeupCount = -1;
+-    QTextStream stream(&wakeupFile);
+-    stream >> wakeupCount;
++    const int fd = open(QFile::encodeName(s_wakeupCountSysFsPath).constData(), O_RDWR | O_CLOEXEC);
++    if (fd < 0) {
++        auto error = ActionReply::HelperErrorReply();
++        error.setErrorDescription(u"Failed to open wakeup_count: "_s + QString::fromLocal8Bit(strerror(errno)));
++        return error;
++    }
+ 
+-    // write same count
+-    if (wakeupFile.write(QByteArray::number(wakeupCount)) == -1) {
+-        auto reply = ActionReply::HelperErrorReply();
+-        reply.setErrorDescription(QStringLiteral("Failed to write wakeup_count, wakeup_count may have changed in between"));
+-        return reply;
++    // the read blocks while a wakeup event is in progress
++    struct sigaction action = {};
++    action.sa_handler = onAlarm;
++    sigemptyset(&action.sa_mask);
++    sigaction(SIGALRM, &action, nullptr);
++    struct itimerval timer = {};
++    timer.it_value.tv_sec = maxWait / 1000;
++    timer.it_value.tv_usec = (maxWait % 1000) * 1000;
++    setitimer(ITIMER_REAL, &timer, nullptr);
++    char count[32] = {};
++    const ssize_t len = read(fd, count, sizeof(count) - 1);
++    const int readError = errno;
++    timer = {};
++    setitimer(ITIMER_REAL, &timer, nullptr);
++
++    if (len <= 0) {
++        close(fd);
++        if (len < 0 && readError == EINTR) {
++            reply.addData(u"result"_s, u"busy"_s);
++            reply.addData(u"active"_s, activeWakeupSources());
++            return reply;
++        }
++        auto error = ActionReply::HelperErrorReply();
++        error.setErrorDescription(u"Failed to read wakeup_count: "_s + QString::fromLocal8Bit(strerror(readError)));
++        return error;
+     }
+ 
+-    return ActionReply::SuccessReply();
++    // the kernel refuses the same count if a wakeup event came in between
++    const size_t countLen = strcspn(count, "\n");
++    const bool written = lseek(fd, 0, SEEK_SET) == 0 && write(fd, count, countLen) == ssize_t(countLen);
++    close(fd);
++    reply.addData(u"result"_s, written ? u"written"_s : u"changed"_s);
++    if (!written) {
++        reply.addData(u"active"_s, activeWakeupSources());
++    }
++    return reply;
+ }
+ 
+ KAUTH_HELPER_MAIN("org.kde.powerdevil.wakeupsourcehelper", WakeupSourceHelper)
