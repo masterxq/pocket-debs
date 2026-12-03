@@ -4,7 +4,8 @@
 # interaktiv. Laeuft auf amd64 (Bau unter qemu-user-binfmt) und nativ auf arm64.
 # Zwei Arten von Rezepten: Debian (DEBIAN= in paket.conf: Quellpaket der Suite plus Patches, Fassung
 # <debian>+pd<n>) und Git (GIT= und COMMIT= dazu: Quelltext eines Upstream-Commits mit der Paketierung des
-# Debian-Quellpakets, Fassung [<epoche>:]<git_fassung>.git<datum>.<commit>-0pd<n>; siehe bau-innen-git.sh).
+# Debian-Quellpakets, Fassung [<epoche>:]<git_fassung>.git<datum>.<commit>-0pd<n>; siehe bau-innen-git.sh). Ein
+# Git-Rezept ohne DEBIAN bringt seine Paketierung selbst mit (<quelle>/debian/), fuer Software, die Debian nicht hat.
 # Rezepte koennen in einem anderen Repository liegen (PAKETE_REZEPTE=<ordner> mit pakete.conf und <quelle>/paket.conf);
 # Dockerfile und bau-innen*.sh kommen immer von hier.
 #
@@ -90,6 +91,7 @@ lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf; ART=deb
 	QUELLE= DEBIAN= DSC_SHA256= REVISION= OPTIONEN=nocheck PROFILE= BAUART=source,any IMAGE= IMAGE_AN=0 STATUS=aktiv DATEIEN_KOPF= CHANGELOG= PRUEFEN= FEHLT_ERLAUBT=
 	GIT= COMMIT= GIT_ZWEIG=master GIT_FASSUNG= GIT_DATUM= NATIV_FASSUNG= DEBIAN_PATCHES_AUS= BAUT_AUF=
 	. "$R/$q/paket.conf"
+	PAKETIERUNG=debian
 	[ "$QUELLE" = "$q" ] || fehler "$q/paket.conf: QUELLE=$QUELLE passt nicht zum Ordner"
 	[ -n "$REVISION" ] || fehler "$q/paket.conf: REVISION fehlt"
 	OHNE_EPOCHE=${DEBIAN#*:}
@@ -103,6 +105,13 @@ lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf; ART=deb
 		[[ $GIT_DATUM =~ ^[0-9]{8}$ ]] || fehler "$q/paket.conf: GIT_DATUM (JJJJMMTT) fehlt"
 		[[ $GIT_FASSUNG =~ ^[0-9][A-Za-z0-9.~]*$ ]] || fehler "$q/paket.conf: GIT_FASSUNG fehlt oder ist ungueltig"
 		[ -z "$NATIV_FASSUNG" ] || fehler "$q/paket.conf: GIT und NATIV_FASSUNG schliessen sich aus"
+		if [ -z "$DEBIAN" ]; then
+			# eigene Paketierung unter <quelle>/debian/ statt der eines Debian-Quellpakets
+			PAKETIERUNG=eigen
+			[ -f "$R/$q/debian/control" ] || fehler "$q/paket.conf: ohne DEBIAN gehoert die Paketierung nach $q/debian/"
+			[ -z "$DSC_SHA256$DEBIAN_PATCHES_AUS" ] || fehler "$q/paket.conf: DSC_SHA256 und DEBIAN_PATCHES_AUS nur mit DEBIAN"
+			[ ! -d "$R/$q/debian-patches" ] || fehler "$q: debian-patches/ nur mit DEBIAN (eigene Paketierung direkt in $q/debian/ aendern)"
+		fi
 		UPSTREAM_FASSUNG=$GIT_FASSUNG.git$GIT_DATUM.${COMMIT:0:7}
 		FASSUNG=$e$UPSTREAM_FASSUNG-0$VERSION_TAG$REVISION
 	elif [ -n "$NATIV_FASSUNG" ]; then
@@ -114,12 +123,13 @@ lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf; ART=deb
 		FASSUNG=$e$NATIV_FASSUNG~$VERSION_TAG$REVISION
 	else
 		ART=debian
+		[ -n "$DEBIAN" ] || fehler "$q/paket.conf: DEBIAN fehlt"
 		FASSUNG=$DEBIAN+$VERSION_TAG$REVISION
 	fi
 	FASSUNG=$FASSUNG${PAKETE_TEST:+~test.${PAKETE_TEST:0:7}}
 	FASSUNG_DATEI=${FASSUNG#*:}
 	export QUELLE DEBIAN FASSUNG OPTIONEN PROFILE BAUART MAINTAINER SUITE CHANGELOG DATEIEN_KOPF FEHLT_ERLAUBT
-	export GIT COMMIT GIT_FASSUNG DEBIAN_PATCHES_AUS FEHLT_ERLAUBT_ALLE
+	export GIT COMMIT GIT_FASSUNG DEBIAN_PATCHES_AUS FEHLT_ERLAUBT_ALLE PAKETIERUNG
 	POOL=$(pool "$QUELLE")
 }
 pool() { case $1 in lib?*) echo "main/${1:0:4}/$1" ;; *) echo "main/${1:0:1}/$1" ;; esac; }
@@ -226,7 +236,8 @@ reihenfolge() {   # reihenfolge <quelle...>: dieselben Quellen, jede nach denen,
 # Nicht enthalten: bau.sh (Aufrufschicht), der Stand des Bau-Images und der Bauabhaengigkeiten im Spiegel zum
 # Bauzeitpunkt (fest nur mit SNAPSHOT); nach einem neuen Bau-Image mit --neu bauen.
 # Git-Rezepte: statt bau-innen.sh bau-innen-git.sh (COMMIT steht in paket.conf). BAUT_AUF: die Schluessel der
-# Pakete, auf denen das Rezept baut (ein neuer Stand dort baut es neu).
+# Pakete, auf denen das Rezept baut (ein neuer Stand dort baut es neu). Eigene Paketierung: alle Dateien unter
+# <quelle>/debian/.
 schluessel_teile() {
 	local f q a= innen=bau-innen.sh
 	[ "$ART" = debian ] || innen=bau-innen-git.sh
@@ -235,6 +246,7 @@ schluessel_teile() {
 	(cd "$R" && sha256sum pakete.conf) && (cd "$M" && sha256sum Dockerfile "$innen") \
 		&& (cd "$R" && sha256sum "$QUELLE/paket.conf" && { find "$QUELLE/patches" "$QUELLE/debian-patches" -maxdepth 1 -type f -name '*.patch' 2>/dev/null || true; } | LC_ALL=C sort | xargs -r sha256sum)
 	dateien | while read -r f; do echo "$(sha256sum < "$R/$QUELLE/dateien/$f" | cut -d' ' -f1)  $f"; done
+	[ "$PAKETIERUNG" != eigen ] || (cd "$R" && find "$QUELLE/debian" -type f | LC_ALL=C sort | xargs -r sha256sum)
 	for q in $BAUT_AUF; do echo "baut_auf $q $( (lade_conf "$q"; schluessel) )"; done
 }
 schluessel() { schluessel_teile | sha256sum | cut -c1-16; }
@@ -314,9 +326,10 @@ bau() {   # bau <quelle> <neu 0|1>
 		return 0
 	fi
 	log "$QUELLE $FASSUNG: bauen (Schluessel $K)"
-	quelle_holen
 	W=$O/bau/$QUELLE/$FASSUNG_DATEI
 	rm -rf "$W"; mkdir -p "$W/out" "$W/dateien" "$W/orig"
+	# eigene Paketierung: kein Debian-Quellpaket, /dl bleibt leer
+	if [ "$PAKETIERUNG" = eigen ]; then D=$W/dl; mkdir -p "$D"; else quelle_holen; fi
 	dateien_kopieren "$W/dateien"
 	schluessel_teile > "$W/EINGABEN"
 	local innen=bau-innen.sh apt="deb $APT_OPT$APT_BASIS $SUITE main" eigen= alle=
@@ -341,7 +354,7 @@ deb [trusted=yes] file:/eigen $SUITE $REPO_COMPONENT"
 	rc=0
 	timeout "$TIMEOUT" docker run --rm --platform "linux/$ARCH" ${PAKETE_DOCKER_OPT:-} \
 		-e QUELLE -e DEBIAN -e FASSUNG -e MODUS=bau -e OPTIONEN -e PROFILE -e BAUART -e MAINTAINER -e SUITE -e CHANGELOG -e DATEIEN_KOPF -e FEHLT_ERLAUBT \
-		-e GIT -e COMMIT -e GIT_FASSUNG -e DEBIAN_PATCHES_AUS -e FEHLT_ERLAUBT_ALLE -e BAUT_AUF_ALLE="$alle" \
+		-e GIT -e COMMIT -e GIT_FASSUNG -e DEBIAN_PATCHES_AUS -e FEHLT_ERLAUBT_ALLE -e PAKETIERUNG -e BAUT_AUF_ALLE="$alle" \
 		-e PATCH_ORDNER="$REPO_LABEL" -e REPO_COMPONENT="$REPO_COMPONENT" -e REPO_ORIGIN="$REPO_ORIGIN" \
 		-e DATUM="$(datum)" -e APT_QUELLE="$apt" -e HUID="$(id -u)" -e HGID="$(id -g)" \
 		-v "$M:/pakete:ro" -v "$R/$QUELLE:/rezept:ro" -v "$D:/dl:ro" -v "$W/dateien:/dateien:ro" -v "$W/out:/out" \
@@ -389,6 +402,7 @@ deb [trusted=yes] file:/eigen $SUITE $REPO_COMPONENT"
 	fi
 	cp "$E/STAND" "$E/BUILDINFO" "$E/SHA256SUMS" "$W/"
 	find "$E" "$W/dateien" "$W/orig" -delete
+	[ "$PAKETIERUNG" != eigen ] || rmdir "$W/dl"
 	find "$W/out" -maxdepth 1 -type f \( -name '*.orig.tar.*' -o -name '*.orig-*.tar.*' -o -name '*.debian.tar.*' \) -delete
 	find "$O/bau/$QUELLE" -mindepth 1 -maxdepth 1 -type d ! -name "$FASSUNG_DATEI" -exec rm -rf {} +
 }
@@ -449,7 +463,9 @@ pruefen() {
 	printf '%-14s %-22s %-22s %s\n' QUELLE "UNSERE BASIS" "DEBIAN $SUITE" STAND
 	while read -r q v; do
 		lade_conf "$q"
-		if [ "$v" = - ]; then s="nicht in $SUITE"
+		if [ "$PAKETIERUNG" = eigen ]; then
+			if [ "$v" = - ]; then s="eigene Paketierung"; else s="eigene Paketierung; Debian hat jetzt $v (als Basis nehmen?)"; fi
+		elif [ "$v" = - ]; then s="nicht in $SUITE"
 		elif [ "$v" = "$DEBIAN" ]; then s=aktuell
 		elif [ "$ART" = git ]; then s="Paketierung neuer: DEBIAN und DSC_SHA256 in $q/paket.conf von Hand heben"
 		elif dpkg --compare-versions "$v" gt "$DEBIAN"; then s="NEUER: ./bau.sh nachziehen $q"; rc=3
@@ -462,7 +478,7 @@ pruefen() {
 			elif [ "$kopf" = "$COMMIT" ]; then s="$s; $GIT_ZWEIG unveraendert"
 			else s="$s; $GIT_ZWEIG jetzt ${kopf:0:7} (Pin ${COMMIT:0:7}): ./bau.sh anheben $q"; fi
 		fi
-		printf '%-14s %-22s %-22s %s\n' "$q" "$DEBIAN" "$v" "$s"
+		printf '%-14s %-22s %-22s %s\n' "$q" "${DEBIAN:--}" "$v" "$s"
 	done < <(debian_fassung "$SUITE" $qs)
 	return $rc
 }

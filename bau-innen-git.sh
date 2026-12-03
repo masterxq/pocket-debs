@@ -2,14 +2,15 @@
 # Laeuft im Container pocket-debs-bau-<suite>-<arch> als root (Aufruf durch bau.sh, nicht direkt).
 # Git-Rezept: Upstream-Quelltext eines festen Commits (/orig, von bau.sh mit git archive erzeugt) mit der Paketierung
 # (debian/) des Debian-Quellpakets DEBIAN. Ohne /orig (NATIV_FASSUNG) wird das Debian-Quellpaket selbst unter der
-# eigenen Fassung gebaut. Ablauf:
+# eigenen Fassung gebaut. PAKETIERUNG=eigen: kein Debian-Quellpaket, die Paketierung kommt aus /rezept/debian/ (fuer
+# Software, die Debian nicht hat); Schritte 1 und 2 und der Vergleich mit Debian entfallen. Ablauf:
 #   1. Debian-Patches, die auf diesem Stand entfallen, aus debian/patches/series nehmen (DEBIAN_PATCHES_AUS)
 #   2. Aenderungen an der Paketierung anwenden (<quelle>/debian-patches/*.patch, auf debian/, ohne Unschaerfe)
 #   3. die uebrigen Debian-Patches anwenden (ohne Unschaerfe; was nicht passt, ist ein Fehler)
 #   4. eigene Dateien und Patches wie bei bau-innen.sh (debian/patches/<PATCH_ORDNER>/)
 #   5. Changelog-Eintrag, Bau, Vergleich jedes Binaerpakets mit Debians Paket der Basisfassung
-#   /rezept   <quelle>/ (nur lesend): paket.conf, debian-patches/, patches/
-#   /dl       Debian-Quellpaket der Basisfassung (.dsc und die Dateien daraus, nur lesend)
+#   /rezept   <quelle>/ (nur lesend): paket.conf, debian-patches/, patches/, bei eigener Paketierung debian/
+#   /dl       Debian-Quellpaket der Basisfassung (.dsc und die Dateien daraus, nur lesend; leer bei eigener Paketierung)
 #   /orig     <quelle>_<upstream>.orig.tar.xz des Commits (leer bei NATIV_FASSUNG)
 #   /dateien  zusaetzliche Dateien (<quelle>/dateien/), als Baum unter ihrem Pfad in der Quelle
 #   /eigen    eigenes APT-Repository (nur mit BAUT_AUF): Pakete frueherer Stufen als Bauabhaengigkeit
@@ -18,7 +19,7 @@
 # Umgebung: QUELLE DEBIAN FASSUNG GIT COMMIT GIT_FASSUNG DEBIAN_PATCHES_AUS OPTIONEN PROFILE BAUART MAINTAINER DATUM
 #           SUITE APT_QUELLE (eine oder mehrere sources.list-Zeilen) CHANGELOG DATEIEN_KOPF FEHLT_ERLAUBT
 #           FEHLT_ERLAUBT_ALLE (fuer alle Rezepte des Repos, aus pakete.conf) BAUT_AUF_ALLE REPO_COMPONENT
-#           REPO_ORIGIN PATCH_ORDNER HUID HGID CCACHE_MAXSIZE
+#           REPO_ORIGIN PATCH_ORDNER HUID HGID CCACHE_MAXSIZE PAKETIERUNG (debian oder eigen)
 # Vergleich: Dateilisten (ohne usr/share/doc) und Namen in Depends/Pre-Depends/Recommends jedes Binaerpakets, das die
 # Basisfassung in Debian fuer diese Architektur hat (ein wegen neuer SONAME umbenanntes Bibliothekspaket mit seinem
 # alten Namen). Die Upstream-Fassungen (Debian und unsere) werden in Dateinamen
@@ -40,13 +41,26 @@ fi
 
 B=/build
 mkdir -p $B
-cp /dl/* $B/
-DSC=$(ls $B/*.dsc)
-[ "$(echo "$DSC" | wc -l)" = 1 ] || fehler "genau eine .dsc in /dl erwartet"
 cd $B
-dpkg-source --no-check -x "$DSC" debian-quelle > $L/dpkg-source-x.log 2>&1 || { cat $L/dpkg-source-x.log; fehler "dpkg-source -x"; }
+EIGEN=0
+[ "${PAKETIERUNG:-debian}" != eigen ] || EIGEN=1
+if [ $EIGEN = 1 ]; then
+	# eigene Paketierung: debian/ aus dem Rezept, kein Debian-Quellpaket
+	[ -z "$(ls /dl)" ] || fehler "eigene Paketierung: /dl muss leer sein"
+	[ -z "$DEBIAN_PATCHES_AUS" ] && [ -z "$(ls /rezept/debian-patches 2>/dev/null)" ] \
+		|| fehler "eigene Paketierung: DEBIAN_PATCHES_AUS und debian-patches/ gibt es nur mit DEBIAN"
+	DSC=
+	mkdir debian-quelle
+	cp -a /rezept/debian debian-quelle/debian
+else
+	cp /dl/* $B/
+	DSC=$(ls $B/*.dsc)
+	[ "$(echo "$DSC" | wc -l)" = 1 ] || fehler "genau eine .dsc in /dl erwartet"
+	dpkg-source --no-check -x "$DSC" debian-quelle > $L/dpkg-source-x.log 2>&1 || { cat $L/dpkg-source-x.log; fehler "dpkg-source -x"; }
+fi
 FORMAT=$(cat debian-quelle/debian/source/format 2>/dev/null || echo "1.0")
 ORIG=$(ls /orig/*.orig.tar.* 2>/dev/null || true)
+[ $EIGEN = 0 ] || [ -n "$ORIG" ] || fehler "eigene Paketierung braucht den Upstream-Quelltext (GIT, COMMIT)"
 if [ -n "$ORIG" ]; then
 	[ "$FORMAT" = "3.0 (quilt)" ] || fehler "Quellformat $FORMAT der Paketierung: mit Upstream-Quelltext nur 3.0 (quilt)"
 	cp "$ORIG" $B/
@@ -154,10 +168,13 @@ fi
 cat /out/patches.txt
 [ $STATUS = ok ] || fehler "Patches lassen sich nicht sauber anwenden (siehe oben und /out/konflikte)"
 
-# 5. Changelog-Eintrag unserer Fassung (Datum kommt von bau.sh: Commit-Zeit des Rezepts)
+# 5. Changelog-Eintrag unserer Fassung (Datum kommt von bau.sh: Commit-Zeit des Rezepts); eine eigene Paketierung
+# braucht keinen debian/changelog, der Eintrag ist dann der einzige
 {
 	printf '%s (%s) %s; urgency=medium\n\n' "$QUELLE" "$FASSUNG" "$SUITE"
-	if [ -n "$ORIG" ]; then
+	if [ $EIGEN = 1 ]; then
+		printf '  * %s build of %s at commit %s (%s), own packaging.\n' "$Z" "$GIT" "$COMMIT" "$GIT_FASSUNG"
+	elif [ -n "$ORIG" ]; then
 		printf '  * %s build of %s at commit %s (%s), packaging of Debian %s.\n' "$Z" "$GIT" "$COMMIT" "$GIT_FASSUNG" "$DEBIAN"
 	else
 		printf '  * %s build of Debian %s.\n' "$Z" "$DEBIAN"
@@ -167,8 +184,8 @@ cat /out/patches.txt
 	[ $OHNE_PO = 0 ] || printf '  * No translations: the git tree has no po/ or poqm/.\n'
 	for p in /rezept/debian-patches/*.patch; do [ -f "$p" ] && printf '  * packaging: %s\n' "$(basename "$p")"; done
 	for p in $(sed -n "s|^$Z/||p" debian/patches/series 2>/dev/null); do printf '  * debian/patches/%s/%s\n' "$Z" "$p"; done
-	printf '\n -- %s  %s\n\n' "$MAINTAINER" "$DATUM"
-	cat debian/changelog
+	printf '\n -- %s  %s\n' "$MAINTAINER" "$DATUM"
+	[ ! -f debian/changelog ] || { echo; cat debian/changelog; }
 } > $B/changelog.neu
 mv $B/changelog.neu debian/changelog
 dpkg-parsechangelog -S Version | grep -qxF "$FASSUNG" || fehler "Fassung im Changelog"
@@ -212,17 +229,19 @@ dpkg-buildpackage --build=$BAUART -sa -us -uc > $L/build.log 2>&1 || { tail -80 
 [ -z "${CCACHE_DIR:-}" ] || { ccache -s > $L/ccache.txt; cat $L/ccache.txt; }
 cd $B
 
-# 6. Vergleich mit Debians Paketen der Basisfassung
+# 6. Vergleich mit Debians Paketen der Basisfassung (eigene Paketierung: keine Debian-Pakete, vergleich.txt nennt die
+# Dateien jedes Pakets)
 namen() { dpkg-deb -f "$1" Depends Pre-Depends Recommends | sed 's/^[A-Za-z-]*: //; s/([^)]*)//g; s/:any//g' \
 	| tr ',|' '\n\n' | tr -d ' ' | sed '/^$/d' | sort -u; }
 ersetze() { printf '%s' "$1" | sed 's/[.[\*^$/]/\\&/g'; }
 DUP=$(echo "${DEBIAN#*:}" | sed 's/-[^-]*$//')
-SED="s/$(ersetze "$DUP")/@V@/g"
-[ -z "${GIT_FASSUNG:-}" ] || SED="$SED; s/$(ersetze "$GIT_FASSUNG")/@V@/g"
+SED=
+[ -z "$DUP" ] || SED="s/$(ersetze "$DUP")/@V@/g"
+[ -z "${GIT_FASSUNG:-}" ] || SED="${SED:+$SED; }s/$(ersetze "$GIT_FASSUNG")/@V@/g"
 dateien() { dpkg-deb --fsys-tarfile "$1" | tar -t | sed 's|^\./||; \|^usr/share/doc/|d; \|/$|d' | sed "$SED" | sort -u; }
 ARCH=$(dpkg --print-architecture)
 # Binaerpakete der Basisfassung fuer diese Architektur (Package-List der Debian-.dsc)
-awk '/^Package-List:/ {s=1; next} /^[^ ]/ {s=0} s && NF >= 5 {print $1, $5}' "$DSC" | while read -r p a; do
+{ [ -z "$DSC" ] || awk '/^Package-List:/ {s=1; next} /^[^ ]/ {s=0} s && NF >= 5 {print $1, $5}' "$DSC"; } | while read -r p a; do
 	a=${a#arch=}
 	case "$BAUART" in *all*) ;; *) [ "$a" != all ] || continue ;; esac
 	for x in $(echo "$a" | tr , ' '); do
@@ -269,8 +288,15 @@ for p in $(comm -23 $B/debian-pakete.txt $B/eigene-pakete.txt); do
 	[ -z "$rest" ] || { echo "$p FEHLT: Paket wird nicht mehr gebaut" >> $V; abw=1; }
 done
 for p in $(comm -13 $B/debian-pakete.txt $B/eigene-pakete.txt); do
+	[ $EIGEN = 0 ] || continue
 	awk -v n="$p" '$2 == n {f = 1} END {exit !f}' $B/umbenannt.txt || echo "$p: neues Paket (nicht in Debian $DEBIAN)" >> $V
 done
+if [ $EIGEN = 1 ]; then
+	for d in $B/*.deb; do
+		echo "$(dpkg-deb -f "$d" Package): eigene Paketierung, nicht verglichen; Dateien:"
+		dpkg-deb --fsys-tarfile "$d" | tar -t | sed 's|^\./||; \|/$|d; /^$/d; s/^/  /'
+	done >> $V
+fi
 for d in $B/*.deb; do
 	p=$(dpkg-deb -f "$d" Package) ref=
 	if grep -qxF "$p" $B/debian-pakete.txt; then ref=$p; else ref=$(awk -v n="$p" '$2 == n {print $1}' $B/umbenannt.txt); fi

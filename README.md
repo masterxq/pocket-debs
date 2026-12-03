@@ -1,7 +1,8 @@
 # pocket-debs
 
 Debian packages with patches for phones running mainline Linux (Debian/Mobian). Each package is the Debian source
-package of the target suite plus a few patches, built for arm64 as `<debian version>+pd<n>`. The first device is
+package of the target suite plus a few patches, built for arm64 as `<debian version>+pd<n>`; software that Debian
+does not package comes from an upstream commit with a packaging of its own (git recipe without `DEBIAN`). The first device is
 the Motorola Moto G60s ("lisbon"); device specific parts keep the device name (e.g. the `lisbonfpc` driver).
 
 | Source | What the patches change | Why |
@@ -59,6 +60,15 @@ as missing file `Paket <name>`. Anything missing fails the build unless it match
 `FEHLT_ERLAUBT_ALLE` in `pakete.conf`, for all recipes of a repository); new files and packages are only listed in
 `vergleich.txt`. A native Debian package whose version has a meaning can be built under the version
 `<NATIV_FASSUNG>~pd<n>` in the same way, without upstream source.
+
+A git recipe without `DEBIAN` (and without `DSC_SHA256`, `DEBIAN_PATCHES_AUS`, `debian-patches/`) is for software
+that Debian does not package: the packaging is part of the recipe in `<source>/debian/` (`source/format` 3.0 (quilt);
+no `changelog`, the build writes its only entry). All files there go into the input key. The version is
+`<upstream>.git<date>.<commit>-0pd<n>`, the build steps are those of a git recipe, `dateien/` and `patches/` work
+the same way. There is no Debian package to compare with: `vergleich.txt` lists the files of each binary package
+instead. The install files in `debian/` take the place of the comparison: `dh_install` fails on a listed file that
+the build did not produce, `dh_missing` (compat 13) on a produced file that no package takes. `./bau.sh pruefen` reports such a recipe as own packaging and names the Debian version once
+Debian has the package.
 
 `BAUT_AUF` in `paket.conf` names recipes of the same repository whose packages the build takes as build dependencies
 from the own APT repository (`$PAKETE_OUT/repo`): they must be there with their current key, their keys go into the
