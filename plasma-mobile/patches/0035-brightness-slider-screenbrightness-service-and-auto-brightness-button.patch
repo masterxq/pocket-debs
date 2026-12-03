@@ -1,0 +1,660 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 18:00:00 +0100
+Subject: [PATCH] screenbrightnessplugin: follow org.kde.ScreenBrightness; actiondrawer: automatic brightness button
+Description:
+ The brightness slider of the action drawer read the brightness from the
+ BrightnessControl action of PowerDevil. PowerDevil registers the service
+ org.kde.Solid.PowerManagement before the action object exists, so a read
+ right after the service appeared failed ("No such object path") and the
+ slider stayed at its initial value 0 until the brightness changed: after a
+ start of the session it showed the minimum while the screen was bright.
+ .
+ ScreenBrightnessUtil now follows the org.kde.ScreenBrightness service of
+ PowerDevil, which is registered only after its display objects exist: it
+ reads the display list and the brightness of the first internal display
+ (otherwise the first display) once the service is there, and follows
+ BrightnessChanged, BrightnessRangeChanged, DisplayAdded and DisplayRemoved.
+ Changes by the automatic brightness of the compositor reach PowerDevil as
+ external changes and arrive here the same way, so the slider shows the
+ brightness that is set. The generated interface of the old action is
+ dropped.
+ .
+ New AutoBrightnessUtil switches the automatic brightness of the compositor
+ for all outputs that offer it (KScreen capability AutomaticBrightness,
+ which KWin sets while a light sensor is present); KWin keeps the setting
+ and the last brightness in its output configuration. The brightness row
+ of the action drawer shows a round button with a sun and an "A" in place
+ of the high brightness icon while automatic brightness is available,
+ filled with the highlight color while it is on.
+Author: masterxq
+Forwarded: no
+License: GPL-2.0-or-later (as the patched files; BrightnessItem.qml LGPL-2.0-or-later as before)
+Last-Update: 2026-12-03
+---
+diff --git a/components/mobileshell/qml/actiondrawer/private/BrightnessItem.qml b/components/mobileshell/qml/actiondrawer/private/BrightnessItem.qml
+index 243348c..304e061 100644
+--- a/components/mobileshell/qml/actiondrawer/private/BrightnessItem.qml
++++ b/components/mobileshell/qml/actiondrawer/private/BrightnessItem.qml
+@@ -32,6 +32,10 @@ Item {
+         id: screenBrightness
+     }
+ 
++    ScreenBrightness.AutoBrightnessUtil {
++        id: autoBrightness
++    }
++
+     MobileShell.PanelBackground {
+         anchors.fill: parent
+         anchors.leftMargin: -Kirigami.Units.smallSpacing
+@@ -104,7 +108,42 @@ Item {
+             Layout.rightMargin: Kirigami.Units.smallSpacing
+             Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
+             Layout.preferredHeight: width
++            visible: !autoBrightness.available
+             source: "high-brightness"
+         }
++
++        // automatic brightness of the compositor, only with a light sensor
++        PC3.AbstractButton {
++            id: autoBrightnessButton
++            Layout.alignment: Qt.AlignVCenter
++            Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium + Kirigami.Units.smallSpacing * 2
++            Layout.preferredHeight: width
++            visible: autoBrightness.available
++            readonly property bool active: autoBrightness.enabled
++            onClicked: autoBrightness.enabled = !active
++
++            Accessible.name: i18nd("plasma_org.kde.plasma.private.mobileshell", "Automatic brightness")
++            Accessible.role: Accessible.CheckBox
++            Accessible.checked: active
++
++            background: Rectangle {
++                radius: width / 2
++                color: autoBrightnessButton.active ? Kirigami.Theme.highlightColor : "transparent"
++                border.width: autoBrightnessButton.active ? 0 : 1
++                border.color: Qt.rgba(Kirigami.Theme.textColor.r, Kirigami.Theme.textColor.g, Kirigami.Theme.textColor.b, 0.3)
++                opacity: autoBrightnessButton.pressed ? 0.6 : 1
++            }
++
++            contentItem: Item {
++                Kirigami.Icon {
++                    anchors.centerIn: parent
++                    width: Kirigami.Units.iconSizes.smallMedium
++                    height: width
++                    isMask: true
++                    color: autoBrightnessButton.active ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
++                    source: "qrc:/plasma-mobile/screenbrightness/icons/brightness-auto.svg"
++                }
++            }
++        }
+     }
+ }
+diff --git a/components/screenbrightnessplugin/CMakeLists.txt b/components/screenbrightnessplugin/CMakeLists.txt
+index 1f2096e..c583d90 100644
+--- a/components/screenbrightnessplugin/CMakeLists.txt
++++ b/components/screenbrightnessplugin/CMakeLists.txt
+@@ -3,11 +3,14 @@
+ 
+ ecm_add_qml_module(screenbrightnessplugin URI org.kde.plasma.private.mobileshell.screenbrightnessplugin GENERATE_PLUGIN_SOURCE)
+ 
+-qt_add_dbus_interfaces(DBUS_SRCS dbus/org.kde.Solid.PowerManagement.Actions.BrightnessControl.xml)
+-
+ target_sources(screenbrightnessplugin PRIVATE
+     screenbrightnessutil.cpp
+-    ${DBUS_SRCS}
++    autobrightnessutil.cpp
++)
++
++qt_add_resources(screenbrightnessplugin "screenbrightnessicons"
++    PREFIX "/plasma-mobile/screenbrightness"
++    FILES icons/brightness-auto.svg
+ )
+ 
+ target_link_libraries(screenbrightnessplugin PRIVATE
+diff --git a/components/screenbrightnessplugin/autobrightnessutil.cpp b/components/screenbrightnessplugin/autobrightnessutil.cpp
+new file mode 100644
+index 0000000..36c095e
+--- /dev/null
++++ b/components/screenbrightnessplugin/autobrightnessutil.cpp
+@@ -0,0 +1,114 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "autobrightnessutil.h"
++
++#include <kscreen/configmonitor.h>
++#include <kscreen/getconfigoperation.h>
++#include <kscreen/output.h>
++#include <kscreen/setconfigoperation.h>
++
++#include <QDebug>
++#include <QTimer>
++
++static bool supportsAutomaticBrightness(const KScreen::OutputPtr &output)
++{
++    return output && output->isEnabled() && (output->capabilities() & KScreen::Output::Capability::AutomaticBrightness);
++}
++
++AutoBrightnessUtil::AutoBrightnessUtil(QObject *parent)
++    : QObject{parent}
++{
++    connect(KScreen::ConfigMonitor::instance(), &KScreen::ConfigMonitor::configurationChanged, this, &AutoBrightnessUtil::update);
++
++    connect(new KScreen::GetConfigOperation(), &KScreen::GetConfigOperation::finished, this, [this](KScreen::ConfigOperation *op) {
++        m_config = qobject_cast<KScreen::GetConfigOperation *>(op)->config();
++        if (!m_config) {
++            qWarning() << "autobrightness: unable to obtain the KScreen configuration";
++            return;
++        }
++        KScreen::ConfigMonitor::instance()->addConfig(m_config);
++
++        const auto outputs = m_config->outputs();
++        for (const KScreen::OutputPtr &output : outputs) {
++            watchOutput(output);
++        }
++        connect(m_config.data(), &KScreen::Config::outputAdded, this, [this](const KScreen::OutputPtr &output) {
++            watchOutput(output);
++            update();
++        });
++        connect(m_config.data(), &KScreen::Config::outputRemoved, this, &AutoBrightnessUtil::update);
++        update();
++    });
++}
++
++bool AutoBrightnessUtil::enabled() const
++{
++    return m_enabled;
++}
++
++void AutoBrightnessUtil::setEnabled(bool enabled)
++{
++    // applying a configuration can re-create the shell's view of the outputs; do it outside of the caller
++    QTimer::singleShot(0, this, [this, enabled]() {
++        apply(enabled);
++    });
++}
++
++bool AutoBrightnessUtil::available() const
++{
++    return m_available;
++}
++
++void AutoBrightnessUtil::watchOutput(const KScreen::OutputPtr &output)
++{
++    connect(output.data(), &KScreen::Output::automaticBrightnessChanged, this, &AutoBrightnessUtil::update);
++    connect(output.data(), &KScreen::Output::capabilitiesChanged, this, &AutoBrightnessUtil::update);
++    connect(output.data(), &KScreen::Output::isEnabledChanged, this, &AutoBrightnessUtil::update);
++}
++
++void AutoBrightnessUtil::update()
++{
++    bool available = false;
++    bool enabled = true;
++    if (m_config) {
++        const auto outputs = m_config->outputs();
++        for (const KScreen::OutputPtr &output : outputs) {
++            if (!supportsAutomaticBrightness(output)) {
++                continue;
++            }
++            available = true;
++            enabled = enabled && output->automaticBrightness();
++        }
++    }
++    enabled = enabled && available;
++
++    if (m_available != available) {
++        m_available = available;
++        Q_EMIT availableChanged();
++    }
++    if (m_enabled != enabled) {
++        m_enabled = enabled;
++        Q_EMIT enabledChanged();
++    }
++}
++
++void AutoBrightnessUtil::apply(bool enabled)
++{
++    if (!m_config) {
++        return;
++    }
++    bool changed = false;
++    const auto outputs = m_config->outputs();
++    for (const KScreen::OutputPtr &output : outputs) {
++        if (supportsAutomaticBrightness(output) && output->automaticBrightness() != enabled) {
++            output->setAutomaticBrightness(enabled);
++            changed = true;
++        }
++    }
++    if (!changed) {
++        return;
++    }
++    auto op = new KScreen::SetConfigOperation(m_config, this);
++    connect(op, &KScreen::SetConfigOperation::finished, this, &AutoBrightnessUtil::update);
++}
+diff --git a/components/screenbrightnessplugin/autobrightnessutil.h b/components/screenbrightnessplugin/autobrightnessutil.h
+new file mode 100644
+index 0000000..f0ffef2
+--- /dev/null
++++ b/components/screenbrightnessplugin/autobrightnessutil.h
+@@ -0,0 +1,43 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <QObject>
++#include <qqmlregistration.h>
++
++#include <kscreen/config.h>
++
++/**
++ * Automatic brightness of the compositor (KWin follows the ambient light sensor) for all outputs that support it.
++ * The compositor keeps the setting in its output configuration.
++ */
++class AutoBrightnessUtil : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++
++    Q_PROPERTY(bool enabled READ enabled WRITE setEnabled NOTIFY enabledChanged)
++    Q_PROPERTY(bool available READ available NOTIFY availableChanged)
++
++public:
++    AutoBrightnessUtil(QObject *parent = nullptr);
++
++    bool enabled() const;
++    void setEnabled(bool enabled);
++
++    bool available() const;
++
++Q_SIGNALS:
++    void enabledChanged();
++    void availableChanged();
++
++private:
++    void watchOutput(const KScreen::OutputPtr &output);
++    void update();
++    void apply(bool enabled);
++
++    KScreen::ConfigPtr m_config;
++    bool m_enabled{false};
++    bool m_available{false};
++};
+diff --git a/components/screenbrightnessplugin/dbus/org.kde.Solid.PowerManagement.Actions.BrightnessControl.xml b/components/screenbrightnessplugin/dbus/org.kde.Solid.PowerManagement.Actions.BrightnessControl.xml
+deleted file mode 100644
+index bc61504..0000000
+--- a/components/screenbrightnessplugin/dbus/org.kde.Solid.PowerManagement.Actions.BrightnessControl.xml
++++ /dev/null
+@@ -1,33 +0,0 @@
+-<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
+-<!--
+-- SPDX-FileCopyrightText: 2015 Kai Uwe Broulik <kbroulik@kde.org>
+-- SPDX-License-Identifier: GPL-2.0-or-later
+--->
+-<node>
+-  <interface name="org.kde.Solid.PowerManagement.Actions.BrightnessControl">
+-    <method name="setBrightness">
+-      <arg type="i" direction="in" />
+-    </method>
+-    <method name="setBrightnessSilent">
+-      <arg type="i" direction="in" />
+-    </method>
+-    <method name="brightness">
+-      <arg type="i" direction="out" />
+-    </method>
+-    <method name="brightnessMax">
+-      <arg type="i" direction="out" />
+-    </method>
+-
+-    <signal name="brightnessChanged">
+-      <arg type="i" direction="out" />
+-    </signal>
+-    <signal name="brightnessMaxChanged">
+-      <arg type="i" direction="out" />
+-    </signal>
+-
+-    <method name="brightnessSteps">
+-      <arg type="i" direction="out" />
+-    </method>
+-
+-  </interface>
+-</node>
+diff --git a/components/screenbrightnessplugin/icons/brightness-auto.svg b/components/screenbrightnessplugin/icons/brightness-auto.svg
+new file mode 100644
+index 0000000..b712e27
+--- /dev/null
++++ b/components/screenbrightnessplugin/icons/brightness-auto.svg
+@@ -0,0 +1,9 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22">
++<!-- SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com> -->
++<!-- SPDX-License-Identifier: GPL-2.0-or-later -->
++<g fill="none" stroke="#232629" stroke-width="1" stroke-linecap="round" stroke-linejoin="round">
++<circle cx="11" cy="11" r="5.5"/>
++<path d="M11.00 3.00L11.00 1.00 M16.37 5.63L17.65 4.35 M19.00 11.00L21.00 11.00 M16.37 16.37L17.65 17.65 M11.00 19.00L11.00 21.00 M5.63 16.37L4.35 17.65 M3.00 11.00L1.00 11.00 M5.63 5.63L4.35 4.35"/>
++<path d="M8.6 13.6L11 8.2L13.4 13.6M9.5 11.8H12.5"/>
++</g>
++</svg>
+diff --git a/components/screenbrightnessplugin/screenbrightnessutil.cpp b/components/screenbrightnessplugin/screenbrightnessutil.cpp
+index 636081a..3957d6b 100644
+--- a/components/screenbrightnessplugin/screenbrightnessutil.cpp
++++ b/components/screenbrightnessplugin/screenbrightnessutil.cpp
+@@ -3,50 +3,42 @@
+ 
+ #include "screenbrightnessutil.h"
+ 
++#include <QDBusConnection>
++#include <QDBusMessage>
+ #include <QDBusPendingCallWatcher>
+ #include <QDBusPendingReply>
++#include <QDBusVariant>
++
++static const QString s_service = QStringLiteral("org.kde.ScreenBrightness");
++static const QString s_path = QStringLiteral("/org/kde/ScreenBrightness");
++static const QString s_interface = QStringLiteral("org.kde.ScreenBrightness");
++static const QString s_displayInterface = QStringLiteral("org.kde.ScreenBrightness.Display");
++static const QString s_propertiesInterface = QStringLiteral("org.freedesktop.DBus.Properties");
+ 
+ ScreenBrightnessUtil::ScreenBrightnessUtil(QObject *parent)
+     : QObject{parent}
+ {
+-    m_brightnessInterface =
+-        new org::kde::Solid::PowerManagement::Actions::BrightnessControl(QStringLiteral("org.kde.Solid.PowerManagement"),
+-                                                                         QStringLiteral("/org/kde/Solid/PowerManagement/Actions/BrightnessControl"),
+-                                                                         QDBusConnection::sessionBus(),
+-                                                                         this);
+-
+-    connect(m_brightnessInterface,
+-            &org::kde::Solid::PowerManagement::Actions::BrightnessControl::brightnessChanged,
+-            this,
+-            &ScreenBrightnessUtil::fetchBrightness);
+-    connect(m_brightnessInterface,
+-            &org::kde::Solid::PowerManagement::Actions::BrightnessControl::brightnessMaxChanged,
+-            this,
+-            &ScreenBrightnessUtil::fetchMaxBrightness);
+-
+-    m_brightnessAvailable = m_brightnessInterface->isValid();
+-    fetchBrightness();
+-    fetchMaxBrightness();
+-
+-    // Watch the service that provides the brightness interface; PowerDevil may register it after this object was
+-    // created. The availability is tracked here: isValid() of the interface follows the owner through a watcher of
+-    // its own, which may be notified only after this one.
+-    m_brightnessInterfaceWatcher = new QDBusServiceWatcher(QStringLiteral("org.kde.Solid.PowerManagement"),
+-                                                           QDBusConnection::sessionBus(),
+-                                                           QDBusServiceWatcher::WatchForOwnerChange,
+-                                                           this);
+-
+-    connect(m_brightnessInterfaceWatcher, &QDBusServiceWatcher::serviceRegistered, this, [this]() -> void {
+-        fetchBrightness();
+-        fetchMaxBrightness();
+-        m_brightnessAvailable = true;
+-        Q_EMIT brightnessAvailableChanged();
++    // PowerDevil registers the service only after its objects exist, so a display list read once the service is
++    // there is complete; later changes come as signals.
++    QDBusConnection bus = QDBusConnection::sessionBus();
++    bus.connect(s_service,
++                s_path,
++                s_interface,
++                QStringLiteral("BrightnessChanged"),
++                this,
++                SLOT(onBrightnessChanged(QString,int,QString,QString)));
++    bus.connect(s_service, s_path, s_interface, QStringLiteral("BrightnessRangeChanged"), this, SLOT(onBrightnessRangeChanged(QString,int,int)));
++    bus.connect(s_service, s_path, s_interface, QStringLiteral("DisplayAdded"), this, SLOT(onDisplaysChanged()));
++    bus.connect(s_service, s_path, s_interface, QStringLiteral("DisplayRemoved"), this, SLOT(onDisplaysChanged()));
++
++    m_serviceWatcher = new QDBusServiceWatcher(s_service, bus, QDBusServiceWatcher::WatchForOwnerChange, this);
++    connect(m_serviceWatcher, &QDBusServiceWatcher::serviceRegistered, this, &ScreenBrightnessUtil::fetchDisplays);
++    connect(m_serviceWatcher, &QDBusServiceWatcher::serviceUnregistered, this, [this]() {
++        ++m_generation;
++        setDisplay(QString(), m_brightness, 0);
+     });
+ 
+-    connect(m_brightnessInterfaceWatcher, &QDBusServiceWatcher::serviceUnregistered, this, [this]() -> void {
+-        m_brightnessAvailable = false;
+-        Q_EMIT brightnessAvailableChanged();
+-    });
++    fetchDisplays();
+ }
+ 
+ int ScreenBrightnessUtil::brightness() const
+@@ -56,7 +48,13 @@ int ScreenBrightnessUtil::brightness() const
+ 
+ void ScreenBrightnessUtil::setBrightness(int brightness)
+ {
+-    m_brightnessInterface->setBrightness(brightness);
++    if (m_display.isEmpty()) {
++        return;
++    }
++    QDBusMessage message = QDBusMessage::createMethodCall(s_service, s_path + QLatin1Char('/') + m_display, s_displayInterface, QStringLiteral("SetBrightness"));
++    message << brightness << 0u;
++    QDBusConnection::sessionBus().asyncCall(message);
++    updateBrightness(brightness);
+ }
+ 
+ int ScreenBrightnessUtil::maxBrightness() const
+@@ -66,39 +64,132 @@ int ScreenBrightnessUtil::maxBrightness() const
+ 
+ bool ScreenBrightnessUtil::brightnessAvailable() const
+ {
+-    return m_brightnessAvailable;
++    return m_available;
+ }
+ 
+-void ScreenBrightnessUtil::fetchBrightness()
++void ScreenBrightnessUtil::onBrightnessChanged(const QString &displayName, int brightness, const QString &sourceClientName, const QString &sourceClientContext)
+ {
+-    QDBusPendingReply<int> reply = m_brightnessInterface->brightness();
+-    QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(reply, this);
++    Q_UNUSED(sourceClientName)
++    Q_UNUSED(sourceClientContext)
++    if (displayName == m_display) {
++        updateBrightness(brightness);
++    }
++}
+ 
+-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
+-        QDBusPendingReply<int> reply = *watcher;
+-        if (reply.isError()) {
+-            qWarning() << "Getting brightness failed:" << reply.error().name() << reply.error().message();
+-        } else if (m_brightness != reply.value()) {
+-            m_brightness = reply.value();
+-            Q_EMIT brightnessChanged();
+-        }
+-        watcher->deleteLater();
+-    });
++void ScreenBrightnessUtil::onBrightnessRangeChanged(const QString &displayName, int maxBrightness, int brightness)
++{
++    if (displayName == m_display) {
++        updateMaxBrightness(maxBrightness);
++        updateBrightness(brightness);
++        updateAvailable();
++    }
+ }
+ 
+-void ScreenBrightnessUtil::fetchMaxBrightness()
++void ScreenBrightnessUtil::onDisplaysChanged()
+ {
+-    QDBusPendingReply<int> reply = m_brightnessInterface->brightnessMax();
+-    QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(reply, this);
++    fetchDisplays();
++}
+ 
+-    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
+-        QDBusPendingReply<int> reply = *watcher;
++void ScreenBrightnessUtil::fetchDisplays()
++{
++    const quint64 generation = ++m_generation;
++    QDBusMessage message = QDBusMessage::createMethodCall(s_service, s_path, s_propertiesInterface, QStringLiteral("Get"));
++    message << s_interface << QStringLiteral("DisplaysDBusNames");
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, generation](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        if (generation != m_generation) {
++            return;
++        }
++        QDBusPendingReply<QDBusVariant> reply = *watcher;
+         if (reply.isError()) {
+-            qWarning() << "Getting max brightness failed:" << reply.error().name() << reply.error().message();
+-        } else if (m_maxBrightness != reply.value()) {
+-            m_maxBrightness = reply.value();
+-            Q_EMIT maxBrightnessChanged();
++            // not running yet; the service watcher starts the next attempt
++            setDisplay(QString(), m_brightness, 0);
++            return;
++        }
++        m_candidates = reply.value().variant().toStringList();
++        m_candidateProperties.clear();
++        m_pendingReplies = m_candidates.size();
++        if (m_candidates.isEmpty()) {
++            setDisplay(QString(), m_brightness, 0);
++            return;
++        }
++        for (const QString &displayName : std::as_const(m_candidates)) {
++            fetchDisplay(displayName);
+         }
++    });
++}
++
++void ScreenBrightnessUtil::fetchDisplay(const QString &displayName)
++{
++    const quint64 generation = m_generation;
++    QDBusMessage message = QDBusMessage::createMethodCall(s_service, s_path + QLatin1Char('/') + displayName, s_propertiesInterface, QStringLiteral("GetAll"));
++    message << s_displayInterface;
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, generation, displayName](QDBusPendingCallWatcher *watcher) {
+         watcher->deleteLater();
++        if (generation != m_generation) {
++            return;
++        }
++        QDBusPendingReply<QVariantMap> reply = *watcher;
++        if (!reply.isError()) {
++            m_candidateProperties.insert(displayName, reply.value());
++        }
++        if (--m_pendingReplies == 0) {
++            chooseDisplay();
++        }
+     });
+ }
++
++void ScreenBrightnessUtil::chooseDisplay()
++{
++    QString chosen;
++    for (const QString &displayName : std::as_const(m_candidates)) {
++        const auto it = m_candidateProperties.constFind(displayName);
++        if (it == m_candidateProperties.cend()) {
++            continue;
++        }
++        if (it->value(QStringLiteral("IsInternal")).toBool()) {
++            chosen = displayName;
++            break;
++        }
++        if (chosen.isEmpty()) {
++            chosen = displayName;
++        }
++    }
++    const QVariantMap properties = m_candidateProperties.value(chosen);
++    setDisplay(chosen, properties.value(QStringLiteral("Brightness"), m_brightness).toInt(), properties.value(QStringLiteral("MaxBrightness")).toInt());
++}
++
++void ScreenBrightnessUtil::setDisplay(const QString &displayName, int brightness, int maxBrightness)
++{
++    m_display = displayName;
++    updateMaxBrightness(maxBrightness);
++    updateBrightness(brightness);
++    updateAvailable();
++}
++
++void ScreenBrightnessUtil::updateBrightness(int brightness)
++{
++    if (m_brightness != brightness) {
++        m_brightness = brightness;
++        Q_EMIT brightnessChanged();
++    }
++}
++
++void ScreenBrightnessUtil::updateMaxBrightness(int maxBrightness)
++{
++    if (m_maxBrightness != maxBrightness) {
++        m_maxBrightness = maxBrightness;
++        Q_EMIT maxBrightnessChanged();
++    }
++}
++
++void ScreenBrightnessUtil::updateAvailable()
++{
++    const bool available = !m_display.isEmpty() && m_maxBrightness > 0;
++    if (m_available != available) {
++        m_available = available;
++        Q_EMIT brightnessAvailableChanged();
++    }
++}
+diff --git a/components/screenbrightnessplugin/screenbrightnessutil.h b/components/screenbrightnessplugin/screenbrightnessutil.h
+index fd71391..cfc111d 100644
+--- a/components/screenbrightnessplugin/screenbrightnessutil.h
++++ b/components/screenbrightnessplugin/screenbrightnessutil.h
+@@ -5,13 +5,15 @@
+ 
+ #include <QDBusServiceWatcher>
+ #include <QObject>
++#include <QVariantMap>
+ #include <qqmlregistration.h>
+ 
+-#include "brightnesscontrolinterface.h"
+-
+ /**
+  * Utility class that provides useful functions related to screen brightness.
+  *
++ * Follows one display of the org.kde.ScreenBrightness service of PowerDevil:
++ * the first internal display, otherwise the first display.
++ *
+  * @author Devin Lin <devin@kde.org>
+  **/
+ class ScreenBrightnessUtil : public QObject
+@@ -38,14 +40,29 @@ Q_SIGNALS:
+     void brightnessAvailableChanged();
+ 
+ private Q_SLOTS:
+-    void fetchBrightness();
+-    void fetchMaxBrightness();
++    void onBrightnessChanged(const QString &displayName, int brightness, const QString &sourceClientName, const QString &sourceClientContext);
++    void onBrightnessRangeChanged(const QString &displayName, int maxBrightness, int brightness);
++    void onDisplaysChanged();
+ 
+ private:
++    void fetchDisplays();
++    void fetchDisplay(const QString &displayName);
++    void chooseDisplay();
++    void setDisplay(const QString &displayName, int brightness, int maxBrightness);
++    void updateBrightness(int brightness);
++    void updateMaxBrightness(int maxBrightness);
++    void updateAvailable();
++
++    QString m_display;
+     int m_brightness{0};
+     int m_maxBrightness{0};
+-    bool m_brightnessAvailable{false};
++    bool m_available{false};
++
++    // displays of the running query, by D-Bus name
++    QStringList m_candidates;
++    QMap<QString, QVariantMap> m_candidateProperties;
++    int m_pendingReplies{0};
++    quint64 m_generation{0};
+ 
+-    org::kde::Solid::PowerManagement::Actions::BrightnessControl *m_brightnessInterface;
+-    QDBusServiceWatcher *m_brightnessInterfaceWatcher;
++    QDBusServiceWatcher *m_serviceWatcher;
+ };
+diff --git a/po/de/plasma_org.kde.plasma.private.mobileshell.po b/po/de/plasma_org.kde.plasma.private.mobileshell.po
+index 63799db..722a328 100644
+--- a/po/de/plasma_org.kde.plasma.private.mobileshell.po
++++ b/po/de/plasma_org.kde.plasma.private.mobileshell.po
+@@ -480,3 +480,8 @@ msgstr "Nicht auf dem Sperrbildschirm"
+ #, kde-format
+ msgid "Settings"
+ msgstr "Einstellungen"
++
++#: qml/actiondrawer/private/BrightnessItem.qml
++#, kde-format
++msgid "Automatic brightness"
++msgstr "Automatische Helligkeit"
