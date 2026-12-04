@@ -1,0 +1,298 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 22:38:34 +0100
+Subject: [PATCH] AvatarImageProvider: read the photo in the application thread
+Description:
+ Qt Quick asks image providers for asynchronous images (Kirigami's
+ Avatar uses one) from its loader thread. The provider created a
+ PersonData there, so the data source plugins, which live in the
+ application thread and are not thread-safe, were used from two threads
+ at once. Make it an asynchronous provider whose response reads the
+ photo in the thread of the application object.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files; new files the same)
+Last-Update: 2026-12-04
+---
+ autotests/CMakeLists.txt                |  6 ++
+ autotests/avatarimageprovidertest.cpp   | 93 +++++++++++++++++++++++++
+ src/declarative/avatarimageprovider.cpp | 80 ++++++++++++++-------
+ src/declarative/avatarimageprovider.h   | 31 ++++++++-
+ 4 files changed, 180 insertions(+), 30 deletions(-)
+ create mode 100644 autotests/avatarimageprovidertest.cpp
+
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index 70ca0ae..346da40 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -13,3 +13,9 @@ foreach(enabled true false)
+     # both write the same kpeoplerc
+     set_tests_properties(pluginconfigtest-vcard-${enabled} PROPERTIES RUN_SERIAL TRUE)
+ endforeach()
++
++find_package(Qt6 REQUIRED COMPONENTS Quick)
++ecm_add_test(avatarimageprovidertest.cpp fakecontactsource.cpp
++    ../src/declarative/avatarimageprovider.cpp ${CMAKE_BINARY_DIR}/src/declarative/kpeopledeclarative_debug.cpp
++    TEST_NAME avatarimageprovidertest LINK_LIBRARIES ${libs} Qt6::Quick)
++target_include_directories(avatarimageprovidertest PRIVATE ${CMAKE_BINARY_DIR}/src/declarative)
+diff --git a/autotests/avatarimageprovidertest.cpp b/autotests/avatarimageprovidertest.cpp
+new file mode 100644
+index 0000000..129b6be
+--- /dev/null
++++ b/autotests/avatarimageprovidertest.cpp
+@@ -0,0 +1,93 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.1-or-later
++*/
++
++#include "fakecontactsource.h"
++
++#include "../src/declarative/avatarimageprovider.h"
++#include "personmanager_p.h"
++
++#include <personpluginmanager.h>
++
++#include <QColor>
++#include <QImage>
++#include <QQmlComponent>
++#include <QQmlEngine>
++#include <QQuickItem>
++#include <QTemporaryFile>
++#include <QTest>
++#include <QThread>
++
++using namespace KPeople;
++
++namespace
++{
++// Contact objects are made by the data source; it records the threads it is
++// used from.
++class PhotoContactSource : public FakeContactSource
++{
++public:
++    using FakeContactSource::FakeContactSource;
++    QList<QThread *> threads;
++
++protected:
++    ContactMonitor *createContactMonitor(const QString &contactUri) override
++    {
++        threads.append(QThread::currentThread());
++        return FakeContactSource::createContactMonitor(contactUri);
++    }
++};
++}
++
++class AvatarImageProviderTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void initTestCase()
++    {
++        QVERIFY(m_database.open());
++        PersonManager::instance(m_database.fileName());
++        m_source = new PhotoContactSource(nullptr);
++        PersonPluginManager::setDataSourcePlugins({{QStringLiteral("fakesource"), m_source}});
++        // A picture for the first fake contact; the monitor keeps it.
++        m_monitor = m_source->allContactsMonitor();
++        QImage photo(16, 16, QImage::Format_RGB32);
++        photo.fill(Qt::red);
++        m_source->changeProperty(AbstractContact::PictureProperty, photo);
++    }
++
++    // Qt Quick asks image providers for asynchronous images from its loader
++    // thread. The data source must still only be used from the thread it
++    // lives in.
++    void asynchronousImageUsesTheApplicationThread()
++    {
++        QQmlEngine engine;
++        engine.addImageProvider(QStringLiteral("kpeople-avatar"), new AvatarImageProvider);
++        QQmlComponent component(&engine);
++        const QByteArray id = QByteArrayLiteral("fakesource://contact1").toBase64();
++        component.setData("import QtQuick\nImage { asynchronous: true; source: \"image://kpeople-avatar/" + id + "#1\" }", QUrl());
++        std::unique_ptr<QObject> image(component.create());
++        QVERIFY2(image, qPrintable(component.errorString()));
++
++        // Image.Ready = 1, Image.Error = 3
++        QTRY_VERIFY(image->property("status").toInt() == 1 || image->property("status").toInt() == 3);
++        QVERIFY(!m_source->threads.isEmpty());
++        for (QThread *thread : std::as_const(m_source->threads)) {
++            QCOMPARE(thread, QThread::currentThread());
++        }
++        QCOMPARE(image->property("status").toInt(), 1);
++        QCOMPARE(image->property("sourceSize").toSize(), QSize(16, 16));
++    }
++
++private:
++    QTemporaryFile m_database;
++    PhotoContactSource *m_source = nullptr;
++    AllContactsMonitorPtr m_monitor;
++};
++
++QTEST_MAIN(AvatarImageProviderTest)
++
++#include "avatarimageprovidertest.moc"
+diff --git a/src/declarative/avatarimageprovider.cpp b/src/declarative/avatarimageprovider.cpp
+index f6685e3..9f05e6b 100644
+--- a/src/declarative/avatarimageprovider.cpp
++++ b/src/declarative/avatarimageprovider.cpp
+@@ -9,53 +9,79 @@
+ #include <abstractcontact.h>
+ #include <persondata.h>
+ 
++#include <QCoreApplication>
++#include <QUrl>
++
+ #include "kpeopledeclarative_debug.h"
+ 
+ AvatarImageProvider::AvatarImageProvider()
+-    : QQuickImageProvider(QQuickImageProvider::Pixmap)
++    : QQuickAsyncImageProvider()
+ {
+ }
+ 
+-QPixmap AvatarImageProvider::requestPixmap(const QString &id, QSize *size, const QSize &requestedSize)
++QQuickImageResponse *AvatarImageProvider::requestImageResponse(const QString &id, const QSize &requestedSize)
+ {
+-    const auto base64encoded = QStringView(id).split(u'#').constFirst();
+-    const auto decoded = QByteArray::fromBase64(base64encoded.toUtf8(), QByteArray::AbortOnBase64DecodingErrors);
+-    if (decoded.isEmpty()) {
+-        qCDebug(KPEOPLE_DECLARATIVE_LOG) << "AvatarImageProvider:" << id << "could not be decoded as a person uri";
+-        return {};
+-    }
++    return new AvatarImageResponse(id, requestedSize);
++}
+ 
+-    auto personUri = QString::fromUtf8(decoded);
++AvatarImageResponse::AvatarImageResponse(const QString &id, const QSize &requestedSize)
++    : m_id(id)
++    , m_requestedSize(requestedSize)
++{
++    // Qt Quick creates the response in its loader thread. The photo is read
++    // in the application thread; the engine deletes the response with
++    // deleteLater(), which also drops the pending call.
++    moveToThread(QCoreApplication::instance()->thread());
++    QMetaObject::invokeMethod(this, &AvatarImageResponse::load, Qt::QueuedConnection);
++}
++
++void AvatarImageResponse::load()
++{
++    const auto base64encoded = QStringView(m_id).split(u'#').constFirst();
++    const auto decoded = QByteArray::fromBase64(base64encoded.toUtf8(), QByteArray::AbortOnBase64DecodingErrors);
++    const auto personUri = QString::fromUtf8(decoded);
+     if (personUri.isEmpty()) {
+-        qCDebug(KPEOPLE_DECLARATIVE_LOG()) << "AvatarImageProvider:"
+-                                           << "passed person uri" << personUri << "was not valid utf8";
+-        return {};
++        qCDebug(KPEOPLE_DECLARATIVE_LOG) << "AvatarImageProvider:" << m_id << "could not be decoded as a person uri";
++        m_error = QStringLiteral("not a person uri: %1").arg(m_id);
++        Q_EMIT finished();
++        return;
+     }
+ 
+     KPeople::PersonData person(personUri);
+     if (!person.isValid()) {
+         qCDebug(KPEOPLE_DECLARATIVE_LOG()) << "AvatarImageProvider:"
+                                            << "No contact found with person uri" << personUri;
+-        return {};
++        m_error = QStringLiteral("no contact with person uri %1").arg(personUri);
++        Q_EMIT finished();
++        return;
+     }
+ 
+-    const auto avatar = [&person]() -> QPixmap {
+-        QVariant pic = person.contactCustomProperty(KPeople::AbstractContact::PictureProperty);
+-        if (pic.canConvert<QImage>()) {
+-            return QPixmap::fromImage(pic.value<QImage>());
+-        } else if (pic.canConvert<QUrl>()) {
+-            return QPixmap(pic.toUrl().toLocalFile());
+-        }
+-        return {};
+-    }();
++    const QVariant pic = person.contactCustomProperty(KPeople::AbstractContact::PictureProperty);
++    QImage avatar;
++    if (pic.canConvert<QImage>()) {
++        avatar = pic.value<QImage>();
++    } else if (pic.canConvert<QUrl>()) {
++        avatar = QImage(pic.toUrl().toLocalFile());
++    }
+ 
+     if (avatar.isNull()) {
+-        return {};
++        m_error = QStringLiteral("no photo for %1").arg(personUri);
++    } else if (m_requestedSize.isValid() && !m_requestedSize.isEmpty()) {
++        m_image = avatar.scaled(m_requestedSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
++    } else {
++        m_image = avatar;
+     }
++    Q_EMIT finished();
++}
+ 
+-    if (size) {
+-        *size = requestedSize;
+-    }
++QQuickTextureFactory *AvatarImageResponse::textureFactory() const
++{
++    return QQuickTextureFactory::textureFactoryForImage(m_image);
++}
+ 
+-    return avatar.scaled(requestedSize);
++QString AvatarImageResponse::errorString() const
++{
++    return m_error;
+ }
++
++#include "moc_avatarimageprovider.cpp"
+diff --git a/src/declarative/avatarimageprovider.h b/src/declarative/avatarimageprovider.h
+index b7d6604..e140cd6 100644
+--- a/src/declarative/avatarimageprovider.h
++++ b/src/declarative/avatarimageprovider.h
+@@ -6,7 +6,9 @@
+ 
+ #pragma once
+ 
+-#include <QQuickImageProvider>
++#include <QImage>
++#include <QQuickAsyncImageProvider>
++#include <QQuickImageResponse>
+ 
+ /*!
+  * \class AvatarImageProvider
+@@ -26,12 +28,35 @@
+  * }
+  * \endqml
+  *
++ * The photo is read in the thread of the application object: the data
++ * sources and KPeople::PersonData may only be used there, while Qt Quick
++ * asks image providers from its loader thread for asynchronous images.
++ *
+  * \since 5.93.0
+  */
+-class AvatarImageProvider : public QQuickImageProvider
++class AvatarImageProvider : public QQuickAsyncImageProvider
+ {
+ public:
+     explicit AvatarImageProvider();
+ 
+-    QPixmap requestPixmap(const QString &id, QSize *size, const QSize &requestedSize) override;
++    QQuickImageResponse *requestImageResponse(const QString &id, const QSize &requestedSize) override;
++};
++
++class AvatarImageResponse : public QQuickImageResponse
++{
++    Q_OBJECT
++
++public:
++    AvatarImageResponse(const QString &id, const QSize &requestedSize);
++
++    QQuickTextureFactory *textureFactory() const override;
++    QString errorString() const override;
++
++private:
++    void load();
++
++    QString m_id;
++    QSize m_requestedSize;
++    QImage m_image;
++    QString m_error;
+ };
