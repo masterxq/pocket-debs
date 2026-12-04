@@ -1,0 +1,422 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:00:00 +0100
+Subject: [PATCH] telephony: with MOBLIX look numbers up through the data sources
+Description:
+ With the new build option MOBLIX, ContactPhoneNumberMapper keeps no map of
+ the numbers of all contacts and no PersonsModel: it asks the data sources
+ through KPeople::PersonPluginManager::findContacts() (KPeople 6.33), with
+ the number normalized with the country of the cell network, then with the
+ country of the locale, then as given, and returns the person of the first
+ contact found (KPeople::personUriForContact()). Sources with an index (for
+ example contactstore) look a number up without loading their contacts;
+ for the others KPeople searches their contacts in the process.
+ .
+ Results are cached until a data source reports changed contacts
+ (BasePersonsDataSourceV3::contactsChanged, or the monitor of a source
+ without that signal) or a contact is merged into or removed from a person.
+ The old map only grew: changed numbers, renamed and deleted contacts kept
+ their old entry until the daemon restarted.
+ .
+ Without MOBLIX nothing changes. The new test contactlookuptest covers the
+ lookup, the cache and its invalidation.
+Forwarded: no
+License: LicenseRef-KDE-Accepted-GPL (as the patched files); new file kde-telephony-daemon/autotests/contact-lookup-test.cpp the same
+Last-Update: 2026-12-04
+---
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -30,6 +30,9 @@ elseif(MODEM_SUBSYSTEM STREQUAL "oFono")
+     message(STATUS "Using oFono")
+ endif()
+ 
++option(MOBLIX "Look contacts up through KPeople data sources with address books (needs a KPeople with BasePersonsDataSourceV3)" OFF)
++add_feature_info(MOBLIX MOBLIX "Contact lookup by phone number without loading all contacts, address book choice for new contacts")
++
+ option(DIALER_BUILD_SHELL_OVERLAY "Enable building of Dialer lockscreen functionality" ON)
+ if (DIALER_BUILD_SHELL_OVERLAY)
+     add_definitions(-DDIALER_BUILD_SHELL_OVERLAY)
+@@ -60,6 +63,21 @@ ecm_setup_version(${PROJECT_VERSION}
+     VERSION_HEADER ${CMAKE_CURRENT_BINARY_DIR}/version.h
+ )
+ 
++if(MOBLIX)
++    find_package(KF6People ${KF6_MIN_VERSION} REQUIRED)
++    include(CheckCXXSourceCompiles)
++    set(CMAKE_REQUIRED_LIBRARIES KF6::PeopleBackend)
++    check_cxx_source_compiles("
++        #include <KPeopleBackend/BasePersonsDataSource>
++        struct S : KPeople::BasePersonsDataSourceV3 { using BasePersonsDataSourceV3::BasePersonsDataSourceV3; };
++        int main() { return 0; }" HAVE_KPEOPLE_V3)
++    unset(CMAKE_REQUIRED_LIBRARIES)
++    if(NOT HAVE_KPEOPLE_V3)
++        message(FATAL_ERROR "MOBLIX needs KPeople with BasePersonsDataSourceV3")
++    endif()
++    add_compile_definitions(MOBLIX)
++endif()
++
+ find_package(KF6I18n NO_MODULE)
+ ki18n_install(po)
+ 
+--- a/kde-telephony-daemon/autotests/CMakeLists.txt
++++ b/kde-telephony-daemon/autotests/CMakeLists.txt
+@@ -7,3 +7,6 @@ find_package(Qt6 ${QT_MIN_VERSION} CONFIG REQUIRED Test Sql)
+ find_package(KF6 ${KF_MIN_VERSION} REQUIRED COMPONENTS People)
+ 
+ ecm_add_test(TEST_NAME contactmappertest contact-mapper-test.cpp fake-contact-source.cpp LINK_LIBRARIES Qt::Test Qt::Sql KF6::PeopleBackend contactphonenumbermapper)
++if(MOBLIX)
++    ecm_add_test(TEST_NAME contactlookuptest contact-lookup-test.cpp LINK_LIBRARIES Qt::Test Qt::Sql KF6::People KF6::PeopleBackend contactphonenumbermapper)
++endif()
+--- /dev/null
++++ b/kde-telephony-daemon/autotests/contact-lookup-test.cpp
+@@ -0,0 +1,147 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++//
++// SPDX-License-Identifier: LicenseRef-KDE-Accepted-GPL
++
++// The mapper with MOBLIX: lookups through findContacts() of a data source
++// with address books, cached until the source reports changed contacts.
++
++#include <QSignalSpy>
++#include <QTemporaryFile>
++#include <QTest>
++
++#include "contact-phone-number-mapper.h"
++
++#include <KPeople/PersonPluginManager>
++#include <KPeopleBackend/AllContactsMonitor>
++#include <KPeopleBackend/BasePersonsDataSource>
++#include <kpeopleprivate/personmanager_p.h>
++
++class EmptyMonitor : public KPeople::AllContactsMonitor
++{
++public:
++    QMap<QString, KPeople::AbstractContact::Ptr> contacts() override
++    {
++        return {};
++    }
++};
++
++// Looks numbers up in E.164 form only, as a source with an index would.
++class LookupSource : public KPeople::BasePersonsDataSourceV3
++{
++public:
++    LookupSource()
++        : BasePersonsDataSourceV3(nullptr)
++    {
++    }
++    QString sourcePluginId() const override
++    {
++        return QStringLiteral("lookup");
++    }
++    bool deleteContact(const QString &) override
++    {
++        return false;
++    }
++    QList<KPeople::AddressBook> addressBooks() const override
++    {
++        return {};
++    }
++    QString createContact(const QVariantMap &) override
++    {
++        return {};
++    }
++    QStringList findContacts(const QString &property, const QString &value) override
++    {
++        lookups++;
++        if (property != KPeople::AbstractContact::PhoneNumberProperty) {
++            return {};
++        }
++        return numbers.value(value);
++    }
++
++    QHash<QString, QStringList> numbers;
++    int lookups = 0;
++
++protected:
++    KPeople::AllContactsMonitor *createAllContactsMonitor() override
++    {
++        return new EmptyMonitor;
++    }
++};
++
++class ContactLookupTest : public QObject
++{
++    Q_OBJECT
++private Q_SLOTS:
++    void initTestCase()
++    {
++        QVERIFY(m_database.open());
++        QLocale::setDefault(QLocale::Swedish);
++        PersonManager::instance(m_database.fileName());
++        m_source = new LookupSource;
++        KPeople::PersonPluginManager::setDataSourcePlugins({{m_source->sourcePluginId(), m_source}});
++        m_source->numbers.insert(QStringLiteral("+46701234567"), {QStringLiteral("lookup:/1")});
++    }
++
++    void lookUp()
++    {
++        auto &mapper = ContactPhoneNumberMapper::instance();
++        QCOMPARE(mapper.uriForNumber(QStringLiteral("+46 70 123 45 67")), QStringLiteral("lookup:/1"));
++        // national form, completed with the country of the locale
++        QCOMPARE(mapper.uriForNumber(QStringLiteral("070-123 45 67")), QStringLiteral("lookup:/1"));
++        QCOMPARE(mapper.uriForNumber(QStringLiteral("+49 170 1234567")), QString());
++        QCOMPARE(mapper.uriForNumber(QString()), QString());
++    }
++
++    void cached()
++    {
++        auto &mapper = ContactPhoneNumberMapper::instance();
++        const int before = m_source->lookups;
++        QCOMPARE(mapper.uriForNumber(QStringLiteral("+46 70 123 45 67")), QStringLiteral("lookup:/1"));
++        QCOMPARE(mapper.uriForNumber(QStringLiteral("+49 170 1234567")), QString());
++        QCOMPARE(m_source->lookups, before);
++    }
++
++    void changes()
++    {
++        auto &mapper = ContactPhoneNumberMapper::instance();
++        QSignalSpy spy(&mapper, &ContactPhoneNumberMapper::contactsChanged);
++
++        // the number moved to another contact
++        m_source->numbers.insert(QStringLiteral("+46701234567"), {QStringLiteral("lookup:/2")});
++        Q_EMIT m_source->contactsChanged({QStringLiteral("lookup:/1"), QStringLiteral("lookup:/2")});
++        QCOMPARE(spy.size(), 1);
++        QVERIFY(spy.at(0).at(0).value<QVector<QString>>().isEmpty());
++        QCOMPARE(mapper.uriForNumber(QStringLiteral("+46 70 123 45 67")), QStringLiteral("lookup:/2"));
++
++        // new contact with a number that had none
++        m_source->numbers.insert(QStringLiteral("+491701234567"), {QStringLiteral("lookup:/3")});
++        Q_EMIT m_source->contactsChanged({QStringLiteral("lookup:/3")});
++        QCOMPARE(mapper.uriForNumber(QStringLiteral("+49 170 1234567")), QStringLiteral("lookup:/3"));
++
++        // contact removed
++        m_source->numbers.remove(QStringLiteral("+46701234567"));
++        Q_EMIT m_source->contactsChanged({QStringLiteral("lookup:/2")});
++        QCOMPARE(mapper.uriForNumber(QStringLiteral("+46 70 123 45 67")), QString());
++        QCOMPARE(spy.size(), 3);
++    }
++
++    void cellCountry()
++    {
++        auto &mapper = ContactPhoneNumberMapper::instance();
++        QSignalSpy spy(&mapper, &ContactPhoneNumberMapper::contactsChanged);
++        // a German network: national numbers are German first
++        mapper.changeCountry(QStringLiteral("DE"));
++        QCOMPARE(spy.size(), 1);
++        QCOMPARE(mapper.uriForNumber(QStringLiteral("0170 1234567")), QStringLiteral("lookup:/3"));
++        mapper.changeCountry(QStringLiteral("DE"));
++        QCOMPARE(spy.size(), 1);
++    }
++
++private:
++    LookupSource *m_source = nullptr;
++    QTemporaryFile m_database;
++};
++
++QTEST_GUILESS_MAIN(ContactLookupTest)
++
++#include "contact-lookup-test.moc"
+--- a/kde-telephony-daemon/contactphonenumbermapper/CMakeLists.txt
++++ b/kde-telephony-daemon/contactphonenumbermapper/CMakeLists.txt
+@@ -16,4 +16,8 @@ target_link_libraries(contactphonenumbermapper PUBLIC
+     KF6::PeopleBackend
+     PhoneNumber::PhoneNumber
+ )
++if(MOBLIX)
++    find_package(Qt6 ${QT_MIN_VERSION} CONFIG REQUIRED DBus)
++    target_link_libraries(contactphonenumbermapper PRIVATE Qt::DBus)
++endif()
+ target_include_directories(contactphonenumbermapper PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+--- a/kde-telephony-daemon/contactphonenumbermapper/contact-phone-number-mapper.cpp
++++ b/kde-telephony-daemon/contactphonenumbermapper/contact-phone-number-mapper.cpp
+@@ -9,6 +9,13 @@
+ #include <QDebug>
+ #include <QThread>
+ 
++#ifdef MOBLIX
++#include <KPeople/Global>
++#include <KPeople/PersonPluginManager>
++#include <KPeopleBackend/BasePersonsDataSource>
++#include <QDBusConnection>
++#endif
++
+ #include "phone-number-utils.h"
+ 
+ ContactPhoneNumberMapper &ContactPhoneNumberMapper::instance(bool testMode)
+@@ -17,6 +24,103 @@ ContactPhoneNumberMapper &ContactPhoneNumberMapper::instance(bool testMode)
+     return instance;
+ }
+ 
++#ifdef MOBLIX
++ContactPhoneNumberMapper::ContactPhoneNumberMapper(bool testMode)
++    : QObject()
++{
++    Q_UNUSED(testMode)
++    m_localeCountry = phoneNumberUtils::localeCountryCode();
++
++    const auto sources = KPeople::PersonPluginManager::dataSourcePlugins();
++    for (KPeople::BasePersonsDataSource *source : sources) {
++        if (auto v3 = qobject_cast<KPeople::BasePersonsDataSourceV3 *>(source)) {
++            connect(v3, &KPeople::BasePersonsDataSourceV3::contactsChanged, this, &ContactPhoneNumberMapper::invalidate);
++            continue;
++        }
++        // findContacts() searches the contacts of such a source in this
++        // process anyway; their monitor tells about changes.
++        const AllContactsMonitorPtr monitor = source->allContactsMonitor();
++        connect(monitor.data(), &KPeople::AllContactsMonitor::contactAdded, this, &ContactPhoneNumberMapper::invalidate);
++        connect(monitor.data(), &KPeople::AllContactsMonitor::contactChanged, this, &ContactPhoneNumberMapper::invalidate);
++        connect(monitor.data(), &KPeople::AllContactsMonitor::contactRemoved, this, &ContactPhoneNumberMapper::invalidate);
++        m_monitors.append(monitor);
++    }
++
++    // A merge or an unmerge changes the person URI of a contact.
++    QDBusConnection bus = QDBusConnection::sessionBus();
++    bus.connect(QString(),
++                QStringLiteral("/KPeople"),
++                QStringLiteral("org.kde.KPeople"),
++                QStringLiteral("ContactAddedToPerson"),
++                this,
++                SLOT(invalidate()));
++    bus.connect(QString(),
++                QStringLiteral("/KPeople"),
++                QStringLiteral("org.kde.KPeople"),
++                QStringLiteral("ContactRemovedFromPerson"),
++                this,
++                SLOT(invalidate()));
++}
++
++void ContactPhoneNumberMapper::changeCountry(const QString &countryCode)
++{
++    if (m_cellCountry == countryCode.toStdString()) {
++        return;
++    }
++    m_cellCountry = countryCode.toStdString();
++    invalidate();
++}
++
++void ContactPhoneNumberMapper::invalidate()
++{
++    m_cache.clear();
++    Q_EMIT contactsChanged({});
++}
++
++QString ContactPhoneNumberMapper::uriForNumber(const QString &phoneNumber) const
++{
++    const QString number = phoneNumber.trimmed();
++    if (number.isEmpty()) {
++        return QString();
++    }
++    const auto cached = m_cache.constFind(number);
++    if (cached != m_cache.constEnd()) {
++        return cached.value();
++    }
++    const QString uri = lookUp(number);
++    m_cache.insert(number, uri);
++    return uri;
++}
++
++QString ContactPhoneNumberMapper::lookUp(const QString &phoneNumber) const
++{
++    QStringList candidates;
++    for (const std::string &country : {m_cellCountry, m_localeCountry}) {
++        if (country.empty()) {
++            continue;
++        }
++        const auto normalized = phoneNumberUtils::normalizeNumber(phoneNumber.toStdString(), phoneNumberUtils::E164, country);
++        if (std::holds_alternative<std::string>(normalized)) {
++            const QString e164 = QString::fromStdString(std::get<std::string>(normalized));
++            if (!candidates.contains(e164)) {
++                candidates.append(e164);
++            }
++        }
++    }
++    if (!candidates.contains(phoneNumber)) {
++        candidates.append(phoneNumber);
++    }
++
++    for (const QString &candidate : std::as_const(candidates)) {
++        const QStringList contacts = KPeople::PersonPluginManager::findContacts(KPeople::AbstractContact::PhoneNumberProperty, candidate);
++        if (!contacts.isEmpty()) {
++            return KPeople::personUriForContact(contacts.constFirst());
++        }
++    }
++    return QString();
++}
++#else
++
+ ContactPhoneNumberMapper::ContactPhoneNumberMapper(bool testMode)
+     : QObject()
+     , m_model(new KPeople::PersonsModel(this))
+@@ -120,3 +224,4 @@ QString ContactPhoneNumberMapper::uriForNumber(const QString &phoneNumber) const
+ 
+     return QString();
+ }
++#endif
+--- a/kde-telephony-daemon/contactphonenumbermapper/contact-phone-number-mapper.h
++++ b/kde-telephony-daemon/contactphonenumbermapper/contact-phone-number-mapper.h
+@@ -30,13 +30,27 @@
+  * someone from Germany using English locale travelling to France.
+  *
+  * When the MCC changes, i.e. when we cross the border the mapping is cleared and redone with the new MCC.
++ *
++ * With MOBLIX the mapper keeps no mapping of all contacts. It asks the data
++ * sources (KPeople::PersonPluginManager::findContacts()) for the number
++ * normalized with the cell network country, then with the locale's country,
++ * then as given; sources with an index normalize the stored numbers
++ * themselves. Results are cached until a data source reports changed
++ * contacts or a contact is merged into or removed from a person.
+  */
+ 
+ #pragma once
+ 
+-#include <KPeople/PersonsModel>
+ #include <QObject>
+ 
++#ifdef MOBLIX
++#include <KPeopleBackend/AllContactsMonitor>
++#include <QHash>
++#include <QList>
++#else
++#include <KPeople/PersonsModel>
++#endif
++
+ #include <unordered_map>
+ 
+ class ContactPhoneNumberMapper : public QObject
+@@ -62,7 +76,7 @@ Q_SIGNALS:
+     /**
+      * @brief contactsChanged is emitted whenever the ContactMapper has new data,
+      * because a contact was added to KPeople
+-     * @param list of affected numbers
++     * @param list of affected numbers; empty if any number may be affected
+      */
+     void contactsChanged(const QVector<QString> phoneNumbers);
+ 
+@@ -74,14 +88,26 @@ public Q_SLOTS:
+     void changeCountry(const QString &countryCode);
+ 
+ private Q_SLOTS:
++#ifdef MOBLIX
++    void invalidate();
++#else
+     void processRows(const int first, const int last);
++#endif
+ 
+ private:
+     explicit ContactPhoneNumberMapper(bool testMode);
+-    [[nodiscard]] std::string normalizeNumber(const std::string &numberString) const;
+ 
++#ifdef MOBLIX
++    QString lookUp(const QString &phoneNumber) const;
++
++    // phone number as given -> person URI, empty if no contact has it
++    mutable QHash<QString, QString> m_cache;
++    // contacts of data sources without change signals
++    QList<AllContactsMonitorPtr> m_monitors;
++#else
+     KPeople::PersonsModel *m_model;
+     std::unordered_map<std::string, QString> m_numberToUri;
++#endif
+ 
+     std::string m_cellCountry;
+     std::string m_localeCountry;

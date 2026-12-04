@@ -1,0 +1,203 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 12:00:00 +0100
+Subject: [PATCH] telephony: with MOBLIX look numbers up through the data sources
+Description:
+ With the new build option MOBLIX, ContactPhoneNumberMapper (used by the
+ app and by the daemon) keeps no map of the numbers of all contacts and no
+ PersonsModel: it asks the data sources through
+ KPeople::PersonPluginManager::findContacts() (KPeople 6.33), with the
+ number in E.164 form, then as given, and returns the person of the first
+ contact found (KPeople::personUriForContact()). Sources with an index (for
+ example contactstore) look a number up without loading their contacts.
+ .
+ Results are cached until a data source reports changed contacts
+ (BasePersonsDataSourceV3::contactsChanged, or the monitor of a source
+ without that signal) or a contact is merged into or removed from a person;
+ the mapper then emits contactsChanged with an empty list. The old map only
+ grew: changed numbers, renamed and deleted contacts kept their old entry.
+ .
+ Without MOBLIX nothing changes.
+Forwarded: no
+License: LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-04
+---
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -18,6 +18,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ 
+ include(FeatureSummary)
+ 
++option(MOBLIX "Look contacts up through KPeople data sources with address books (needs a KPeople with BasePersonsDataSourceV3)" OFF)
++add_feature_info(MOBLIX MOBLIX "Contact lookup by phone number without loading all contacts")
++
+ ################# set KDE specific information #################
+ find_package(ECM ${KF6_MIN_VERSION} REQUIRED NO_MODULE)
+ find_package(PkgConfig REQUIRED)
+@@ -49,6 +52,20 @@ pkg_search_module(c-ares libcares REQUIRED IMPORTED_TARGET)
+ find_package(FutureSQL6 REQUIRED)
+ find_package(QCoro6 COMPONENTS Core DBus REQUIRED)
+ 
++if(MOBLIX)
++    include(CheckCXXSourceCompiles)
++    set(CMAKE_REQUIRED_LIBRARIES KF6::PeopleBackend)
++    check_cxx_source_compiles("
++        #include <KPeopleBackend/BasePersonsDataSource>
++        struct S : KPeople::BasePersonsDataSourceV3 { using BasePersonsDataSourceV3::BasePersonsDataSourceV3; };
++        int main() { return 0; }" HAVE_KPEOPLE_V3)
++    unset(CMAKE_REQUIRED_LIBRARIES)
++    if(NOT HAVE_KPEOPLE_V3)
++        message(FATAL_ERROR "MOBLIX needs KPeople with BasePersonsDataSourceV3")
++    endif()
++    add_compile_definitions(MOBLIX)
++endif()
++
+ kde_enable_exceptions()
+ qcoro_enable_coroutines()
+ 
+--- a/lib/telephonySupport/contactphonenumbermapper.cpp
++++ b/lib/telephonySupport/contactphonenumbermapper.cpp
+@@ -10,12 +10,82 @@
+ 
+ #include <phonenumber.h>
+ 
++#ifdef MOBLIX
++#include <KPeople/Global>
++#include <KPeople/PersonPluginManager>
++#include <KPeopleBackend/BasePersonsDataSource>
++#include <QDBusConnection>
++#endif
++
+ ContactPhoneNumberMapper &ContactPhoneNumberMapper::instance()
+ {
+     static ContactPhoneNumberMapper instance;
+     return instance;
+ }
+ 
++#ifdef MOBLIX
++ContactPhoneNumberMapper::ContactPhoneNumberMapper()
++    : QObject()
++{
++    const auto sources = KPeople::PersonPluginManager::dataSourcePlugins();
++    for (KPeople::BasePersonsDataSource *source : sources) {
++        if (auto v3 = qobject_cast<KPeople::BasePersonsDataSourceV3 *>(source)) {
++            connect(v3, &KPeople::BasePersonsDataSourceV3::contactsChanged, this, &ContactPhoneNumberMapper::invalidate);
++            continue;
++        }
++        // findContacts() searches the contacts of such a source in this
++        // process anyway; their monitor tells about changes.
++        const AllContactsMonitorPtr monitor = source->allContactsMonitor();
++        connect(monitor.data(), &KPeople::AllContactsMonitor::contactAdded, this, &ContactPhoneNumberMapper::invalidate);
++        connect(monitor.data(), &KPeople::AllContactsMonitor::contactChanged, this, &ContactPhoneNumberMapper::invalidate);
++        connect(monitor.data(), &KPeople::AllContactsMonitor::contactRemoved, this, &ContactPhoneNumberMapper::invalidate);
++        m_monitors.append(monitor);
++    }
++
++    // A merge or an unmerge changes the person URI of a contact.
++    QDBusConnection bus = QDBusConnection::sessionBus();
++    bus.connect(QString(), SL("/KPeople"), SL("org.kde.KPeople"), SL("ContactAddedToPerson"), this, SLOT(invalidate()));
++    bus.connect(QString(), SL("/KPeople"), SL("org.kde.KPeople"), SL("ContactRemovedFromPerson"), this, SLOT(invalidate()));
++}
++
++void ContactPhoneNumberMapper::invalidate()
++{
++    m_cache.clear();
++    Q_EMIT contactsChanged({});
++}
++
++QString ContactPhoneNumberMapper::uriForNumber(const PhoneNumber &phoneNumber) const
++{
++    if (!phoneNumber.isValid()) {
++        return QString();
++    }
++    const QString key = phoneNumber.toE164();
++    const auto cached = m_cache.constFind(key);
++    if (cached != m_cache.constEnd()) {
++        return cached.value();
++    }
++    const QString uri = lookUp(phoneNumber);
++    m_cache.insert(key, uri);
++    return uri;
++}
++
++QString ContactPhoneNumberMapper::lookUp(const PhoneNumber &phoneNumber) const
++{
++    QStringList candidates{phoneNumber.toE164()};
++    const QString given = phoneNumber.toString().trimmed();
++    if (!given.isEmpty() && !candidates.contains(given)) {
++        candidates.append(given);
++    }
++    for (const QString &candidate : std::as_const(candidates)) {
++        const QStringList contacts = KPeople::PersonPluginManager::findContacts(KPeople::AbstractContact::PhoneNumberProperty, candidate);
++        if (!contacts.isEmpty()) {
++            return KPeople::personUriForContact(contacts.constFirst());
++        }
++    }
++    return QString();
++}
++#else
++
+ ContactPhoneNumberMapper::ContactPhoneNumberMapper()
+     : QObject()
+     , m_model(new KPeople::PersonsModel(this))
+@@ -67,3 +137,4 @@ QString ContactPhoneNumberMapper::uriForNumber(const PhoneNumber &phoneNumber) c
+ 
+     return QString();
+ }
++#endif
+--- a/lib/telephonySupport/contactphonenumbermapper.h
++++ b/lib/telephonySupport/contactphonenumbermapper.h
+@@ -4,9 +4,16 @@
+ 
+ #pragma once
+ 
+-#include <KPeople/PersonsModel>
+ #include <QObject>
+ 
++#ifdef MOBLIX
++#include <KPeopleBackend/AllContactsMonitor>
++#include <QHash>
++#include <QList>
++#else
++#include <KPeople/PersonsModel>
++#endif
++
+ #include <unordered_map>
+ 
+ #include "phonenumber.h"
+@@ -31,18 +38,33 @@ Q_SIGNALS:
+     /**
+      * @brief contactsChanged is emitted whenever the ContactMapper has new data,
+      * because a contact was added to KPeople
+-     * @param list of affected numbers
++     * @param list of affected numbers; empty if any number may be affected
+      */
+     void contactsChanged(const QVector<PhoneNumber> phoneNumber);
+ 
+ private Q_SLOTS:
++#ifdef MOBLIX
++    void invalidate();
++#else
+     void processRows(const int first, const int last);
++#endif
+ 
+ private:
+     explicit ContactPhoneNumberMapper();
+-    [[nodiscard]] std::string normalizeNumber(const std::string &numberString) const;
+ 
++#ifdef MOBLIX
++    // Keeps no mapping of all contacts: the data sources look the number up
++    // (KPeople::PersonPluginManager::findContacts()), in E.164 form first,
++    // then as given. Results are cached until a data source reports changed
++    // contacts or a contact is merged into or removed from a person.
++    QString lookUp(const PhoneNumber &phoneNumber) const;
++
++    // E.164 form -> person URI, empty if no contact has the number
++    mutable QHash<QString, QString> m_cache;
++    // contacts of data sources without change signals
++    QList<AllContactsMonitorPtr> m_monitors;
++#else
+     KPeople::PersonsModel *m_model;
+     QHash<PhoneNumber, QString> m_numberToUri;
+-    std::string m_country;
++#endif
+ };
