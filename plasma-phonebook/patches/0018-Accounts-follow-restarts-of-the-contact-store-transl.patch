@@ -1,0 +1,198 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 20:21:45 +0100
+Subject: [PATCH] Accounts: follow restarts of the contact store, translate the local names, show address book errors
+Description:
+ The contact store service ends when idle and starts again on demand. A
+ reload that reached an ending instance left the page without the store
+ (switches disabled, no state, no buttons) until the next signal; it is
+ now repeated once, and the page reloads whenever the service appears.
+ .
+ The account and the address book on the phone have stored English names;
+ they are translated in both lists. Address books the last
+ synchronization could not handle show the reason. The account settings
+ open through the systemsettings URL scheme, so the settings application
+ of the platform shows them.
+Forwarded: no
+License: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-04
+---
+ src/moblix/addressbooks.cpp     | 54 +++++++++++++++++++++++----------
+ src/moblix/addressbooks.h       |  3 +-
+ src/qml/moblix/AccountsPage.qml |  3 ++
+ 3 files changed, 43 insertions(+), 17 deletions(-)
+
+diff --git a/src/moblix/addressbooks.cpp b/src/moblix/addressbooks.cpp
+index 89cf6f0..685200e 100644
+--- a/src/moblix/addressbooks.cpp
++++ b/src/moblix/addressbooks.cpp
+@@ -10,11 +10,11 @@
+ #include <QDBusConnection>
+ #include <QDBusMessage>
+ #include <QDBusPendingCallWatcher>
++#include <QDBusServiceWatcher>
+ #include <QDateTime>
++#include <QDesktopServices>
+ #include <QLocale>
+-#include <QProcess>
+ #include <QSet>
+-#include <QStandardPaths>
+ #include <QUrl>
+ 
+ #include <utility>
+@@ -38,6 +38,10 @@ const QString Interface = u"io.github.masterxq.ContactStore1"_s;
+ const QString StoreSource = u"contactstore"_s;
+ const QString StoreBookPrefix = u"contactstore:/addressbooks/"_s;
+ constexpr auto LocalKind = "local"_L1;
++// The account of the contacts kept on the device and its address book have
++// stored English names.
++const QString LocalAccountId = u"1"_s;
++constexpr auto LocalBookName = "Contacts"_L1;
+ constexpr int CallTimeout = 25000;
+ 
+ // Synchronization states of an account (GetAccounts "state").
+@@ -83,6 +87,11 @@ QList<QVariantMap> mapsOf(const QDBusPendingCall &call)
+     return out;
+ }
+ 
++QString localBookName(const QString &name)
++{
++    return name == LocalBookName ? i18nc("address book of the contacts on the phone", "Contacts") : name;
++}
++
+ QString timeText(qint64 secs)
+ {
+     return QLocale().toString(QDateTime::fromSecsSinceEpoch(secs), QLocale::ShortFormat);
+@@ -122,6 +131,10 @@ AddressBooks::AddressBooks(QObject *parent)
+     QDBusConnection bus = QDBusConnection::sessionBus();
+     bus.connect(QString(), Path, Interface, u"AddressBooksChanged"_s, this, SLOT(reload()));
+     bus.connect(QString(), Path, Interface, u"SyncStateChanged"_s, this, SLOT(reload()));
++    // The service ends when idle and is started again on demand; a new
++    // instance may have other states to tell.
++    auto watcher = new QDBusServiceWatcher(Service, bus, QDBusServiceWatcher::WatchForRegistration, this);
++    connect(watcher, &QDBusServiceWatcher::serviceRegistered, this, &AddressBooks::reload);
+ 
+     const auto sources = KPeople::PersonPluginManager::dataSourcePlugins();
+     for (KPeople::BasePersonsDataSource *source : sources) {
+@@ -154,7 +167,21 @@ void AddressBooks::storeReplied()
+     if (!m_accountsCall || !m_booksCall || !m_accountsCall->isFinished() || !m_booksCall->isFinished()) {
+         return;
+     }
+-    m_storeAvailable = !m_accountsCall->isError() && !m_booksCall->isError();
++    const bool available = !m_accountsCall->isError() && !m_booksCall->isError();
++    if (!available && !m_retried) {
++        // The calls reached an instance that was just ending; the next one
++        // starts a new instance.
++        m_retried = true;
++        m_accountsCall->deleteLater();
++        m_booksCall->deleteLater();
++        m_accountsCall = nullptr;
++        m_booksCall = nullptr;
++        m_reloadAgain = false;
++        reload();
++        return;
++    }
++    m_retried = false;
++    m_storeAvailable = available;
+     const QList<QVariantMap> accounts = m_storeAvailable ? mapsOf(*m_accountsCall) : QList<QVariantMap>();
+     const QList<QVariantMap> books = m_storeAvailable ? mapsOf(*m_booksCall) : QList<QVariantMap>();
+     m_accountsCall->deleteLater();
+@@ -183,12 +210,14 @@ void AddressBooks::build(const QList<QVariantMap> &storeAccounts, const QList<QV
+                 continue;
+             }
+             const QString bookId = storeBookId(book.value(u"id"_s).toULongLong());
++            const QString name = book.value(u"name"_s).toString();
+             books.append(QVariantMap{
+                 {u"id"_s, bookId},
+-                {u"name"_s, book.value(u"name"_s)},
++                {u"name"_s, local ? localBookName(name) : name},
+                 {u"readOnly"_s, book.value(u"readOnly"_s).toBool()},
+                 {u"visible"_s, book.value(u"visible"_s).toBool()},
+                 {u"contacts"_s, book.value(u"contacts"_s).toInt()},
++                {u"error"_s, book.value(u"error"_s).toString()},
+             });
+             if (book.value(u"isDefault"_s).toBool()) {
+                 m_default = bookId;
+@@ -198,7 +227,6 @@ void AddressBooks::build(const QList<QVariantMap> &storeAccounts, const QList<QV
+         const QString note = account.value(u"note"_s).toString();
+         const qint64 noteTime = account.value(u"noteTime"_s).toLongLong();
+         entry.insert(u"id"_s, QString::number(id));
+-        // The account of the contacts kept on the device has a stored English name.
+         entry.insert(u"name"_s, local ? i18n("On the phone") : account.value(u"name"_s).toString());
+         entry.insert(u"iconName"_s, account.value(u"icon"_s));
+         entry.insert(u"manageable"_s, true);
+@@ -224,13 +252,14 @@ void AddressBooks::build(const QList<QVariantMap> &storeAccounts, const QList<QV
+         QHash<QString, qsizetype> index;
+         const auto books = v3->addressBooks();
+         for (const KPeople::AddressBook &book : books) {
++            const bool local = source->sourcePluginId() == StoreSource && book.accountId() == LocalAccountId;
+             const QString accountId = source->sourcePluginId() + u':' + book.accountId();
+             auto it = index.constFind(accountId);
+             if (it == index.constEnd()) {
+                 it = index.insert(accountId, accounts.size());
+                 accounts.append(QVariantMap{
+                     {u"id"_s, accountId},
+-                    {u"name"_s, book.accountName()},
++                    {u"name"_s, local ? i18n("On the phone") : book.accountName()},
+                     {u"iconName"_s, book.iconName()},
+                     {u"enabled"_s, true},
+                     {u"manageable"_s, false},
+@@ -242,7 +271,7 @@ void AddressBooks::build(const QList<QVariantMap> &storeAccounts, const QList<QV
+             QVariantList accountBooks = account.value(u"addressBooks"_s).toList();
+             accountBooks.append(QVariantMap{
+                 {u"id"_s, book.id()},
+-                {u"name"_s, book.name()},
++                {u"name"_s, local ? localBookName(book.name()) : book.name()},
+                 {u"readOnly"_s, book.isReadOnly()},
+                 {u"visible"_s, true},
+                 {u"contacts"_s, -1},
+@@ -351,15 +380,8 @@ void AddressBooks::addAccount()
+ 
+ void AddressBooks::openAccountSettings()
+ {
+-    // Plasma Mobile settings, else the desktop ones.
+-    const QString kcm = u"kcm_konlineaccounts"_s;
+-    if (!QStandardPaths::findExecutable(u"plasma-settings"_s).isEmpty()) {
+-        QProcess::startDetached(u"plasma-settings"_s, {u"--singleModule"_s, u"--module"_s, kcm});
+-    } else if (!QStandardPaths::findExecutable(u"systemsettings"_s).isEmpty()) {
+-        QProcess::startDetached(u"systemsettings"_s, {kcm});
+-    } else {
+-        QProcess::startDetached(u"kcmshell6"_s, {kcm});
+-    }
++    // The settings application of the platform shows the module (plasma-open-settings).
++    QDesktopServices::openUrl(QUrl(u"systemsettings://kcm_konlineaccounts"_s));
+ }
+ 
+ QString AddressBooks::label(const QString &addressBook) const
+diff --git a/src/moblix/addressbooks.h b/src/moblix/addressbooks.h
+index 5949f19..127b37f 100644
+--- a/src/moblix/addressbooks.h
++++ b/src/moblix/addressbooks.h
+@@ -24,7 +24,7 @@ class AddressBooks : public QObject
+ 
+     // Accounts, each a map: id, kind, name, iconName, enabled, manageable,
+     // canSync, syncing, statusText, statusError, noteText, addressBooks (list
+-    // of maps: id, name, label, readOnly, visible, isDefault, contacts).
++    // of maps: id, name, label, readOnly, visible, isDefault, contacts, error).
+     Q_PROPERTY(QVariantList accounts READ accounts NOTIFY changed)
+     // Address books that take new contacts: list of maps id, label, iconName.
+     Q_PROPERTY(QVariantList writableAddressBooks READ writableAddressBooks NOTIFY changed)
+@@ -110,4 +110,5 @@ private:
+     QDBusPendingCallWatcher *m_accountsCall = nullptr;
+     QDBusPendingCallWatcher *m_booksCall = nullptr;
+     bool m_reloadAgain = false;
++    bool m_retried = false;
+ };
+diff --git a/src/qml/moblix/AccountsPage.qml b/src/qml/moblix/AccountsPage.qml
+index 32763a6..8ff7779 100644
+--- a/src/qml/moblix/AccountsPage.qml
++++ b/src/qml/moblix/AccountsPage.qml
+@@ -151,6 +151,9 @@ FormCard.FormCardPage {
+                             if (modelData.readOnly) {
+                                 notes.push(i18n("Read-only"))
+                             }
++                            if (modelData.error) {
++                                notes.push(i18n("Not synchronized: %1", modelData.error))
++                            }
+                             return notes.join(" · ")
+                         }
+                         checked: modelData.visible
