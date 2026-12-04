@@ -1,0 +1,881 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 20:24:31 +0100
+Subject: [PATCH] Sidebar over the module on phones and in narrow windows
+Description:
+ On Plasma Mobile, and when a window leaves the module less than 25 grid
+ units beside the sidebar, the sidebar leaves the layout once a module
+ is shown. A button in its place brings it back over the module, which
+ is dimmed behind it; choosing a module, pressing the dimmed module,
+ the button in its header or Escape put it away again. A category with
+ subcategories keeps it open for the choice among them. In portrait the
+ sidebar covered most of the module before.
+ .
+ With MOBLIX the window takes part in the system-wide back navigation
+ (kde_back_navigation_v1): back puts the open sidebar away.
+Forwarded: no
+License: GPL-2.0-or-later, LGPL-2.0-only (as the patched files); new files GPL-2.0-or-later, kde-back-navigation-v1.xml MIT
+Last-Update: 2026-12-04
+---
+ CMakeLists.txt                        |   8 +
+ app/CMakeLists.txt                    |  12 ++
+ app/SidebarMode.cpp                   | 231 +++++++++++++++++++++++++-
+ app/SidebarMode.h                     |  12 ++
+ app/moblix/WindowBackNavigation.cpp   | 164 ++++++++++++++++++
+ app/moblix/WindowBackNavigation.h     |  52 ++++++
+ app/moblix/kde-back-navigation-v1.xml | 170 +++++++++++++++++++
+ app/qml/CategoriesPage.qml            |  12 ++
+ 8 files changed, 660 insertions(+), 1 deletion(-)
+ create mode 100644 app/moblix/WindowBackNavigation.cpp
+ create mode 100644 app/moblix/WindowBackNavigation.h
+ create mode 100644 app/moblix/kde-back-navigation-v1.xml
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 5b4bd867..f22778b6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -67,6 +67,14 @@ find_package(KF6 ${KF6_MIN_VERSION} REQUIRED COMPONENTS
+ 
+ find_package(PlasmaActivities ${PROJECT_DEP_VERSION} REQUIRED)
+ 
++# The extensions of the moblix system: system-wide back navigation.
++option(MOBLIX "Build with the extensions of the moblix system" OFF)
++if(MOBLIX)
++    find_package(Qt6 ${QT_MIN_VERSION} CONFIG REQUIRED COMPONENTS WaylandClient GuiPrivate)
++    find_package(Wayland REQUIRED COMPONENTS Client)
++    find_package(WaylandProtocols REQUIRED)
++endif()
++
+ add_library(systemsettings_debug STATIC)
+ target_link_libraries(systemsettings_debug Qt::Core)
+ ecm_qt_declare_logging_category(systemsettings_debug
+diff --git a/app/CMakeLists.txt b/app/CMakeLists.txt
+index 9c2e3275..17f66101 100644
+--- a/app/CMakeLists.txt
++++ b/app/CMakeLists.txt
+@@ -37,6 +37,17 @@ ecm_target_qml_sources(systemsettings SOURCES
+ 
+ target_compile_definitions(systemsettings PRIVATE -DPROJECT_VERSION="${PROJECT_VERSION}")
+ 
++if(MOBLIX)
++    target_sources(systemsettings PRIVATE moblix/WindowBackNavigation.cpp moblix/WindowBackNavigation.h)
++    target_include_directories(systemsettings PRIVATE moblix)
++    qt6_generate_wayland_protocol_client_sources(systemsettings PRIVATE_CODE FILES
++        ${WaylandProtocols_DATADIR}/stable/xdg-shell/xdg-shell.xml
++        ${CMAKE_CURRENT_SOURCE_DIR}/moblix/kde-back-navigation-v1.xml
++    )
++    target_compile_definitions(systemsettings PRIVATE MOBLIX)
++    target_link_libraries(systemsettings PRIVATE Qt::WaylandClient Qt::GuiPrivate Wayland::Client)
++endif()
++
+ target_link_libraries(systemsettings PRIVATE
+     systemsettings_debug
+     KF6::Crash
+@@ -55,6 +66,7 @@ target_link_libraries(systemsettings PRIVATE
+     KF6::AuthCore
+     KF6::I18nQml
+     KF6::ColorScheme
++    KF6::CoreAddons
+     Plasma::Activities
+     Qt::QuickWidgets
+     Qt::Qml
+diff --git a/app/SidebarMode.cpp b/app/SidebarMode.cpp
+index 6d4ef2be..6d5e53fd 100644
+--- a/app/SidebarMode.cpp
++++ b/app/SidebarMode.cpp
+@@ -23,17 +23,64 @@
+ #include <KSharedConfig>
+ 
+ #include <KLocalizedQmlContext>
++#include <KRuntimePlatform>
+ #include <QAction>
++#include <QFrame>
+ #include <QGraphicsOpacityEffect>
+ #include <QGuiApplication>
+ #include <QHBoxLayout>
++#include <QKeyEvent>
+ #include <QLabel>
+ #include <QMenu>
++#include <QPainter>
+ #include <QQmlContext>
+ #include <QQmlEngine>
+ #include <QQuickItem>
+ #include <QQuickWidget>
++#include <QQuickWindow>
+ #include <QStandardPaths>
++#include <QStyle>
++#include <QToolButton>
++#include <QVBoxLayout>
++
++#include <functional>
++
++#ifdef MOBLIX
++#include "WindowBackNavigation.h"
++#endif
++
++namespace
++{
++// Shows the module dimmed while the sidebar lies over it; a press puts the
++// sidebar away. QML modules live in native child windows, which no other
++// widget can cover, so the module is hidden meanwhile and this shows a
++// picture of it.
++class Scrim : public QWidget
++{
++public:
++    using QWidget::QWidget;
++    std::function<void()> pressed;
++    QPixmap module;
++    QPoint moduleAt;
++
++protected:
++    void paintEvent(QPaintEvent *) override
++    {
++        QPainter painter(this);
++        if (!module.isNull()) {
++            painter.drawPixmap(moduleAt, module);
++        }
++        painter.fillRect(rect(), QColor(0, 0, 0, 96));
++    }
++    void mousePressEvent(QMouseEvent *event) override
++    {
++        event->accept();
++        if (pressed) {
++            pressed();
++        }
++    }
++};
++}
+ 
+ FocusHackWidget::FocusHackWidget(QWidget *parent)
+     : QWidget(parent)
+@@ -119,6 +166,14 @@ public:
+     FocusHackWidget *mainWidget = nullptr;
+     QQuickWidget *placeHolderWidget = nullptr;
+     QHBoxLayout *mainLayout = nullptr;
++    QWidget *sidebarHandle = nullptr; // in place of the sidebar while it is put away
++    Scrim *scrim = nullptr;
++    bool phone = false;
++    bool sidebarOverlay = false;
++    bool sidebarExpanded = true;
++#ifdef MOBLIX
++    WindowBackNavigation *backNavigation = nullptr;
++#endif
+     MenuModel *model = nullptr;
+     MenuProxyModel *categorizedModel = nullptr;
+     MenuProxyModel *searchModel = nullptr;
+@@ -305,10 +360,17 @@ void SidebarMode::loadModule(const QModelIndex &activeModule, const QStringList
+         return;
+     }
+ 
++    // A chosen module puts the sidebar away when it lies over the module; a
++    // category with subcategories keeps it for the choice among them.
++    const bool keepSidebar = activeModule.model() == d->categorizedModel && d->categorizedModel->rowCount(activeModule) > 0;
++
+     // If we are trying to load a module already open
+     if (mi->name() == d->moduleView->activeModuleName()) {
+         const QVariantList variantArgs(args.cbegin(), args.cend());
+         d->moduleView->requestActivation(variantArgs);
++        if (!keepSidebar) {
++            setSidebarExpanded(false);
++        }
+         return;
+     }
+ 
+@@ -319,6 +381,9 @@ void SidebarMode::loadModule(const QModelIndex &activeModule, const QStringList
+     d->moduleView->closeModules();
+ 
+     d->moduleView->loadModule(activeModule, args);
++    if (!keepSidebar) {
++        setSidebarExpanded(false);
++    }
+ 
+     if (activeModule.model() == d->categorizedModel) {
+         const int newCategoryRow = activeModule.row();
+@@ -428,7 +493,11 @@ void SidebarMode::moduleLoaded()
+     if (d->placeHolderWidget) {
+         d->placeHolderWidget->hide();
+     }
+-    d->moduleView->show();
++    // Hidden while the sidebar lies over it (a category with subcategories was chosen)
++    if (!d->sidebarOverlay || !d->sidebarExpanded) {
++        d->moduleView->show();
++    }
++    updateSidebarLayout();
+     if (d->applicationMode == InfoCenter) {
+         d->moduleView->setSaveStatistics(false);
+         d->moduleView->setApplyVisible(false);
+@@ -632,6 +701,7 @@ void SidebarMode::initWidget()
+         } else {
+             d->quickWidget->setFixedWidth(240);
+         }
++        updateSidebarLayout();
+     });
+ 
+     d->quickWidget->installEventFilter(this);
+@@ -639,6 +709,7 @@ void SidebarMode::initWidget()
+     d->mainLayout->addWidget(d->quickWidget);
+     d->moduleView->hide();
+     d->mainLayout->addWidget(d->moduleView);
++    initSidebarOverlay();
+ 
+     if (!startupModule().isEmpty()) {
+         initPlaceHolderWidget();
+@@ -674,6 +745,145 @@ void SidebarMode::initPlaceHolderWidget()
+     d->mainLayout->addWidget(d->placeHolderWidget);
+ }
+ 
++void SidebarMode::initSidebarOverlay()
++{
++    d->phone = KRuntimePlatform::runtimePlatform().contains(QStringLiteral("phone"));
++
++    d->sidebarHandle = new QWidget(d->mainWidget);
++    auto handleLayout = new QHBoxLayout(d->sidebarHandle);
++    handleLayout->setContentsMargins(0, 0, 0, 0);
++    handleLayout->setSpacing(0);
++    auto buttonLayout = new QVBoxLayout;
++    const int margin = d->mainWidget->style()->pixelMetric(QStyle::PM_LayoutHorizontalSpacing);
++    buttonLayout->setContentsMargins(margin, margin, margin, margin);
++    auto button = new QToolButton(d->sidebarHandle);
++    const bool rtl = d->mainWidget->layoutDirection() == Qt::RightToLeft;
++    button->setIcon(QIcon::fromTheme(rtl ? QStringLiteral("sidebar-expand-right") : QStringLiteral("sidebar-expand-left"),
++                                     QIcon::fromTheme(QStringLiteral("application-menu"))));
++    button->setAutoRaise(true);
++    button->setToolTip(i18nc("@action:button", "Show Navigation"));
++    button->setAccessibleName(button->toolTip());
++    connect(button, &QToolButton::clicked, this, [this] {
++        setSidebarExpanded(true);
++    });
++    buttonLayout->addWidget(button);
++    buttonLayout->addStretch();
++    handleLayout->addLayout(buttonLayout);
++    auto line = new QFrame(d->sidebarHandle);
++    line->setFrameShape(QFrame::VLine);
++    line->setFrameShadow(QFrame::Plain);
++    handleLayout->addWidget(line);
++    d->sidebarHandle->hide();
++
++    d->scrim = new Scrim(d->mainWidget);
++    d->scrim->pressed = [this] {
++        setSidebarExpanded(false);
++    };
++    d->scrim->hide();
++}
++
++bool SidebarMode::sidebarOverlay() const
++{
++    return d->sidebarOverlay;
++}
++
++void SidebarMode::setSidebarExpanded(bool expanded)
++{
++    if (!d->sidebarOverlay || d->sidebarExpanded == expanded) {
++        return;
++    }
++    if (expanded) {
++        d->scrim->module = moduleSnapshot();
++        d->scrim->moduleAt = d->moduleView->geometry().topLeft();
++    } else {
++        d->scrim->module = QPixmap();
++        d->moduleView->show();
++    }
++    d->sidebarExpanded = expanded;
++    updateSidebarLayout();
++    // On phones the focus would open the on-screen keyboard for the search field.
++    if (expanded && !d->phone) {
++        d->quickWidget->setFocus();
++    } else if (!expanded) {
++        d->moduleView->setFocus();
++    }
++}
++
++// The module as shown, including QML modules in their native child windows.
++QPixmap SidebarMode::moduleSnapshot() const
++{
++    QPixmap shot = d->moduleView->grab();
++    QWindow *topLevel = d->mainWidget->window()->windowHandle();
++    if (!topLevel) {
++        return shot;
++    }
++    QPainter painter(&shot);
++    const auto windows = QGuiApplication::allWindows();
++    for (QWindow *window : windows) {
++        auto quickWindow = qobject_cast<QQuickWindow *>(window);
++        if (!quickWindow || !quickWindow->isVisible() || quickWindow->parent() != topLevel) {
++            continue;
++        }
++        const QRect area(d->moduleView->mapFrom(d->mainWidget->window(), quickWindow->position()), quickWindow->size());
++        painter.drawImage(area, quickWindow->grabWindow());
++    }
++    return shot;
++}
++
++// On phones, and when the module would get too little room beside it, the
++// sidebar leaves the layout once a module is shown: a button in its place
++// brings it back over the module.
++void SidebarMode::updateSidebarLayout()
++{
++    if (!d->quickWidget || !d->sidebarHandle) {
++        return;
++    }
++    const int gridUnit = d->mainWidget->fontMetrics().height();
++    const bool narrow = d->mainWidget->width() < d->quickWidget->width() + gridUnit * 25;
++    const bool moduleShown = (d->sidebarOverlay && d->sidebarExpanded) || !d->moduleView->isHidden();
++    const bool overlay = moduleShown && (d->phone || narrow);
++
++    if (overlay != d->sidebarOverlay) {
++        d->sidebarOverlay = overlay;
++        if (overlay) {
++            d->mainLayout->removeWidget(d->quickWidget);
++            d->mainLayout->insertWidget(0, d->sidebarHandle);
++            d->sidebarHandle->show();
++            d->sidebarExpanded = false;
++        } else {
++            d->mainLayout->removeWidget(d->sidebarHandle);
++            d->sidebarHandle->hide();
++            d->scrim->hide();
++            d->scrim->module = QPixmap();
++            d->mainLayout->insertWidget(0, d->quickWidget);
++            d->quickWidget->show();
++            d->moduleView->show();
++            d->sidebarExpanded = true;
++        }
++        Q_EMIT sidebarOverlayChanged();
++    }
++
++    if (d->sidebarOverlay) {
++        const QRect area = d->mainWidget->rect();
++        const QRect sidebar(area.topLeft(), QSize(d->quickWidget->width(), area.height()));
++        d->quickWidget->setGeometry(QStyle::visualRect(d->mainWidget->layoutDirection(), area, sidebar));
++        d->scrim->setGeometry(area);
++        d->scrim->setVisible(d->sidebarExpanded);
++        d->moduleView->setVisible(!d->sidebarExpanded);
++        d->quickWidget->setVisible(d->sidebarExpanded);
++        if (d->sidebarExpanded) {
++            d->scrim->raise();
++            d->quickWidget->raise();
++        }
++    }
++
++#ifdef MOBLIX
++    if (d->backNavigation) {
++        d->backNavigation->setAvailable(d->sidebarOverlay && d->sidebarExpanded);
++    }
++#endif
++}
++
+ void SidebarMode::reloadStartupModule()
+ {
+     if (!startupModule().isEmpty()) {
+@@ -707,6 +917,10 @@ bool SidebarMode::eventFilter(QObject *watched, QEvent *event)
+             QCoreApplication::sendEvent(qqw->quickWindow(), event);
+             return true;
+         }
++        if (ke->key() == Qt::Key_Escape && qqw == d->quickWidget && d->sidebarOverlay && d->sidebarExpanded) {
++            setSidebarExpanded(false);
++            return true;
++        }
+         break;
+     }
+ 
+@@ -720,9 +934,24 @@ bool SidebarMode::eventFilter(QObject *watched, QEvent *event)
+     case QEvent::Resize: {
+         if (watched == d->mainWidget) {
+             Q_EMIT widthChanged();
++            updateSidebarLayout();
++        }
++        break;
++    }
++
++#ifdef MOBLIX
++    case QEvent::Show: {
++        // The window exists once the main widget is shown.
++        if (watched == d->mainWidget && !d->backNavigation && d->mainWidget->window()->windowHandle()) {
++            d->backNavigation = new WindowBackNavigation(d->mainWidget->window()->windowHandle(), this);
++            connect(d->backNavigation, &WindowBackNavigation::backRequested, this, [this] {
++                setSidebarExpanded(false);
++            });
++            updateSidebarLayout();
+         }
+         break;
+     }
++#endif
+ 
+     default:
+         break;
+diff --git a/app/SidebarMode.h b/app/SidebarMode.h
+index 61c58dae..f49e7d6a 100644
+--- a/app/SidebarMode.h
++++ b/app/SidebarMode.h
+@@ -10,6 +10,7 @@
+ #include <KSelectionProxyModel>
+ 
+ #include <QIcon>
++#include <QPixmap>
+ #include <QWidget>
+ #include <qqmlregistration.h>
+ 
+@@ -82,6 +83,9 @@ class SidebarMode : public QObject
+     Q_PROPERTY(qreal headerHeight READ headerHeight WRITE setHeaderHeight NOTIFY headerHeightChanged)
+     // TODO Plasma 6.6 use new Kirigami api instead
+     Q_PROPERTY(qreal devicePixelRatio READ devicePixelRatio NOTIFY devicePixelRatioChanged)
++    // The sidebar lies over the module instead of beside it (phones, narrow
++    // windows): it is put away when a module is chosen and can be brought back.
++    Q_PROPERTY(bool sidebarOverlay READ sidebarOverlay NOTIFY sidebarOverlayChanged)
+ 
+ public:
+     enum ApplicationMode {
+@@ -105,6 +109,10 @@ public:
+     void reloadStartupModule();
+ 
+     QAbstractItemModel *categoryModel() const;
++
++    bool sidebarOverlay() const;
++    // Shows or puts away the sidebar while it lies over the module.
++    Q_INVOKABLE void setSidebarExpanded(bool expanded);
+     QAbstractItemModel *searchModel() const;
+     QAbstractItemModel *subCategoryModel() const;
+ 
+@@ -158,6 +166,9 @@ private Q_SLOTS:
+ 
+ private:
+     void initPlaceHolderWidget();
++    void initSidebarOverlay();
++    void updateSidebarLayout();
++    QPixmap moduleSnapshot() const;
+     void updateModelMenuItem(MenuItem *item);
+     void updateCategoryModel(const QModelIndex &categoryIdx);
+     void refreshDefaults();
+@@ -175,6 +186,7 @@ Q_SIGNALS:
+     void devicePixelRatioChanged();
+     void defaultsIndicatorsVisibleChanged();
+     void viewChanged(bool state);
++    void sidebarOverlayChanged();
+ 
+ private:
+     class Private;
+diff --git a/app/moblix/WindowBackNavigation.cpp b/app/moblix/WindowBackNavigation.cpp
+new file mode 100644
+index 00000000..b49f6d06
+--- /dev/null
++++ b/app/moblix/WindowBackNavigation.cpp
+@@ -0,0 +1,164 @@
++/*
++ * SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "WindowBackNavigation.h"
++
++#include "qwayland-kde-back-navigation-v1.h"
++
++#include <QGuiApplication>
++#include <QPlatformSurfaceEvent>
++#include <QWaylandClientExtensionTemplate>
++#include <QWindow>
++#include <QtGui/qpa/qplatformnativeinterface.h>
++#include <QtGui/qpa/qplatformwindow_p.h>
++
++namespace
++{
++class BackNavigationManager : public QWaylandClientExtensionTemplate<BackNavigationManager>, public QtWayland::kde_back_navigation_manager_v1
++{
++public:
++    BackNavigationManager()
++        : QWaylandClientExtensionTemplate<BackNavigationManager>(1)
++    {
++    }
++
++    static BackNavigationManager *instance()
++    {
++        // Owned by the application; the proxy goes away with the connection.
++        static QPointer<BackNavigationManager> manager;
++        if (!manager) {
++            manager = new BackNavigationManager;
++            manager->setParent(qGuiApp);
++        }
++        return manager;
++    }
++};
++}
++
++class BackNavigationObject : public QtWayland::kde_back_navigation_v1
++{
++public:
++    BackNavigationObject(::kde_back_navigation_v1 *object, WindowBackNavigation *owner)
++        : QtWayland::kde_back_navigation_v1(object)
++        , m_owner(owner)
++    {
++    }
++
++    ~BackNavigationObject() override
++    {
++        destroy();
++    }
++
++protected:
++    void kde_back_navigation_v1_back() override
++    {
++        // From the event loop, not from within the dispatch of the Wayland event.
++        QMetaObject::invokeMethod(m_owner, &WindowBackNavigation::backRequested, Qt::QueuedConnection);
++    }
++
++private:
++    QPointer<WindowBackNavigation> m_owner;
++};
++
++WindowBackNavigation::WindowBackNavigation(QWindow *window, QObject *parent)
++    : QObject(parent)
++    , m_window(window)
++{
++    if (!qGuiApp->nativeInterface<QNativeInterface::QWaylandApplication>()) {
++        return;
++    }
++    BackNavigationManager *manager = BackNavigationManager::instance();
++    connect(manager, &QWaylandClientExtension::activeChanged, this, [this, manager] {
++        if (manager->isActive()) {
++            createObject();
++        } else {
++            m_object.reset();
++        }
++    });
++    window->installEventFilter(this);
++    if (window->handle()) {
++        attachPlatformWindow();
++    }
++}
++
++WindowBackNavigation::~WindowBackNavigation()
++{
++    destroyObject();
++}
++
++bool WindowBackNavigation::eventFilter(QObject *watched, QEvent *event)
++{
++    if (watched == m_window && event->type() == QEvent::PlatformSurface) {
++        switch (static_cast<QPlatformSurfaceEvent *>(event)->surfaceEventType()) {
++        case QPlatformSurfaceEvent::SurfaceCreated:
++            attachPlatformWindow();
++            break;
++        case QPlatformSurfaceEvent::SurfaceAboutToBeDestroyed:
++            detachPlatformWindow();
++            break;
++        }
++    }
++    return QObject::eventFilter(watched, event);
++}
++
++void WindowBackNavigation::attachPlatformWindow()
++{
++    auto waylandWindow = m_window ? m_window->nativeInterface<QNativeInterface::Private::QWaylandWindow>() : nullptr;
++    if (!waylandWindow || waylandWindow == m_waylandWindow) {
++        return;
++    }
++    detachPlatformWindow();
++    m_waylandWindow = waylandWindow;
++    connect(waylandWindow, &QNativeInterface::Private::QWaylandWindow::surfaceRoleCreated, this, &WindowBackNavigation::createObject);
++    connect(waylandWindow, &QNativeInterface::Private::QWaylandWindow::surfaceRoleDestroyed, this, &WindowBackNavigation::destroyObject);
++    createObject();
++}
++
++void WindowBackNavigation::detachPlatformWindow()
++{
++    destroyObject();
++    if (m_waylandWindow) {
++        disconnect(m_waylandWindow, nullptr, this, nullptr);
++    }
++    m_waylandWindow = nullptr;
++}
++
++void WindowBackNavigation::createObject()
++{
++    BackNavigationManager *manager = BackNavigationManager::instance();
++    if (m_object || !m_waylandWindow || !manager->isActive()) {
++        return;
++    }
++    auto toplevel =
++        static_cast<::xdg_toplevel *>(QGuiApplication::platformNativeInterface()->nativeResourceForWindow(QByteArrayLiteral("xdg_toplevel"), m_window));
++    if (!toplevel) {
++        return;
++    }
++    m_object = std::make_unique<BackNavigationObject>(manager->get_back_navigation(toplevel), this);
++    if (m_available) {
++        m_object->set_state(QtWayland::kde_back_navigation_v1::state_available);
++    }
++}
++
++void WindowBackNavigation::destroyObject()
++{
++    // After surfaceRoleDestroyed the xdg_toplevel is gone and the object is
++    // inert; destroying it is still required.
++    m_object.reset();
++}
++
++void WindowBackNavigation::setAvailable(bool available)
++{
++    if (available == m_available) {
++        return;
++    }
++    m_available = available;
++    if (m_object) {
++        m_object->set_state(available ? QtWayland::kde_back_navigation_v1::state_available : QtWayland::kde_back_navigation_v1::state_unavailable);
++    }
++}
++
++#include "moc_WindowBackNavigation.cpp"
+diff --git a/app/moblix/WindowBackNavigation.h b/app/moblix/WindowBackNavigation.h
+new file mode 100644
+index 00000000..34d39587
+--- /dev/null
++++ b/app/moblix/WindowBackNavigation.h
+@@ -0,0 +1,52 @@
++/*
++ * SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <QObject>
++#include <QPointer>
++
++#include <memory>
++
++class QWindow;
++class BackNavigationObject;
++
++/*
++ * System-wide back navigation (kde_back_navigation_v1) for a window of
++ * widgets: tells the compositor whether back has an effect in the window and
++ * passes the back requests of the shell on. Without the protocol (other
++ * compositors, X11) nothing happens.
++ *
++ * The protocol object belongs to the xdg_toplevel of the window, which Qt
++ * creates each time the window is shown; the object follows it.
++ */
++class WindowBackNavigation : public QObject
++{
++    Q_OBJECT
++
++public:
++    explicit WindowBackNavigation(QWindow *window, QObject *parent = nullptr);
++    ~WindowBackNavigation() override;
++
++    void setAvailable(bool available);
++
++Q_SIGNALS:
++    void backRequested();
++
++protected:
++    bool eventFilter(QObject *watched, QEvent *event) override;
++
++private:
++    void attachPlatformWindow();
++    void detachPlatformWindow();
++    void createObject();
++    void destroyObject();
++
++    QPointer<QWindow> m_window;
++    QPointer<QObject> m_waylandWindow;
++    std::unique_ptr<BackNavigationObject> m_object;
++    bool m_available = false;
++};
+diff --git a/app/moblix/kde-back-navigation-v1.xml b/app/moblix/kde-back-navigation-v1.xml
+new file mode 100644
+index 00000000..159e20f6
+--- /dev/null
++++ b/app/moblix/kde-back-navigation-v1.xml
+@@ -0,0 +1,170 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="kde_back_navigation_v1">
++  <copyright>
++    Copyright © 2026 masterxq
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <description summary="system-wide back navigation for toplevels">
++    This protocol lets a client tell the compositor whether a "back" action
++    currently has an effect in one of its toplevels, and lets the compositor
++    ask the client to go back in that toplevel.
++
++    It is meant for environments where the system offers one back control for
++    all applications, for example a back button in the navigation bar of a
++    phone shell, a back gesture or a hardware back key. Such a control replaces
++    the per-application back buttons the user would otherwise have to reach in
++    the window content. The compositor decides how and when the control is
++    presented; this protocol only carries the state of the toplevel and the
++    back request.
++
++    A toplevel without a kde_back_navigation_v1 object, and every toplevel of a
++    compositor that does not offer this protocol, behaves as without it: back
++    is never available for it and no back event is ever sent to it.
++
++    Warning! The protocol described in this file is currently in the testing
++    phase. Backward compatible changes may be added together with the
++    corresponding interface version bump. Backward incompatible changes can
++    only be done by creating a new major version of the extension.
++  </description>
++
++  <interface name="kde_back_navigation_manager_v1" version="1">
++    <description summary="create back navigation objects for toplevels">
++      A global that creates kde_back_navigation_v1 objects for xdg_toplevels.
++    </description>
++
++    <enum name="error">
++      <entry name="already_constructed" value="0"
++        summary="the xdg_toplevel already has a kde_back_navigation_v1 object"/>
++    </enum>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the manager">
++        Destroy the manager. Objects created through it are not affected.
++      </description>
++    </request>
++
++    <request name="get_back_navigation">
++      <description summary="create a back navigation object for a toplevel">
++        Create a kde_back_navigation_v1 object for the given xdg_toplevel. Its
++        state is initially unavailable.
++
++        The object may be created at any time in the life of the toplevel,
++        before or after it is mapped. Creating a second object for a toplevel
++        that already has one is a protocol error (already_constructed); after
++        the first object is destroyed a new one may be created.
++      </description>
++      <arg name="id" type="new_id" interface="kde_back_navigation_v1"/>
++      <arg name="toplevel" type="object" interface="xdg_toplevel"/>
++    </request>
++  </interface>
++
++  <interface name="kde_back_navigation_v1" version="1">
++    <description summary="back navigation state and requests of a toplevel">
++      Carries the back navigation state of one xdg_toplevel and the back
++      requests the compositor sends to it.
++
++      The state and the back event refer to this toplevel only. Every
++      xdg_toplevel has its own state, also one with a parent
++      (xdg_toplevel.set_parent) or one that is a dialog (xdg_dialog_v1). The
++      compositor never sends back to a toplevel because of the state of
++      another one, and never forwards a back action of a dialog to its parent
++      or of a parent to its dialog. A dialog that leaves its state unavailable
++      is handled as without this protocol: the compositor may offer to close
++      it (xdg_toplevel.close) instead.
++
++      xdg_popups have no state of their own. A compositor that dismisses open
++      popups when the user operates its back control should not also send
++      back for that interaction.
++
++      The object stays valid while the toplevel is unmapped and mapped again,
++      and keeps its state. If the xdg_toplevel is destroyed first, the object
++      becomes inert: requests have no effect and no events are sent. Destroying
++      this object makes the state of the toplevel unavailable.
++    </description>
++
++    <enum name="state">
++      <entry name="unavailable" value="0"
++        summary="back has no effect in the toplevel"/>
++      <entry name="available" value="1"
++        summary="back goes back one step in the toplevel"/>
++    </enum>
++
++    <enum name="error">
++      <entry name="invalid_state" value="0"
++        summary="the state is not a value of the state enum"/>
++    </enum>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the back navigation object">
++        Destroy the object. The state of the toplevel becomes unavailable
++        immediately.
++      </description>
++    </request>
++
++    <request name="set_state">
++      <description summary="set whether back has an effect">
++        Set whether a back event received now would have an effect in the
++        toplevel. The new state applies as soon as the compositor processes
++        this request; it is not double-buffered and needs no wl_surface.commit,
++        because it does not describe the content of the surface.
++
++        The state must be available exactly when a back event would go back
++        one step within the toplevel, as the back button or the Back key of the
++        application itself would: return to the previous page or view, close an
++        overlay drawn inside the toplevel (a drawer, a sheet, an in-window
++        dialog, a search field), or leave a mode such as a selection or an
++        editing mode. It must be unavailable when back would do nothing, and
++        when the only thing it could do is to close the toplevel or to quit the
++        application: closing is offered by the compositor by other means.
++
++        The client keeps the state up to date at all times, also while the
++        toplevel is not focused, minimized or unmapped, so that the compositor
++        can present the right control as soon as the toplevel becomes active.
++        Setting the state it already has is allowed and has no effect.
++
++        A value that is not part of the state enum is a protocol error
++        (invalid_state).
++      </description>
++      <arg name="state" type="uint" enum="state"/>
++    </request>
++
++    <event name="back">
++      <description summary="go back one step">
++        The user asked to go back in this toplevel. The client goes back one
++        step, as described for set_state, exactly as if its own back control
++        had been used, and updates the state afterwards.
++
++        The compositor sends this event only in response to a user action and
++        only while the state is available as far as it knows. Because the
++        client can change the state at any time, the event may arrive after the
++        client has made the state unavailable. A client that has nothing to go
++        back to when it handles the event must ignore it; in particular it must
++        not close the toplevel or quit the application because of it.
++
++        The compositor does not wait for an answer and sends no further event
++        for the same action. A compositor should not send this event to a
++        toplevel that currently cannot receive user input, for example while it
++        is blocked by a modal dialog or while the session is locked.
++      </description>
++    </event>
++  </interface>
++</protocol>
+diff --git a/app/qml/CategoriesPage.qml b/app/qml/CategoriesPage.qml
+index 9a6dd1d5..7fc9c2a2 100644
+--- a/app/qml/CategoriesPage.qml
++++ b/app/qml/CategoriesPage.qml
+@@ -45,6 +45,18 @@ Kirigami.ScrollablePage {
+                 event.accepted = false; // Pass to KeyNavigation.down
+             }
+ 
++            // Puts the sidebar away while it lies over the module
++            QQC2.ToolButton {
++                visible: systemsettings.sidebarOverlay
++                icon.name: mainColumn.LayoutMirroring.enabled ? "sidebar-collapse-right" : "sidebar-collapse-left"
++                onClicked: systemsettings.setSidebarExpanded(false)
++
++                Accessible.name: i18nc("@action:button", "Hide Navigation")
++                QQC2.ToolTip.text: Accessible.name
++                QQC2.ToolTip.visible: hovered && !pressed
++                QQC2.ToolTip.delay: Kirigami.Units.toolTipDelay
++            }
++
+             Kirigami.SearchField {
+                 id: searchField
+ 
