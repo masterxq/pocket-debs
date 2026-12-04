@@ -1,0 +1,432 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 22:50:29 +0100
+Subject: [PATCH] [PATCH 3/4] Back navigation for the pages, dialogs and search of the window
+Description:
+ With MOBLIX the window reported only the sidebar lying over the module.
+ The Qt Quick content of the sidebar and of QML modules lives in
+ QQuickWidgets, whose windows are not toplevels, and Kirigami reports the
+ state of back per toplevel window. The window now reports back as
+ available also while a QML module or the sidebar has something to go
+ back to (pages pushed by the module, its dialogs and popups, the
+ subcategories of the sidebar, an active search in the sidebar), and back
+ goes to the topmost: the sidebar over the module (its own pages first),
+ then the module, then the sidebar beside it.
+Forwarded: no
+License: GPL-2.0-or-later, LGPL-2.0-only (as the patched files); new files GPL-2.0-or-later
+Last-Update: 2026-12-04
+---
+ app/CMakeLists.txt             |  11 +++-
+ app/SidebarMode.cpp            | 100 ++++++++++++++++++++++++++++++---
+ app/SidebarMode.h              |  10 ++++
+ app/moblix/QuickBackProbe.cpp  |  79 ++++++++++++++++++++++++++
+ app/moblix/QuickBackProbe.h    |  47 ++++++++++++++++
+ app/qml/CategoriesPage.qml     |   6 ++
+ app/qml/moblix/BackHandler.qml |  23 ++++++++
+ app/qml/plain/BackHandler.qml  |  12 ++++
+ 8 files changed, 278 insertions(+), 10 deletions(-)
+ create mode 100644 app/moblix/QuickBackProbe.cpp
+ create mode 100644 app/moblix/QuickBackProbe.h
+ create mode 100644 app/qml/moblix/BackHandler.qml
+ create mode 100644 app/qml/plain/BackHandler.qml
+
+diff --git a/app/CMakeLists.txt b/app/CMakeLists.txt
+index 17f66101..5a9e5d5d 100644
+--- a/app/CMakeLists.txt
++++ b/app/CMakeLists.txt
+@@ -37,8 +37,17 @@ ecm_target_qml_sources(systemsettings SOURCES
+ 
+ target_compile_definitions(systemsettings PRIVATE -DPROJECT_VERSION="${PROJECT_VERSION}")
+ 
++# BackHandler takes part in the system-wide back navigation with MOBLIX; the
++# type from qml/plain/ does nothing.
+ if(MOBLIX)
+-    target_sources(systemsettings PRIVATE moblix/WindowBackNavigation.cpp moblix/WindowBackNavigation.h)
++    set(extension_dir qml/moblix)
++else()
++    set(extension_dir qml/plain)
++endif()
++ecm_target_qml_sources(systemsettings SOURCES ${extension_dir}/BackHandler.qml)
++
++if(MOBLIX)
++    target_sources(systemsettings PRIVATE moblix/WindowBackNavigation.cpp moblix/WindowBackNavigation.h moblix/QuickBackProbe.cpp moblix/QuickBackProbe.h)
+     target_include_directories(systemsettings PRIVATE moblix)
+     qt6_generate_wayland_protocol_client_sources(systemsettings PRIVATE_CODE FILES
+         ${WaylandProtocols_DATADIR}/stable/xdg-shell/xdg-shell.xml
+diff --git a/app/SidebarMode.cpp b/app/SidebarMode.cpp
+index 6d5e53fd..e76d28ee 100644
+--- a/app/SidebarMode.cpp
++++ b/app/SidebarMode.cpp
+@@ -40,12 +40,14 @@
+ #include <QQuickWindow>
+ #include <QStandardPaths>
+ #include <QStyle>
++#include <QTimer>
+ #include <QToolButton>
+ #include <QVBoxLayout>
+ 
+ #include <functional>
+ 
+ #ifdef MOBLIX
++#include "QuickBackProbe.h"
+ #include "WindowBackNavigation.h"
+ #endif
+ 
+@@ -173,6 +175,8 @@ public:
+     bool sidebarExpanded = true;
+ #ifdef MOBLIX
+     WindowBackNavigation *backNavigation = nullptr;
++    QuickBackProbe *sidebarProbe = nullptr;
++    QList<QuickBackProbe *> moduleProbes;
+ #endif
+     MenuModel *model = nullptr;
+     MenuProxyModel *categorizedModel = nullptr;
+@@ -498,6 +502,10 @@ void SidebarMode::moduleLoaded()
+         d->moduleView->show();
+     }
+     updateSidebarLayout();
++#ifdef MOBLIX
++    // The window of a QML module may come with its first frame.
++    QTimer::singleShot(0, this, &SidebarMode::updateBackNavigation);
++#endif
+     if (d->applicationMode == InfoCenter) {
+         d->moduleView->setSaveStatistics(false);
+         d->moduleView->setApplyVisible(false);
+@@ -878,12 +886,90 @@ void SidebarMode::updateSidebarLayout()
+     }
+ 
+ #ifdef MOBLIX
+-    if (d->backNavigation) {
+-        d->backNavigation->setAvailable(d->sidebarOverlay && d->sidebarExpanded);
+-    }
++    updateBackNavigation();
+ #endif
+ }
+ 
++#ifdef MOBLIX
++// The state of back for the whole window: the sidebar while it lies over the
++// module, and the Qt Quick content of the sidebar and of a QML module (pages,
++// dialogs, popups, ...), which live in QQuickWidgets and cannot report their
++// state themselves.
++void SidebarMode::updateBackNavigation()
++{
++    QWindow *topLevel = d->mainWidget->window()->windowHandle();
++    if (!topLevel) {
++        return;
++    }
++    if (!d->backNavigation) {
++        d->backNavigation = new WindowBackNavigation(topLevel, this);
++        connect(d->backNavigation, &WindowBackNavigation::backRequested, this, &SidebarMode::goBack);
++    }
++    auto watch = [this](QuickBackProbe *probe) {
++        connect(probe, &QuickBackProbe::availableChanged, this, &SidebarMode::updateBackNavigation, Qt::QueuedConnection);
++    };
++    if (!d->sidebarProbe && d->quickWidget) {
++        d->sidebarProbe = new QuickBackProbe(d->quickWidget, this);
++        watch(d->sidebarProbe);
++    }
++    // QML modules live in QQuickWidgets of their own.
++    d->moduleProbes.removeIf([](QuickBackProbe *probe) {
++        if (!probe->widget()) {
++            probe->deleteLater();
++            return true;
++        }
++        return false;
++    });
++    const auto widgets = d->moduleView->findChildren<QQuickWidget *>();
++    for (QQuickWidget *widget : widgets) {
++        const bool known = std::any_of(d->moduleProbes.cbegin(), d->moduleProbes.cend(), [widget](QuickBackProbe *probe) {
++            return probe->widget() == widget;
++        });
++        if (!known) {
++            auto probe = new QuickBackProbe(widget, this);
++            watch(probe);
++            d->moduleProbes.append(probe);
++        }
++    }
++    d->backNavigation->setAvailable(backAvailable());
++}
++
++QuickBackProbe *SidebarMode::moduleBackTarget() const
++{
++    if (d->sidebarOverlay && d->sidebarExpanded) {
++        return nullptr;
++    }
++    for (QuickBackProbe *probe : std::as_const(d->moduleProbes)) {
++        if (probe->shown() && probe->available()) {
++            return probe;
++        }
++    }
++    return nullptr;
++}
++
++bool SidebarMode::backAvailable() const
++{
++    const bool sidebarShown = !d->sidebarOverlay || d->sidebarExpanded;
++    return (d->sidebarOverlay && d->sidebarExpanded) || moduleBackTarget() || (sidebarShown && d->sidebarProbe && d->sidebarProbe->available());
++}
++
++// Back goes from the top: the sidebar over the module (its own pages first),
++// then the module, then the sidebar beside the module.
++void SidebarMode::goBack()
++{
++    if (d->sidebarOverlay && d->sidebarExpanded) {
++        if (!(d->sidebarProbe && d->sidebarProbe->available() && d->sidebarProbe->trigger())) {
++            setSidebarExpanded(false);
++        }
++    } else if (QuickBackProbe *module = moduleBackTarget()) {
++        module->trigger();
++    } else if (d->sidebarProbe && d->sidebarProbe->available()) {
++        d->sidebarProbe->trigger();
++    }
++    updateBackNavigation();
++}
++#endif
++
+ void SidebarMode::reloadStartupModule()
+ {
+     if (!startupModule().isEmpty()) {
+@@ -942,12 +1028,8 @@ bool SidebarMode::eventFilter(QObject *watched, QEvent *event)
+ #ifdef MOBLIX
+     case QEvent::Show: {
+         // The window exists once the main widget is shown.
+-        if (watched == d->mainWidget && !d->backNavigation && d->mainWidget->window()->windowHandle()) {
+-            d->backNavigation = new WindowBackNavigation(d->mainWidget->window()->windowHandle(), this);
+-            connect(d->backNavigation, &WindowBackNavigation::backRequested, this, [this] {
+-                setSidebarExpanded(false);
+-            });
+-            updateSidebarLayout();
++        if (watched == d->mainWidget) {
++            updateBackNavigation();
+         }
+         break;
+     }
+diff --git a/app/SidebarMode.h b/app/SidebarMode.h
+index f49e7d6a..aa60dc9a 100644
+--- a/app/SidebarMode.h
++++ b/app/SidebarMode.h
+@@ -24,6 +24,10 @@ class SidebarMode;
+ class MenuItem;
+ class KActionCollection;
+ 
++#ifdef MOBLIX
++class QuickBackProbe;
++#endif
++
+ class FocusHackWidget : public QWidget
+ {
+     Q_OBJECT
+@@ -169,6 +173,12 @@ private:
+     void initSidebarOverlay();
+     void updateSidebarLayout();
+     QPixmap moduleSnapshot() const;
++#ifdef MOBLIX
++    void updateBackNavigation();
++    QuickBackProbe *moduleBackTarget() const;
++    bool backAvailable() const;
++    void goBack();
++#endif
+     void updateModelMenuItem(MenuItem *item);
+     void updateCategoryModel(const QModelIndex &categoryIdx);
+     void refreshDefaults();
+diff --git a/app/moblix/QuickBackProbe.cpp b/app/moblix/QuickBackProbe.cpp
+new file mode 100644
+index 00000000..d82d2fbe
+--- /dev/null
++++ b/app/moblix/QuickBackProbe.cpp
+@@ -0,0 +1,79 @@
++/*
++ * SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "QuickBackProbe.h"
++
++#include <QMetaProperty>
++#include <QQmlComponent>
++#include <QQmlEngine>
++#include <QQuickItem>
++#include <QQuickWidget>
++#include <QQuickWindow>
++
++#include "systemsettings_app_debug.h"
++
++QuickBackProbe::QuickBackProbe(QQuickWidget *widget, QObject *parent)
++    : QObject(parent)
++    , m_widget(widget)
++{
++    QQuickWindow *window = widget ? widget->quickWindow() : nullptr;
++    if (!window || !window->contentItem() || !widget->engine()) {
++        return;
++    }
++    QQmlComponent component(widget->engine());
++    component.setData(QByteArrayLiteral("import QtQuick\n"
++                                        "import org.kde.kirigami as Kirigami\n"
++                                        "Item {\n"
++                                        "    readonly property bool available: Kirigami.BackNavigation.__available\n"
++                                        "    function trigger() { return Kirigami.BackNavigation.__trigger() }\n"
++                                        "}\n"),
++                      QUrl(QStringLiteral("qrc:/systemsettings/QuickBackProbe.qml")));
++    QObject *object = component.create();
++    m_item = qobject_cast<QQuickItem *>(object);
++    if (!m_item) {
++        // Kirigami without BackNavigation
++        qCDebug(SYSTEMSETTINGS_APP_LOG) << "no back navigation for" << window << component.errorString();
++        delete object;
++        return;
++    }
++    m_item->setParentItem(window->contentItem());
++    m_item->setVisible(false);
++    const QMetaProperty property = m_item->metaObject()->property(m_item->metaObject()->indexOfProperty("available"));
++    const int slot = metaObject()->indexOfSignal("availableChanged()");
++    connect(m_item, property.notifySignal(), this, metaObject()->method(slot));
++}
++
++QuickBackProbe::~QuickBackProbe()
++{
++    delete m_item;
++}
++
++QQuickWidget *QuickBackProbe::widget() const
++{
++    return m_widget;
++}
++
++bool QuickBackProbe::shown() const
++{
++    return m_widget && m_widget->isVisible();
++}
++
++bool QuickBackProbe::available() const
++{
++    return m_item && m_item->property("available").toBool();
++}
++
++bool QuickBackProbe::trigger()
++{
++    if (!m_item) {
++        return false;
++    }
++    QVariant handled;
++    QMetaObject::invokeMethod(m_item, "trigger", Q_RETURN_ARG(QVariant, handled));
++    return handled.toBool();
++}
++
++#include "moc_QuickBackProbe.cpp"
+diff --git a/app/moblix/QuickBackProbe.h b/app/moblix/QuickBackProbe.h
+new file mode 100644
+index 00000000..078d6c07
+--- /dev/null
++++ b/app/moblix/QuickBackProbe.h
+@@ -0,0 +1,47 @@
++/*
++ * SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#pragma once
++
++#include <QObject>
++#include <QPointer>
++
++class QQuickItem;
++class QQuickWidget;
++class QQuickWindow;
++
++/*
++ * The back navigation state of the Qt Quick content of one QQuickWindow, as
++ * Kirigami's BackNavigation collects it (pages, layers, drawers, dialogs,
++ * popups and items with BackNavigation.enabled). Kirigami reports it to the
++ * compositor only for windows that are toplevels; the sidebar and QML modules
++ * live in QQuickWidgets, whose windows are none, so the main window reports
++ * their state with its own.
++ *
++ * Without Kirigami's BackNavigation the probe stays unavailable.
++ */
++class QuickBackProbe : public QObject
++{
++    Q_OBJECT
++
++public:
++    QuickBackProbe(QQuickWidget *widget, QObject *parent = nullptr);
++    ~QuickBackProbe() override;
++
++    QQuickWidget *widget() const;
++    // The widget exists and is shown.
++    bool shown() const;
++    bool available() const;
++    // Goes back one step in the window; whether something handled it.
++    bool trigger();
++
++Q_SIGNALS:
++    void availableChanged();
++
++private:
++    QPointer<QQuickWidget> m_widget;
++    QPointer<QQuickItem> m_item;
++};
+diff --git a/app/qml/CategoriesPage.qml b/app/qml/CategoriesPage.qml
+index 7fc9c2a2..f13691d9 100644
+--- a/app/qml/CategoriesPage.qml
++++ b/app/qml/CategoriesPage.qml
+@@ -68,6 +68,12 @@ Kirigami.ScrollablePage {
+ 
+                 KeyNavigation.right: hamburgerMenuButton
+ 
++                // Back clears an active search.
++                BackHandler {
++                    active: searchField.text.length > 0
++                    onTriggered: searchField.clear()
++                }
++
+                 KeyNavigation.down: categoryView
+ 
+                 KeyNavigation.backtab: KeyNavigation.left
+diff --git a/app/qml/moblix/BackHandler.qml b/app/qml/moblix/BackHandler.qml
+new file mode 100644
+index 00000000..78f7f35b
+--- /dev/null
++++ b/app/qml/moblix/BackHandler.qml
+@@ -0,0 +1,23 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++import QtQuick
++import org.kde.kirigami as Kirigami
++
++// A state of the application that the system back control takes back (an
++// active search, for example). Put it inside the item that shows the state:
++// it takes part only while it is visible, and an item inside a page goes
++// before the page row around it.
++Item {
++    id: handler
++
++    // Whether back currently takes the state back.
++    property bool active: false
++
++    // Emitted when the system back control is operated while active.
++    signal triggered()
++
++    Kirigami.BackNavigation.enabled: handler.active
++    Kirigami.BackNavigation.onTriggered: handler.triggered()
++}
+diff --git a/app/qml/plain/BackHandler.qml b/app/qml/plain/BackHandler.qml
+new file mode 100644
+index 00000000..15fcb351
+--- /dev/null
++++ b/app/qml/plain/BackHandler.qml
+@@ -0,0 +1,12 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++//
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++import QtQuick
++
++// Build without MOBLIX: there is no system back control to take part in.
++Item {
++    property bool active: false
++
++    signal triggered()
++}

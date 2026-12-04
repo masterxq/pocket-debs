@@ -1,0 +1,165 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 22:40:55 +0100
+Subject: [PATCH] [PATCH 5/7] AccountBuilder: keep a new account out of the configuration until it is applied
+Description:
+ The builder added the id of the new account to the shared configuration
+ object of the process as soon as the setup started. A setup cancelled in
+ the settings left that id behind: the list of accounts showed an entry
+ without name ("undefined", D-Bus: no such object path), and any later
+ sync of the configuration wrote it to disk. The builder now writes into
+ a configuration object of its own, discards it when the setup is not
+ applied, and on apply writes the settings first and then adds the
+ account to the list.
+ .
+ The daemon skips accounts whose provider cannot be loaded instead of
+ registering a null object.
+Forwarded: no
+License: GPL-2.0-or-later, LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-04
+---
+ daemon/accountsmanager.cpp | 10 ++++++++--
+ lib/accountbuilder.cpp     | 33 +++++++++++++++++++++++++--------
+ lib/accountbuilder.h       | 16 +++++++++++++---
+ 3 files changed, 46 insertions(+), 13 deletions(-)
+
+diff --git a/daemon/accountsmanager.cpp b/daemon/accountsmanager.cpp
+index 6ed04cf..96f0220 100644
+--- a/daemon/accountsmanager.cpp
++++ b/daemon/accountsmanager.cpp
+@@ -48,8 +48,10 @@ AccountsManager::AccountsManager()
+         auto group = accountsGroup.group(id);
+         KPluginMetaData md(u"konlineaccounts/providers/" + group.readEntry("provider", QString()));
+         auto result = KPluginFactory::instantiatePlugin<Account>(md, nullptr, {id, QVariant::fromValue(this)});
+-
+-        // TODO handle error
++        if (!result) {
++            qCWarning(LOG_KONLINEACCOUNTS_DAEMON) << "Cannot load account" << id << result.errorString;
++            continue;
++        }
+ 
+         auto account = std::unique_ptr<Account>(result.plugin);
+ 
+@@ -72,6 +74,10 @@ void AccountsManager::slotAccountCreationFinished(const QString &id, const QStri
+     auto group = accountsGroup.group(id);
+     KPluginMetaData md(u"konlineaccounts/providers/" + group.readEntry("provider", QString()));
+     auto result = KPluginFactory::instantiatePlugin<Account>(md, nullptr, {id, QVariant::fromValue(this)});
++    if (!result) {
++        qCWarning(LOG_KONLINEACCOUNTS_DAEMON) << "Cannot load account" << id << result.errorString;
++        return;
++    }
+     auto account = std::unique_ptr<Account>(result.plugin);
+     QDBusConnection::sessionBus().registerObject(u"/org/kde/KOnlineAccounts/Accounts/" + id,
+                                                  account.get(),
+diff --git a/lib/accountbuilder.cpp b/lib/accountbuilder.cpp
+index 7e56549..b2e2208 100644
+--- a/lib/accountbuilder.cpp
++++ b/lib/accountbuilder.cpp
+@@ -10,8 +10,10 @@
+ #include <QDBusMessage>
+ #include <QDBusReply>
+ #include <QGuiApplication>
++#include <QUuid>
+ 
+ #include <KConfigGroup>
++#include <KSharedConfig>
+ #include <KWaylandExtras>
+ 
+ #include "debug.h"
+@@ -20,19 +22,22 @@ using namespace Qt::StringLiterals;
+ 
+ AccountBuilder::AccountBuilder(const QString &providerId)
+     : QObject()
++    , m_accountsConfig(std::make_unique<KConfig>(u"konlineaccountsrc"_s))
+ {
+-    m_accountsConfig = KSharedConfig::openConfig(u"konlineaccountsrc"_s);
+-
+-    QStringList accounts = m_accountsConfig->group(u"Accounts"_s).readEntry("accounts", QStringList());
+-
+     m_id = QUuid::createUuid().toString(QUuid::WithoutBraces).replace(u"-"_s, u"_"_s);
+-    accounts << m_id;
+-
+-    m_accountsConfig->group(u"Accounts"_s).writeEntry("accounts", accounts);
+ 
+     config().writeEntry("provider", providerId);
+ }
+ 
++AccountBuilder::~AccountBuilder()
++{
++    // KConfig writes pending changes when it goes away; a setup that was not
++    // applied leaves nothing behind.
++    if (!m_applied) {
++        m_accountsConfig->markAsClean();
++    }
++}
++
+ void AccountBuilder::finish()
+ {
+     Q_EMIT finished();
+@@ -40,8 +45,20 @@ void AccountBuilder::finish()
+ 
+ void AccountBuilder::apply()
+ {
++    // The settings of the account first, then the account in the list: a
++    // reader never finds an account without its settings.
+     m_accountsConfig->sync();
+-    config().sync();
++    m_applied = true;
++
++    KSharedConfig::Ptr shared = KSharedConfig::openConfig(u"konlineaccountsrc"_s);
++    shared->reparseConfiguration();
++    KConfigGroup accountsGroup = shared->group(u"Accounts"_s);
++    QStringList accounts = accountsGroup.readEntry("accounts", QStringList());
++    if (!accounts.contains(m_id)) {
++        accounts << m_id;
++        accountsGroup.writeEntry("accounts", accounts);
++    }
++    shared->sync();
+ }
+ 
+ void AccountBuilder::fail(const QString &errorMessage)
+diff --git a/lib/accountbuilder.h b/lib/accountbuilder.h
+index 9c866fa..56b085d 100644
+--- a/lib/accountbuilder.h
++++ b/lib/accountbuilder.h
+@@ -9,7 +9,10 @@
+ #include <QObject>
+ #include <qqmlregistration.h>
+ 
+-#include <KSharedConfig>
++#include <KConfig>
++#include <KConfigGroup>
++
++#include <memory>
+ 
+ #include "accounts_export.h"
+ 
+@@ -22,12 +25,16 @@ class ACCOUNTS_EXPORT AccountBuilder : public QObject
+     Q_PROPERTY(QStringList authorizedApps READ authorizedApps WRITE setAuthorizedApps NOTIFY authorizedAppsChanged)
+ public:
+     AccountBuilder(const QString &providerId);
++    ~AccountBuilder() override;
+ 
+     // called by the provider when it is done
+     void finish();
+     void fail(const QString &errorMessage);
+ 
+-    // called by the KCM when the setup is fully done. Writes the settings
++    // called by the KCM when the setup is fully done. Writes the settings and
++    // then adds the account to the list of accounts. Until then nothing of the
++    // account is visible to other users of the configuration, so a setup that
++    // is cancelled leaves nothing behind.
+     void apply();
+ 
+     KConfigGroup config() const;
+@@ -43,7 +50,10 @@ Q_SIGNALS:
+     void failed(const QString &errorMessage);
+ 
+ private:
+-    KSharedConfig::Ptr m_accountsConfig;
++    // Not the shared configuration object of the process: the account must
++    // not show up in it before apply().
++    std::unique_ptr<KConfig> m_accountsConfig;
++    bool m_applied = false;
+     QString m_id;
+     QStringList m_authorizedApps;
+ };
