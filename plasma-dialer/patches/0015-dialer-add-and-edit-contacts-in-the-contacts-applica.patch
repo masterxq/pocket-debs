@@ -1,0 +1,809 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 18:39:02 +0100
+Subject: [PATCH] dialer: add and edit contacts in the contacts application
+Description:
+ The dialer had a view of its own to add and edit a contact. Contacts are
+ now added and edited in Plasma Phonebook only: with MOBLIX, adding the
+ number of the dial pad or of a history entry opens its editor for a new
+ contact with that number, the edit button of a contact opens its editor
+ for the contact, and the photo of a known contact in the history shows
+ the contact there. The applications are started through
+ KIO::CommandLauncherJob, in a scope of their own. Without MOBLIX there
+ is no contact editing in the dialer, as upstream.
+Forwarded: no
+License: LGPL-2.0-or-later, LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-04
+---
+ plasma-dialer/src/CMakeLists.txt              |  13 +-
+ plasma-dialer/src/contacteditor.cpp           | 171 -----------
+ plasma-dialer/src/contacteditor.h             |  60 ----
+ plasma-dialer/src/contactsapp.cpp             |  63 ++++
+ plasma-dialer/src/contactsapp.h               |  41 +++
+ plasma-dialer/src/qml/ContactsPage.qml        |   4 +-
+ plasma-dialer/src/qml/DialerPage.qml          |   1 +
+ plasma-dialer/src/qml/Main.qml                |  11 +-
+ plasma-dialer/src/qml/contact/ContactPage.qml | 288 ------------------
+ .../src/qml/history/HistoryDelegate.qml       |   2 +-
+ 10 files changed, 123 insertions(+), 531 deletions(-)
+ delete mode 100644 plasma-dialer/src/contacteditor.cpp
+ delete mode 100644 plasma-dialer/src/contacteditor.h
+ create mode 100644 plasma-dialer/src/contactsapp.cpp
+ create mode 100644 plasma-dialer/src/contactsapp.h
+ delete mode 100644 plasma-dialer/src/qml/contact/ContactPage.qml
+
+diff --git a/plasma-dialer/src/CMakeLists.txt b/plasma-dialer/src/CMakeLists.txt
+index 5d3cc67..760a735 100644
+--- a/plasma-dialer/src/CMakeLists.txt
++++ b/plasma-dialer/src/CMakeLists.txt
+@@ -3,7 +3,7 @@
+ # SPDX-License-Identifier: LicenseRef-KDE-Accepted-GPL
+ 
+ set(dialer_SRCS
+-    contacteditor.cpp
++    contactsapp.cpp
+     lockscreenutils.cpp
+     ringtoneutils.cpp
+     simidentities.cpp
+@@ -25,7 +25,6 @@ qt_target_qml_sources(plasma-dialer QML_FILES
+     qml/ContactsPage.qml
+     qml/HistoryPage.qml
+     qml/AboutPage.qml
+-    qml/contact/ContactPage.qml
+     qml/settings/SettingsPage.qml
+     qml/settings/CallBlockSettingsPage.qml
+     qml/settings/RingtoneSettingsPage.qml
+@@ -50,7 +49,7 @@ qt_target_qml_sources(plasma-dialer QML_FILES
+ 
+ 
+ find_package(Qt6 ${QT_MIN_VERSION} CONFIG REQUIRED Core Quick Qml QuickControls2 Multimedia)
+-find_package(KF6 ${KF_MIN_VERSION} REQUIRED COMPONENTS Config Contacts Crash CoreAddons I18n DBusAddons ModemManagerQt People)
++find_package(KF6 ${KF_MIN_VERSION} REQUIRED COMPONENTS Config Crash CoreAddons I18n DBusAddons ModemManagerQt)
+ find_package(KF6KirigamiAddons 1.3 REQUIRED)
+ 
+ if (DIALER_BUILD_SHELL_OVERLAY)
+@@ -85,8 +84,6 @@ target_link_libraries(plasma-dialer PRIVATE
+     Qt::QuickControls2
+     Qt::Multimedia
+     KF6::ConfigGui
+-    KF6::Contacts
+-    KF6::People
+     KF6::CoreAddons
+     KF6::ModemManagerQt
+     KF6::Crash
+@@ -110,6 +107,12 @@ if (DIALER_BUILD_SHELL_OVERLAY)
+     )
+ endif() # DIALER_BUILD_SHELL_OVERLAY
+ 
++if (MOBLIX)
++    # Contacts are added and edited in the contacts application.
++    find_package(KF6 ${KF_MIN_VERSION} REQUIRED COMPONENTS KIO Service)
++    target_link_libraries(plasma-dialer PRIVATE KF6::KIOGui KF6::Service)
++endif()
++
+ target_include_directories(plasma-dialer PRIVATE ${CMAKE_BINARY_DIR})
+ install(TARGETS plasma-dialer ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
+ set(RINGING_SOUND "phone-incoming-call")
+diff --git a/plasma-dialer/src/contacteditor.cpp b/plasma-dialer/src/contacteditor.cpp
+deleted file mode 100644
+index e50ba52..0000000
+--- a/plasma-dialer/src/contacteditor.cpp
++++ /dev/null
+@@ -1,171 +0,0 @@
+-// SPDX-FileCopyrightText: 2021 Nicolas Fella <nicolas.fella@gmx.de>
+-// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
+-// SPDX-License-Identifier: LGPL-2.0-or-later
+-
+-#include "contacteditor.h"
+-
+-#include <KContacts/Addressee>
+-#include <KContacts/PhoneNumber>
+-#include <KContacts/Picture>
+-#include <KContacts/VCardConverter>
+-#include <KLocalizedString>
+-#include <KPeople/PersonData>
+-#include <KPeople/PersonPluginManager>
+-#include <KPeopleBackend/AbstractContact>
+-
+-#include <QDebug>
+-#include <QGuiApplication>
+-#include <QImage>
+-
+-#include <algorithm>
+-
+-using namespace Qt::Literals::StringLiterals;
+-
+-// property of a KPeople contact that holds its vCard
+-static const QString vCardProperty = u"vcard"_s;
+-
+-static KContacts::Addressee addresseeOf(const KPeople::PersonData &person)
+-{
+-    static const KContacts::VCardConverter converter;
+-    return converter.parseVCard(person.contactCustomProperty(vCardProperty).toByteArray());
+-}
+-
+-ContactEditor::ContactEditor(QObject *parent)
+-    : QObject(parent)
+-{
+-}
+-
+-QVariantMap ContactEditor::contact(const QString &personUri) const
+-{
+-    QVariantMap contact;
+-    if (personUri.isEmpty()) {
+-        contact[u"name"_s] = QString();
+-        contact[u"phoneNumbers"_s] = QStringList();
+-        contact[u"hasPhoto"_s] = false;
+-        contact[u"editable"_s] = true;
+-        return contact;
+-    }
+-
+-    const KPeople::PersonData person(personUri);
+-    const KContacts::Addressee addressee = addresseeOf(person);
+-    QStringList phoneNumbers;
+-    for (const auto &phoneNumber : addressee.phoneNumbers()) {
+-        phoneNumbers.append(phoneNumber.number());
+-    }
+-    contact[u"name"_s] = addressee.isEmpty() ? person.name() : addressee.formattedName();
+-    contact[u"phoneNumbers"_s] = phoneNumbers;
+-    contact[u"hasPhoto"_s] = !addressee.photo().isEmpty();
+-    contact[u"editable"_s] = person.isEditable();
+-    return contact;
+-}
+-
+-QVariantList ContactEditor::addressBooks() const
+-{
+-    QVariantList result;
+-#ifdef MOBLIX
+-    const QList<KPeople::AddressBook> books = KPeople::PersonPluginManager::addressBooks();
+-    QHash<QString, int> booksOfAccount;
+-    for (const KPeople::AddressBook &book : books) {
+-        booksOfAccount[book.sourceId() + u'/' + book.accountId()]++;
+-    }
+-    for (const KPeople::AddressBook &book : books) {
+-        if (book.isReadOnly()) {
+-            continue;
+-        }
+-        // the account names an address book unless it has several
+-        QString label = book.accountName();
+-        if (label.isEmpty()) {
+-            label = book.name();
+-        } else if (booksOfAccount.value(book.sourceId() + u'/' + book.accountId()) > 1 && !book.name().isEmpty()) {
+-            label = i18nc("@item:inlistbox account, address book", "%1 – %2", label, book.name());
+-        }
+-        result.append(QVariantMap{{u"id"_s, book.id()}, {u"label"_s, label}});
+-    }
+-#endif
+-    return result;
+-}
+-
+-QString ContactEditor::defaultAddressBook() const
+-{
+-#ifdef MOBLIX
+-    return KPeople::PersonPluginManager::defaultAddressBook();
+-#else
+-    return QString();
+-#endif
+-}
+-
+-bool ContactEditor::save(const QString &personUri,
+-                         const QString &name,
+-                         const QStringList &phoneNumbers,
+-                         const QUrl &photo,
+-                         bool removePhoto,
+-                         const QString &addressBook)
+-{
+-    static const KContacts::VCardConverter converter;
+-
+-    KContacts::Addressee addressee;
+-    KPeople::PersonData *person = nullptr;
+-    if (!personUri.isEmpty()) {
+-        person = new KPeople::PersonData(personUri, this);
+-        addressee = addresseeOf(*person);
+-    }
+-
+-    addressee.setFormattedName(name.trimmed());
+-
+-    // numbers that stay keep their type, new ones are mobile numbers
+-    const KContacts::PhoneNumber::List oldNumbers = addressee.phoneNumbers();
+-    KContacts::PhoneNumber::List newNumbers;
+-    for (const QString &number : phoneNumbers) {
+-        const QString trimmed = number.trimmed();
+-        if (trimmed.isEmpty()) {
+-            continue;
+-        }
+-        const auto old = std::find_if(oldNumbers.cbegin(), oldNumbers.cend(), [&trimmed](const KContacts::PhoneNumber &phoneNumber) {
+-            return phoneNumber.number() == trimmed;
+-        });
+-        if (old != oldNumbers.cend()) {
+-            newNumbers.append(*old);
+-        } else {
+-            KContacts::PhoneNumber phoneNumber(trimmed);
+-            phoneNumber.setType(KContacts::PhoneNumber::Cell);
+-            newNumbers.append(phoneNumber);
+-        }
+-    }
+-    addressee.setPhoneNumbers(newNumbers);
+-
+-    if (removePhoto) {
+-        addressee.setPhoto(KContacts::Picture());
+-    }
+-    if (photo.isValid() && !photo.isEmpty()) {
+-        const QImage image(photo.isLocalFile() ? photo.toLocalFile() : photo.toString());
+-        if (image.isNull()) {
+-            qWarning() << "Could not read the photo" << photo;
+-        } else {
+-            // photos are scaled down, so that contacts with photos load quickly
+-            constexpr int unscaledWidth = 200;
+-            const int avatarSize = int(unscaledWidth * qGuiApp->devicePixelRatio());
+-            addressee.setPhoto(KContacts::Picture(image.scaled(QSize(avatarSize, avatarSize), Qt::KeepAspectRatio, Qt::SmoothTransformation)));
+-        }
+-    }
+-
+-    const QByteArray vCard = converter.createVCard(addressee);
+-    bool saved;
+-    if (person) {
+-        saved = person->setContactCustomProperty(vCardProperty, vCard);
+-        person->deleteLater();
+-    } else {
+-        QVariantMap properties{{vCardProperty, vCard}};
+-#ifdef MOBLIX
+-        if (!addressBook.isEmpty()) {
+-            properties.insert(KPeople::AbstractContact::AddressBookProperty, addressBook);
+-        }
+-#else
+-        Q_UNUSED(addressBook)
+-#endif
+-        saved = KPeople::PersonPluginManager::addContact(properties);
+-    }
+-    if (!saved) {
+-        qWarning() << "Could not save the contact" << personUri;
+-    }
+-    return saved;
+-}
+diff --git a/plasma-dialer/src/contacteditor.h b/plasma-dialer/src/contacteditor.h
+deleted file mode 100644
+index 1973925..0000000
+--- a/plasma-dialer/src/contacteditor.h
++++ /dev/null
+@@ -1,60 +0,0 @@
+-// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
+-// SPDX-License-Identifier: LGPL-2.0-or-later
+-
+-#pragma once
+-
+-#include <QObject>
+-#include <QStringList>
+-#include <QUrl>
+-#include <QVariantMap>
+-#include <qqmlregistration.h>
+-
+-/**
+- * Reads and writes the name, the phone numbers and the photo of a contact.
+- *
+- * The contact is stored as vCard through KPeople, as Plasma Phonebook does;
+- * properties that the dialer does not edit (e-mail addresses, birthday, ...)
+- * are kept when an existing contact is saved.
+- */
+-class ContactEditor : public QObject
+-{
+-    Q_OBJECT
+-    QML_ELEMENT
+-    QML_SINGLETON
+-
+-public:
+-    explicit ContactEditor(QObject *parent = nullptr);
+-
+-    /**
+-     * The contact with the KPeople URI personUri: name, phoneNumbers (list of
+-     * strings), hasPhoto and editable. An empty URI gives an empty, editable
+-     * contact.
+-     */
+-    Q_INVOKABLE QVariantMap contact(const QString &personUri) const;
+-
+-    /**
+-     * The address books a new contact can be added to: maps with id and
+-     * label. Empty when the data sources have no address books.
+-     */
+-    Q_INVOKABLE QVariantList addressBooks() const;
+-
+-    /**
+-     * Id of the address book new contacts go to when none is chosen, empty if
+-     * there is none.
+-     */
+-    Q_INVOKABLE QString defaultAddressBook() const;
+-
+-    /**
+-     * Adds a contact (empty personUri) or changes the contact personUri.
+-     * photo is an image file that becomes the photo of the contact, scaled
+-     * down; with removePhoto the contact loses its photo. A new contact goes
+-     * to addressBook, or to the default address book if it is empty. Returns
+-     * whether the contact was stored.
+-     */
+-    Q_INVOKABLE bool save(const QString &personUri,
+-                          const QString &name,
+-                          const QStringList &phoneNumbers,
+-                          const QUrl &photo,
+-                          bool removePhoto,
+-                          const QString &addressBook = QString());
+-};
+diff --git a/plasma-dialer/src/contactsapp.cpp b/plasma-dialer/src/contactsapp.cpp
+new file mode 100644
+index 0000000..afc118f
+--- /dev/null
++++ b/plasma-dialer/src/contactsapp.cpp
+@@ -0,0 +1,63 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++// SPDX-License-Identifier: LGPL-2.0-or-later
++
++#include "contactsapp.h"
++
++#ifdef MOBLIX
++#include <KIO/CommandLauncherJob>
++#include <KService>
++#endif
++
++namespace
++{
++#ifdef MOBLIX
++const QString ContactsDesktopName = QStringLiteral("org.kde.phonebook");
++const QString ContactsExecutable = QStringLiteral("plasma-phonebook");
++#endif
++}
++
++ContactsApp::ContactsApp(QObject *parent)
++    : QObject(parent)
++{
++}
++
++bool ContactsApp::available() const
++{
++#ifdef MOBLIX
++    return KService::serviceByDesktopName(ContactsDesktopName) != nullptr;
++#else
++    return false;
++#endif
++}
++
++void ContactsApp::addContact(const QString &phoneNumber)
++{
++    QStringList arguments{QStringLiteral("--new-contact")};
++    if (!phoneNumber.isEmpty()) {
++        arguments << QStringLiteral("--phone") << phoneNumber;
++    }
++    launch(arguments);
++}
++
++void ContactsApp::editContact(const QString &personUri)
++{
++    launch({QStringLiteral("--edit-contact"), personUri});
++}
++
++void ContactsApp::showContact(const QString &personUri)
++{
++    launch({QStringLiteral("--show-contact"), personUri});
++}
++
++void ContactsApp::launch(const QStringList &arguments)
++{
++#ifdef MOBLIX
++    // Started in a scope of its own, with an activation token, as the shell
++    // starts applications.
++    auto *job = new KIO::CommandLauncherJob(ContactsExecutable, arguments);
++    job->setDesktopName(ContactsDesktopName);
++    job->start();
++#else
++    Q_UNUSED(arguments)
++#endif
++}
+diff --git a/plasma-dialer/src/contactsapp.h b/plasma-dialer/src/contactsapp.h
+new file mode 100644
+index 0000000..f6f0f8e
+--- /dev/null
++++ b/plasma-dialer/src/contactsapp.h
+@@ -0,0 +1,41 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++// SPDX-License-Identifier: LGPL-2.0-or-later
++
++#pragma once
++
++#include <QObject>
++#include <QStringList>
++#include <qqmlregistration.h>
++
++/**
++ * Hands contacts over to the contacts application (Plasma Phonebook): its
++ * editor for a new contact with a phone number, its editor for a person and
++ * its view of a person. The dialer does not edit contacts itself.
++ */
++class ContactsApp : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++    QML_SINGLETON
++
++    /**
++     * Whether the contacts application is installed and can be opened this
++     * way. Without MOBLIX it never is.
++     */
++    Q_PROPERTY(bool available READ available CONSTANT)
++
++public:
++    explicit ContactsApp(QObject *parent = nullptr);
++
++    bool available() const;
++
++    /** Opens the editor for a new contact with phoneNumber (may be empty). */
++    Q_INVOKABLE void addContact(const QString &phoneNumber);
++    /** Opens the editor for the person personUri. */
++    Q_INVOKABLE void editContact(const QString &personUri);
++    /** Shows the person personUri. */
++    Q_INVOKABLE void showContact(const QString &personUri);
++
++private:
++    void launch(const QStringList &arguments);
++};
+diff --git a/plasma-dialer/src/qml/ContactsPage.qml b/plasma-dialer/src/qml/ContactsPage.qml
+index 2ec517f..72130ee 100644
+--- a/plasma-dialer/src/qml/ContactsPage.qml
++++ b/plasma-dialer/src/qml/ContactsPage.qml
+@@ -29,6 +29,7 @@ Kirigami.ScrollablePage {
+         Kirigami.Action {
+             icon.name: "contact-new-symbolic"
+             displayHint: Kirigami.DisplayHint.IconOnly
++            visible: ContactsApp.available
+             enabled: !applicationWindow().lockscreenMode
+             text: i18nc("@action:intoolbar", "New Contact")
+             onTriggered: applicationWindow().openContact("", "")
+@@ -158,8 +159,9 @@ Kirigami.ScrollablePage {
+                 RowIconButton {
+                     iconSource: "document-edit"
+                     text: i18nc("@action:button", "Edit contact")
++                    visible: ContactsApp.available
+                     enabled: !applicationWindow().lockscreenMode
+-                    onClicked: applicationWindow().openContact(model.personUri, "")
++                    onClicked: ContactsApp.editContact(model.personUri)
+                 }
+ 
+                 // with several SIMs the call goes through the default SIM, shown as badge
+diff --git a/plasma-dialer/src/qml/DialerPage.qml b/plasma-dialer/src/qml/DialerPage.qml
+index c009925..2cb7c29 100644
+--- a/plasma-dialer/src/qml/DialerPage.qml
++++ b/plasma-dialer/src/qml/DialerPage.qml
+@@ -37,6 +37,7 @@ Kirigami.Page {
+ 
+             icon.name: "contact-new-symbolic"
+             displayHint: Kirigami.DisplayHint.IconOnly
++            visible: ContactsApp.available
+             enabled: dialPad.number.length > 0 && !applicationWindow().lockscreenMode
+             text: i18nc("@action:intoolbar", "Add to Contacts")
+             onTriggered: applicationWindow().openContact("", dialPad.number)
+diff --git a/plasma-dialer/src/qml/Main.qml b/plasma-dialer/src/qml/Main.qml
+index d236470..e02d696 100644
+--- a/plasma-dialer/src/qml/Main.qml
++++ b/plasma-dialer/src/qml/Main.qml
+@@ -104,12 +104,13 @@ Kirigami.ApplicationWindow {
+         return deviceUniList.includes(deviceUni) ? deviceUni : deviceUniList[0];
+     }
+ 
+-    // view of the contact personUri; without personUri a new contact with the number
++    // the contact personUri in the contacts application; without personUri its editor for a new
++    // contact with the number
+     function openContact(personUri, number) {
+-        pageStack.pushDialogLayer(Qt.resolvedUrl("contact/ContactPage.qml"), {
+-            "personUri": personUri || "",
+-            "newNumber": number || ""
+-        });
++        if (personUri)
++            ContactsApp.showContact(personUri);
++        else
++            ContactsApp.addContact(number || "");
+     }
+ 
+     function call(number) {
+diff --git a/plasma-dialer/src/qml/contact/ContactPage.qml b/plasma-dialer/src/qml/contact/ContactPage.qml
+deleted file mode 100644
+index f5749b7..0000000
+--- a/plasma-dialer/src/qml/contact/ContactPage.qml
++++ /dev/null
+@@ -1,288 +0,0 @@
+-// SPDX-FileCopyrightText: 2019 Nicolas Fella <nicolas.fella@gmx.de>
+-// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
+-// SPDX-License-Identifier: LGPL-2.0-or-later
+-
+-pragma ComponentBehavior: Bound
+-
+-import QtQuick
+-import QtQuick.Controls as Controls
+-import QtQuick.Dialogs
+-import QtQuick.Layouts
+-import QtQuick.Templates as T
+-
+-import org.kde.kirigami as Kirigami
+-import org.kde.kirigamiaddons.components as Components
+-import org.kde.kirigamiaddons.formcard as FormCard
+-import org.kde.telephony
+-import org.kde.plasma.dialer
+-
+-// Name, photo and phone numbers of a contact, laid out as in Plasma Phonebook.
+-// A tap on a number puts it into the dial pad.
+-FormCard.FormCardPage {
+-    id: root
+-
+-    // KPeople URI of the contact, empty for a new contact
+-    property string personUri
+-    // phone number of a new contact
+-    property string newNumber
+-
+-    readonly property var contact: ContactEditor.contact(personUri)
+-    readonly property bool editable: contact.editable
+-    property list<string> pendingNumbers
+-    // image file chosen as new photo
+-    property url pendingPhoto
+-    property bool photoRemoved: false
+-    // address books a new contact can go to; a choice only with more than one
+-    readonly property var addressBooks: personUri === "" ? ContactEditor.addressBooks() : []
+-    readonly property bool hasPhoto: pendingPhoto.toString() !== "" || (contact.hasPhoto && !photoRemoved)
+-
+-    // the number goes to the dial pad, the view closes
+-    function useNumber(number) {
+-        const window = applicationWindow();
+-        root.Kirigami.PageStack.closeDialog();
+-        window.call(number);
+-    }
+-
+-    function save() {
+-        let numbers = root.pendingNumbers.slice();
+-        const extraNumber = addNumberField.text.trim();
+-        if (extraNumber !== "") {
+-            numbers.push(extraNumber);
+-        }
+-        const addressBook = addressBookCard.visible ? addressBookCombo.currentValue : "";
+-        if (ContactEditor.save(root.personUri, nameField.text, numbers, root.pendingPhoto, root.photoRemoved, addressBook)) {
+-            root.Kirigami.PageStack.closeDialog();
+-        } else {
+-            saveError.visible = true;
+-        }
+-    }
+-
+-    title: personUri === "" ? i18nc("@title", "New Contact") : i18nc("@title", "Edit Contact")
+-
+-    Component.onCompleted: {
+-        if (personUri === "") {
+-            pendingNumbers = newNumber !== "" ? [newNumber] : [];
+-            nameField.forceActiveFocus();
+-        } else {
+-            pendingNumbers = contact.phoneNumbers;
+-        }
+-    }
+-
+-    Controls.RoundButton {
+-        Layout.alignment: Qt.AlignHCenter
+-        Layout.topMargin: Kirigami.Units.gridUnit
+-
+-        implicitWidth: Kirigami.Units.gridUnit * 5
+-        implicitHeight: implicitWidth
+-        enabled: root.editable
+-        Accessible.name: root.hasPhoto ? i18nc("@action:button", "Change photo") : i18nc("@action:button", "Add photo")
+-
+-        contentItem: Components.Avatar {
+-            source: {
+-                if (root.pendingPhoto.toString() !== "") {
+-                    return root.pendingPhoto;
+-                }
+-                if (root.contact.hasPhoto && !root.photoRemoved) {
+-                    return ContactUtils.photoImageProviderUri(root.personUri);
+-                }
+-                return "";
+-            }
+-            name: nameField.text
+-            imageMode: Components.Avatar.ImageMode.AdaptiveImageOrInitals
+-        }
+-
+-        onClicked: fileDialog.open()
+-
+-        FileDialog {
+-            id: fileDialog
+-
+-            title: i18nc("@title:window", "Choose a Photo")
+-            nameFilters: [i18nc("@item:inlistbox file type", "Images (*.png *.jpg *.jpeg *.webp *.bmp)")]
+-            onAccepted: {
+-                root.pendingPhoto = selectedFile;
+-                root.photoRemoved = false;
+-            }
+-        }
+-    }
+-
+-    Controls.Label {
+-        Layout.alignment: Qt.AlignHCenter
+-        visible: !root.hasPhoto && root.editable
+-        color: Kirigami.Theme.disabledTextColor
+-        text: i18n("Add profile picture")
+-    }
+-
+-    Controls.ToolButton {
+-        Layout.alignment: Qt.AlignHCenter
+-        visible: root.hasPhoto && root.editable
+-        icon.name: "edit-delete-remove"
+-        text: i18nc("@action:button", "Remove photo")
+-        onClicked: {
+-            root.pendingPhoto = "";
+-            root.photoRemoved = true;
+-        }
+-    }
+-
+-    Kirigami.InlineMessage {
+-        id: saveError
+-
+-        Layout.fillWidth: true
+-        Layout.topMargin: Kirigami.Units.largeSpacing
+-        Layout.leftMargin: Kirigami.Units.largeSpacing
+-        Layout.rightMargin: Kirigami.Units.largeSpacing
+-        type: Kirigami.MessageType.Error
+-        text: i18n("The contact could not be saved.")
+-    }
+-
+-    FormCard.FormCard {
+-        id: addressBookCard
+-
+-        Layout.topMargin: Kirigami.Units.largeSpacing
+-        visible: root.addressBooks.length > 1
+-
+-        FormCard.FormComboBoxDelegate {
+-            id: addressBookCombo
+-
+-            text: i18nc("@label:listbox address book of a new contact", "Save to")
+-            model: root.addressBooks
+-            textRole: "label"
+-            valueRole: "id"
+-            Component.onCompleted: {
+-                const index = indexOfValue(ContactEditor.defaultAddressBook());
+-                currentIndex = index >= 0 ? index : 0;
+-            }
+-        }
+-    }
+-
+-    FormCard.FormCard {
+-        Layout.topMargin: Kirigami.Units.largeSpacing
+-
+-        FormCard.FormTextFieldDelegate {
+-            id: nameField
+-
+-            label: i18n("Name")
+-            text: root.contact.name
+-            enabled: root.editable
+-        }
+-    }
+-
+-    FormCard.FormCard {
+-        Layout.topMargin: Kirigami.Units.largeSpacing
+-
+-        Repeater {
+-            model: root.pendingNumbers
+-
+-            delegate: FormCard.AbstractFormDelegate {
+-                id: numberDelegate
+-
+-                required property string modelData
+-                required property int index
+-
+-                Accessible.name: i18nc("@action:button %1 is a phone number", "Put %1 into the dial pad", modelData)
+-                onClicked: root.useNumber(modelData)
+-
+-                contentItem: RowLayout {
+-                    spacing: Kirigami.Units.largeSpacing
+-
+-                    Kirigami.Icon {
+-                        Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
+-                        Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
+-                        source: "phone-symbolic"
+-                    }
+-
+-                    ColumnLayout {
+-                        Layout.fillWidth: true
+-                        spacing: 0
+-
+-                        Controls.Label {
+-                            Layout.fillWidth: true
+-                            text: CallUtils.formatNumber(numberDelegate.modelData)
+-                            elide: Text.ElideRight
+-                        }
+-
+-                        Controls.Label {
+-                            Layout.fillWidth: true
+-                            text: i18nc("@info a tap on a phone number", "Tap to put into the dial pad")
+-                            font: Kirigami.Theme.smallFont
+-                            color: Kirigami.Theme.disabledTextColor
+-                            elide: Text.ElideRight
+-                        }
+-                    }
+-
+-                    Controls.ToolButton {
+-                        visible: root.editable
+-                        display: Controls.AbstractButton.IconOnly
+-                        icon.name: "list-remove"
+-                        text: i18nc("@action:button", "Remove number")
+-                        onClicked: root.pendingNumbers = root.pendingNumbers.filter((number, index) => index !== numberDelegate.index)
+-                        Controls.ToolTip.text: text
+-                        Controls.ToolTip.visible: hovered
+-                        Controls.ToolTip.delay: Kirigami.Units.toolTipDelay
+-                    }
+-                }
+-            }
+-        }
+-
+-        FormCard.FormTextFieldDelegate {
+-            id: addNumberField
+-
+-            visible: root.editable
+-            label: i18n("Phone")
+-            inputMethodHints: Qt.ImhDialableCharactersOnly
+-            onAccepted: addNumber.clicked()
+-        }
+-
+-        FormCard.FormDelegateSeparator {
+-            visible: root.editable
+-            above: addNumber
+-        }
+-
+-        FormCard.FormButtonDelegate {
+-            id: addNumber
+-
+-            visible: root.editable
+-            enabled: addNumberField.text.trim().length > 0
+-            text: i18n("Add phone number")
+-            icon.name: "list-add"
+-            onClicked: {
+-                root.pendingNumbers = root.pendingNumbers.concat([addNumberField.text.trim()]);
+-                addNumberField.text = "";
+-            }
+-        }
+-    }
+-
+-    footer: T.Control {
+-        implicitWidth: Math.max(implicitBackgroundWidth + leftInset + rightInset, implicitContentWidth + leftPadding + rightPadding)
+-        implicitHeight: Math.max(implicitBackgroundHeight + topInset + bottomInset, implicitContentHeight + topPadding + bottomPadding)
+-
+-        leftPadding: Kirigami.Units.smallSpacing
+-        rightPadding: Kirigami.Units.smallSpacing
+-        bottomPadding: Kirigami.Units.smallSpacing
+-        topPadding: Kirigami.Units.smallSpacing + footerSeparator.implicitHeight
+-
+-        contentItem: Controls.DialogButtonBox {
+-            id: buttonBox
+-
+-            standardButtons: root.editable ? Controls.DialogButtonBox.Cancel | Controls.DialogButtonBox.Save : Controls.DialogButtonBox.Close
+-            position: Controls.DialogButtonBox.Footer
+-            onAccepted: root.save()
+-            onRejected: root.Kirigami.PageStack.closeDialog()
+-
+-            Component.onCompleted: {
+-                const saveButton = standardButton(Controls.DialogButtonBox.Save);
+-                if (saveButton) {
+-                    saveButton.enabled = Qt.binding(() => nameField.text.trim().length > 0 || root.pendingNumbers.length > 0 || addNumberField.text.trim().length > 0);
+-                }
+-            }
+-        }
+-
+-        background: Item {
+-            Kirigami.Separator {
+-                id: footerSeparator
+-
+-                width: parent.width
+-                anchors.top: parent.top
+-            }
+-        }
+-    }
+-}
+diff --git a/plasma-dialer/src/qml/history/HistoryDelegate.qml b/plasma-dialer/src/qml/history/HistoryDelegate.qml
+index 2a8f1a6..9cae51b 100644
+--- a/plasma-dialer/src/qml/history/HistoryDelegate.qml
++++ b/plasma-dialer/src/qml/history/HistoryDelegate.qml
+@@ -40,7 +40,7 @@ Controls.ItemDelegate {
+ 
+             Layout.preferredWidth: Kirigami.Units.gridUnit * 2.5
+             Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
+-            enabled: !applicationWindow().lockscreenMode
++            enabled: !applicationWindow().lockscreenMode && ContactsApp.available
+             Accessible.name: root.personUri !== "" ? i18nc("@action:button", "Show contact") : i18nc("@action:button", "Add to Contacts")
+             onClicked: applicationWindow().openContact(root.personUri, root.personUri !== "" ? "" : model.communicationWith)
+ 
