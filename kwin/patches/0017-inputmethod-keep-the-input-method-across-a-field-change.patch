@@ -1,0 +1,134 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 21:22:32 +0100
+Subject: [PATCH] inputmethod: keep the input method across a field change and tell it with reset
+Description:
+ A client moving focus from one text field to another disables text input
+ and enables it again in one batch of requests. For text-input-v2 the
+ disable was already looked at after the batch, but the input method then
+ learned nothing about the field change: it kept the state of the old
+ field (shift state, suggestions, a running dictation). Send reset before
+ the state of the new field.
+ .
+ text-input-v3 clients (GTK, Firefox) commit the disable and the enable on
+ their own. The disable deactivated the input method and hid the panel at
+ once, the enable activated it again: the panel went away and came back
+ and the window was resized twice. Look at a v3 disable after the batch
+ too; the enable of the new field then keeps the input method active and
+ sends reset and the new state as before.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: no
+License: GPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-04
+---
+diff --git a/src/inputmethod.cpp b/src/inputmethod.cpp
+index be14e0fa1..1af40a2d7 100644
+--- a/src/inputmethod.cpp
++++ b/src/inputmethod.cpp
+@@ -370,6 +370,7 @@ void InputMethod::handleFocusedSurfaceChanged()
+     resetPendingPreedit();
+     m_pendingText = QString();
+     m_v2PreeditSent = false;
++    m_disablePending = false;
+ 
+     auto seat = waylandServer()->seat();
+     SurfaceInterface *focusedSurface = seat->focusedTextInputSurface();
+@@ -453,35 +454,64 @@ void InputMethod::textInputInterfaceV2StateUpdated(quint32 serial, TextInputV2In
+     }
+ }
+ 
++void InputMethod::deactivateAfterBatch()
++{
++    // A client moving focus from one text field to another disables text input and enables it again
++    // in one batch of requests (text-input-v2 has no commit, text-input-v3 commits the disable and the
++    // enable on their own). Look at a disable after the batch, otherwise the input method would be
++    // deactivated and the panel hidden and shown again in between.
++    m_disablePending = true;
++    QMetaObject::invokeMethod(
++        this, [this]() {
++            if (!m_disablePending) {
++                return;
++            }
++            m_disablePending = false;
++            refreshActive();
++            updateInputPanelState();
++        },
++        Qt::QueuedConnection);
++}
++
++bool InputMethod::takeFieldChange()
++{
++    // Text input enabled again in the batch that disabled it: the focus moved to another text field
++    // of the same client. The input method stays active, but its state belongs to the old field.
++    const bool fieldChange = m_disablePending && isActive();
++    m_disablePending = false;
++    return fieldChange;
++}
++
+ void InputMethod::textInputInterfaceV2EnabledChanged()
+ {
+     if (waylandServer()->seat()->textInputV2()->isEnabled()) {
++        const bool fieldChange = takeFieldChange();
+         refreshActive();
++        if (auto context = waylandServer()->inputMethod()->context(); context && fieldChange) {
++            // the client sends the state of the new field with update_state(enter)
++            context->sendReset();
++        }
+         // a preceding disable request reported the panel as hidden to the client
+         updateInputPanelState();
+         return;
+     }
+-    // text-input-v2 has no commit: a client moving focus from one text field to another disables and
+-    // enables text input in one batch of requests. Look at a disable after the batch, otherwise the
+-    // input method would be deactivated and the panel hidden in between.
+-    QMetaObject::invokeMethod(
+-        this, [this]() {
+-            refreshActive();
+-            updateInputPanelState();
+-        },
+-        Qt::QueuedConnection);
++    deactivateAfterBatch();
+ }
+ 
+ void InputMethod::textInputInterfaceV3EnabledChanged()
+ {
+     auto t3 = waylandServer()->seat()->textInputV3();
+-    refreshActive();
+-    if (t3->isEnabled() && t3->implicitShowPanelRequired()) {
+-        show();
+-    } else {
++    if (!t3->isEnabled()) {
+         // reset value of preedit when textinput is disabled
+         resetPendingPreedit();
+         m_pendingText = QString();
++        deactivateAfterBatch();
++        return;
++    }
++    takeFieldChange();
++    refreshActive();
++    if (t3->implicitShowPanelRequired()) {
++        show();
+     }
+     auto context = waylandServer()->inputMethod()->context();
+     if (context) {
+diff --git a/src/inputmethod.h b/src/inputmethod.h
+index 9573a1ef3..2987260db 100644
+--- a/src/inputmethod.h
++++ b/src/inputmethod.h
+@@ -138,6 +138,8 @@ private:
+     bool touchEventTriggered() const;
+     void resetPendingPreedit();
+     void refreshActive();
++    void deactivateAfterBatch();
++    bool takeFieldChange();
+     void forwardKeyToEffects(KWin::KeyboardKeyState state, int keyCode, int keySym);
+     void forwardKeySym(int keySym);
+ 
+@@ -153,6 +155,8 @@ private:
+     QString m_pendingText = QString();
+     // text-input-v2: the input method sent a preedit since the last commit
+     bool m_v2PreeditSent = false;
++    // text input was disabled in the current batch of client requests, the deactivation is still pending
++    bool m_disablePending = false;
+ 
+     VirtualKeyboardVisibility m_virtualKeyboardVisibility = VirtualKeyboardVisibility::NonMouseInput;
+     quint32 m_serial = 0;

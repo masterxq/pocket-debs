@@ -1,6 +1,6 @@
 From: pocket-debs <masterxq@users.noreply.github.com>
-Date: Tue, 24 Nov 2026 17:00:00 +0100
-Subject: [PATCH] QWidgetWindow: open the context menu of text input widgets on a touch press and hold
+Date: Fri, 4 Dec 2026 21:39:07 +0100
+Subject: [PATCH] QWidgetWindow: select the word and open the context menu of text input widgets on a touch press and hold
 Description:
  Qt widgets get touch input as synthesized mouse events with the left button,
  so the context menu of a QLineEdit, QTextEdit, QPlainTextEdit or of an
@@ -8,28 +8,31 @@ Description:
  keyboard there was no way to paste text into such a field, nor to copy from
  it: on-screen keyboards have no Ctrl key.
  .
- Send a QContextMenuEvent (reason Mouse) to the widget when a synthesized
- left button press (touch or pen) is held for mousePressAndHoldInterval
- without moving farther than startDragDistance, if the widget or the nearest
- ancestor with Qt::WA_InputMethodEnabled is a text input widget that allows a
- context menu. Widgets in that chain that accept touch events or grab the tap
- and hold gesture are left alone, so applications with their own touch
- handling (item views with kinetic scrolling, Dolphin) keep their behaviour.
- The finger is still down when the menu opens; the release goes to the menu,
- which ignores a release without a press of its own, as after a right button
- press on platforms that open context menus on the press.
+ When a synthesized left button press (touch or pen) is held for
+ mousePressAndHoldInterval without moving farther than startDragDistance,
+ and the widget or the nearest ancestor with Qt::WA_InputMethodEnabled is a
+ text input widget that allows a context menu, select the word under the
+ finger the way a double click does and send a QContextMenuEvent (reason
+ Mouse) to the widget when the finger is lifted. Moving the finger before
+ that extends the selection, as a drag after a double click does. Widgets in
+ that chain that grab the tap and hold gesture are left alone, so
+ applications with their own press and hold handling keep their behaviour.
+ A widget that accepts touch events but did not accept this touch point
+ (it arrives as a synthesized mouse event, e.g. a view that scrolls with
+ QScroller such as KTextEditor) takes part as well.
  .
  Qt has no press and hold context menu for widgets outside Android (where an
  environment variable enables a right button from a long press), see
  QTBUG-73949 and QTBUG-84179.
 Origin: other
 Bug: https://bugreports.qt.io/browse/QTBUG-73949
+Author: masterxq <masterxq@users.noreply.github.com>
 Forwarded: no
 License: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only (as the patched file)
-Last-Update: 2026-11-24
+Last-Update: 2026-12-04
 ---
 diff --git a/src/widgets/kernel/qwidgetwindow.cpp b/src/widgets/kernel/qwidgetwindow.cpp
-index 4d56b26..60b27b8 100644
+index 4d56b26c..a2e3c1d3 100644
 --- a/src/widgets/kernel/qwidgetwindow.cpp
 +++ b/src/widgets/kernel/qwidgetwindow.cpp
 @@ -17,6 +17,8 @@
@@ -41,23 +44,27 @@ index 4d56b26..60b27b8 100644
  
  QT_BEGIN_NAMESPACE
  
-@@ -107,6 +109,15 @@ public:
+@@ -107,6 +109,19 @@ public:
  
      QRectF closestAcceptableGeometry(const QRectF &rect) const override;
  
 +#ifndef QT_NO_CONTEXTMENU
 +    void trackTouchPressAndHold(const QMouseEvent *event, QWidget *receiver);
 +    void touchPressAndHoldTimeout();
++    void finishTouchPressAndHold(const QMouseEvent *event);
 +
 +    QBasicTimer pressAndHoldTimer;
 +    QPointer<QWidget> pressAndHoldReceiver;
 +    QPointF pressAndHoldGlobalPos;
++    const QPointingDevice *pressAndHoldDevice = nullptr;
++    // the word under the finger is selected, the context menu opens on release
++    bool pressAndHoldSelected = false;
 +#endif
 +
      bool participatesInLastWindowClosed() const override;
      bool treatAsVisible() const override;
  };
-@@ -252,6 +263,17 @@ bool QWidgetWindow::event(QEvent *event)
+@@ -252,6 +267,17 @@ bool QWidgetWindow::event(QEvent *event)
          return QWindow::event(event);
  
      switch (event->type()) {
@@ -75,7 +82,7 @@ index 4d56b26..60b27b8 100644
      case QEvent::Enter:
      case QEvent::Leave:
          handleEnterLeaveEvent(event);
-@@ -512,6 +534,12 @@ void QWidgetWindow::handleMouseEvent(QMouseEvent *event)
+@@ -512,6 +538,12 @@ void QWidgetWindow::handleMouseEvent(QMouseEvent *event)
      // so we need QPointer to avoid a dangling d below
      QPointer<QWidgetWindow> self = this;
  
@@ -88,34 +95,37 @@ index 4d56b26..60b27b8 100644
      if (auto *activePopupWidget = QApplication::activePopupWidget()) {
          QPointF mapped = event->position();
          if (activePopupWidget != m_widget)
-@@ -693,6 +721,11 @@ void QWidgetWindow::handleMouseEvent(QMouseEvent *event)
+@@ -693,6 +725,13 @@ void QWidgetWindow::handleMouseEvent(QMouseEvent *event)
      if (self.isNull())
          return;
  
 +#ifndef QT_NO_CONTEXTMENU
 +    if (event->type() == QEvent::MouseButtonPress)
 +        d->trackTouchPressAndHold(event, receiver);
++    else if (event->type() == QEvent::MouseButtonRelease)
++        d->finishTouchPressAndHold(event);
 +#endif
 +
  #if QT_VERSION < QT_VERSION_CHECK(7, 0, 0)
      if (
  #else
-@@ -1205,6 +1238,75 @@ void QWidgetWindow::handleGestureEvent(QNativeGestureEvent *e)
+@@ -1205,6 +1244,103 @@ void QWidgetWindow::handleGestureEvent(QNativeGestureEvent *e)
  #endif // QT_NO_GESTURES
  
  #ifndef QT_NO_CONTEXTMENU
 +/*
 +    A press and hold of a finger (or of a pen, both arrive here as synthesized mouse events) on a
-+    text input widget opens its context menu, the only way to reach Paste, Copy and Select All
-+    without a keyboard. Touch platforms do the same for their text fields, and so do the text
-+    fields of Qt Quick Controls. Widgets which handle touch events or the tap and hold gesture
-+    themselves are left alone.
++    text input widget selects the word under it, like a double click, and opens the context menu of
++    the widget when the finger is lifted: the only way to reach Cut, Copy, Paste and Select All
++    without a keyboard. Moving the finger before lifting it extends the selection as a drag after
++    a double click does. Touch platforms do the same in their text fields, and so do the text
++    fields of Qt Quick Controls. Widgets which handle the tap and hold gesture themselves are left
++    alone. A widget that accepts touch events but did not accept this touch point (it arrives here
++    as a synthesized mouse event) takes part as well, e.g. one that scrolls with QScroller.
 +*/
 +static bool wantsTouchPressAndHoldContextMenu(const QWidget *w)
 +{
 +    for (; w; w = w->parentWidget()) {
-+        if (w->testAttribute(Qt::WA_AcceptTouchEvents))
-+            return false;
 +#ifndef QT_NO_GESTURES
 +        if (QWidgetPrivate::get(w)->gestureContext.contains(Qt::TapAndHoldGesture))
 +            return false;
@@ -136,10 +146,12 @@ index 4d56b26..60b27b8 100644
 +    switch (event->type()) {
 +    case QEvent::MouseButtonPress:
 +        pressAndHoldTimer.stop();
++        pressAndHoldSelected = false;
 +        if (event->source() != Qt::MouseEventNotSynthesized && event->button() == Qt::LeftButton
 +            && event->buttons() == Qt::LeftButton && wantsTouchPressAndHoldContextMenu(receiver)) {
 +            pressAndHoldReceiver = receiver;
 +            pressAndHoldGlobalPos = event->globalPosition();
++            pressAndHoldDevice = event->pointingDevice();
 +            pressAndHoldTimer.start(std::chrono::milliseconds(QGuiApplication::styleHints()->mousePressAndHoldInterval()), q);
 +        }
 +        break;
@@ -150,8 +162,12 @@ index 4d56b26..60b27b8 100644
 +            pressAndHoldTimer.stop();
 +        }
 +        break;
++    case QEvent::MouseButtonRelease:
++        pressAndHoldTimer.stop();
++        break;
 +    default:
 +        pressAndHoldTimer.stop();
++        pressAndHoldSelected = false;
 +        break;
 +    }
 +}
@@ -159,15 +175,36 @@ index 4d56b26..60b27b8 100644
 +void QWidgetWindowPrivate::touchPressAndHoldTimeout()
 +{
 +    pressAndHoldTimer.stop();
++    QWidget *receiver = pressAndHoldReceiver;
++    if (!receiver || !receiver->isVisible() || !receiver->isEnabled() || QApplication::activePopupWidget()) {
++        pressAndHoldReceiver = nullptr;
++        return;
++    }
++
++    // Select the word under the finger the way a double click does; the finger is still down, so
++    // the widget goes on selecting while it moves.
++    const QPointF globalPos = pressAndHoldGlobalPos;
++    const QPointF localPos = receiver->mapFromGlobal(globalPos);
++    const QPointF windowPos = receiver->window()->mapFromGlobal(globalPos);
++    QMouseEvent dblClick(QEvent::MouseButtonDblClick, localPos, windowPos, globalPos, Qt::LeftButton,
++                         Qt::LeftButton, QGuiApplication::keyboardModifiers(), Qt::MouseEventSynthesizedByQt,
++                         pressAndHoldDevice ? pressAndHoldDevice : QPointingDevice::primaryPointingDevice());
++    pressAndHoldSelected = true;
++    QApplication::sendEvent(receiver, &dblClick);
++}
++
++void QWidgetWindowPrivate::finishTouchPressAndHold(const QMouseEvent *event)
++{
 +    QPointer<QWidget> receiver = pressAndHoldReceiver;
++    const bool selected = pressAndHoldSelected;
 +    pressAndHoldReceiver = nullptr;
-+    if (!receiver || !receiver->isVisible() || !receiver->isEnabled() || QApplication::activePopupWidget())
++    pressAndHoldSelected = false;
++    if (!selected || !receiver || !receiver->isVisible() || !receiver->isEnabled()
++        || QApplication::activePopupWidget())
 +        return;
 +
-+    // The finger is still down: the following release goes to the menu, which ignores a release
-+    // without a press of its own, as after a right button press on platforms that open context
-+    // menus on the press.
-+    const QPoint globalPos = pressAndHoldGlobalPos.toPoint();
++    // The release went to the widget first and ended its selection; now offer the actions for it.
++    const QPoint globalPos = event->globalPosition().toPoint();
 +    QContextMenuEvent e(QContextMenuEvent::Mouse, receiver->mapFromGlobal(globalPos), globalPos,
 +                        QGuiApplication::keyboardModifiers());
 +    QApplication::sendEvent(receiver, &e);
