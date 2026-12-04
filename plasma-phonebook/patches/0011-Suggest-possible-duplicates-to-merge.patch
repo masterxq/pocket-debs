@@ -1,0 +1,579 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 01:00:49 +0100
+Subject: [PATCH] Suggest possible duplicates to merge
+Description:
+ A page lists persons that are probably the same: same name, a common
+ phone number (one ends with the other, at least seven digits) or a common
+ email address. Each suggestion can be merged into one person or kept
+ apart; kept apart suggestions are remembered and not shown again.
+ Merging uses KPeople, nothing is merged without the user.
+Forwarded: no
+License: as the patched files (GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL); new files duplicatefinder.*, qml/DuplicatesPage.qml GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
+Last-Update: 2026-12-04
+---
+ src/CMakeLists.txt         |   2 +
+ src/duplicatefinder.cpp    | 332 +++++++++++++++++++++++++++++++++++++
+ src/duplicatefinder.h      |  64 +++++++
+ src/qml/ContactsPage.qml   |   8 +
+ src/qml/DuplicatesPage.qml | 103 ++++++++++++
+ 5 files changed, 509 insertions(+)
+ create mode 100644 src/duplicatefinder.cpp
+ create mode 100644 src/duplicatefinder.h
+ create mode 100644 src/qml/DuplicatesPage.qml
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index ecc378b..83e0d4d 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -3,6 +3,7 @@ add_executable(plasma-phonebook
+     contactcontroller.cpp
+     contactimporter.cpp
+     contactexporter.cpp
++    duplicatefinder.cpp
+ )
+ 
+ ecm_add_qml_module(plasma-phonebook URI org.kde.phonebook DEPENDENCIES "org.kde.contacts")
+@@ -16,6 +17,7 @@ ecm_target_qml_sources(plasma-phonebook
+     qml/DetailPage.qml
+     qml/Header.qml
+     qml/AddContactPage.qml
++    qml/DuplicatesPage.qml
+     qml/components/DoubleActionButton.qml
+     qml/components/BottomDrawer.qml
+     qml/components/ActionButton.qml
+diff --git a/src/duplicatefinder.cpp b/src/duplicatefinder.cpp
+new file mode 100644
+index 0000000..91298e9
+--- /dev/null
++++ b/src/duplicatefinder.cpp
+@@ -0,0 +1,332 @@
++/*
++ * SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#include "duplicatefinder.h"
++
++#include <algorithm>
++#include <numeric>
++
++#include <QCollator>
++#include <QHash>
++#include <QStandardPaths>
++#include <QTimer>
++
++#include <KConfig>
++#include <KConfigGroup>
++#include <KLocalizedString>
++#include <KPeople/Global>
++#include <KPeopleBackend/AbstractContact>
++
++using namespace Qt::StringLiterals;
++
++namespace
++{
++// Phone numbers match when one ends with the other and the shorter one has at
++// least this many digits.
++constexpr int MinSuffixDigits = 7;
++
++enum Reason {
++    SameName = 1,
++    SamePhone = 2,
++    SameEmail = 4,
++};
++
++struct Person {
++    QString uri;
++    QString name;
++    QString photo;
++    QString detail; // first phone number or email address
++    QStringList phones; // digits, without leading zeros
++    QStringList emails; // case folded
++};
++
++QString digitsOf(const QString &number)
++{
++    QString digits;
++    for (const QChar c : number) {
++        if (c.isDigit()) {
++            digits.append(c);
++        }
++    }
++    qsizetype zeros = 0;
++    while (zeros < digits.size() && digits.at(zeros) == u'0') {
++        ++zeros;
++    }
++    return digits.mid(zeros);
++}
++
++bool samePhone(const QString &a, const QString &b)
++{
++    if (a == b) {
++        return true;
++    }
++    const QString &shorter = a.size() < b.size() ? a : b;
++    const QString &longer = a.size() < b.size() ? b : a;
++    return shorter.size() >= MinSuffixDigits && longer.endsWith(shorter);
++}
++
++QStringList strings(const QVariant &value)
++{
++    QStringList out;
++    const QVariantList list = value.toList();
++    for (const QVariant &v : list) {
++        if (!v.toString().isEmpty()) {
++            out.append(v.toString());
++        }
++    }
++    return out;
++}
++
++struct UnionFind {
++    explicit UnionFind(int n)
++        : parent(n)
++    {
++        std::iota(parent.begin(), parent.end(), 0);
++    }
++    int find(int i)
++    {
++        while (parent[i] != i) {
++            parent[i] = parent[parent[i]];
++            i = parent[i];
++        }
++        return i;
++    }
++    void unite(int a, int b)
++    {
++        parent[find(a)] = find(b);
++    }
++    QList<int> parent;
++};
++
++KConfigGroup dismissedGroup(KConfig &config)
++{
++    return KConfigGroup(&config, u"Duplicates"_s);
++}
++
++KConfig dataConfig()
++{
++    return KConfig(u"data"_s, KConfig::SimpleConfig, QStandardPaths::AppDataLocation);
++}
++}
++
++DuplicateFinder::DuplicateFinder(QObject *parent)
++    : QObject(parent)
++{
++}
++
++KPeople::PersonsModel *DuplicateFinder::model() const
++{
++    return m_model;
++}
++
++void DuplicateFinder::setModel(KPeople::PersonsModel *model)
++{
++    if (m_model == model) {
++        return;
++    }
++    m_model = model;
++    Q_EMIT modelChanged();
++}
++
++void DuplicateFinder::setRunning(bool running)
++{
++    if (m_running != running) {
++        m_running = running;
++        Q_EMIT runningChanged();
++    }
++}
++
++void DuplicateFinder::find()
++{
++    if (!m_model || m_running) {
++        return;
++    }
++    setRunning(true);
++    if (!m_model->isInitialized()) {
++        connect(m_model, &KPeople::PersonsModel::modelInitialized, this, &DuplicateFinder::search, Qt::SingleShotConnection);
++        return;
++    }
++    // Let the page show that it is searching first.
++    QTimer::singleShot(0, this, &DuplicateFinder::search);
++}
++
++QString DuplicateFinder::keyOf(const QVariantMap &suggestion)
++{
++    QStringList uris;
++    const QVariantList persons = suggestion.value(u"persons"_s).toList();
++    for (const QVariant &p : persons) {
++        uris.append(p.toMap().value(u"uri"_s).toString());
++    }
++    uris.sort();
++    return uris.join(u' ');
++}
++
++void DuplicateFinder::search()
++{
++    QList<Person> persons;
++    if (m_model) {
++        const int rows = m_model->rowCount();
++        persons.reserve(rows);
++        for (int row = 0; row < rows; ++row) {
++            const QModelIndex index = m_model->index(row, 0);
++            const auto contact = index.data(KPeople::PersonsModel::PersonVCardRole).value<KPeople::AbstractContact::Ptr>();
++            Person p;
++            p.uri = index.data(KPeople::PersonsModel::PersonUriRole).toString();
++            p.name = index.data(KPeople::PersonsModel::FormattedNameRole).toString();
++            p.photo = index.data(KPeople::PersonsModel::PhotoImageProviderUri).toString();
++            if (contact) {
++                const QStringList numbers = strings(contact->customProperty(KPeople::AbstractContact::AllPhoneNumbersProperty));
++                const QStringList addresses = strings(contact->customProperty(KPeople::AbstractContact::AllEmailsProperty));
++                p.detail = !numbers.isEmpty() ? numbers.constFirst() : addresses.value(0);
++                for (const QString &number : numbers) {
++                    const QString digits = digitsOf(number);
++                    if (!digits.isEmpty() && !p.phones.contains(digits)) {
++                        p.phones.append(digits);
++                    }
++                }
++                for (const QString &email : addresses) {
++                    const QString folded = email.trimmed().toCaseFolded();
++                    if (!folded.isEmpty() && !p.emails.contains(folded)) {
++                        p.emails.append(folded);
++                    }
++                }
++            }
++            persons.append(p);
++        }
++    }
++
++    UnionFind groups(persons.size());
++    QList<std::tuple<int, int, Reason>> links;
++    const auto link = [&](int a, int b, Reason reason) {
++        if (a != b) {
++            groups.unite(a, b);
++            links.append({a, b, reason});
++        }
++    };
++
++    QHash<QString, int> names;
++    QHash<QString, int> emails;
++    QHash<QString, QList<std::pair<int, QString>>> phones; // last digits -> person, number
++    for (int i = 0; i < persons.size(); ++i) {
++        const Person &p = persons.at(i);
++        const QString name = p.name.simplified().toCaseFolded();
++        if (!name.isEmpty()) {
++            const auto it = names.constFind(name);
++            if (it != names.constEnd()) {
++                link(*it, i, SameName);
++            } else {
++                names.insert(name, i);
++            }
++        }
++        for (const QString &email : p.emails) {
++            const auto it = emails.constFind(email);
++            if (it != emails.constEnd()) {
++                link(*it, i, SameEmail);
++            } else {
++                emails.insert(email, i);
++            }
++        }
++        for (const QString &digits : p.phones) {
++            const QString bucket = digits.size() >= MinSuffixDigits ? digits.right(MinSuffixDigits) : u"short:"_s + digits;
++            auto &candidates = phones[bucket];
++            for (const auto &[other, otherDigits] : std::as_const(candidates)) {
++                if (other != i && samePhone(digits, otherDigits)) {
++                    link(other, i, SamePhone);
++                }
++            }
++            candidates.append({i, digits});
++        }
++    }
++
++    QHash<int, QList<int>> members;
++    QHash<int, int> reasons;
++    for (const auto &[a, b, reason] : std::as_const(links)) {
++        reasons[groups.find(a)] |= reason;
++    }
++    for (int i = 0; i < persons.size(); ++i) {
++        if (reasons.contains(groups.find(i))) {
++            members[groups.find(i)].append(i);
++        }
++    }
++
++    KConfig config = dataConfig();
++    const QStringList dismissed = dismissedGroup(config).readEntry(u"Dismissed"_s, QStringList());
++
++    QCollator collator;
++    collator.setCaseSensitivity(Qt::CaseInsensitive);
++    QList<QVariantMap> found;
++    for (auto it = members.cbegin(); it != members.cend(); ++it) {
++        QVariantList groupPersons;
++        for (const int i : it.value()) {
++            const Person &p = persons.at(i);
++            groupPersons.append(QVariantMap{{u"uri"_s, p.uri}, {u"name"_s, p.name}, {u"photo"_s, p.photo}, {u"detail"_s, p.detail}});
++        }
++        const int why = reasons.value(it.key());
++        QStringList reasonTexts;
++        if (why & SameName) {
++            reasonTexts.append(i18n("Same name"));
++        }
++        if (why & SamePhone) {
++            reasonTexts.append(i18n("Same phone number"));
++        }
++        if (why & SameEmail) {
++            reasonTexts.append(i18n("Same email address"));
++        }
++        const QVariantMap suggestion{
++            {u"persons"_s, groupPersons},
++            {u"reasons"_s, reasonTexts},
++            {u"title"_s, persons.at(it.value().constFirst()).name},
++        };
++        if (!dismissed.contains(keyOf(suggestion))) {
++            found.append(suggestion);
++        }
++    }
++    std::sort(found.begin(), found.end(), [&collator](const QVariantMap &a, const QVariantMap &b) {
++        return collator.compare(a.value(u"title"_s).toString(), b.value(u"title"_s).toString()) < 0;
++    });
++
++    m_suggestions.clear();
++    for (const QVariantMap &s : std::as_const(found)) {
++        m_suggestions.append(s);
++    }
++    Q_EMIT suggestionsChanged();
++    setRunning(false);
++}
++
++bool DuplicateFinder::merge(int index)
++{
++    if (index < 0 || index >= m_suggestions.size()) {
++        return false;
++    }
++    QStringList uris;
++    const QVariantList persons = m_suggestions.at(index).toMap().value(u"persons"_s).toList();
++    for (const QVariant &p : persons) {
++        uris.append(p.toMap().value(u"uri"_s).toString());
++    }
++    if (KPeople::mergeContacts(uris).isEmpty()) {
++        return false;
++    }
++    m_suggestions.removeAt(index);
++    Q_EMIT suggestionsChanged();
++    return true;
++}
++
++void DuplicateFinder::dismiss(int index)
++{
++    if (index < 0 || index >= m_suggestions.size()) {
++        return;
++    }
++    KConfig config = dataConfig();
++    KConfigGroup group = dismissedGroup(config);
++    QStringList dismissed = group.readEntry(u"Dismissed"_s, QStringList());
++    dismissed.append(keyOf(m_suggestions.at(index).toMap()));
++    group.writeEntry(u"Dismissed"_s, dismissed);
++    config.sync();
++    m_suggestions.removeAt(index);
++    Q_EMIT suggestionsChanged();
++}
++
++#include "moc_duplicatefinder.cpp"
+diff --git a/src/duplicatefinder.h b/src/duplicatefinder.h
+new file mode 100644
+index 0000000..10c74e7
+--- /dev/null
++++ b/src/duplicatefinder.h
+@@ -0,0 +1,64 @@
++/*
++ * SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++ *
++ * SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++ */
++
++#pragma once
++
++#include <QObject>
++#include <QPointer>
++#include <QQmlEngine>
++#include <QVariantList>
++
++#include <KPeople/PersonsModel>
++
++// Suggests persons that are probably the same: same name, a common phone
++// number (same trailing digits, at least seven) or a common email address.
++// Merging is left to the user; dismissed suggestions are remembered.
++class DuplicateFinder : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++
++    Q_PROPERTY(KPeople::PersonsModel *model READ model WRITE setModel NOTIFY modelChanged)
++    Q_PROPERTY(bool running READ running NOTIFY runningChanged)
++    // Each a map: persons (list of maps uri, name, photo, detail), reasons
++    // (list of texts).
++    Q_PROPERTY(QVariantList suggestions READ suggestions NOTIFY suggestionsChanged)
++
++public:
++    explicit DuplicateFinder(QObject *parent = nullptr);
++
++    KPeople::PersonsModel *model() const;
++    void setModel(KPeople::PersonsModel *model);
++    bool running() const
++    {
++        return m_running;
++    }
++    QVariantList suggestions() const
++    {
++        return m_suggestions;
++    }
++
++    // Searches the model, once it has loaded.
++    Q_INVOKABLE void find();
++    // Merges the persons of a suggestion into one. Returns whether it worked.
++    Q_INVOKABLE bool merge(int index);
++    // Hides a suggestion, now and in later searches.
++    Q_INVOKABLE void dismiss(int index);
++
++Q_SIGNALS:
++    void modelChanged();
++    void runningChanged();
++    void suggestionsChanged();
++
++private:
++    void search();
++    void setRunning(bool running);
++    static QString keyOf(const QVariantMap &suggestion);
++
++    QPointer<KPeople::PersonsModel> m_model;
++    QVariantList m_suggestions;
++    bool m_running = false;
++};
+diff --git a/src/qml/ContactsPage.qml b/src/qml/ContactsPage.qml
+index 46bbf72..28c21b5 100644
+--- a/src/qml/ContactsPage.qml
++++ b/src/qml/ContactsPage.qml
+@@ -223,6 +223,14 @@ Kirigami.ScrollablePage {
+             onTriggered: {
+                 root.selecting = true
+             }
++        },
++        Kirigami.Action {
++            icon.name: "merge"
++            text: i18n("Find duplicates")
++            enabled: contactsList.count > 1
++            onTriggered: pageStack.push(Qt.resolvedUrl("DuplicatesPage.qml"), {
++                model: contactsModel
++            })
+         }
+     ]
+ 
+diff --git a/src/qml/DuplicatesPage.qml b/src/qml/DuplicatesPage.qml
+new file mode 100644
+index 0000000..3aa2a5c
+--- /dev/null
++++ b/src/qml/DuplicatesPage.qml
+@@ -0,0 +1,103 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++//
++// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++
++pragma ComponentBehavior: Bound
++
++import QtQuick
++import QtQuick.Controls as Controls
++import QtQuick.Layouts
++
++import org.kde.kirigami as Kirigami
++import org.kde.kirigamiaddons.components as Components
++import org.kde.kirigamiaddons.formcard as FormCard
++import org.kde.people as KPeople
++
++import org.kde.phonebook
++
++// Persons that are probably the same, to merge or to keep apart.
++FormCard.FormCardPage {
++    id: page
++
++    property alias model: finder.model
++
++    title: i18n("Possible duplicates")
++
++    data: DuplicateFinder {
++        id: finder
++    }
++
++    Component.onCompleted: finder.find()
++
++    Controls.BusyIndicator {
++        Layout.alignment: Qt.AlignHCenter
++        Layout.topMargin: Kirigami.Units.gridUnit
++        visible: finder.running
++        running: visible
++    }
++
++    Kirigami.PlaceholderMessage {
++        Layout.fillWidth: true
++        Layout.topMargin: Kirigami.Units.gridUnit * 2
++        Layout.margins: Kirigami.Units.largeSpacing
++        visible: !finder.running && finder.suggestions.length === 0
++        icon.name: "checkmark"
++        text: i18n("No possible duplicates found")
++    }
++
++    Repeater {
++        model: finder.suggestions
++
++        delegate: ColumnLayout {
++            id: suggestion
++
++            required property var modelData
++            required property int index
++
++            Layout.fillWidth: true
++            spacing: 0
++
++            FormCard.FormHeader {
++                title: suggestion.modelData.reasons.join(" · ")
++            }
++
++            FormCard.FormCard {
++                Repeater {
++                    model: suggestion.modelData.persons
++
++                    delegate: FormCard.FormTextDelegate {
++                        required property var modelData
++
++                        text: modelData.name
++                        description: modelData.detail
++                        leading: Components.Avatar {
++                            implicitWidth: Kirigami.Units.iconSizes.medium
++                            implicitHeight: Kirigami.Units.iconSizes.medium
++                            source: modelData.photo
++                            name: modelData.name
++                            imageMode: Components.Avatar.ImageMode.AdaptiveImageOrInitals
++                        }
++                    }
++                }
++
++                FormCard.FormDelegateSeparator {}
++
++                FormCard.FormButtonDelegate {
++                    icon.name: "merge"
++                    text: i18n("Merge into one contact")
++                    onClicked: {
++                        if (!finder.merge(suggestion.index)) {
++                            applicationWindow().showPassiveNotification(i18n("The contacts could not be merged."))
++                        }
++                    }
++                }
++
++                FormCard.FormButtonDelegate {
++                    icon.name: "dialog-cancel"
++                    text: i18n("Keep apart")
++                    onClicked: finder.dismiss(suggestion.index)
++                }
++            }
++        }
++    }
++}
