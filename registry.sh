@@ -1,5 +1,5 @@
 #!/bin/sh
-# Veroeffentlicht die gebauten Pakete in der APT-Registry (Forgejo, codeberg.org/moblix) und haelt sie sauber.
+# Veroeffentlicht die gebauten Pakete in der APT-Registry (Forgejo, codeberg.org/tuxling) und haelt sie sauber.
 #
 #   ./registry.sh hochladen <ordner>            alle *.deb unter <ordner> hochladen (ohne die Pakete aus REG_OHNE)
 #   ./registry.sh pruefen <ordner>              Index der Registry gegen die Dateien unter <ordner> pruefen (sha256)
@@ -33,11 +33,11 @@
 # hoch; das Hochladen erzeugt den Index dieser Architektur neu. Schlaegt das Hochladen fehl, fehlt dieses eine
 # Paket bis zum naechsten Lauf, der es wieder hochlaedt.
 # Hat der Lauf kein Paket der Architektur (z. B. das letzte arch:all-Paket wurde entfernt), hilft ein Hilfspaket
-# moblix-index in zwei Architekturen: Forgejo erzeugt den Index auch dann neu, wenn eine Datei geloescht wird und
+# tuxling-index in zwei Architekturen: Forgejo erzeugt den Index auch dann neu, wenn eine Datei geloescht wird und
 # die Fassung noch eine zweite Datei hat. Das Hilfspaket wird danach ganz geloescht.
 set -eu
 
-REGISTRY=${REGISTRY:-https://codeberg.org/api/packages/moblix/debian}
+REGISTRY=${REGISTRY:-https://codeberg.org/api/packages/tuxling/debian}
 REG_SUITE=${REG_SUITE:-testing}
 REG_KOMPONENTE=${REG_KOMPONENTE:-main}
 REG_OHNE=${REG_OHNE:-*-dbgsym *-tests *-examples}
@@ -105,15 +105,15 @@ auffrischen_leer() {
 	v=0.$(date +%s)
 	for x in "$2" "$1"; do
 		rm -rf "$T/h"; mkdir -p "$T/h/DEBIAN"
-		printf 'Package: moblix-index\nVersion: %s\nArchitecture: %s\nMaintainer: moblix <noreply@codeberg.org>\nDescription: temporary package, rebuilds the index of the registry\n' "$v" "$x" > "$T/h/DEBIAN/control"
-		dpkg-deb --root-owner-group -b "$T/h" "$T/moblix-index_${v}_$x.deb" > /dev/null
+		printf 'Package: tuxling-index\nVersion: %s\nArchitecture: %s\nMaintainer: tuxling <noreply@codeberg.org>\nDescription: temporary package, rebuilds the index of the registry\n' "$v" "$x" > "$T/h/DEBIAN/control"
+		dpkg-deb --root-owner-group -b "$T/h" "$T/tuxling-index_${v}_$x.deb" > /dev/null
 		code=$(curl -sS -m 120 -o /dev/null -w '%{http_code}' -H "Authorization: token $CODEBERG_TOKEN" \
-			--upload-file "$T/moblix-index_${v}_$x.deb" "$REGISTRY/pool/$REG_SUITE/$REG_KOMPONENTE/upload") || code=000
+			--upload-file "$T/tuxling-index_${v}_$x.deb" "$REGISTRY/pool/$REG_SUITE/$REG_KOMPONENTE/upload") || code=000
 		[ "$code" = 201 ] || { meldung error "auffrischen $1: Hilfspaket ($x) hochladen HTTP $code"; return 1; }
 	done
 	for x in "$1" "$2"; do
 		code=$(curl -sS -m 120 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: token $CODEBERG_TOKEN" \
-			"$REGISTRY/pool/$REG_SUITE/$REG_KOMPONENTE/moblix-index/$v/$x") || code=000
+			"$REGISTRY/pool/$REG_SUITE/$REG_KOMPONENTE/tuxling-index/$v/$x") || code=000
 		[ "$code" = 204 ] || { meldung error "auffrischen $1: Hilfspaket ($x) loeschen HTTP $code"; return 1; }
 	done
 	echo "Index $1 aufgefrischt (ueber Hilfspaket, Index $2 folgt)"
@@ -130,7 +130,7 @@ index_erneuern() {
 	done
 	for a in $(cat "$2" "$2.dazu" | sort -u); do
 		if awk -v a="$a" '$3 == a {f = 1} END {exit !f}' "$1"; then auffrischen "$1" "$a" || return 1
-		elif grep -qx "$a" "$2.dazu"; then meldung warning "Index $a fuehrt noch das Hilfspaket moblix-index (kein Paket dieser Architektur im Lauf)"; fi
+		elif grep -qx "$a" "$2.dazu"; then meldung warning "Index $a fuehrt noch das Hilfspaket tuxling-index (kein Paket dieser Architektur im Lauf)"; fi
 	done
 }
 
