@@ -1,0 +1,351 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 12:00:00 +0100
+Subject: [PATCH] handler: hotspot on a configured Wi-Fi device, never on an unmanaged one
+Description:
+ The hotspot picked an inactive AP capable device without looking at its
+ state. An unmanaged device (a driver's soft AP interface that
+ NetworkManager is told to leave alone) was chosen while the station
+ interface was connected, and the activation failed.
+ .
+ Devices that are unmanaged or unavailable are now skipped. The key
+ HotspotDevice in the General group of the plasma-nm configuration file
+ names the interface for the hotspot. If that device is unmanaged, it is
+ made managed for the time of the hotspot and released afterwards, so
+ NetworkManager neither scans on it nor lists it otherwise. Failures are
+ reported at once.
+Forwarded: no
+License: as the patched files
+Last-Update: 2026-12-06
+---
+diff --git a/libs/editor/configuration.cpp b/libs/editor/configuration.cpp
+index 79c794d..1e7eef1 100644
+--- a/libs/editor/configuration.cpp
++++ b/libs/editor/configuration.cpp
+@@ -186,6 +186,40 @@ void Configuration::setHotspotConnectionPath(const QString &path)
+     }
+ }
+ 
++QString Configuration::hotspotDevice() const
++{
++    KSharedConfigPtr config = KSharedConfig::openConfig(QStringLiteral("plasma-nm"));
++    KConfigGroup grp(config, QStringLiteral("General"));
++
++    if (grp.isValid()) {
++        return grp.readEntry(QStringLiteral("HotspotDevice"), QString());
++    }
++
++    return {};
++}
++
++bool Configuration::hotspotDeviceAcquired() const
++{
++    KSharedConfigPtr config = KSharedConfig::openConfig(QStringLiteral("plasma-nm"));
++    KConfigGroup grp(config, QStringLiteral("General"));
++
++    if (grp.isValid()) {
++        return grp.readEntry(QStringLiteral("HotspotDeviceAcquired"), false);
++    }
++
++    return false;
++}
++
++void Configuration::setHotspotDeviceAcquired(bool acquired)
++{
++    KSharedConfigPtr config = KSharedConfig::openConfig(QStringLiteral("plasma-nm"));
++    KConfigGroup grp(config, QStringLiteral("General"));
++
++    if (grp.isValid()) {
++        grp.writeEntry(QStringLiteral("HotspotDeviceAcquired"), acquired, KConfigBase::Notify);
++    }
++}
++
+ bool Configuration::showPasswordDialog() const
+ {
+     KSharedConfigPtr config = KSharedConfig::openConfig(QStringLiteral("plasma-nm"));
+diff --git a/libs/editor/configuration.h b/libs/editor/configuration.h
+index f9ea9ce..cd931c9 100644
+--- a/libs/editor/configuration.h
++++ b/libs/editor/configuration.h
+@@ -36,6 +36,13 @@ public:
+     QString hotspotConnectionPath() const;
+     void setHotspotConnectionPath(const QString &path);
+ 
++    // Interface name of the Wi-Fi device used for the hotspot; empty means any suitable device
++    QString hotspotDevice() const;
++
++    // Whether the hotspot switched the device to managed and has to release it when the hotspot ends
++    bool hotspotDeviceAcquired() const;
++    void setHotspotDeviceAcquired(bool acquired);
++
+     bool showPasswordDialog() const;
+ 
+     bool systemConnectionsByDefault() const;
+diff --git a/libs/handler.cpp b/libs/handler.cpp
+index 61b5fe0..8df8ed8 100644
+--- a/libs/handler.cpp
++++ b/libs/handler.cpp
+@@ -26,7 +26,10 @@
+ #include <ModemManagerQt/Manager>
+ #include <ModemManagerQt/ModemDevice>
+ 
++#include <QDBusConnection>
+ #include <QDBusError>
++#include <QDBusMessage>
++#include <QDBusVariant>
+ #include <QDBusMetaType>
+ #include <QDBusPendingReply>
+ #include <QDBusReply>
+@@ -43,6 +46,9 @@
+ #include <KX11Extras>
+ 
+ #include <QCoroDBus>
++#include <QCoroSignal>
++
++#include <chrono>
+ #include <nm-client.h>
+ 
+ #define AGENT_SERVICE "org.kde.kded6"
+@@ -82,6 +88,7 @@ Handler::Handler(QObject *parent)
+         NetworkManager::ActiveConnection::Ptr hotspot = NetworkManager::findActiveConnection(Configuration::self().hotspotConnectionPath());
+         if (!hotspot) {
+             Configuration::self().setHotspotConnectionPath(QString());
++            releaseHotspotDevice();
+             m_hotspotActive = false;
+             Q_EMIT hotspotActiveChanged(m_hotspotActive);
+         } else {
+@@ -769,6 +776,56 @@ void Handler::decrementScansCount()
+     }
+ }
+ 
++static QDBusMessage setDeviceManagedMessage(const QString &deviceUni, bool managed)
++{
++    QDBusMessage message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.NetworkManager"),
++                                                          deviceUni,
++                                                          QStringLiteral("org.freedesktop.DBus.Properties"),
++                                                          QStringLiteral("Set"));
++    message << QStringLiteral("org.freedesktop.NetworkManager.Device") << QStringLiteral("Managed") << QVariant::fromValue(QDBusVariant(managed));
++    return message;
++}
++
++NetworkManager::WirelessDevice::Ptr Handler::configuredHotspotDevice() const
++{
++    const QString interfaceName = Configuration::self().hotspotDevice();
++    if (interfaceName.isEmpty()) {
++        return {};
++    }
++
++    for (const NetworkManager::Device::Ptr &device : NetworkManager::networkInterfaces()) {
++        if (device->type() == NetworkManager::Device::Wifi && device->interfaceName() == interfaceName) {
++            return device.objectCast<NetworkManager::WirelessDevice>();
++        }
++    }
++
++    return {};
++}
++
++void Handler::releaseHotspotDevice()
++{
++    if (!Configuration::self().hotspotDeviceAcquired()) {
++        return;
++    }
++
++    Configuration::self().setHotspotDeviceAcquired(false);
++
++    const NetworkManager::WirelessDevice::Ptr device = configuredHotspotDevice();
++    if (device && device->managed()) {
++        QDBusConnection::systemBus().asyncCall(setDeviceManagedMessage(device->uni(), false));
++    }
++}
++
++void Handler::notifyHotspotFailed(const QString &message)
++{
++    KNotification *notification = new KNotification(QStringLiteral("FailedToCreateHotspot"), KNotification::CloseOnTimeout, this);
++    notification->setTitle(i18n("Failed to create hotspot %1", Configuration::self().hotspotName()));
++    notification->setComponentName(QStringLiteral("networkmanagement"));
++    notification->setText(message);
++    notification->setIconName(QStringLiteral("dialog-warning"));
++    notification->sendEvent();
++}
++
+ void Handler::createHotspot()
+ {
+     createHotspotInternal();
+@@ -788,26 +845,69 @@ QCoro::Task<> Handler::createHotspotInternal()
+     wifiSetting->setMode(NetworkManager::WirelessSetting::Adhoc);
+     wifiSetting->setSsid(Configuration::self().hotspotName().toUtf8());
+ 
+-    for (const NetworkManager::Device::Ptr &device : NetworkManager::networkInterfaces()) {
+-        if (device->type() == NetworkManager::Device::Wifi) {
+-            wifiDev = device.objectCast<NetworkManager::WirelessDevice>();
+-            if (wifiDev) {
+-                if (!wifiDev->isActive()) {
+-                    foundInactive = true;
+-                } else {
+-                    // Prefer previous device if it was inactive
+-                    if (foundInactive) {
+-                        break;
++    QPointer<Handler> thisGuard(this);
++    const QString configuredInterface = Configuration::self().hotspotDevice();
++
++    if (!configuredInterface.isEmpty()) {
++        wifiDev = configuredHotspotDevice();
++        if (!wifiDev) {
++            notifyHotspotFailed(i18n("Wi-Fi device %1 not found", configuredInterface));
++            co_return;
++        }
++
++        if (!wifiDev->managed()) {
++            const QDBusReply<void> managedReply = co_await QDBusConnection::systemBus().asyncCall(setDeviceManagedMessage(wifiDev->uni(), true));
++            if (!thisGuard) {
++                co_return;
++            }
++            if (!managedReply.isValid()) {
++                notifyHotspotFailed(managedReply.error().message());
++                co_return;
++            }
++            Configuration::self().setHotspotDeviceAcquired(true);
++        }
++
++        // A device that has just become managed is unavailable until its supplicant interface is ready
++        while (wifiDev->state() < NetworkManager::Device::Disconnected) {
++            const auto changed = co_await qCoro(wifiDev.data(), &NetworkManager::Device::stateChanged, std::chrono::seconds(10));
++            if (!thisGuard) {
++                co_return;
++            }
++            if (!changed) {
++                break;
++            }
++        }
++
++        if (wifiDev->state() < NetworkManager::Device::Disconnected) {
++            releaseHotspotDevice();
++            notifyHotspotFailed(i18n("Wi-Fi device %1 is not available", configuredInterface));
++            co_return;
++        }
++
++        useApMode = wifiDev->wirelessCapabilities().testFlag(NetworkManager::WirelessDevice::ApCap);
++    } else {
++        for (const NetworkManager::Device::Ptr &device : NetworkManager::networkInterfaces()) {
++            // An unmanaged or unavailable device cannot be activated
++            if (device->type() == NetworkManager::Device::Wifi && device->state() > NetworkManager::Device::Unavailable) {
++                wifiDev = device.objectCast<NetworkManager::WirelessDevice>();
++                if (wifiDev) {
++                    if (!wifiDev->isActive()) {
++                        foundInactive = true;
++                    } else {
++                        // Prefer previous device if it was inactive
++                        if (foundInactive) {
++                            break;
++                        }
+                     }
+-                }
+ 
+-                if (wifiDev->wirelessCapabilities().testFlag(NetworkManager::WirelessDevice::ApCap)) {
+-                    useApMode = true;
+-                }
++                    if (wifiDev->wirelessCapabilities().testFlag(NetworkManager::WirelessDevice::ApCap)) {
++                        useApMode = true;
++                    }
+ 
+-                // We prefer inactive wireless card with AP capabilities
+-                if (foundInactive && useApMode) {
+-                    break;
++                    // We prefer inactive wireless card with AP capabilities
++                    if (foundInactive && useApMode) {
++                        break;
++                    }
+                 }
+             }
+         }
+@@ -815,6 +915,7 @@ QCoro::Task<> Handler::createHotspotInternal()
+ 
+     if (!wifiDev) {
+         qCWarning(PLASMA_NM_LIBS_LOG) << "Failed to create hotspot: missing wireless device";
++        notifyHotspotFailed(i18n("No Wi-Fi device available"));
+         co_return;
+     }
+ 
+@@ -852,7 +953,6 @@ QCoro::Task<> Handler::createHotspotInternal()
+ 
+     const QVariantMap options = {{QLatin1String("persist"), QLatin1String("volatile")}};
+ 
+-    QPointer<Handler> thisGuard(this);
+     QDBusPendingReply<QDBusObjectPath, QDBusObjectPath, QVariantMap> reply =
+         co_await NetworkManager::addAndActivateConnection2(connectionSettings->toMap(), wifiDev->uni(), QString(), options);
+     if (!thisGuard) {
+@@ -860,16 +960,13 @@ QCoro::Task<> Handler::createHotspotInternal()
+     }
+ 
+     if (!reply.isValid()) {
+-        KNotification *notification = new KNotification(QStringLiteral("FailedToCreateHotspot"), KNotification::CloseOnTimeout, this);
+-        notification->setTitle(i18n("Failed to create hotspot %1", Configuration::self().hotspotName()));
+-        notification->setComponentName(QStringLiteral("networkmanagement"));
+-        notification->setText(reply.error().message());
+-        notification->setIconName(QStringLiteral("dialog-warning"));
+-        notification->sendEvent();
++        releaseHotspotDevice();
++        notifyHotspotFailed(reply.error().message());
+     } else {
+         const QString activeConnectionPath = reply.argumentAt(1).value<QDBusObjectPath>().path();
+ 
+         if (activeConnectionPath.isEmpty()) {
++            releaseHotspotDevice();
+             co_return;
+         }
+ 
+@@ -878,12 +975,14 @@ QCoro::Task<> Handler::createHotspotInternal()
+         NetworkManager::ActiveConnection::Ptr hotspot = NetworkManager::findActiveConnection(activeConnectionPath);
+ 
+         if (!hotspot) {
++            releaseHotspotDevice();
+             co_return;
+         }
+ 
+         connect(hotspot.data(), &NetworkManager::ActiveConnection::stateChanged, [this](NetworkManager::ActiveConnection::State state) {
+             if (state > NetworkManager::ActiveConnection::Activated) {
+                 Configuration::self().setHotspotConnectionPath(QString());
++                releaseHotspotDevice();
+                 m_hotspotActive = false;
+                 Q_EMIT hotspotActiveChanged(m_hotspotActive);
+             }
+@@ -905,11 +1004,14 @@ void Handler::stopHotspot()
+     NetworkManager::ActiveConnection::Ptr hotspot = NetworkManager::findActiveConnection(activeConnectionPath);
+ 
+     if (!hotspot) {
++        Configuration::self().setHotspotConnectionPath(QString());
++        releaseHotspotDevice();
+         return;
+     }
+ 
+     NetworkManager::deactivateConnection(activeConnectionPath);
+     Configuration::self().setHotspotConnectionPath(QString());
++    releaseHotspotDevice();
+ 
+     m_hotspotActive = false;
+     Q_EMIT hotspotActiveChanged(m_hotspotActive);
+@@ -936,6 +1038,11 @@ bool Handler::checkRequestScanRateLimit(const NetworkManager::WirelessDevice::Pt
+ 
+ bool Handler::checkHotspotSupported()
+ {
++    if (!Configuration::self().hotspotDevice().isEmpty()) {
++        const NetworkManager::WirelessDevice::Ptr device = configuredHotspotDevice();
++        return device && NetworkManager::isWirelessEnabled() && device->wirelessCapabilities().testFlag(NetworkManager::WirelessDevice::ApCap);
++    }
++
+     if (NetworkManager::checkVersion(1, 16, 0)) {
+         bool unusedWifiFound = false;
+         bool wifiFound = false;
+diff --git a/libs/handler.h b/libs/handler.h
+index bb5847d..4e11967 100644
+--- a/libs/handler.h
++++ b/libs/handler.h
+@@ -168,6 +168,9 @@ private:
+     void scanRequestFailed(const QString &interface);
+     bool checkRequestScanRateLimit(const NetworkManager::WirelessDevice::Ptr &wifiDevice);
+     bool checkHotspotSupported();
++    NetworkManager::WirelessDevice::Ptr configuredHotspotDevice() const;
++    void releaseHotspotDevice();
++    void notifyHotspotFailed(const QString &message);
+     void scheduleRequestScan(const QString &interface, int timeout);
+     void incrementScansCount();
+     void decrementScansCount();
