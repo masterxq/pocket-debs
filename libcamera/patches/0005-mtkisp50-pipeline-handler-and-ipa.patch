@@ -170,7 +170,11 @@ Description:
    viewfinder and still capture in one configuration the still is a buffer
    in a request, without a new configuration of the camera. A job with
    other outputs than the streaming ones waits until the ISP is idle, then
-   the outputs are switched.
+   the outputs are switched. Still images (and their series) only in a
+   configuration generated with the still capture role; viewfinder and
+   video streams of any size are continuous streams. Offered sizes are the
+   ones validate() keeps: NV12 in the processed area of each sensor mode,
+   YUYV in the common sizes the scaler and the tile computation serve.
  - Controls: AeEnable, ExposureTimeMode/AnalogueGainMode with
    ExposureTime/AnalogueGain, ExposureValue, AeMeteringMode (spot
    metering over the AfWindows rectangle, also with a manual lens and on
@@ -15250,10 +15254,10 @@ index 0000000..52a2778
 +libcamera_deps += declare_dependency(link_whole : mtkisp50_align)
 diff --git a/src/libcamera/pipeline/mtkisp50/mtkisp50.cpp b/src/libcamera/pipeline/mtkisp50/mtkisp50.cpp
 new file mode 100644
-index 0000000..c650677
+index 0000000..2d1d18b
 --- /dev/null
 +++ b/src/libcamera/pipeline/mtkisp50/mtkisp50.cpp
-@@ -0,0 +1,4020 @@
+@@ -0,0 +1,4096 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Pipeline handler for the MediaTek MT6785 camera subsystem with the ISP pass 2
@@ -15791,12 +15795,10 @@ index 0000000..c650677
 +	Rectangle scalerCrop_;
 +	/* Outputs of the ISP in the configuration (mask) */
 +	unsigned int outputs_ = 0;
-+	/*
-+	 * The last generated configuration had a video stream; use of the
-+	 * configured session (selects tuning sets and exposure program)
-+	 */
-+	bool videoRoles_ = false;
++	/* Use of the configured session (selects tuning sets and exposure program) */
 +	ipa::mtkisp50::UseCase useCase_ = ipa::mtkisp50::UseCase::Preview;
++	/* Formats and sizes the processed streams offer, see offerFormats() */
++	std::map<PixelFormat, std::vector<SizeRange>> processedFormats_;
 +	bool rawActive_ = false;
 +	/* runIspJobs() is on the stack */
 +	bool ispRunning_ = false;
@@ -15959,6 +15961,16 @@ index 0000000..c650677
 +	/* The processed area in the sensor mode */
 +	Rectangle crop;
 +
++	/*
++	 * Roles the configuration was generated for. Still images come only
++	 * from a configuration with the still capture role: the frames of
++	 * the other roles are a continuous stream, whatever their size. The
++	 * video recording role selects the video tuning sets and exposure
++	 * program.
++	 */
++	bool stillCapture = false;
++	bool videoRecording = false;
++
 +private:
 +	MtkIsp50CameraData *data_;
 +};
@@ -15990,6 +16002,8 @@ index 0000000..c650677
 +
 +	static V4L2PixelFormat rawPixelFormat(const BayerFormat &bayer);
 +	static PixelFormat rawFormatOf(const BayerFormat &bayer);
++
++	void offerFormats(MtkIsp50CameraData *data);
 +
 +	void queuePendingRequests(MtkIsp50CameraData *data);
 +	void recycleRaw(MtkIsp50CameraData *data, MtkIsp50Frames::Info *info);
@@ -16937,6 +16951,71 @@ index 0000000..c650677
 +	return bayer.toPixelFormat();
 +}
 +
++/*
++ * The formats and sizes the processed streams offer, each one a size that
++ * validate() keeps for a stream of its own, so that an application picking
++ * one from the list gets a stream of exactly that size. The main output
++ * (NV12) does not scale: it offers the processed area of each sensor mode,
++ * the whole field of view (smaller sizes are accepted as crops of the mode,
++ * but not offered). The scaled output (YUYV) offers the common sizes within
++ * its limits and the largest size of each mode, without the sizes it adjusts
++ * (aspect ratio, limits of the scaler, widths the tile computation of the DIP
++ * cannot serve).
++ */
++void PipelineHandlerMtkIsp50::offerFormats(MtkIsp50CameraData *data)
++{
++	auto validated = [&](const PixelFormat &format, const Size &size) -> std::optional<Size> {
++		MtkIsp50CameraConfiguration config(data);
++		StreamConfiguration cfg;
++		cfg.pixelFormat = format;
++		cfg.size = size;
++		config.addConfiguration(cfg);
++		if (config.validate() == CameraConfiguration::Invalid ||
++		    config.at(0).pixelFormat != format)
++			return std::nullopt;
++		return config.at(0).size;
++	};
++
++	std::map<PixelFormat, std::vector<Size>> sizes;
++
++	for (const Size &mode : data->modes_) {
++		/* The width of the area may be narrowed for the tile computation */
++		const std::optional<Size> size = validated(formats::NV12, mode);
++		if (size && validated(formats::NV12, *size) == size)
++			sizes[formats::NV12].push_back(*size);
++	}
++
++	if (dip_.hasScaled()) {
++		const Size largest = MtkIsp50StreamPlan::fitScaled(data->modes_.back(), {});
++		const StreamFormats common({ { formats::YUYV,
++					       { SizeRange(MtkIsp50StreamPlan::kScaledMinSize, largest) } } });
++		std::vector<Size> candidates = common.sizes(formats::YUYV);
++		for (const Size &mode : data->modes_)
++			candidates.push_back(MtkIsp50StreamPlan::fitScaled(
++				MtkIsp50StreamPlan::areaFor(mode, {}).size(), {}));
++
++		for (const Size &size : candidates) {
++			if (validated(formats::YUYV, size) == size)
++				sizes[formats::YUYV].push_back(size);
++		}
++	}
++
++	data->processedFormats_.clear();
++	for (auto &[format, list] : sizes) {
++		std::sort(list.begin(), list.end());
++		list.erase(std::unique(list.begin(), list.end()), list.end());
++
++		std::vector<SizeRange> ranges;
++		for (const Size &size : list)
++			ranges.emplace_back(size);
++		data->processedFormats_[format] = std::move(ranges);
++
++		LOG(MtkIsp50, Debug)
++			<< data->sensor_->id() << ": " << format << " in " << list.size() << " sizes, "
++			<< list.front() << " to " << list.back();
++	}
++}
++
 +std::unique_ptr<CameraConfiguration>
 +PipelineHandlerMtkIsp50::generateConfiguration(Camera *camera, Span<const StreamRole> roles)
 +{
@@ -16967,7 +17046,6 @@ index 0000000..c650677
 +	bool haveRaw = false;
 +	bool haveStill = false;
 +	bool haveVideo = false;
-+	data->videoRoles_ = false;
 +	for (const StreamRole role : roles) {
 +		const bool raw = role == StreamRole::Raw || !data->ispAvailable_;
 +		if (raw) {
@@ -16986,8 +17064,12 @@ index 0000000..c650677
 +		}
 +		haveStill |= role == StreamRole::StillCapture;
 +		haveVideo |= role == StreamRole::VideoRecording;
-+		data->videoRoles_ = haveVideo;
 +	}
++	config->stillCapture = haveStill;
++	config->videoRecording = haveVideo;
++
++	if (data->ispAvailable_ && data->processedFormats_.empty())
++		offerFormats(data);
 +
 +	/*
 +	 * Defaults. One processed stream: still and viewfinder on the main
@@ -16997,7 +17079,6 @@ index 0000000..c650677
 +	 * area.
 +	 */
 +	const Size halfLargest(modes.back().width / 2, modes.back().height / 2);
-+	const Size scaledMax = MtkIsp50StreamPlan::fitScaled(modes.back(), {});
 +
 +	for (const StreamRole role : roles) {
 +		const bool raw = role == StreamRole::Raw || !data->ispAvailable_;
@@ -17029,11 +17110,7 @@ index 0000000..c650677
 +			continue;
 +		}
 +
-+		formats[formats::NV12] = { SizeRange(MtkIsp50StreamPlan::kIspMinSize, modes.back()) };
-+		if (scaledAvailable)
-+			formats[formats::YUYV] = { SizeRange(MtkIsp50StreamPlan::kScaledMinSize,
-+							     scaledMax) };
-+		cfg = StreamConfiguration(StreamFormats(formats));
++		cfg = StreamConfiguration(StreamFormats(data->processedFormats_));
 +		cfg.pixelFormat = formats::NV12;
 +		cfg.bufferCount = kOutputBufferCount;
 +
@@ -17335,15 +17412,18 @@ index 0000000..c650677
 +	ipaConfig.ispCrop = data->crop_;
 +	ipaConfig.bayerOrder = bayer.order;
 +	ipaConfig.bitDepth = bayer.bitDepth;
-+	ipaConfig.useCase = data->videoRoles_ ? ipa::mtkisp50::UseCase::Video
-+					      : ipa::mtkisp50::UseCase::Preview;
++	ipaConfig.useCase = config->videoRecording ? ipa::mtkisp50::UseCase::Video
++						   : ipa::mtkisp50::UseCase::Preview;
 +	/*
-+	 * Still images: the main output takes the whole processed area of the
-+	 * largest sensor mode. That area may be a few columns narrower than
-+	 * the mode, where the tile computation of the DIP cannot serve its
-+	 * width (see MtkIsp50CameraConfiguration::validate()).
++	 * Still images: a configuration with the still capture role whose
++	 * main output takes the whole processed area of the largest sensor
++	 * mode. That area may be a few columns narrower than the mode, where
++	 * the tile computation of the DIP cannot serve its width (see
++	 * MtkIsp50CameraConfiguration::validate()). A viewfinder or video
++	 * stream of that size stays a stream of frames.
 +	 */
-+	if (outCfg && rawFormat.size == data->sensor_->resolution() &&
++	if (config->stillCapture && outCfg &&
++	    rawFormat.size == data->sensor_->resolution() &&
 +	    outCfg->size == data->crop_.size())
 +		ipaConfig.useCase = ipa::mtkisp50::UseCase::Still;
 +	data->useCase_ = ipaConfig.useCase;
