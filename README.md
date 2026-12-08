@@ -73,11 +73,11 @@ as missing file `Paket <name>`. Anything missing fails the build unless it match
 A Debian recipe can take paths of an upstream commit (`UPSTREAM_GIT`, `UPSTREAM_ZWEIG`, the full `UPSTREAM_COMMIT`
 and its date `UPSTREAM_DATUM`, YYYYMMDD; `./bau.sh anheben` sets them and raises `REVISION`) for a feature of a
 later upstream release, when cherry-picking single commits would not do. `UPSTREAM_PFADE` lists git pathspecs, one
-per line (magic such as `:(glob)` or `:(exclude)` allowed). The build takes them with `git archive` from the commit
-and applies them before all other patches as `0000-pocket-debs-upstream.patch`: their files replace those of the
-same name or are added, and a pathspec that names a directory without wildcards or magic is taken as a whole (files
-below it that upstream does not have are removed). A pathspec that matches nothing fails the build. Changes to the
-Debian patches in those files are overwritten. `patches/` then adapt the upstream files to the Debian version.
+per line (magic such as `:(glob)` or `:(exclude)` allowed). `bau.sh` takes them with `git archive` from the commit
+and treats them like files under `<source>/dateien/` (which win over them): they replace the files of the same name
+or are added, in the patch `0000-pocket-debs-files.patch` before all other patches. Files that upstream removed or
+moved stay in the source unless the recipe drops them. A pathspec that matches nothing fails the build. Changes of
+the Debian patches to those files are overwritten. `patches/` then adapt the upstream files to the Debian version.
 `ENTFAELLT_AB=<version>` names the Debian version from which the recipe is no longer needed; `./bau.sh pruefen`
 reports it (`ENTFAELLT`, exit 3).
 

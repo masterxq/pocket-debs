@@ -7,8 +7,8 @@
 # Debian-Quellpakets, Fassung [<epoche>:]<git_fassung>.git<datum>.<commit>-0pd<n>; siehe bau-innen-git.sh). Ein
 # Git-Rezept ohne DEBIAN bringt seine Paketierung selbst mit (<quelle>/debian/), fuer Software, die Debian nicht hat.
 # Ein Debian-Rezept kann zusaetzlich Pfade eines Upstream-Commits uebernehmen (UPSTREAM_GIT, UPSTREAM_ZWEIG,
-# UPSTREAM_COMMIT, UPSTREAM_DATUM, UPSTREAM_PFADE: Git-Pathspecs, eine je Zeile): die Dateien dort ersetzen die
-# gleichnamigen der Debian-Quelle und kommen dazu, als Patch vor allen eigenen (siehe bau-innen.sh).
+# UPSTREAM_COMMIT, UPSTREAM_DATUM, UPSTREAM_PFADE: Git-Pathspecs, eine je Zeile): ihre Dateien gehen wie die aus
+# <quelle>/dateien/ in den Patch 0000-pocket-debs-files.patch (ersetzen die gleichnamigen, kommen dazu).
 # ENTFAELLT_AB=<fassung>: ab dieser Debian-Fassung meldet pruefen das Rezept als entbehrlich.
 # Rezepte koennen in einem anderen Repository liegen (PAKETE_REZEPTE=<ordner> mit pakete.conf und <quelle>/paket.conf);
 # Dockerfile und bau-innen*.sh kommen immer von hier.
@@ -138,13 +138,19 @@ lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf; ART=deb
 			[[ $UPSTREAM_DATUM =~ ^[0-9]{8}$ ]] || fehler "$q/paket.conf: UPSTREAM_DATUM (JJJJMMTT) fehlt"
 			[ -n "$UPSTREAM_ZWEIG" ] || fehler "$q/paket.conf: UPSTREAM_ZWEIG fehlt"
 			[ -n "${UPSTREAM_PFADE//[[:space:]]/}" ] || fehler "$q/paket.conf: UPSTREAM_PFADE fehlt"
+			# DEP-3-Kopf des Datei-Patches, der die Upstream-Dateien traegt
+			[ -n "$DATEIEN_KOPF" ] || DATEIEN_KOPF="Description: files of upstream branch $UPSTREAM_ZWEIG at commit ${UPSTREAM_COMMIT:0:12}
+ The files of these paths replace those of the same name or are added:
+$(printf '%s\n' "$UPSTREAM_PFADE" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d; s/^/ /')
+Origin: upstream, $UPSTREAM_GIT commit $UPSTREAM_COMMIT
+Forwarded: not-needed"
 		fi
 		FASSUNG=$DEBIAN+$VERSION_TAG$REVISION
 	fi
 	FASSUNG=$FASSUNG${PAKETE_TEST:+~test.${PAKETE_TEST:0:7}}
 	FASSUNG_DATEI=${FASSUNG#*:}
 	export QUELLE DEBIAN FASSUNG OPTIONEN PROFILE BAUART MAINTAINER SUITE CHANGELOG DATEIEN_KOPF FEHLT_ERLAUBT
-	export GIT COMMIT GIT_FASSUNG DEBIAN_PATCHES_AUS FEHLT_ERLAUBT_ALLE PAKETIERUNG UPSTREAM_GIT UPSTREAM_ZWEIG UPSTREAM_COMMIT UPSTREAM_PFADE
+	export GIT COMMIT GIT_FASSUNG DEBIAN_PATCHES_AUS FEHLT_ERLAUBT_ALLE PAKETIERUNG
 	POOL=$(pool "$QUELLE")
 }
 pool() { case $1 in lib?*) echo "main/${1:0:4}/$1" ;; *) echo "main/${1:0:1}/$1" ;; esac; }
@@ -212,9 +218,10 @@ git_holen() {   # git_holen <ziel>: <ziel>/<quelle>_<upstream>.orig.tar.xz aus C
 }
 
 # Pfade eines Upstream-Commits fuer ein Debian-Rezept (UPSTREAM_*): dasselbe flache Bare-Repository je Quelle,
-# git archive mit den Pathspecs aus UPSTREAM_PFADE (einer je Zeile). Ein Pathspec, der nichts mehr trifft, ist ein
-# Fehler (Upstream hat Dateien verschoben: Pfade anpassen).
-upstream_holen() {   # upstream_holen <ziel>: <ziel>/upstream.tar
+# git archive mit den Pathspecs aus UPSTREAM_PFADE (einer je Zeile), ausgepackt in den Ordner der zusaetzlichen
+# Dateien (vor <quelle>/dateien/, die gewinnen). Ein Pathspec, der nichts mehr trifft, ist ein Fehler (Upstream hat
+# Dateien verschoben: Pfade anpassen).
+upstream_holen() {   # upstream_holen <ziel>: Dateien unter <ziel>/
 	local g=$O/git/$QUELLE.git p
 	local -a ps=()
 	[ -d "$g" ] || git init -q --bare "$g"
@@ -224,10 +231,12 @@ upstream_holen() {   # upstream_holen <ziel>: <ziel>/upstream.tar
 			|| fehler "$QUELLE: $UPSTREAM_COMMIT aus $UPSTREAM_GIT nicht ladbar"
 	fi
 	while read -r p; do [ -z "$p" ] || ps+=("$p"); done <<< "$UPSTREAM_PFADE"
-	git -C "$g" archive --format=tar "$UPSTREAM_COMMIT" -- "${ps[@]}" > "$1/upstream.tar.part" \
+	git -C "$g" archive --format=tar "$UPSTREAM_COMMIT" -- "${ps[@]}" > "$1.upstream.tar" \
 		|| fehler "$QUELLE: UPSTREAM_PFADE passen nicht auf $UPSTREAM_COMMIT"
-	mv "$1/upstream.tar.part" "$1/upstream.tar"
-	echo "Upstream ${UPSTREAM_COMMIT:0:7}: $(tar -tf "$1/upstream.tar" | grep -vc '/$') Dateien"
+	mkdir -p "$1"
+	tar -xf "$1.upstream.tar" -C "$1" --no-same-owner --mode=u+rw,go+r
+	echo "Upstream ${UPSTREAM_COMMIT:0:7}: $(tar -tf "$1.upstream.tar" | grep -vc '/$') Dateien"
+	rm -f "$1.upstream.tar"
 }
 
 # ---------------- Rezepte, die auf anderen bauen (BAUT_AUF) ----------------
@@ -364,6 +373,7 @@ bau() {   # bau <quelle> <neu 0|1>
 	rm -rf "$W"; mkdir -p "$W/out" "$W/dateien" "$W/orig"
 	# eigene Paketierung: kein Debian-Quellpaket, /dl bleibt leer
 	if [ "$PAKETIERUNG" = eigen ]; then D=$W/dl; mkdir -p "$D"; else quelle_holen; fi
+	[ -z "$UPSTREAM_GIT" ] || upstream_holen "$W/dateien"
 	dateien_kopieren "$W/dateien"
 	schluessel_teile > "$W/EINGABEN"
 	local innen=bau-innen.sh apt="deb $APT_OPT$APT_BASIS $SUITE main" eigen= alle=
@@ -371,7 +381,6 @@ bau() {   # bau <quelle> <neu 0|1>
 		innen=bau-innen-git.sh
 		[ -z "$GIT" ] || git_holen "$W/orig"
 	fi
-	[ -z "$UPSTREAM_GIT" ] || upstream_holen "$W/orig"
 	# Pakete aus dem eigenen Repo als Bauabhaengigkeit: jedes Rezept aus BAUT_AUF (auch mittelbar) muss mit seinem
 	# aktuellen Schluessel im Repo liegen; der Bau darf nur aus diesen Quellen etwas aus dem Repo nehmen.
 	if [ -n "$BAUT_AUF" ]; then
@@ -390,7 +399,6 @@ deb [trusted=yes] file:/eigen $SUITE $REPO_COMPONENT"
 	timeout "$TIMEOUT" docker run --rm --platform "linux/$ARCH" ${PAKETE_DOCKER_OPT:-} \
 		-e QUELLE -e DEBIAN -e FASSUNG -e MODUS=bau -e OPTIONEN -e PROFILE -e BAUART -e MAINTAINER -e SUITE -e CHANGELOG -e DATEIEN_KOPF -e FEHLT_ERLAUBT \
 		-e GIT -e COMMIT -e GIT_FASSUNG -e DEBIAN_PATCHES_AUS -e FEHLT_ERLAUBT_ALLE -e PAKETIERUNG -e BAUT_AUF_ALLE="$alle" \
-		-e UPSTREAM_GIT -e UPSTREAM_ZWEIG -e UPSTREAM_COMMIT -e UPSTREAM_PFADE \
 		-e PATCH_ORDNER="$REPO_LABEL" -e REPO_COMPONENT="$REPO_COMPONENT" -e REPO_ORIGIN="$REPO_ORIGIN" \
 		-e DATUM="$(datum)" -e APT_QUELLE="$apt" -e HUID="$(id -u)" -e HGID="$(id -g)" \
 		-v "$M:/pakete:ro" -v "$R/$QUELLE:/rezept:ro" -v "$D:/dl:ro" -v "$W/dateien:/dateien:ro" -v "$W/out:/out" \
@@ -629,13 +637,13 @@ nachziehen() {   # nachziehen <quelle> [<fassung>] [--suite <s>] [--uebernehmen]
 	local neu_sum
 	neu_sum=$(sha256sum < "$O/dl/$q/$oe/${q}_$oe.dsc" | cut -d' ' -f1)
 	local N=$O/nachziehen/$q/$oe W
-	rm -rf "$N"; mkdir -p "$N/out" "$N/dateien" "$N/orig"
+	rm -rf "$N"; mkdir -p "$N/out" "$N/dateien"
+	[ -z "$UPSTREAM_GIT" ] || upstream_holen "$N/dateien"
 	dateien_kopieren "$N/dateien"
-	[ -z "$UPSTREAM_GIT" ] || upstream_holen "$N/orig"
 	local rc=0
 	docker run --rm -e QUELLE -e DEBIAN="$ziel" -e FASSUNG="$ziel+${VERSION_TAG}1" -e MODUS=nachziehen \
-		-e DATEIEN_KOPF -e UPSTREAM_GIT -e UPSTREAM_ZWEIG -e UPSTREAM_COMMIT -e UPSTREAM_PFADE -e HUID="$(id -u)" -e HGID="$(id -g)" \
-		-v "$R:/pakete:ro" -v "$R/$q:/rezept:ro" -v "$O/dl/$q/$oe:/dl:ro" -v "$N/dateien:/dateien:ro" -v "$N/orig:/orig:ro" -v "$N/out:/out" \
+		-e DATEIEN_KOPF -e HUID="$(id -u)" -e HGID="$(id -g)" \
+		-v "$R:/pakete:ro" -v "$R/$q:/rezept:ro" -v "$O/dl/$q/$oe:/dl:ro" -v "$N/dateien:/dateien:ro" -v "$N/out:/out" \
 		"$REPOIMG" sh /pakete/bau-innen.sh > "$N/lauf.log" 2>&1 || rc=$?
 	echo "--- Patches auf $q $ziel:"
 	cat "$N/out/patches.txt" 2>/dev/null || { tail -20 "$N/lauf.log"; fehler "Probe fehlgeschlagen ($N/lauf.log)"; }
@@ -652,7 +660,7 @@ nachziehen() {   # nachziehen <quelle> [<fassung>] [--suite <s>] [--uebernehmen]
 		elif cmp -s "$p" "$N/out/patches-neu/$n"; then echo "  $n: unveraendert"
 		else echo "  $n: aufgefrischt ($N/out/patches-neu/$n)"; fi
 	done
-	[ -n "$(ls "$N"/out/patches-neu/ 2>/dev/null)" ] || [ -n "$(dateien)" ] \
+	[ -n "$(ls "$N"/out/patches-neu/ 2>/dev/null)" ] || [ -n "$(dateien)" ] || [ -n "$UPSTREAM_GIT" ] \
 		|| echo "HINWEIS: keine Patches mehr noetig, das Paket kann entfallen (Debian-Fassung nehmen)"
 	if [ $ueb = 1 ]; then
 		for p in "$R/$q"/patches/*.patch; do
