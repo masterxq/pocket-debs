@@ -15,6 +15,10 @@ Description:
  Android's 60 to 70): held flatter, as when lying in bed, the orientation
  stays. Without a current orientation the first reading is taken as is.
  .
+ The tilt is taken from the filtered readings and changes only 5 degrees
+ past a threshold; a hand holding the device near 70 degrees made it flip
+ with every reading.
+ .
  The time limits need readings at 10 Hz, so the IIO poll driver reads the
  accelerometer every 100 ms instead of every 700 ms, the rate the buffer
  driver asks of the sensor.
@@ -47,7 +51,7 @@ index 4bcc4ea..3841d78 100644
  
  		poll_orientation (sensor_device);
 diff --git a/src/iio-sensor-proxy.c b/src/iio-sensor-proxy.c
-index 9c7e8cd..4129400 100644
+index 9c7e8cd..f7d17c6 100644
 --- a/src/iio-sensor-proxy.c
 +++ b/src/iio-sensor-proxy.c
 @@ -23,6 +23,7 @@
@@ -81,7 +85,18 @@ index 9c7e8cd..4129400 100644
  
  	if (data->previous_orientation != orientation) {
  		OrientationUp tmp;
-@@ -1015,6 +1019,7 @@ free_sensor_data (SensorData *data)
+@@ -874,9 +878,7 @@ accel_changed_func (SensorDevice *sensor_device,
+ 			 orientation_to_string (data->previous_orientation));
+ 	}
+ 
+-	tilt = tilt_calc (data->previous_tilt,
+-			  readings->accel_x, readings->accel_y, readings->accel_z,
+-			  readings->scale);
++	tilt = orientation_filter_tilt (data->orientation_filter, data->previous_tilt);
+ 
+ 	if (data->previous_tilt != tilt) {
+ 		Tilt tmp;
+@@ -1015,6 +1017,7 @@ free_sensor_data (SensorData *data)
  
  	g_clear_object (&data->auth);
  	g_clear_pointer (&data->introspection_data, g_dbus_node_info_unref);
@@ -89,7 +104,7 @@ index 9c7e8cd..4129400 100644
  	g_clear_object (&data->connection);
  	g_clear_object (&data->client);
  	g_clear_pointer (&data->loop, g_main_loop_unref);
-@@ -1166,6 +1171,7 @@ int main (int argc, char **argv)
+@@ -1166,6 +1169,7 @@ int main (int argc, char **argv)
  	}
  
  	data = g_new0 (SensorData, 1);
@@ -126,10 +141,10 @@ index 3337e24..58cf523 100644
      [ 'test-orientation-gtk.c', 'orientation.c', 'accel-scale.c' ],
 diff --git a/src/orientation-filter.c b/src/orientation-filter.c
 new file mode 100644
-index 0000000..4ea29d3
+index 0000000..0f9f46e
 --- /dev/null
 +++ b/src/orientation-filter.c
-@@ -0,0 +1,373 @@
+@@ -0,0 +1,418 @@
 +/*
 + * Copyright (c) 2026 Master Que
 + *
@@ -160,6 +175,10 @@ index 0000000..4ea29d3
 + *  - between the current and an adjacent orientation lies a dead zone of 45
 + *    degrees;
 + *  - a new orientation must be the prediction for 40 ms before it is taken.
++ *
++ * The tilt (vertical, tilted up or down, face up or down) is taken from the
++ * filtered readings and changes only 5 degrees past a threshold, so a hand
++ * holding the device near a threshold does not make it flip.
 + *
 + * The time limits need readings at 10 Hz or faster. Readings more than a
 + * second apart restart the filter.
@@ -193,6 +212,11 @@ index 0000000..4ea29d3
 +#define ADJACENT_ORIENTATION_ANGLE_GAP	45
 +
 +#define TILT_HISTORY_SIZE		200
++
++/* Thresholds of tilt_calc() and the margin past them for a change of the tilt */
++#define TILT_VERTICAL_MAX		20
++#define TILT_FACE_MIN			70
++#define TILT_HYSTERESIS			5
 +
 +#define NO_TIME				G_MININT64
 +#define NO_ROTATION			-1
@@ -503,12 +527,48 @@ index 0000000..4ea29d3
 +
 +	return current;
 +}
++
++static Tilt
++tilt_class (double tilt)
++{
++	if (fabs (tilt) <= TILT_VERTICAL_MAX)
++		return TILT_VERTICAL;
++	if (fabs (tilt) < TILT_FACE_MIN)
++		return tilt > 0 ? TILT_UP : TILT_DOWN;
++	return tilt > 0 ? FACE_UP : FACE_DOWN;
++}
++
++/*
++ * Returns the tilt of the filtered readings: @current until the tilt lies
++ * TILT_HYSTERESIS degrees inside another class.
++ */
++Tilt
++orientation_filter_tilt (OrientationFilter *filter,
++			 Tilt               current)
++{
++	double magnitude, tilt;
++	Tilt t;
++
++	magnitude = sqrt (filter->x * filter->x + filter->y * filter->y + filter->z * filter->z);
++	if (filter->last_time == NO_TIME || magnitude < NEAR_ZERO_MAGNITUDE)
++		return current;
++
++	tilt = asin (filter->z / magnitude) * RADIANS_TO_DEGREES;
++	t = tilt_class (tilt);
++	if (current == TILT_UNDEFINED)
++		return t;
++	if (t != current &&
++	    tilt_class (tilt - TILT_HYSTERESIS) == t &&
++	    tilt_class (tilt + TILT_HYSTERESIS) == t)
++		return t;
++	return current;
++}
 diff --git a/src/orientation-filter.h b/src/orientation-filter.h
 new file mode 100644
-index 0000000..841a355
+index 0000000..277da08
 --- /dev/null
 +++ b/src/orientation-filter.h
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,33 @@
 +/*
 + * Copyright (c) 2026 Master Que
 + *
@@ -538,6 +598,9 @@ index 0000000..841a355
 +					      int                z,
 +					      AccelScale         scale);
 +
++Tilt               orientation_filter_tilt   (OrientationFilter *filter,
++					      Tilt               current);
++
 +G_DEFINE_AUTOPTR_CLEANUP_FUNC (OrientationFilter, orientation_filter_free)
 diff --git a/src/orientation.h b/src/orientation.h
 index 12942b8..f5a6e93 100644
@@ -554,10 +617,10 @@ index 12942b8..f5a6e93 100644
  typedef enum {
 diff --git a/src/test-orientation-filter.c b/src/test-orientation-filter.c
 new file mode 100644
-index 0000000..85bb445
+index 0000000..63c3d23
 --- /dev/null
 +++ b/src/test-orientation-filter.c
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,290 @@
 +/*
 + * Copyright (c) 2026 Master Que
 + *
@@ -782,6 +845,39 @@ index 0000000..85bb445
 +	fixture_clear (&f);
 +}
 +
++/* The tilt does not flip for a hand near a threshold and changes past it */
++static void
++test_tilt_property (void)
++{
++	Fixture f;
++	Tilt tilt = TILT_UNDEFINED;
++	int i;
++
++	fixture_init (&f);
++	feed_angle (&f, 1, 0, 0);
++	tilt = orientation_filter_tilt (f.filter, tilt);
++	g_assert_cmpint (tilt, ==, TILT_VERTICAL);
++
++	for (i = 0; i < 30; i++) {
++		feed_angle (&f, 1, 0, 50);
++		tilt = orientation_filter_tilt (f.filter, tilt);
++	}
++	g_assert_cmpint (tilt, ==, TILT_UP);
++
++	for (i = 0; i < 60; i++) {
++		feed_angle (&f, 1, 0, i % 2 ? 68 : 72);
++		tilt = orientation_filter_tilt (f.filter, tilt);
++		g_assert_cmpint (tilt, ==, TILT_UP);
++	}
++
++	for (i = 0; i < 30; i++) {
++		feed_angle (&f, 1, 0, 82);
++		tilt = orientation_filter_tilt (f.filter, tilt);
++	}
++	g_assert_cmpint (tilt, ==, FACE_UP);
++	fixture_clear (&f);
++}
++
 +/* After a gap in the readings the filter starts over instead of taking the first reading */
 +static void
 +test_gap (void)
@@ -811,6 +907,7 @@ index 0000000..85bb445
 +	g_test_add_func ("/iio-sensor-proxy/orientation-filter/flat", test_flat);
 +	g_test_add_func ("/iio-sensor-proxy/orientation-filter/tilt", test_tilt);
 +	g_test_add_func ("/iio-sensor-proxy/orientation-filter/gap", test_gap);
++	g_test_add_func ("/iio-sensor-proxy/orientation-filter/tilt-property", test_tilt_property);
 +
 +	return g_test_run ();
 +}
