@@ -1,0 +1,801 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 20:00:00 +0100
+Subject: [PATCH] orientation: filter the readings before changing the orientation
+Description:
+ orientation_calc() decides on every single reading, so a bump of the
+ device or the swing of putting it down changes the orientation, and the
+ compositor turns the screen.
+ .
+ Filter the readings as the window orientation listener of Android does:
+ a low-pass filter on the readings, no new orientation while the magnitude
+ differs from gravity, while the device lies flat, swings towards flat or
+ is held overhead, tilt limits per orientation, a dead zone between
+ adjacent orientations and a settle time. Without a current orientation
+ the first reading is taken as is.
+ .
+ The time limits need readings at 10 Hz, so the IIO poll driver reads the
+ accelerometer every 100 ms instead of every 700 ms, the rate the buffer
+ driver asks of the sensor.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: no
+License: GPL-3 (as the patched files)
+Last-Update: 2026-12-08
+---
+diff --git a/src/drv-iio-poll-accel.c b/src/drv-iio-poll-accel.c
+index 4bcc4ea..3841d78 100644
+--- a/src/drv-iio-poll-accel.c
++++ b/src/drv-iio-poll-accel.c
+@@ -17,6 +17,9 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
++/* 10 Hz, as the buffer driver asks of the sensor: the orientation filter needs it */
++#define POLL_INTERVAL_MS 100
++
+ typedef struct DrvData {
+ 	guint               timeout_id;
+ 	GUdevDevice        *dev;
+@@ -87,7 +90,7 @@ iio_poll_accel_set_polling (SensorDevice *sensor_device,
+ 	}
+ 
+ 	if (state) {
+-		drv_data->timeout_id = g_timeout_add (700, poll_orientation, sensor_device);
++		drv_data->timeout_id = g_timeout_add (POLL_INTERVAL_MS, poll_orientation, sensor_device);
+ 		g_source_set_name_by_id (drv_data->timeout_id, "[iio_poll_accel_set_polling] poll_orientation");
+ 
+ 		poll_orientation (sensor_device);
+diff --git a/src/iio-sensor-proxy.c b/src/iio-sensor-proxy.c
+index 9c7e8cd..4129400 100644
+--- a/src/iio-sensor-proxy.c
++++ b/src/iio-sensor-proxy.c
+@@ -23,6 +23,7 @@
+ #include <polkit/polkit.h>
+ #include "drivers.h"
+ #include "orientation.h"
++#include "orientation-filter.h"
+ 
+ #include "iio-sensor-proxy-resources.h"
+ 
+@@ -53,6 +54,7 @@ typedef struct {
+ 	gboolean           sensor_startup_dbus_event_delayed[NUM_SENSOR_TYPES];
+ 
+ 	/* Accelerometer */
++	OrientationFilter *orientation_filter;
+ 	OrientationUp previous_orientation;
+ 	Tilt          previous_tilt;
+ 
+@@ -859,9 +861,11 @@ accel_changed_func (SensorDevice *sensor_device,
+ 		 readings->accel_x, readings->accel_y, readings->accel_z,
+ 		 readings->scale.x, readings->scale.y, readings->scale.z);
+ 
+-	orientation = orientation_calc (data->previous_orientation,
+-					readings->accel_x, readings->accel_y, readings->accel_z,
+-					readings->scale);
++	orientation = orientation_filter_update (data->orientation_filter,
++						 data->previous_orientation,
++						 g_get_monotonic_time (),
++						 readings->accel_x, readings->accel_y, readings->accel_z,
++						 readings->scale);
+ 
+ 	if (data->previous_orientation != orientation) {
+ 		OrientationUp tmp;
+@@ -1015,6 +1019,7 @@ free_sensor_data (SensorData *data)
+ 
+ 	g_clear_object (&data->auth);
+ 	g_clear_pointer (&data->introspection_data, g_dbus_node_info_unref);
++	g_clear_pointer (&data->orientation_filter, orientation_filter_free);
+ 	g_clear_object (&data->connection);
+ 	g_clear_object (&data->client);
+ 	g_clear_pointer (&data->loop, g_main_loop_unref);
+@@ -1166,6 +1171,7 @@ int main (int argc, char **argv)
+ 	}
+ 
+ 	data = g_new0 (SensorData, 1);
++	data->orientation_filter = orientation_filter_new ();
+ 	data->previous_orientation = ORIENTATION_UNDEFINED;
+ 	data->previous_tilt = TILT_UNDEFINED;
+ 	data->uses_lux = TRUE;
+diff --git a/src/meson.build b/src/meson.build
+index 3337e24..58cf523 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -25,6 +25,7 @@ sources = [
+   'iio-sensor-proxy.c',
+   'drivers.c',
+   'orientation.c',
++  'orientation-filter.c',
+   'drv-iio-buffer-accel.c',
+   'drv-iio-poll-accel.c',
+   'drv-input-accel.c',
+@@ -83,6 +84,14 @@ test_orientation = executable('test-orientation',
+ 
+ test('test-orientation', test_orientation)
+ 
++test_orientation_filter = executable('test-orientation-filter',
++  [ 'test-orientation-filter.c', 'orientation-filter.c', 'orientation.c', 'accel-scale.c' ],
++  dependencies: deps,
++  install: false
++)
++
++test('test-orientation-filter', test_orientation_filter)
++
+ if get_option('gtk-tests')
+   executable('test-orientation-gtk',
+     [ 'test-orientation-gtk.c', 'orientation.c', 'accel-scale.c' ],
+diff --git a/src/orientation-filter.c b/src/orientation-filter.c
+new file mode 100644
+index 0000000..e708a8a
+--- /dev/null
++++ b/src/orientation-filter.c
+@@ -0,0 +1,380 @@
++/*
++ * Copyright (c) 2026 Master Que
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 3 as published by
++ * the Free Software Foundation.
++ */
++
++/*
++ * Orientation from a series of accelerometer readings.
++ *
++ * orientation_calc() decides on every single reading, so a bump of the device
++ * or the swing of putting it down changes the orientation. The filter follows
++ * the approach and the constants of the window orientation listener of the
++ * Android Open Source Project (AccelSensorJudge in WindowOrientationListener):
++ *
++ *  - the readings pass a low-pass filter (time constant 200 ms);
++ *  - no new orientation while the magnitude differs from gravity by more than
++ *    4 m/s^2 (bump, shake, free fall) and for 500 ms after;
++ *  - none while the device lies flat (tilt above 80 degrees for a second) and
++ *    for 500 ms after it is picked up, none while it swings towards flat (tilt
++ *    up by 20 degrees within 300 ms) and for 300 ms after;
++ *  - none while it is held overhead (screen facing down, entered below -40
++ *    degrees of tilt, left above -15 degrees);
++ *  - each orientation has a tilt range in which it can be entered, narrower
++ *    for the rotated ones;
++ *  - between the current and an adjacent orientation lies a dead zone of 45
++ *    degrees;
++ *  - a new orientation must be the prediction for 40 ms before it is taken.
++ *
++ * The time limits need readings at 10 Hz or faster. Readings more than a
++ * second apart restart the filter.
++ */
++
++#include <math.h>
++#include <stdlib.h>
++
++#include "orientation-filter.h"
++
++#define RADIANS_TO_DEGREES		(180.0 / M_PI)
++#define STANDARD_GRAVITY		9.80665
++
++#define SETTLE_TIME			(40 * G_TIME_SPAN_MILLISECOND)
++#define MIN_TIME_SINCE_FLAT		(500 * G_TIME_SPAN_MILLISECOND)
++#define MIN_TIME_SINCE_SWING		(300 * G_TIME_SPAN_MILLISECOND)
++#define MIN_TIME_SINCE_ACCELERATION	(500 * G_TIME_SPAN_MILLISECOND)
++
++#define FLAT_ANGLE			80
++#define FLAT_TIME			(1000 * G_TIME_SPAN_MILLISECOND)
++#define SWING_AWAY_ANGLE_DELTA		20
++#define SWING_TIME			(300 * G_TIME_SPAN_MILLISECOND)
++
++#define MAX_FILTER_DELTA_TIME		(1000 * G_TIME_SPAN_MILLISECOND)
++#define FILTER_TIME_CONSTANT_MS		200.0
++
++#define NEAR_ZERO_MAGNITUDE		1.0	/* m/s^2 */
++#define ACCELERATION_TOLERANCE		4.0	/* m/s^2 */
++
++#define MAX_TILT			80
++#define TILT_OVERHEAD_ENTER		-40
++#define TILT_OVERHEAD_EXIT		-15
++#define ADJACENT_ORIENTATION_ANGLE_GAP	45
++
++#define TILT_HISTORY_SIZE		200
++
++#define NO_TIME				G_MININT64
++#define NO_ROTATION			-1
++
++/*
++ * Rotations are quarter turns of the device counter-clockwise from its natural
++ * orientation; the orientation angle grows clockwise from the top edge.
++ */
++static const OrientationUp rotation_orientation[4] = {
++	ORIENTATION_NORMAL,
++	ORIENTATION_RIGHT_UP,
++	ORIENTATION_BOTTOM_UP,
++	ORIENTATION_LEFT_UP
++};
++
++/* Tilt range in degrees in which each rotation can be entered */
++static const int tilt_tolerance[4][2] = {
++	{ -25, 70 },
++	{ -25, 65 },
++	{ -25, 60 },
++	{ -25, 65 }
++};
++
++struct OrientationFilter {
++	gint64   last_time;
++	double   x, y, z;		/* filtered, m/s^2 */
++
++	int      predicted;		/* rotation or NO_ROTATION */
++	gint64   predicted_time;	/* when the prediction last changed */
++
++	gint64   flat_time;		/* last reading while flat */
++	gint64   swing_time;		/* last reading while swinging */
++	gint64   acceleration_time;	/* last reading with external acceleration */
++	gboolean overhead;
++
++	int      tilt_history[TILT_HISTORY_SIZE];
++	gint64   tilt_history_time[TILT_HISTORY_SIZE];
++	guint    tilt_history_index;	/* next entry to write, its time is NO_TIME */
++};
++
++static int
++orientation_to_rotation (OrientationUp orientation)
++{
++	guint i;
++
++	for (i = 0; i < G_N_ELEMENTS (rotation_orientation); i++) {
++		if (rotation_orientation[i] == orientation)
++			return i;
++	}
++	return NO_ROTATION;
++}
++
++static void
++clear_prediction (OrientationFilter *filter)
++{
++	filter->predicted = NO_ROTATION;
++	filter->predicted_time = NO_TIME;
++}
++
++static void
++set_prediction (OrientationFilter *filter,
++		gint64             now,
++		int                rotation)
++{
++	if (filter->predicted != rotation) {
++		filter->predicted = rotation;
++		filter->predicted_time = now;
++	}
++}
++
++static void
++clear_tilt_history (OrientationFilter *filter)
++{
++	filter->tilt_history_time[0] = NO_TIME;
++	filter->tilt_history_index = 1;
++}
++
++static void
++add_tilt_history (OrientationFilter *filter,
++		  gint64             now,
++		  int                tilt)
++{
++	filter->tilt_history[filter->tilt_history_index] = tilt;
++	filter->tilt_history_time[filter->tilt_history_index] = now;
++	filter->tilt_history_index = (filter->tilt_history_index + 1) % TILT_HISTORY_SIZE;
++	filter->tilt_history_time[filter->tilt_history_index] = NO_TIME;
++}
++
++/* Index of the entry before @index, newest first; -1 past the oldest one */
++static int
++previous_tilt_history (OrientationFilter *filter,
++		       int                index)
++{
++	index = (index == 0 ? TILT_HISTORY_SIZE : index) - 1;
++	return filter->tilt_history_time[index] != NO_TIME ? index : -1;
++}
++
++/* Tilt above FLAT_ANGLE for FLAT_TIME */
++static gboolean
++is_flat (OrientationFilter *filter,
++	 gint64             now)
++{
++	int i = filter->tilt_history_index;
++
++	while ((i = previous_tilt_history (filter, i)) >= 0) {
++		if (filter->tilt_history[i] < FLAT_ANGLE)
++			break;
++		if (filter->tilt_history_time[i] + FLAT_TIME <= now)
++			return TRUE;
++	}
++	return FALSE;
++}
++
++/* Tilt up by SWING_AWAY_ANGLE_DELTA within SWING_TIME */
++static gboolean
++is_swinging (OrientationFilter *filter,
++	     gint64             now,
++	     int                tilt)
++{
++	int i = filter->tilt_history_index;
++
++	while ((i = previous_tilt_history (filter, i)) >= 0) {
++		if (filter->tilt_history_time[i] + SWING_TIME < now)
++			break;
++		if (filter->tilt_history[i] + SWING_AWAY_ANGLE_DELTA <= tilt)
++			return TRUE;
++	}
++	return FALSE;
++}
++
++static gboolean
++is_tilt_acceptable (int rotation,
++		    int tilt)
++{
++	return tilt >= tilt_tolerance[rotation][0] &&
++		tilt <= tilt_tolerance[rotation][1];
++}
++
++/*
++ * The orientation angle must lie outside the dead zone between the current
++ * rotation and an adjacent one.
++ */
++static gboolean
++is_angle_acceptable (int current,
++		     int rotation,
++		     int angle)
++{
++	if (current == NO_ROTATION)
++		return TRUE;
++
++	/* Same or clockwise neighbour of the current rotation: lower bound */
++	if (rotation == current || rotation == (current + 1) % 4) {
++		int lower = rotation * 90 - 45 + ADJACENT_ORIENTATION_ANGLE_GAP / 2;
++
++		if (rotation == 0) {
++			if (angle >= 315 && angle < lower + 360)
++				return FALSE;
++		} else if (angle < lower) {
++			return FALSE;
++		}
++	}
++
++	/* Same or counter-clockwise neighbour of the current rotation: upper bound */
++	if (rotation == current || rotation == (current + 3) % 4) {
++		int upper = rotation * 90 + 45 - ADJACENT_ORIENTATION_ANGLE_GAP / 2;
++
++		if (rotation == 0) {
++			if (angle <= 45 && angle > upper)
++				return FALSE;
++		} else if (angle > upper) {
++			return FALSE;
++		}
++	}
++
++	return TRUE;
++}
++
++static gboolean
++is_prediction_settled (OrientationFilter *filter,
++		       gint64             now)
++{
++	return now >= filter->predicted_time + SETTLE_TIME &&
++		now >= filter->flat_time + MIN_TIME_SINCE_FLAT &&
++		now >= filter->swing_time + MIN_TIME_SINCE_SWING &&
++		now >= filter->acceleration_time + MIN_TIME_SINCE_ACCELERATION;
++}
++
++OrientationFilter *
++orientation_filter_new (void)
++{
++	OrientationFilter *filter;
++
++	filter = g_new0 (OrientationFilter, 1);
++	orientation_filter_reset (filter);
++	return filter;
++}
++
++void
++orientation_filter_free (OrientationFilter *filter)
++{
++	g_free (filter);
++}
++
++void
++orientation_filter_reset (OrientationFilter *filter)
++{
++	filter->last_time = NO_TIME;
++	filter->flat_time = NO_TIME;
++	filter->swing_time = NO_TIME;
++	filter->acceleration_time = NO_TIME;
++	filter->overhead = FALSE;
++	clear_prediction (filter);
++	clear_tilt_history (filter);
++}
++
++static void
++predict (OrientationFilter *filter,
++	 OrientationUp      current,
++	 gint64             now)
++{
++	double magnitude;
++	int tilt, angle, rotation;
++
++	magnitude = sqrt (filter->x * filter->x + filter->y * filter->y + filter->z * filter->z);
++	if (magnitude < NEAR_ZERO_MAGNITUDE) {
++		clear_prediction (filter);
++		return;
++	}
++
++	if (fabs (magnitude - STANDARD_GRAVITY) > ACCELERATION_TOLERANCE)
++		filter->acceleration_time = now;
++
++	/* 90: screen facing up, 0: upright, -90: screen facing down */
++	tilt = (int) round (asin (filter->z / magnitude) * RADIANS_TO_DEGREES);
++	add_tilt_history (filter, now, tilt);
++
++	if (is_flat (filter, now))
++		filter->flat_time = now;
++	if (is_swinging (filter, now, tilt))
++		filter->swing_time = now;
++
++	if (tilt <= TILT_OVERHEAD_ENTER)
++		filter->overhead = TRUE;
++	else if (tilt >= TILT_OVERHEAD_EXIT)
++		filter->overhead = FALSE;
++
++	if (filter->overhead || abs (tilt) > MAX_TILT) {
++		clear_prediction (filter);
++		return;
++	}
++
++	/* Direction of up in the screen plane, clockwise from the top edge */
++	angle = (int) round (-atan2 (-filter->x, filter->y) * RADIANS_TO_DEGREES);
++	if (angle < 0)
++		angle += 360;
++
++	rotation = ((angle + 45) / 90) % 4;
++	if (is_tilt_acceptable (rotation, tilt) &&
++	    is_angle_acceptable (orientation_to_rotation (current), rotation, angle))
++		set_prediction (filter, now, rotation);
++	else
++		clear_prediction (filter);
++}
++
++/*
++ * Takes the reading made at @time_us (monotonic) and returns the orientation
++ * to report: @current until another one has settled. Without a current
++ * orientation it is that of the reading itself.
++ */
++OrientationUp
++orientation_filter_update (OrientationFilter *filter,
++			   OrientationUp      current,
++			   gint64             time_us,
++			   int                in_x,
++			   int                in_y,
++			   int                in_z,
++			   AccelScale         scale)
++{
++	double x, y, z;
++
++	/*
++	 * m/s^2 in the frame of the window orientation listener: +y towards the
++	 * top edge and +z out of the screen for a device at rest that is upright
++	 * or lies on its back.
++	 */
++	x = -in_x * scale.x;
++	y = -in_y * scale.y;
++	z = in_z * scale.z;
++
++	if (filter->last_time == NO_TIME ||
++	    time_us < filter->last_time ||
++	    time_us > filter->last_time + MAX_FILTER_DELTA_TIME ||
++	    (x == 0 && y == 0 && z == 0)) {
++		orientation_filter_reset (filter);
++		filter->x = x;
++		filter->y = y;
++		filter->z = z;
++	} else {
++		double dt = (double) (time_us - filter->last_time) / G_TIME_SPAN_MILLISECOND;
++		double alpha = dt / (FILTER_TIME_CONSTANT_MS + dt);
++
++		filter->x += alpha * (x - filter->x);
++		filter->y += alpha * (y - filter->y);
++		filter->z += alpha * (z - filter->z);
++		predict (filter, current, time_us);
++	}
++	filter->last_time = time_us;
++
++	if (current == ORIENTATION_UNDEFINED)
++		return orientation_calc (current, in_x, in_y, in_z, scale);
++
++	if (filter->predicted != NO_ROTATION && is_prediction_settled (filter, time_us))
++		return rotation_orientation[filter->predicted];
++
++	return current;
++}
+diff --git a/src/orientation-filter.h b/src/orientation-filter.h
+new file mode 100644
+index 0000000..841a355
+--- /dev/null
++++ b/src/orientation-filter.h
+@@ -0,0 +1,30 @@
++/*
++ * Copyright (c) 2026 Master Que
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 3 as published by
++ * the Free Software Foundation.
++ */
++
++#pragma once
++
++#include <glib.h>
++
++#include "accel-scale.h"
++#include "orientation.h"
++
++typedef struct OrientationFilter OrientationFilter;
++
++OrientationFilter *orientation_filter_new   (void);
++void               orientation_filter_free  (OrientationFilter *filter);
++void               orientation_filter_reset (OrientationFilter *filter);
++
++OrientationUp      orientation_filter_update (OrientationFilter *filter,
++					      OrientationUp      current,
++					      gint64             time_us,
++					      int                x,
++					      int                y,
++					      int                z,
++					      AccelScale         scale);
++
++G_DEFINE_AUTOPTR_CLEANUP_FUNC (OrientationFilter, orientation_filter_free)
+diff --git a/src/test-orientation-filter.c b/src/test-orientation-filter.c
+new file mode 100644
+index 0000000..4c981b3
+--- /dev/null
++++ b/src/test-orientation-filter.c
+@@ -0,0 +1,249 @@
++/*
++ * Copyright (c) 2026 Master Que
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU General Public License version 3 as published by
++ * the Free Software Foundation.
++ */
++
++#include <glib.h>
++#include <math.h>
++
++#include "orientation-filter.h"
++
++#define ONEG 256
++#define STEP (100 * G_TIME_SPAN_MILLISECOND)
++
++typedef struct {
++	OrientationFilter *filter;
++	AccelScale         scale;
++	OrientationUp      current;
++	gint64             now;
++	gint64             changed;	/* time of the last change */
++} Fixture;
++
++static void
++fixture_init (Fixture *f)
++{
++	f->filter = orientation_filter_new ();
++	set_accel_scale (&f->scale, 9.81 / ONEG);
++	f->current = ORIENTATION_UNDEFINED;
++	f->now = 1000 * G_TIME_SPAN_SECOND;
++	f->changed = 0;
++}
++
++static void
++fixture_clear (Fixture *f)
++{
++	g_clear_pointer (&f->filter, orientation_filter_free);
++}
++
++/* @count readings 100 ms apart */
++static void
++feed (Fixture *f,
++      int      count,
++      int      x,
++      int      y,
++      int      z)
++{
++	int i;
++
++	for (i = 0; i < count; i++) {
++		OrientationUp o;
++
++		f->now += STEP;
++		o = orientation_filter_update (f->filter, f->current, f->now, x, y, z, f->scale);
++		if (o != f->current) {
++			f->current = o;
++			f->changed = f->now;
++		}
++	}
++}
++
++/* Held at @angle degrees from upright towards right-up, tilted by @tilt degrees (positive: screen up) */
++static void
++feed_angle (Fixture *f,
++	    int      count,
++	    double   angle,
++	    double   tilt)
++{
++	double a = angle * M_PI / 180.0;
++	double t = tilt * M_PI / 180.0;
++
++	feed (f, count,
++	      (int) round (-ONEG * cos (t) * sin (a)),
++	      (int) round (-ONEG * cos (t) * cos (a)),
++	      (int) round (ONEG * sin (t)));
++}
++
++static void
++test_first_reading (void)
++{
++	Fixture f;
++
++	fixture_init (&f);
++	feed (&f, 1, ONEG, 0, 0);
++	g_assert_cmpint (f.current, ==, ORIENTATION_LEFT_UP);
++	fixture_clear (&f);
++}
++
++static void
++test_turn (void)
++{
++	static const struct {
++		int x, y;
++		OrientationUp expected;
++	} turns[] = {
++		{ -ONEG, 0, ORIENTATION_RIGHT_UP },
++		{ ONEG, 0, ORIENTATION_LEFT_UP },
++		{ 0, ONEG, ORIENTATION_BOTTOM_UP },
++	};
++	guint i;
++
++	for (i = 0; i < G_N_ELEMENTS (turns); i++) {
++		Fixture f;
++		gint64 start;
++
++		fixture_init (&f);
++		feed (&f, 10, 0, -ONEG, 0);
++		g_assert_cmpint (f.current, ==, ORIENTATION_NORMAL);
++
++		start = f.now;
++		feed (&f, 1, turns[i].x, turns[i].y, 0);
++		g_assert_cmpint (f.current, ==, ORIENTATION_NORMAL);
++		feed (&f, 15, turns[i].x, turns[i].y, 0);
++		g_assert_cmpint (f.current, ==, turns[i].expected);
++		g_assert_cmpint (f.changed - start, <=, G_TIME_SPAN_SECOND);
++		fixture_clear (&f);
++	}
++}
++
++/* A single reading far from gravity does not turn, nor does a single one in another orientation */
++static void
++test_bump (void)
++{
++	Fixture f;
++
++	fixture_init (&f);
++	feed (&f, 10, 0, -ONEG, 0);
++	feed (&f, 1, -3 * ONEG, -ONEG, 0);
++	feed (&f, 20, 0, -ONEG, 0);
++	feed (&f, 1, -ONEG, 0, 0);
++	feed (&f, 20, 0, -ONEG, 0);
++	g_assert_cmpint (f.current, ==, ORIENTATION_NORMAL);
++	fixture_clear (&f);
++}
++
++/* Shaking does not turn; after strong shaking only 500 ms after it ends */
++static void
++test_shake (void)
++{
++	Fixture f;
++	gint64 shake_end;
++	int i;
++
++	fixture_init (&f);
++	feed (&f, 10, 0, -ONEG, 0);
++	for (i = 0; i < 20; i++)
++		feed (&f, 1, (i % 2 ? 2 : -2) * ONEG, -ONEG, 0);
++	g_assert_cmpint (f.current, ==, ORIENTATION_NORMAL);
++
++	feed (&f, 20, -3 * ONEG, 0, 0);
++	g_assert_cmpint (f.current, ==, ORIENTATION_NORMAL);
++	shake_end = f.now;
++	feed (&f, 20, -ONEG, 0, 0);
++	g_assert_cmpint (f.current, ==, ORIENTATION_RIGHT_UP);
++	g_assert_cmpint (f.changed - shake_end, >=, 500 * G_TIME_SPAN_MILLISECOND);
++	fixture_clear (&f);
++}
++
++/* No turn inside the dead zone between two orientations */
++static void
++test_dead_zone (void)
++{
++	Fixture f;
++
++	fixture_init (&f);
++	feed_angle (&f, 10, 0, 0);
++	feed_angle (&f, 30, 60, 0);
++	g_assert_cmpint (f.current, ==, ORIENTATION_NORMAL);
++	feed_angle (&f, 30, 75, 0);
++	g_assert_cmpint (f.current, ==, ORIENTATION_RIGHT_UP);
++	feed_angle (&f, 30, 30, 0);
++	g_assert_cmpint (f.current, ==, ORIENTATION_RIGHT_UP);
++	feed_angle (&f, 30, 15, 0);
++	g_assert_cmpint (f.current, ==, ORIENTATION_NORMAL);
++	fixture_clear (&f);
++}
++
++/* Picked up from the table: no turn before 500 ms after it stopped lying flat */
++static void
++test_flat (void)
++{
++	Fixture f;
++	gint64 picked_up;
++
++	fixture_init (&f);
++	feed (&f, 10, 0, -ONEG, 0);
++	feed (&f, 30, 0, 0, ONEG);
++	g_assert_cmpint (f.current, ==, ORIENTATION_NORMAL);
++	picked_up = f.now;
++	feed (&f, 30, -ONEG, 0, 0);
++	g_assert_cmpint (f.current, ==, ORIENTATION_RIGHT_UP);
++	g_assert_cmpint (f.changed - picked_up, >=, 500 * G_TIME_SPAN_MILLISECOND);
++	fixture_clear (&f);
++}
++
++/* Tilts beyond the range of an orientation and overhead use do not turn */
++static void
++test_tilt (void)
++{
++	Fixture f;
++
++	fixture_init (&f);
++	feed_angle (&f, 10, 0, 0);
++	feed_angle (&f, 30, 90, 70);
++	g_assert_cmpint (f.current, ==, ORIENTATION_NORMAL);
++	feed_angle (&f, 30, 0, 0);
++	feed_angle (&f, 30, 90, -50);
++	g_assert_cmpint (f.current, ==, ORIENTATION_NORMAL);
++	/* still overhead until the tilt is back above -15 degrees */
++	feed_angle (&f, 30, 90, -20);
++	g_assert_cmpint (f.current, ==, ORIENTATION_NORMAL);
++	feed_angle (&f, 30, 90, 30);
++	g_assert_cmpint (f.current, ==, ORIENTATION_RIGHT_UP);
++	fixture_clear (&f);
++}
++
++/* After a gap in the readings the filter starts over instead of taking the first reading */
++static void
++test_gap (void)
++{
++	Fixture f;
++
++	fixture_init (&f);
++	feed (&f, 10, 0, -ONEG, 0);
++	f.now += 5 * G_TIME_SPAN_SECOND;
++	feed (&f, 1, -ONEG, 0, 0);
++	g_assert_cmpint (f.current, ==, ORIENTATION_NORMAL);
++	feed (&f, 10, -ONEG, 0, 0);
++	g_assert_cmpint (f.current, ==, ORIENTATION_RIGHT_UP);
++	fixture_clear (&f);
++}
++
++int
++main (int argc, char **argv)
++{
++	g_test_init (&argc, &argv, NULL);
++
++	g_test_add_func ("/iio-sensor-proxy/orientation-filter/first-reading", test_first_reading);
++	g_test_add_func ("/iio-sensor-proxy/orientation-filter/turn", test_turn);
++	g_test_add_func ("/iio-sensor-proxy/orientation-filter/bump", test_bump);
++	g_test_add_func ("/iio-sensor-proxy/orientation-filter/shake", test_shake);
++	g_test_add_func ("/iio-sensor-proxy/orientation-filter/dead-zone", test_dead_zone);
++	g_test_add_func ("/iio-sensor-proxy/orientation-filter/flat", test_flat);
++	g_test_add_func ("/iio-sensor-proxy/orientation-filter/tilt", test_tilt);
++	g_test_add_func ("/iio-sensor-proxy/orientation-filter/gap", test_gap);
++
++	return g_test_run ();
++}
