@@ -1,0 +1,181 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 18:00:00 +0100
+Subject: [PATCH] PipeWire: camera orientation from libcamera's mounting rotation
+Description:
+ A libcamera node of PipeWire reports the mounting rotation of its camera
+ in api.libcamera.rotation (libcamera's Rotation property: the
+ counter-clockwise angle between the camera and the device). The camera
+ devices from PipeWire had no orientation, so correctionAngle() was 0 and
+ the frames of a sensor mounted at 90 or 270 degrees, as on most phones,
+ showed sideways.
+ .
+ Take the correction angle from that property (the same angle clockwise
+ the other way round) and set it on the frames of the camera, as the
+ Android backend does with the sensor orientation, so that they show
+ upright in the device's native orientation. The rotation of the screen
+ away from that orientation is not compensated.
+ .
+ Applies to the PipeWire files of the 6.13 branch (patch 0000) after 0001.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: no
+License: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only (as the patched files)
+Last-Update: 2026-12-08
+---
+diff --git a/src/multimedia/pipewire/qpipewire_camera.cpp b/src/multimedia/pipewire/qpipewire_camera.cpp
+index ffedec9a8..45cbc5f3c 100644
+--- a/src/multimedia/pipewire/qpipewire_camera.cpp
++++ b/src/multimedia/pipewire/qpipewire_camera.cpp
+@@ -142,10 +142,19 @@ bool QPipeWireCamera::startStream()
+             m_cameraFormat.maxFrameRate(),
+             QCameraContextManager::deviceMonitor().dmaBufStrategy(m_cameraDevice.id()));
+ 
++    // The frames come as the sensor is mounted; the correction angle of the
++    // device turns them upright in its native orientation.
++    const int correction = int(m_cameraDevice.correctionAngle());
+     connect(m_stream.get(), &QPipeWireVideoStream::newVideoFrame, this,
+-            [this](const QVideoFrame &frame) {
++            [this, correction](const QVideoFrame &frame) {
+         m_lastFrameStart = std::chrono::microseconds{ frame.startTime() };
+-        Q_EMIT newVideoFrame(frame);
++        if (correction == 0 || !frame.isValid()) {
++            Q_EMIT newVideoFrame(frame);
++            return;
++        }
++        QVideoFrame rotated = frame;
++        rotated.setRotation(QtVideo::Rotation((int(frame.rotation()) + correction) % 360));
++        Q_EMIT newVideoFrame(rotated);
+     }, Qt::DirectConnection);
+     connect(m_stream.get(), &QPipeWireVideoStream::errorOccurred, this,
+             [this](const QString &errorString) {
+diff --git a/src/multimedia/pipewire/qpipewire_cameradevicemonitor.cpp b/src/multimedia/pipewire/qpipewire_cameradevicemonitor.cpp
+index 13a7655d3..0cc08c676 100644
+--- a/src/multimedia/pipewire/qpipewire_cameradevicemonitor.cpp
++++ b/src/multimedia/pipewire/qpipewire_cameradevicemonitor.cpp
+@@ -166,6 +166,7 @@ QList<QCameraDevice> QCameraDeviceMonitor::cameraDevices()
+         info->id = id;
+         info->description = cameraDescription(node.properties, node.deviceProperties);
+         info->position = cameraPosition(node.properties);
++        info->orientation = cameraOrientation(node.properties);
+         info->videoFormats = toCameraFormats(formats);
+ 
+         if (info->videoFormats.isEmpty()) {
+diff --git a/src/multimedia/pipewire/qpipewire_cameranode.cpp b/src/multimedia/pipewire/qpipewire_cameranode.cpp
+index fc9b453d8..2e7363df2 100644
+--- a/src/multimedia/pipewire/qpipewire_cameranode.cpp
++++ b/src/multimedia/pipewire/qpipewire_cameranode.cpp
+@@ -5,6 +5,8 @@
+ 
+ #include <QtCore/qloggingcategory.h>
+ 
++#include <charconv>
++
+ QT_BEGIN_NAMESPACE
+ 
+ namespace QtPipeWire {
+@@ -110,6 +112,28 @@ QCameraDevice::Position cameraPosition(const PwPropertyDict &nodeProperties)
+     return QCameraDevice::UnspecifiedPosition;
+ }
+ 
++int cameraOrientation(const PwPropertyDict &nodeProperties)
++{
++    if (getDeviceApi(nodeProperties) != "libcamera"sv)
++        return 0;
++
++    const auto rotation = nodeProperties.find("api.libcamera.rotation"sv);
++    if (rotation == nodeProperties.end())
++        return 0;
++
++    // libcamera's Rotation property is the counter-clockwise angle between the
++    // camera and the device; the correction is the same angle clockwise the
++    // other way round.
++    const std::string_view value = rotation->second;
++    int degrees = 0;
++    const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), degrees);
++    if (error != std::errc{} || end != value.data() + value.size() || degrees < 0
++        || degrees % 90 != 0)
++        return 0;
++
++    return (360 - degrees % 360) % 360;
++}
++
+ } // namespace QtPipeWire
+ 
+ QT_END_NAMESPACE
+diff --git a/src/multimedia/pipewire/qpipewire_cameranode_p.h b/src/multimedia/pipewire/qpipewire_cameranode_p.h
+index b91d1e350..987d14c2d 100644
+--- a/src/multimedia/pipewire/qpipewire_cameranode_p.h
++++ b/src/multimedia/pipewire/qpipewire_cameranode_p.h
+@@ -47,6 +47,11 @@ Q_MULTIMEDIA_EXPORT DmaBufStrategy dmaBufStrategy(const PwPropertyDict &devicePr
+ // Where the camera faces, for the device.api values that report it.
+ Q_MULTIMEDIA_EXPORT QCameraDevice::Position cameraPosition(const PwPropertyDict &nodeProperties);
+ 
++// The clockwise angle that turns the camera's frames upright in the device's
++// native orientation (QCameraDevice::correctionAngle()), for the device.api
++// values that report the mounting rotation; 0 otherwise.
++Q_MULTIMEDIA_EXPORT int cameraOrientation(const PwPropertyDict &nodeProperties);
++
+ } // namespace QtPipeWire
+ 
+ QT_END_NAMESPACE
+diff --git a/tests/auto/unit/multimedia/qpipewire_cameranode/tst_qpipewire_cameranode.cpp b/tests/auto/unit/multimedia/qpipewire_cameranode/tst_qpipewire_cameranode.cpp
+index fb56c95cb..d14e0f180 100644
+--- a/tests/auto/unit/multimedia/qpipewire_cameranode/tst_qpipewire_cameranode.cpp
++++ b/tests/auto/unit/multimedia/qpipewire_cameranode/tst_qpipewire_cameranode.cpp
+@@ -42,6 +42,9 @@ private slots:
+ 
+     void cameraPosition_data();
+     void cameraPosition();
++
++    void cameraOrientation_data();
++    void cameraOrientation();
+ };
+ 
+ void tst_QPipeWireCameraNode::isCameraNode_data()
+@@ -219,6 +222,47 @@ void tst_QPipeWireCameraNode::cameraPosition()
+     QCOMPARE(QtPipeWire::cameraPosition(properties), expected);
+ }
+ 
++void tst_QPipeWireCameraNode::cameraOrientation_data()
++{
++    QTest::addColumn<PwPropertyDict>("properties");
++    QTest::addColumn<int>("expected");
++
++    // libcamera reports the counter-clockwise mounting rotation; the
++    // correction angle is clockwise.
++    QTest::newRow("libcamera 0") << PwPropertyDict{ { "device.api", "libcamera" },
++                                                    { "api.libcamera.rotation", "0" } }
++                                 << 0;
++    QTest::newRow("libcamera 90") << PwPropertyDict{ { "device.api", "libcamera" },
++                                                     { "api.libcamera.rotation", "90" } }
++                                  << 270;
++    QTest::newRow("libcamera 180") << PwPropertyDict{ { "device.api", "libcamera" },
++                                                      { "api.libcamera.rotation", "180" } }
++                                   << 180;
++    QTest::newRow("libcamera 270") << PwPropertyDict{ { "device.api", "libcamera" },
++                                                      { "api.libcamera.rotation", "270" } }
++                                   << 90;
++
++    QTest::newRow("libcamera without a rotation") << PwPropertyDict{ { "device.api", "libcamera" } }
++                                                  << 0;
++    QTest::newRow("libcamera, not a multiple of 90")
++            << PwPropertyDict{ { "device.api", "libcamera" }, { "api.libcamera.rotation", "45" } }
++            << 0;
++    QTest::newRow("libcamera, not a number")
++            << PwPropertyDict{ { "device.api", "libcamera" }, { "api.libcamera.rotation", "90x" } }
++            << 0;
++
++    QTest::newRow("v4l2 ignores the rotation")
++            << PwPropertyDict{ { "device.api", "v4l2" }, { "api.libcamera.rotation", "90" } } << 0;
++}
++
++void tst_QPipeWireCameraNode::cameraOrientation()
++{
++    QFETCH(const PwPropertyDict, properties);
++    QFETCH(const int, expected);
++
++    QCOMPARE(QtPipeWire::cameraOrientation(properties), expected);
++}
++
+ QTEST_GUILESS_MAIN(tst_QPipeWireCameraNode)
+ 
+ #include "tst_qpipewire_cameranode.moc"
