@@ -1,0 +1,242 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 20:00:00 +0100
+Subject: [PATCH] PipeWire: rotate camera frames with the screen
+Description:
+ The correction angle from 0002 shows the frames of a camera upright only
+ while the screen is in its native orientation. With the screen rotated
+ (landscape, inverted portrait or landscape) the preview showed sideways
+ or upside down.
+ .
+ Follow the orientation of the primary screen and add the angle between
+ its native and its current orientation (QScreen::angleBetween()) to the
+ rotation of the frames of a built-in camera, with the opposite sign for
+ a front camera, as the Android backend does. Cameras without a position
+ are taken as external and keep the correction angle only. Platforms
+ that do not report the native orientation (QScreen::nativeOrientation()
+ is Qt::PrimaryOrientation) are left as before; qt6-base 0005 reports it
+ for Wayland.
+ .
+ Applies to the PipeWire files of the 6.13 branch (patch 0000) after 0002.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: no
+License: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only (as the patched files)
+Last-Update: 2026-12-08
+---
+diff --git a/src/multimedia/pipewire/qpipewire_camera.cpp b/src/multimedia/pipewire/qpipewire_camera.cpp
+index 45cbc5f3c..4f870a6da 100644
+--- a/src/multimedia/pipewire/qpipewire_camera.cpp
++++ b/src/multimedia/pipewire/qpipewire_camera.cpp
+@@ -4,7 +4,10 @@
+ #include "qpipewire_camera_p.h"
+ 
+ #include <QtMultimedia/private/qpipewire_cameracontextmanager_p.h>
++#include <QtMultimedia/private/qpipewire_cameranode_p.h>
+ #include <QtMultimedia/private/qpipewire_videostream_p.h>
++#include <QtGui/qguiapplication.h>
++#include <QtGui/qscreen.h>
+ #include <QtCore/qloggingcategory.h>
+ 
+ QT_BEGIN_NAMESPACE
+@@ -15,9 +18,44 @@ using namespace Qt::StringLiterals;
+ 
+ Q_STATIC_LOGGING_CATEGORY(lcPipewireCamera, "qt.multimedia.pipewire.camera")
+ 
++namespace {
++
++// QScreen::angleBetween() from the native to the current orientation of the
++// screen, 0 if the platform does not report the native orientation.
++int screenAngle(const QScreen *screen)
++{
++    if (!screen)
++        return 0;
++    const Qt::ScreenOrientation native = screen->nativeOrientation();
++    const Qt::ScreenOrientation current = screen->orientation();
++    if (native == Qt::PrimaryOrientation || current == Qt::PrimaryOrientation)
++        return 0;
++    return screen->angleBetween(native, current);
++}
++
++} // namespace
++
+ QPipeWireCamera::QPipeWireCamera(QCamera *camera) : QPlatformCamera(camera)
+ {
+     Q_ASSERT(QCameraContextManager::isSupported());
++
++    if (qGuiApp) {
++        connect(qGuiApp, &QGuiApplication::primaryScreenChanged, this,
++                &QPipeWireCamera::followScreen);
++        followScreen(QGuiApplication::primaryScreen());
++    }
++}
++
++void QPipeWireCamera::followScreen(QScreen *screen)
++{
++    disconnect(m_screenOrientationConnection);
++    m_screenAngle = screenAngle(screen);
++    if (screen) {
++        m_screenOrientationConnection =
++                connect(screen, &QScreen::orientationChanged, this, [this, screen] {
++            m_screenAngle = screenAngle(screen);
++        });
++    }
+ }
+ 
+ QPipeWireCamera::~QPipeWireCamera()
+@@ -143,17 +181,20 @@ bool QPipeWireCamera::startStream()
+             QCameraContextManager::deviceMonitor().dmaBufStrategy(m_cameraDevice.id()));
+ 
+     // The frames come as the sensor is mounted; the correction angle of the
+-    // device turns them upright in its native orientation.
++    // device turns them upright in its native orientation, and the rotation of
++    // the screen from that orientation is added for a built-in camera.
+     const int correction = int(m_cameraDevice.correctionAngle());
++    const QCameraDevice::Position position = m_cameraDevice.position();
+     connect(m_stream.get(), &QPipeWireVideoStream::newVideoFrame, this,
+-            [this, correction](const QVideoFrame &frame) {
++            [this, correction, position](const QVideoFrame &frame) {
+         m_lastFrameStart = std::chrono::microseconds{ frame.startTime() };
+-        if (correction == 0 || !frame.isValid()) {
++        const int rotation = cameraFrameRotation(correction, position, m_screenAngle);
++        if (rotation == 0 || !frame.isValid()) {
+             Q_EMIT newVideoFrame(frame);
+             return;
+         }
+         QVideoFrame rotated = frame;
+-        rotated.setRotation(QtVideo::Rotation((int(frame.rotation()) + correction) % 360));
++        rotated.setRotation(QtVideo::Rotation((int(frame.rotation()) + rotation) % 360));
+         Q_EMIT newVideoFrame(rotated);
+     }, Qt::DirectConnection);
+     connect(m_stream.get(), &QPipeWireVideoStream::errorOccurred, this,
+diff --git a/src/multimedia/pipewire/qpipewire_camera_p.h b/src/multimedia/pipewire/qpipewire_camera_p.h
+index 667d252e8..52a869715 100644
+--- a/src/multimedia/pipewire/qpipewire_camera_p.h
++++ b/src/multimedia/pipewire/qpipewire_camera_p.h
+@@ -19,12 +19,15 @@
+ #include <QtMultimedia/private/qtmultimediaglobal_p.h>
+ #include <QtMultimedia/qcameradevice.h>
+ 
++#include <atomic>
+ #include <chrono>
+ #include <memory>
+ #include <optional>
+ 
+ QT_BEGIN_NAMESPACE
+ 
++class QScreen;
++
+ namespace QtPipeWire {
+ 
+ class QPipeWireVideoStream;
+@@ -49,12 +52,18 @@ private:
+     bool startStream();
+     void stopStream();
+ 
++    void followScreen(QScreen *screen);
++
+     // Returns true if the resolved format changed.
+     bool resolveCameraFormat(const QCameraFormat &format);
+ 
+     bool m_active = false;
+     QCameraDevice m_cameraDevice;
+     std::unique_ptr<QPipeWireVideoStream> m_stream;
++    // Rotation of the primary screen from its native orientation; read on the
++    // PipeWire thread.
++    std::atomic<int> m_screenAngle = 0;
++    QMetaObject::Connection m_screenOrientationConnection;
+     // Written on the PipeWire thread; read only after stopStream() has synchronized with it.
+     std::optional<std::chrono::microseconds> m_lastFrameStart;
+ };
+diff --git a/src/multimedia/pipewire/qpipewire_cameranode.cpp b/src/multimedia/pipewire/qpipewire_cameranode.cpp
+index 2e7363df2..0badfa17d 100644
+--- a/src/multimedia/pipewire/qpipewire_cameranode.cpp
++++ b/src/multimedia/pipewire/qpipewire_cameranode.cpp
+@@ -134,6 +134,21 @@ int cameraOrientation(const PwPropertyDict &nodeProperties)
+     return (360 - degrees % 360) % 360;
+ }
+ 
++int cameraFrameRotation(int correctionAngle, QCameraDevice::Position position, int screenAngle)
++{
++    // The image of a back camera turns with the device the way the screen
++    // contents do; the image of an unmirrored front camera turns the other way.
++    switch (position) {
++    case QCameraDevice::BackFace:
++        return (correctionAngle + screenAngle) % 360;
++    case QCameraDevice::FrontFace:
++        return (correctionAngle + 360 - screenAngle) % 360;
++    case QCameraDevice::UnspecifiedPosition:
++        break;
++    }
++    return correctionAngle;
++}
++
+ } // namespace QtPipeWire
+ 
+ QT_END_NAMESPACE
+diff --git a/src/multimedia/pipewire/qpipewire_cameranode_p.h b/src/multimedia/pipewire/qpipewire_cameranode_p.h
+index 987d14c2d..1bde0d633 100644
+--- a/src/multimedia/pipewire/qpipewire_cameranode_p.h
++++ b/src/multimedia/pipewire/qpipewire_cameranode_p.h
+@@ -52,6 +52,13 @@ Q_MULTIMEDIA_EXPORT QCameraDevice::Position cameraPosition(const PwPropertyDict
+ // values that report the mounting rotation; 0 otherwise.
+ Q_MULTIMEDIA_EXPORT int cameraOrientation(const PwPropertyDict &nodeProperties);
+ 
++// The clockwise rotation of a camera's frames that shows them upright on a
++// screen whose current orientation is screenAngle away from its native one
++// (QScreen::angleBetween(native, current)). A camera without a position is
++// taken as external and only gets its correction angle.
++Q_MULTIMEDIA_EXPORT int cameraFrameRotation(int correctionAngle,
++                                            QCameraDevice::Position position, int screenAngle);
++
+ } // namespace QtPipeWire
+ 
+ QT_END_NAMESPACE
+diff --git a/tests/auto/unit/multimedia/qpipewire_cameranode/tst_qpipewire_cameranode.cpp b/tests/auto/unit/multimedia/qpipewire_cameranode/tst_qpipewire_cameranode.cpp
+index d14e0f180..4084f61af 100644
+--- a/tests/auto/unit/multimedia/qpipewire_cameranode/tst_qpipewire_cameranode.cpp
++++ b/tests/auto/unit/multimedia/qpipewire_cameranode/tst_qpipewire_cameranode.cpp
+@@ -45,6 +45,8 @@ private slots:
+ 
+     void cameraOrientation_data();
+     void cameraOrientation();
++    void cameraFrameRotation_data();
++    void cameraFrameRotation();
+ };
+ 
+ void tst_QPipeWireCameraNode::isCameraNode_data()
+@@ -263,6 +265,36 @@ void tst_QPipeWireCameraNode::cameraOrientation()
+     QCOMPARE(QtPipeWire::cameraOrientation(properties), expected);
+ }
+ 
++void tst_QPipeWireCameraNode::cameraFrameRotation_data()
++{
++    QTest::addColumn<int>("correction");
++    QTest::addColumn<QCameraDevice::Position>("position");
++    QTest::addColumn<int>("screenAngle");
++    QTest::addColumn<int>("expected");
++
++    QTest::newRow("back, native") << 90 << QCameraDevice::BackFace << 0 << 90;
++    QTest::newRow("back, 90") << 90 << QCameraDevice::BackFace << 90 << 180;
++    QTest::newRow("back, 180") << 90 << QCameraDevice::BackFace << 180 << 270;
++    QTest::newRow("back, 270") << 90 << QCameraDevice::BackFace << 270 << 0;
++    QTest::newRow("front, native") << 270 << QCameraDevice::FrontFace << 0 << 270;
++    QTest::newRow("front, 90") << 270 << QCameraDevice::FrontFace << 90 << 180;
++    QTest::newRow("front, 180") << 270 << QCameraDevice::FrontFace << 180 << 90;
++    QTest::newRow("front, 270") << 270 << QCameraDevice::FrontFace << 270 << 0;
++    QTest::newRow("external, 90") << 0 << QCameraDevice::UnspecifiedPosition << 90 << 0;
++    QTest::newRow("external with correction, 270")
++            << 180 << QCameraDevice::UnspecifiedPosition << 270 << 180;
++}
++
++void tst_QPipeWireCameraNode::cameraFrameRotation()
++{
++    QFETCH(int, correction);
++    QFETCH(QCameraDevice::Position, position);
++    QFETCH(int, screenAngle);
++    QFETCH(int, expected);
++
++    QCOMPARE(QtPipeWire::cameraFrameRotation(correction, position, screenAngle), expected);
++}
++
+ QTEST_GUILESS_MAIN(tst_QPipeWireCameraNode)
+ 
+ #include "tst_qpipewire_cameranode.moc"
