@@ -7,9 +7,10 @@
 #   /dateien  zusaetzliche Dateien (<quelle>/dateien/), als Baum unter ihrem Pfad in der Quelle
 #   /out      Ergebnisse: Pakete, .dsc/.changes/.buildinfo, log/, patches-neu/, konflikte/
 #   /ccache   Compiler-Cache dieses Pakets (ccache, optional; fehlt der Ordner, baut der Container ohne)
+#   /orig     upstream.tar: Pfade eines Upstream-Commits (UPSTREAM_* in paket.conf; nur lesend, optional)
 # Umgebung: QUELLE DEBIAN FASSUNG MODUS (bau|probe|nachziehen) OPTIONEN PROFILE BAUART MAINTAINER DATUM SUITE APT_QUELLE
 #           CHANGELOG (Zeilen fuer den Changelog-Eintrag) DATEIEN_KOPF (DEP-3-Kopf des Datei-Patches) HUID HGID
-#           CCACHE_MAXSIZE (Obergrenze des Caches, Standard 2G)
+#           CCACHE_MAXSIZE (Obergrenze des Caches, Standard 2G) UPSTREAM_GIT UPSTREAM_ZWEIG UPSTREAM_COMMIT UPSTREAM_PFADE
 # probe: nur auspacken und Patches anwenden (fuzz 0), Ergebnis je Patch in /out/patches.txt.
 # nachziehen: wie probe, Patches mit Versatz oder Unschaerfe werden aufgefrischt (/out/patches-neu/).
 set -eu
@@ -48,6 +49,34 @@ fi
 
 : > /out/patches.txt
 STATUS=ok
+# 0. Pfade aus einem Upstream-Commit (UPSTREAM_* in paket.conf), von bau.sh als /orig/upstream.tar bereitgelegt: ihre
+#    Dateien ersetzen die gleichnamigen und kommen dazu. Ein Pathspec, der ein Verzeichnis ohne Platzhalter und ohne
+#    Magie nennt, gilt als Ganzes: Dateien darunter, die Upstream nicht hat, entfallen. Eigener Patch vor allen
+#    anderen, damit die Patches aus patches/ auf dem Upstream-Stand aufsetzen.
+if [ -f /orig/upstream.tar ]; then
+	P=$Z/0000-$Z-upstream.patch
+	U=$B/upstream.liste
+	tar -tf /orig/upstream.tar | sed '/\/$/d' | LC_ALL=C sort > $U
+	printf '%s\n' "$UPSTREAM_PFADE" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d' | while read -r d; do
+		case $d in :*|*[*?[]*) continue ;; esac
+		[ -d "$d" ] && find "$d" -type f | LC_ALL=C sort
+	done | LC_ALL=C sort -u | LC_ALL=C comm -23 - $U > $B/upstream.weg
+	quilt new $P > /dev/null
+	cat $U $B/upstream.weg | while read -r f; do quilt add "$f" > /dev/null; done
+	while read -r f; do rm -f "$f"; done < $B/upstream.weg
+	tar -xf /orig/upstream.tar --no-same-owner
+	{
+		printf 'Description: files of upstream branch %s at commit %s\n' "$UPSTREAM_ZWEIG" "${UPSTREAM_COMMIT%"${UPSTREAM_COMMIT#???????}"}"
+		printf ' The files of these paths replace those of the same name or are added (a directory is taken as a\n'
+		printf ' whole):\n'
+		printf '%s\n' "$UPSTREAM_PFADE" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d; s/^/ /'
+		printf 'Origin: upstream, %s commit %s\n' "$UPSTREAM_GIT" "$UPSTREAM_COMMIT"
+		printf 'Forwarded: not-needed\n'
+	} | quilt header -r > /dev/null
+	auffrischen
+	echo "$P ok ($(wc -l < $U) Dateien von Upstream ${UPSTREAM_COMMIT%"${UPSTREAM_COMMIT#???????}"}, $(wc -l < $B/upstream.weg) entfallen)" >> /out/patches.txt
+	rm -f $U $B/upstream.weg
+fi
 # 1. Zusaetzliche Dateien als eigener Patch (<quelle>/dateien/, Kopf aus DATEIEN_KOPF in paket.conf)
 if [ -n "$(find /dateien -type f 2>/dev/null | head -1)" ]; then
 	P=$Z/0000-$Z-files.patch
@@ -103,7 +132,7 @@ cat /out/patches.txt
 if [ "$MODUS" = nachziehen ]; then
 	mkdir -p /out/patches-neu
 	for p in debian/patches/$Z/*.patch; do
-		case "$p" in */0000-$Z-files.patch) continue ;; esac
+		case "$p" in */0000-$Z-files.patch|*/0000-$Z-upstream.patch) continue ;; esac
 		[ -f "$p" ] && cp "$p" /out/patches-neu/
 	done
 fi

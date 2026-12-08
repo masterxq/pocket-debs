@@ -35,6 +35,7 @@ the Motorola Moto G60s ("lisbon"); device specific parts keep the device name (e
 | powerdevil | one controller keeps the wake state (Awake: display on, Dark: display off, Suspending) and publishes it over D-Bus (`org.kde.Solid.PowerManagement.WakeState`: state, last wakeup, `requestDisplay`, `wakeupHandled(cookie)`); a dark period ends when its consumers are done (data from the network, each scheduled wakeup, the modem, a fingerprint touch, the rest of the automatic suspend time after the display turned off) and no inhibition holds it up, also one not enforced yet; `wakeupHandled()` ends the network and the caller's scheduled wakeups; input that does not turn the display on changes nothing; a request for the display during a suspend is done after the resume; a device declares the kind of its wakeups in the udev property `POWERDEVIL_WAKEUP_TYPE` and counts as wakeup source when its event count rose; a fingerprint result of fprintd (`VerifyStatus`) requests the display, a rejected finger unless the device configuration keeps it off; the idle timeouts are registered anew after a wakeup without input; a rejected or aborted suspend is requested again; the screen locker state is read at start; with `LockBeforeTurnOffDisplay` the display turning off on idle locks the screen, as the power button does | the wakeup source detection relied on `wakeup_count`, which only counts with the `/sys/power/wakeup_count` protocol that systemd does not use, so every wakeup turned the display on; after a wakeup without input the automatic suspend never came again on Wayland (KDE bug 524577); several places decided about wakeups without the user on their own: the first input event ended a dark wakeup even with the display off, after a scheduled wakeup the phone stayed awake for 30 s even when the service that asked for it was done, after the display turned off the phone stayed awake until the idle timeout counted from the last input, and other components had to guess the display state; a screen locked at session start counted as unlocked; the display turned off on idle without locking, so a session the screen locker had not locked by its own timeout stayed open behind the dark display |
 | qt6-base | a touch (or pen) press held on a text input widget (QLineEdit, QTextEdit, QPlainTextEdit, editable combo and spin boxes) opens its context menu; widgets with their own touch handling are left alone; upstream fixes e26d5a8e and b4dd5276 (QTBUG-146211): the Wayland plugin enables and disables text input with every change of the focus object, and when the focus object starts or stops accepting input methods | Qt widgets get touch as left button mouse events and had no way to open the context menu by touch: without a hardware keyboard nothing could be pasted into a text field or copied from it; text input stayed enabled after focus moved from a text field to another item of the same window, so the on-screen keyboard stayed open and typing went nowhere; with that fix alone a text field of a web page (Qt WebEngine, Angelfish) opened no on-screen keyboard |
 | qt6-declarative | the hover of a touch point ends when it is released, after the release is delivered, as hover ends when the mouse leaves the window | while a finger is down Qt Quick hovers the item under it, but a release sent no HoverLeave: the item stayed hovered, and a tooltip bound to hovered (buttons in Kirigami, Breeze and applications) opened after a tap or a swipe and stayed open until the next touch elsewhere |
+| qt6-multimedia | Qt Multimedia 6.11 with files of the upstream branch 6.13 (pinned commit, raised by the workflow `upstream`): `src/multimedia/pipewire/` (PipeWire audio, camera through the camera portal, device monitor and video stream, screen capture) as a whole, the helpers under `support/`, the PipeWire, PulseAudio and ALSA backends and the audio system core they need; built with Qt 6.11, cameras come from PipeWire when it is available (`QT_CAMERA_BACKEND=v4l2` selects the V4L2 devices); the build runs the upstream unit tests of the PipeWire files. Camera frames are copied from memory buffers, DMABUF video buffers need Qt Multimedia 6.13 | Qt Multimedia 6.11 found cameras only as V4L2 devices; a phone whose camera sits behind an ISP (libcamera) has none of those, so Qt applications such as Qrca reported no camera. The recipe is dropped once Debian has Qt Multimedia 6.13 |
 | qqc2-breeze-style | upstream fixes from Plasma 6.8 (9877636a, cf94142b, 2c8e706b; KDE bug 526591): the cut, copy and paste toolbar shown after a press and hold works in a TextArea as in a TextField and closes after the action; no error from the selection handles | in touch (tablet) mode a TextArea could not be assigned to the toolbar, which stayed empty and logged an error for every TextArea; the selection handles logged a TypeError whenever they appeared |
 | rust-gst-plugin-gtk4 | upstream fix d346b181 (gst-plugins-rs MR 3429): gtk4paintablesink passes the stride of tiled dmabufs in bytes | the sink handed GTK the tile counts of the video meta as row pitch; MM21 frames of MediaTek video decoders were garbled in every GTK 4 player using the sink (GNOME Showtime) |
 | spacebar | the daemon handles the SMS of every modem and stores the SIM of each message; replies go through the SIM the latest message came in on, else through the default SIM shared with the cellular network settings, never through another SIM than the chosen one; the send button carries the SIM as a badge, pressing and holding it sends one message through another SIM; German translation of the new strings. Built with `TUXLING` (needs kf6-kpeople from here): app and daemon look a number up through the KPeople data sources (`findContacts()`) instead of keeping all contacts, and the chat list and an open conversation follow changed contacts; a participant of a conversation opens the contact in Plasma Phonebook, or its editor for a new contact with the number | the daemon used the first modem only: SMS to the SIM of another modem were lost on dual SIM phones with one ModemManager modem per SIM, and every message went out through the first modem; app and daemon kept a copy of all contacts, and a contact that was changed or deleted kept its old name in notifications and chats until they restarted |
@@ -69,6 +70,17 @@ as missing file `Paket <name>`. Anything missing fails the build unless it match
 `vergleich.txt`. A native Debian package whose version has a meaning can be built under the version
 `<NATIV_FASSUNG>~pd<n>` in the same way, without upstream source.
 
+A Debian recipe can take paths of an upstream commit (`UPSTREAM_GIT`, `UPSTREAM_ZWEIG`, the full `UPSTREAM_COMMIT`
+and its date `UPSTREAM_DATUM`, YYYYMMDD; `./bau.sh anheben` sets them and raises `REVISION`) for a feature of a
+later upstream release, when cherry-picking single commits would not do. `UPSTREAM_PFADE` lists git pathspecs, one
+per line (magic such as `:(glob)` or `:(exclude)` allowed). The build takes them with `git archive` from the commit
+and applies them before all other patches as `0000-pocket-debs-upstream.patch`: their files replace those of the
+same name or are added, and a pathspec that names a directory without wildcards or magic is taken as a whole (files
+below it that upstream does not have are removed). A pathspec that matches nothing fails the build. Changes to the
+Debian patches in those files are overwritten. `patches/` then adapt the upstream files to the Debian version.
+`ENTFAELLT_AB=<version>` names the Debian version from which the recipe is no longer needed; `./bau.sh pruefen`
+reports it (`ENTFAELLT`, exit 3).
+
 A git recipe without `DEBIAN` (and without `DSC_SHA256`, `DEBIAN_PATCHES_AUS`, `debian-patches/`) is for software
 that Debian does not package: the packaging is part of the recipe in `<source>/debian/` (`source/format` 3.0 (quilt);
 no `changelog`, the build writes its only entry). All files there go into the input key. The version is
@@ -96,9 +108,11 @@ Needs Docker; on an amd64 host additionally qemu-user binfmt for arm64, on an ar
 One entry point, non-interactive (comments and messages of the scripts are in German):
 
     ./bau.sh bau <source...>|alle|image [--neu]   # build into the APT repository under $PAKETE_OUT (default out/)
-    ./bau.sh pruefen          # compares our base version with the Debian suite, exit 3 if Debian is newer;
-                              # for git recipes also the head of the upstream branch (no exit 3)
-    ./bau.sh anheben <source...>|alle [<commit>]   # git recipes: move the pin to the branch head or <commit>
+    ./bau.sh pruefen          # compares our base version with the Debian suite, exit 3 if Debian is newer
+                              # or has reached ENTFAELLT_AB; for git recipes and recipes with upstream paths
+                              # also the head of the upstream branch (no exit 3)
+    ./bau.sh anheben <source...>|alle [<commit>]   # git recipes and upstream paths: move the pin to the
+                                                   # branch head or <commit>
     ./bau.sh liste            # packages, versions, state in the repository
     ./bau.sh schluessel <source>   # input key of a package and what goes into it
 
@@ -122,7 +136,7 @@ changing those.
 ## CI (GitHub Actions)
 
 `.github/workflows/bau.yml` builds natively on the `ubuntu-24.04-arm` runner, on every push to `main`, on pull
-requests, weekly and on request (Actions, "Run workflow": extra packages such as `mesa`, or a rebuild without
+requests, twice a week (Monday and Thursday) and on request (Actions, "Run workflow": extra packages such as `mesa`, or a rebuild without
 cache). The build itself is the reusable workflow `.github/workflows/pakete.yml` (plan, stages, APT repository
 artifact, cache upkeep), which a recipe repository calls from its own workflow at the commit of its `pocket-debs`
 submodule (the header of the workflow shows the call); `bau.yml` adds the publishing.
@@ -150,14 +164,14 @@ submodule (the header of the workflow shows the call); `bau.yml` adds the publis
   after a patch change mostly hits the cache. A hit yields the same object file as the compiler, so the cache is not
   part of the input key. `BUILDINFO` records the hit rate (`ccache_treffer`).
 - **Expiry and upkeep.** Cache entries unused for 7 days and artifacts after 90 days (`apt-repo` after 30) are
-  deleted by GitHub; the weekly run keeps the cache in use, and a missing entry is taken over from an artifact or
+  deleted by GitHub; the scheduled runs keep the cache in use, and a missing entry is taken over from an artifact or
   built again. The repository has 10 GB of cache. After every run on `main` the job `pflege` deletes the entries of
   closed pull requests and deleted branches, all compiler caches but the newest per package and branch, and on
   `main` the results of active packages whose key is no longer current.
 
 ### Following Debian
 
-`.github/workflows/nachziehen.yml` runs once a week (and on request). For every active package whose Debian version
+`.github/workflows/nachziehen.yml` runs twice a week (and on request). For every active package whose Debian version
 in the suite is newer than the base of the recipe it runs `./bau.sh nachziehen <source> --uebernehmen` and builds the
 result. If the patches apply and the build succeeds, the changed recipe (`DEBIAN`, `DSC_SHA256`, `REVISION=1`,
 refreshed patches) is committed to `main` and the workflow `bau` is started; it finds the build in the cache and
@@ -165,6 +179,17 @@ publishes it. If not, `main` and the published version stay as they are and an i
 version>` is opened, once per Debian version; the run that later moves the package closes it. A second kind of issue
 reports a patch that was dropped because Debian already contains the change: then the package may no longer be
 needed. Drafts are not moved. "Run workflow" with `probe` tries everything without the commit and without issues.
+
+### Following upstream
+
+`.github/workflows/upstream.yml` runs twice a week (and on request) for the active recipes with `UPSTREAM_GIT`. When
+the upstream branch has moved, it raises the pin (`./bau.sh anheben <source>`) and builds the package, which runs the
+unit tests the recipe enables. If both succeed, the raised recipe is committed to `main` without review and the
+workflow `bau` is started; it finds the build in the cache and publishes it. If not, `main` stays as it is and the
+issue `upstream: <source>` reports the commit and the log (a comment for every further failing commit); the run that
+raises the pin next closes it. A recipe whose `ENTFAELLT_AB` Debian has reached is not raised; the issue
+`<source>: no longer needed` asks to remove it. "Run workflow" with `probe` tries everything without the commit and
+without issues.
 
 Fetch the CI results instead of building (needs an authenticated GitHub CLI `gh`):
 

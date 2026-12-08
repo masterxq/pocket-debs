@@ -1,0 +1,231 @@
+# Follows upstream for Debian recipes that take paths from an upstream commit (UPSTREAM_GIT in paket.conf): twice a
+# week the pin of every such active recipe whose upstream branch moved is raised to the head of the branch
+# (./bau.sh anheben: UPSTREAM_COMMIT, UPSTREAM_DATUM, REVISION + 1) and the package is built. The build runs the
+# upstream unit tests the recipe enables in its packaging. When it succeeds, the raised recipe is committed to main
+# and the workflow bau is started; it takes the build from the cache and publishes it. Nothing is built twice.
+#
+# When the pin cannot be raised or the build or a test fails, main and the published version stay as they are and
+# the issue "upstream: <source>" reports the commit and the log (one open issue per recipe, a comment for every
+# further failing commit). The run that raises the pin next closes it.
+#
+# A recipe whose ENTFAELLT_AB version Debian has reached (./bau.sh pruefen: ENTFAELLT) is not raised any more; the
+# issue "<source>: no longer needed" asks to remove it.
+#
+# "Run workflow" with probe: everything except the commit to main, the start of bau and the issues.
+name: upstream
+
+on:
+  schedule:
+    - cron: '53 0 * * 1,4'
+  workflow_dispatch:
+    inputs:
+      probe:
+        description: 'Only try: no commit to main, no issues'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: upstream
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: plan
+        run: |
+          set -eu
+          export PAKETE_OUT=$RUNNER_TEMP/out
+          rc=0; ./bau.sh pruefen > pruefen.txt 2> pruefen.err || rc=$?
+          cat pruefen.txt
+          [ $rc = 0 ] || [ $rc = 3 ] || { cat pruefen.err; echo "::error::bau.sh pruefen failed"; exit 1; }
+          aktiv=" $(./bau.sh namen alle | tr '\n' ' ') "
+          upstream() { grep -q '^UPSTREAM_GIT=.' "$1/paket.conf"; }
+          qs=$(awk '/\.\/bau\.sh anheben / && !/ENTFAELLT:/ {print $1}' pruefen.txt | while read -r q; do
+            case $aktiv in *" $q "*) upstream "$q" && echo "$q" ;; esac; done)
+          weg=$(awk '/ENTFAELLT:/ {print $1}' pruefen.txt | while read -r q; do upstream "$q" && echo "$q"; done)
+          matrix=$(printf '%s\n' $qs | jq -Rsc 'split("\n") | map(select(length > 0) | {quelle: .})')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          { echo '```'; cat pruefen.txt; echo '```'; echo "to raise: ${qs:-nothing}"; echo "no longer needed: ${weg:-nothing}"; } >> "$GITHUB_STEP_SUMMARY"
+          [ "${{ inputs.probe == true }}" = false ] || exit 0
+          for q in $weg; do
+            titel="$q: no longer needed"
+            [ -z "$(gh issue list --state open --limit 200 --json title --jq ".[] | select(.title == \"$titel\") | .title")" ] || continue
+            { echo "Debian $(awk -v q="$q" '$1 == q {print $3}' pruefen.txt) reached ENTFAELLT_AB of \`$q\`: the upstream paths of the recipe are in Debian now. Remove the recipe (and its package from the registry: \`./registry.sh entfernen\`)."
+              echo; echo '```'; grep "^$q " pruefen.txt; echo '```'; } | gh issue create --title "$titel" --body-file -
+          done
+
+  anheben:
+    needs: plan
+    if: ${{ needs.plan.outputs.matrix != '[]' }}
+    name: ${{ matrix.quelle }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    permissions:
+      contents: read
+      issues: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      Q: ${{ matrix.quelle }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: paths
+        run: |
+          echo "PAKETE_OUT=$RUNNER_TEMP/out" >> "$GITHUB_ENV"
+          echo "PAKETE_ERGEBNIS=$RUNNER_TEMP/ergebnis" >> "$GITHUB_ENV"
+      - name: raise the pin to the head of the upstream branch
+        id: an
+        run: |
+          set -eu
+          alt=$(sed -n 's/^UPSTREAM_COMMIT=//p' "$Q/paket.conf")
+          ./bau.sh anheben "$Q" 2>&1 | tee "$RUNNER_TEMP/anheben.txt"
+          neu=$(sed -n 's/^UPSTREAM_COMMIT=//p' "$Q/paket.conf")
+          [ "$neu" != "$alt" ] || { echo "::error::$Q: the pin did not move"; exit 1; }
+          echo "alt=$alt" >> "$GITHUB_OUTPUT"
+          echo "neu=$neu" >> "$GITHUB_OUTPUT"
+          echo "zweig=$(sed -n 's/^UPSTREAM_ZWEIG=//p' "$Q/paket.conf")" >> "$GITHUB_OUTPUT"
+          echo "git=$(sed -n 's/^UPSTREAM_GIT=//p' "$Q/paket.conf")" >> "$GITHUB_OUTPUT"
+      - name: ccache restore
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/out/ccache/${{ matrix.quelle }}
+          key: ccache-${{ matrix.quelle }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-${{ matrix.quelle }}-
+      - name: build and run the upstream unit tests
+        id: bau
+        env:
+          PAKETE_TIMEOUT: '20400'
+          PAKETE_CCACHE_MAX: 1500M
+        run: |
+          set -o pipefail
+          ./bau.sh bau "$Q" --neu 2>&1 | tee "$RUNNER_TEMP/bau.txt"
+      - name: ccache save
+        if: ${{ always() && steps.an.outcome == 'success' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/out/ccache/${{ matrix.quelle }}
+          key: ccache-${{ matrix.quelle }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: check
+        id: check
+        run: |
+          set -eu
+          E=$PAKETE_ERGEBNIS/$Q
+          K=$(./bau.sh schluessel "$Q" | sed -n 's/^schluessel=//p')
+          grep -qx "schluessel=$K" "$E/STAND" || { echo "::error::$Q: key in STAND differs from $K"; exit 1; }
+          (cd "$E" && sha256sum -c --quiet SHA256SUMS)
+          echo "schluessel=$K" >> "$GITHUB_OUTPUT"
+          # the raised recipe as a patch for the job that commits it
+          mkdir -p "$RUNNER_TEMP/rezept"
+          git add -A "$Q"
+          git diff --cached --binary > "$RUNNER_TEMP/rezept/$Q.patch"
+          { echo "zweig=${{ steps.an.outputs.zweig }}"; echo "neu=${{ steps.an.outputs.neu }}"
+            echo "fassung=$(sed -n 's/^fassung=//p' "$E/STAND")"; } > "$RUNNER_TEMP/rezept/$Q.txt"
+          { echo "### $Q: upstream ${{ steps.an.outputs.zweig }} ${{ steps.an.outputs.neu }}"; echo '```'
+            cat "$RUNNER_TEMP/anheben.txt"; grep -E '^(Upstream |pocket-debs/)|tests? (passed|failed)|Totals:' "$RUNNER_TEMP/bau.txt" || true
+            echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      # the workflow bau finds the build under the same key and does not build again
+      - uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/ergebnis/${{ matrix.quelle }}
+          key: paket-${{ matrix.quelle }}-${{ steps.check.outputs.schluessel }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rezept-${{ matrix.quelle }}
+          path: ${{ runner.temp }}/rezept/
+          if-no-files-found: error
+          retention-days: 7
+      - if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: log-${{ matrix.quelle }}
+          path: |
+            ${{ runner.temp }}/anheben.txt
+            ${{ runner.temp }}/bau.txt
+            ${{ runner.temp }}/out/bau/${{ matrix.quelle }}/
+          if-no-files-found: ignore
+          retention-days: 14
+      - name: issues
+        if: ${{ always() && !inputs.probe }}
+        env:
+          ERFOLG: ${{ job.status == 'success' }}
+          ALT: ${{ steps.an.outputs.alt }}
+          NEU: ${{ steps.an.outputs.neu }}
+          ZWEIG: ${{ steps.an.outputs.zweig }}
+          UGIT: ${{ steps.an.outputs.git }}
+          LAUF: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -eu
+          titel="upstream: $Q"
+          offen=$(gh issue list --state open --limit 200 --json number,title --jq ".[] | select(.title == \"$titel\") | .number")
+          if [ "$ERFOLG" = true ]; then
+            for n in $offen; do gh issue close "$n" --comment "Raised to ${NEU:0:12} and built by $LAUF."; done
+            exit 0
+          fi
+          { if [ -z "$NEU" ] || [ "$NEU" = "$ALT" ]; then echo "Raising the pin of \`$Q\` failed. Log: $LAUF"
+            else echo "\`$Q\` with upstream $ZWEIG at ${NEU:0:12} (pin ${ALT:0:12}, ${UGIT%.git}/compare/$ALT...$NEU) did not build or failed its unit tests. main and the published version are unchanged. Log: $LAUF"; fi
+            echo; echo "By hand: \`./bau.sh anheben $Q\`, adapt \`$Q/patches/\` or \`UPSTREAM_PFADE\`, \`./bau.sh bau $Q\`, push."
+            echo; echo '```'; tail -60 "$RUNNER_TEMP/bau.txt" 2>/dev/null || tail -20 "$RUNNER_TEMP/anheben.txt" 2>/dev/null || true; echo '```'; } > "$RUNNER_TEMP/bericht.md"
+          if [ -n "$offen" ]; then
+            gh issue comment "${offen%% *}" --body-file "$RUNNER_TEMP/bericht.md"
+          else
+            gh issue create --title "$titel" --body-file "$RUNNER_TEMP/bericht.md"
+          fi
+
+  uebernehmen:
+    needs: anheben
+    if: ${{ always() && needs.anheben.result != 'skipped' && !inputs.probe }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          pattern: rezept-*
+          path: ${{ runner.temp }}/rezept
+          merge-multiple: true
+      - name: commit the raised recipes to main and start bau
+        run: |
+          set -eu
+          ls "$RUNNER_TEMP"/rezept/*.patch > /dev/null 2>&1 || { echo "nothing was raised"; exit 0; }
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for p in "$RUNNER_TEMP"/rezept/*.patch; do
+            q=$(basename "$p" .patch); t=$RUNNER_TEMP/rezept/$q.txt
+            # main may have moved while the packages were built: a recipe changed in the meantime is left alone
+            git apply --index "$p" || { echo "::warning::$q: the recipe on main changed in the meantime, not committed"; git reset -q --hard; continue; }
+            neu=$(sed -n 's/^neu=//p' "$t")
+            git commit -q -m "$q: upstream $(sed -n 's/^zweig=//p' "$t") ${neu:0:12}" \
+              -m "Raised by the workflow upstream: built with the upstream unit tests as $(sed -n 's/^fassung=//p' "$t")."
+            echo "- $q: $(sed -n 's/^fassung=//p' "$t")" >> "$GITHUB_STEP_SUMMARY"
+          done
+          [ -n "$(git log --oneline origin/main..HEAD)" ] || exit 0
+          git push origin HEAD:main || { git pull -q --rebase origin main; git push origin HEAD:main; }
+          # a push with the token of the workflow does not start other workflows
+          gh workflow run bau.yml --ref main
