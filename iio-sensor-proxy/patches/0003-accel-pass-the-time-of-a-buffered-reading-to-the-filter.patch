@@ -1,0 +1,197 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:00 +0100
+Subject: [PATCH] accel: pass the time of a buffered reading to the orientation filter
+Description:
+ The filter took the time a reading reached the daemon. Readings that
+ arrive together, such as several scans from one read of the buffer,
+ then shared one time.
+ .
+ Read the buffer timestamps in CLOCK_MONOTONIC (current_timestamp_clock)
+ and pass the timestamp of each scan with the readings; drivers without
+ one leave the time at 0 and the daemon takes the time of arrival.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: no
+License: GPL-3 (as the patched files)
+Last-Update: 2026-12-09
+---
+diff --git a/src/drivers.h b/src/drivers.h
+index 5e0347c..1cb0f5a 100644
+--- a/src/drivers.h
++++ b/src/drivers.h
+@@ -32,6 +32,8 @@ typedef struct {
+ 	int accel_y;
+ 	int accel_z;
+ 	AccelScale scale;
++	/* CLOCK_MONOTONIC time of the reading in µs, 0 if the driver does not know it */
++	gint64 time_us;
+ } AccelReadings;
+ 
+ typedef struct {
+diff --git a/src/drv-iio-buffer-accel.c b/src/drv-iio-buffer-accel.c
+index b9c045a..7304a77 100644
+--- a/src/drv-iio-buffer-accel.c
++++ b/src/drv-iio-buffer-accel.c
+@@ -20,6 +20,7 @@
+ typedef struct {
+ 	guint              watch_id;
+ 	int                fd;
++	gboolean           monotonic;
+ 
+ 	GUdevDevice *dev;
+ 	char *dev_path;
+@@ -35,9 +36,10 @@ process_scan (char *scan, SensorDevice *sensor_device)
+ 	DrvData *drv_data = (DrvData *) sensor_device->priv;
+ 	int accel_x, accel_y, accel_z;
+ 	gboolean present_x, present_y, present_z;
+-	AccelReadings readings;
++	AccelReadings readings = { 0 };
+ 	AccelVec3 tmp;
+ 	AccelScale scale;
++	gint64 timestamp_ns;
+ 
+ 	process_scan_1(scan, drv_data->buffer_data, "in_accel_x", &accel_x, &scale.x, &present_x);
+ 	process_scan_1(scan, drv_data->buffer_data, "in_accel_y", &accel_y, &scale.y, &present_y);
+@@ -59,6 +61,8 @@ process_scan (char *scan, SensorDevice *sensor_device)
+ 	readings.accel_y = tmp.y;
+ 	readings.accel_z = tmp.z;
+ 	copy_accel_scale (&readings.scale, scale);
++	if (drv_data->monotonic && process_scan_timestamp (scan, drv_data->buffer_data, &timestamp_ns))
++		readings.time_us = timestamp_ns / 1000;
+ 	sensor_device->callback_func (sensor_device, (gpointer) &readings, sensor_device->user_data);
+ }
+ 
+@@ -118,6 +122,8 @@ iio_buffer_accel_set_polling (SensorDevice *sensor_device,
+ 	}
+ 
+ 	if (state) {
++		/* Scan timestamps in the clock of g_get_monotonic_time() */
++		drv_data->monotonic = iio_set_timestamp_clock (drv_data->buffer_data, "monotonic");
+ 		enable_ring_buffer (drv_data->buffer_data);
+ 		drv_data->fd = open (drv_data->dev_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+ 		if (drv_data->fd < 0) {
+diff --git a/src/drv-iio-poll-accel.c b/src/drv-iio-poll-accel.c
+index 3841d78..9db5fca 100644
+--- a/src/drv-iio-poll-accel.c
++++ b/src/drv-iio-poll-accel.c
+@@ -34,7 +34,7 @@ poll_orientation (gpointer user_data)
+ 	SensorDevice *sensor_device = user_data;
+ 	DrvData *drv_data = (DrvData *) sensor_device->priv;
+ 	int accel_x, accel_y, accel_z;
+-	AccelReadings readings;
++	AccelReadings readings = { 0 };
+ 	AccelVec3 tmp;
+ 
+ 	accel_x = g_udev_device_get_sysfs_attr_as_int_uncached (drv_data->dev, "in_accel_x_raw");
+diff --git a/src/drv-input-accel.c b/src/drv-input-accel.c
+index a6eab9f..2605c22 100644
+--- a/src/drv-input-accel.c
++++ b/src/drv-input-accel.c
+@@ -124,7 +124,7 @@ accelerometer_changed (gpointer user_data)
+ 	int accel_x = 0, accel_y = 0, accel_z = 0;
+ 	g_auto(IioFd) fd = -1;
+ 	int r;
+-	AccelReadings readings;
++	AccelReadings readings = { 0 };
+ 	AccelVec3 tmp;
+ 
+ 	fd = open (drv_data->dev_path, O_RDONLY|O_CLOEXEC);
+diff --git a/src/drv-ssc-accel.c b/src/drv-ssc-accel.c
+index 4130657..ffac5db 100644
+--- a/src/drv-ssc-accel.c
++++ b/src/drv-ssc-accel.c
+@@ -53,7 +53,7 @@ measurement_cb (SSCSensorAccelerometer *sensor, gfloat accel_x, gfloat accel_y,
+ {
+ 	SensorDevice *sensor_device = user_data;
+ 	DrvData *drv_data = (DrvData *) sensor_device->priv;
+-	AccelReadings readings;
++	AccelReadings readings = { 0 };
+ 	AccelVec3 tmp;
+ 
+ 	tmp.x = accel_x;
+diff --git a/src/iio-buffer-utils.c b/src/iio-buffer-utils.c
+index 29163ee..e43accc 100644
+--- a/src/iio-buffer-utils.c
++++ b/src/iio-buffer-utils.c
+@@ -561,6 +561,53 @@ process_scan_1 (char              *data,
+ 		g_warning ("IIO channel '%s' could not be found", ch_name);
+ }
+ 
++/**
++ * process_scan_timestamp() - get the timestamp of a scan
++ * @data:               pointer to the start of the scan
++ * @buffer_data:        Buffer information
++ * @timestamp_ns:       timestamp in ns, in the clock of current_timestamp_clock
++ *
++ * Returns: whether the scan has a timestamp
++ **/
++gboolean
++process_scan_timestamp (char          *data,
++			BufferDrvData *buffer_data,
++			gint64        *timestamp_ns)
++{
++	int k;
++
++	for (k = 0; k < buffer_data->channels_count; k++) {
++		struct iio_channel_info *info = buffer_data->channels[k];
++		guint64 input;
++
++		if (strcmp (info->name, "in_timestamp") != 0)
++			continue;
++		if (info->bytes != 8)
++			return FALSE;
++
++		memcpy (&input, data + info->location, sizeof (input));
++		input = info->be ? GUINT64_FROM_BE (input) : GUINT64_FROM_LE (input);
++		*timestamp_ns = (gint64) input;
++		return TRUE;
++	}
++
++	return FALSE;
++}
++
++/**
++ * iio_set_timestamp_clock() - choose the clock of the buffer timestamps
++ * @buffer_data:        Buffer information
++ * @clock:              clock name, as accepted by current_timestamp_clock
++ *
++ * Returns: whether the device takes the clock
++ **/
++gboolean
++iio_set_timestamp_clock (BufferDrvData *buffer_data,
++			 const char    *clock)
++{
++	return write_sysfs_string_and_verify ("current_timestamp_clock", buffer_data->dev_dir_name, clock) == 0;
++}
++
+ /**
+  * iio_round_sampling_frequency: Round sampling_frequency to a supported value
+  * @dev: the IIO device to round the sampling frequency for
+diff --git a/src/iio-buffer-utils.h b/src/iio-buffer-utils.h
+index 2b95625..207a73c 100644
+--- a/src/iio-buffer-utils.h
++++ b/src/iio-buffer-utils.h
+@@ -39,6 +39,11 @@ void process_scan_1                    (char              *data,
+ 				        int               *ch_val,
+ 				        gdouble           *ch_scale,
+ 				        gboolean          *ch_present);
++gboolean process_scan_timestamp        (char              *data,
++				        BufferDrvData     *buffer_data,
++				        gint64            *timestamp_ns);
++gboolean iio_set_timestamp_clock       (BufferDrvData     *buffer_data,
++				        const char        *clock);
+ gboolean iio_fixup_sampling_frequency  (GUdevDevice *dev);
+ char *get_trigger_name                 (GUdevDevice *device);
+ 
+diff --git a/src/iio-sensor-proxy.c b/src/iio-sensor-proxy.c
+index f7d17c6..15cc961 100644
+--- a/src/iio-sensor-proxy.c
++++ b/src/iio-sensor-proxy.c
+@@ -863,7 +863,7 @@ accel_changed_func (SensorDevice *sensor_device,
+ 
+ 	orientation = orientation_filter_update (data->orientation_filter,
+ 						 data->previous_orientation,
+-						 g_get_monotonic_time (),
++						 readings->time_us ? readings->time_us : g_get_monotonic_time (),
+ 						 readings->accel_x, readings->accel_y, readings->accel_z,
+ 						 readings->scale);
+ 
