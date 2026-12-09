@@ -6,6 +6,10 @@
 # <debian>+pd<n>) und Git (GIT= und COMMIT= dazu: Quelltext eines Upstream-Commits mit der Paketierung des
 # Debian-Quellpakets, Fassung [<epoche>:]<git_fassung>.git<datum>.<commit>-0pd<n>; siehe bau-innen-git.sh). Ein
 # Git-Rezept ohne DEBIAN bringt seine Paketierung selbst mit (<quelle>/debian/), fuer Software, die Debian nicht hat.
+# Ein Debian-Rezept kann zusaetzlich Pfade eines Upstream-Commits uebernehmen (UPSTREAM_GIT, UPSTREAM_ZWEIG,
+# UPSTREAM_COMMIT, UPSTREAM_DATUM, UPSTREAM_PFADE: Git-Pathspecs, eine je Zeile): ihre Dateien gehen wie die aus
+# <quelle>/dateien/ in den Patch 0000-pocket-debs-files.patch (ersetzen die gleichnamigen, kommen dazu).
+# ENTFAELLT_AB=<fassung>: ab dieser Debian-Fassung meldet pruefen das Rezept als entbehrlich.
 # Rezepte koennen in einem anderen Repository liegen (PAKETE_REZEPTE=<ordner> mit pakete.conf und <quelle>/paket.conf);
 # Dockerfile und bau-innen*.sh kommen immer von hier.
 #
@@ -15,11 +19,13 @@
 #                                                  fertige Pakete aus der CI (GitHub Actions, Artefakt je Paket, gh)
 #                                                  pruefen und ins Repo legen, statt sie zu bauen
 #   ./bau.sh einlegen <ordner...>                 Ergebnisordner (PAKETE_ERGEBNIS oder ein CI-Artefakt) ins Repo
-#   ./bau.sh pruefen                              Debian-Fassung der Suite mit unserer Basis vergleichen (rc 3: neuer);
-#                                                  Git-Rezepte: dazu der Stand des Upstream-Zweigs (nur Meldung)
+#   ./bau.sh pruefen                              Debian-Fassung der Suite mit unserer Basis vergleichen (rc 3: neuer,
+#                                                  oder ENTFAELLT_AB erreicht); Git-Rezepte und Rezepte mit
+#                                                  UPSTREAM_GIT: dazu der Stand des Upstream-Zweigs (nur Meldung)
 #   ./bau.sh anheben <quelle...>|alle [<commit>]  Git-Rezepte: COMMIT auf den Kopf von GIT_ZWEIG (oder <commit>)
-#                                                  heben, GIT_DATUM, GIT_FASSUNG und REVISION=1 setzen; Rezepte,
-#                                                  die darauf bauen (BAUT_AUF), bekommen eine neue REVISION
+#                                                  heben, GIT_DATUM, GIT_FASSUNG und REVISION=1 setzen; Rezepte mit
+#                                                  UPSTREAM_GIT: UPSTREAM_COMMIT und UPSTREAM_DATUM, REVISION + 1;
+#                                                  Rezepte, die darauf bauen (BAUT_AUF), bekommen eine neue REVISION
 #   ./bau.sh nachziehen <quelle> [<fassung>] [--suite <suite>] [--uebernehmen]
 #                                                  neue Debian-Fassung holen, Patches darauf anwenden (ohne Bau);
 #                                                  --uebernehmen schreibt paket.conf und aufgefrischte Patches
@@ -90,6 +96,7 @@ lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf; ART=deb
 	[ -f "$R/$q/paket.conf" ] || fehler "unbekanntes Paket $q ($R/$q/paket.conf fehlt)"
 	QUELLE= DEBIAN= DSC_SHA256= REVISION= OPTIONEN=nocheck PROFILE= BAUART=source,any IMAGE= IMAGE_AN=0 STATUS=aktiv DATEIEN_KOPF= CHANGELOG= PRUEFEN= FEHLT_ERLAUBT=
 	GIT= COMMIT= GIT_ZWEIG=master GIT_FASSUNG= GIT_DATUM= NATIV_FASSUNG= DEBIAN_PATCHES_AUS= BAUT_AUF=
+	UPSTREAM_GIT= UPSTREAM_ZWEIG= UPSTREAM_COMMIT= UPSTREAM_DATUM= UPSTREAM_PFADE= ENTFAELLT_AB=
 	. "$R/$q/paket.conf"
 	PAKETIERUNG=debian
 	[ "$QUELLE" = "$q" ] || fehler "$q/paket.conf: QUELLE=$QUELLE passt nicht zum Ordner"
@@ -112,6 +119,7 @@ lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf; ART=deb
 			[ -z "$DSC_SHA256$DEBIAN_PATCHES_AUS" ] || fehler "$q/paket.conf: DSC_SHA256 und DEBIAN_PATCHES_AUS nur mit DEBIAN"
 			[ ! -d "$R/$q/debian-patches" ] || fehler "$q: debian-patches/ nur mit DEBIAN (eigene Paketierung direkt in $q/debian/ aendern)"
 		fi
+		[ -z "$UPSTREAM_GIT" ] || fehler "$q/paket.conf: UPSTREAM_GIT nur in Debian-Rezepten (ein Git-Rezept nimmt den ganzen Commit)"
 		UPSTREAM_FASSUNG=$GIT_FASSUNG.git$GIT_DATUM.${COMMIT:0:7}
 		FASSUNG=$e$UPSTREAM_FASSUNG-0$VERSION_TAG$REVISION
 	elif [ -n "$NATIV_FASSUNG" ]; then
@@ -124,6 +132,19 @@ lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf; ART=deb
 	else
 		ART=debian
 		[ -n "$DEBIAN" ] || fehler "$q/paket.conf: DEBIAN fehlt"
+		if [ -n "$UPSTREAM_GIT" ]; then
+			# Pfade aus einem Upstream-Commit auf der Debian-Quelle
+			[[ $UPSTREAM_COMMIT =~ ^[0-9a-f]{40}$ ]] || fehler "$q/paket.conf: UPSTREAM_COMMIT ist keine volle Commit-ID"
+			[[ $UPSTREAM_DATUM =~ ^[0-9]{8}$ ]] || fehler "$q/paket.conf: UPSTREAM_DATUM (JJJJMMTT) fehlt"
+			[ -n "$UPSTREAM_ZWEIG" ] || fehler "$q/paket.conf: UPSTREAM_ZWEIG fehlt"
+			[ -n "${UPSTREAM_PFADE//[[:space:]]/}" ] || fehler "$q/paket.conf: UPSTREAM_PFADE fehlt"
+			# DEP-3-Kopf des Datei-Patches, der die Upstream-Dateien traegt
+			[ -n "$DATEIEN_KOPF" ] || DATEIEN_KOPF="Description: files of upstream branch $UPSTREAM_ZWEIG at commit ${UPSTREAM_COMMIT:0:12}
+ The files of these paths replace those of the same name or are added:
+$(printf '%s\n' "$UPSTREAM_PFADE" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d; s/^/ /')
+Origin: upstream, $UPSTREAM_GIT commit $UPSTREAM_COMMIT
+Forwarded: not-needed"
+		fi
 		FASSUNG=$DEBIAN+$VERSION_TAG$REVISION
 	fi
 	FASSUNG=$FASSUNG${PAKETE_TEST:+~test.${PAKETE_TEST:0:7}}
@@ -194,6 +215,28 @@ git_holen() {   # git_holen <ziel>: <ziel>/<quelle>_<upstream>.orig.tar.xz aus C
 	fi
 	git -C "$g" archive --format=tar --prefix="$QUELLE-$UPSTREAM_FASSUNG/" "$COMMIT" | xz -6 -T1 > "$1/$f.part"
 	mv "$1/$f.part" "$1/$f"
+}
+
+# Pfade eines Upstream-Commits fuer ein Debian-Rezept (UPSTREAM_*): dasselbe flache Bare-Repository je Quelle,
+# git archive mit den Pathspecs aus UPSTREAM_PFADE (einer je Zeile), ausgepackt in den Ordner der zusaetzlichen
+# Dateien (vor <quelle>/dateien/, die gewinnen). Ein Pathspec, der nichts mehr trifft, ist ein Fehler (Upstream hat
+# Dateien verschoben: Pfade anpassen).
+upstream_holen() {   # upstream_holen <ziel>: Dateien unter <ziel>/
+	local g=$O/git/$QUELLE.git p
+	local -a ps=()
+	[ -d "$g" ] || git init -q --bare "$g"
+	if ! git -C "$g" cat-file -e "$UPSTREAM_COMMIT^{commit}" 2> /dev/null; then
+		echo "hole $UPSTREAM_GIT $UPSTREAM_COMMIT"
+		timeout 1800 git -C "$g" fetch -q --depth 1 "$UPSTREAM_GIT" "$UPSTREAM_COMMIT" \
+			|| fehler "$QUELLE: $UPSTREAM_COMMIT aus $UPSTREAM_GIT nicht ladbar"
+	fi
+	while read -r p; do [ -z "$p" ] || ps+=("$p"); done <<< "$UPSTREAM_PFADE"
+	git -C "$g" archive --format=tar "$UPSTREAM_COMMIT" -- "${ps[@]}" > "$1.upstream.tar" \
+		|| fehler "$QUELLE: UPSTREAM_PFADE passen nicht auf $UPSTREAM_COMMIT"
+	mkdir -p "$1"
+	tar -xf "$1.upstream.tar" -C "$1" --no-same-owner --mode=u+rw,go+r
+	echo "Upstream ${UPSTREAM_COMMIT:0:7}: $(tar -tf "$1.upstream.tar" | grep -vc '/$') Dateien"
+	rm -f "$1.upstream.tar"
 }
 
 # ---------------- Rezepte, die auf anderen bauen (BAUT_AUF) ----------------
@@ -330,6 +373,7 @@ bau() {   # bau <quelle> <neu 0|1>
 	rm -rf "$W"; mkdir -p "$W/out" "$W/dateien" "$W/orig"
 	# eigene Paketierung: kein Debian-Quellpaket, /dl bleibt leer
 	if [ "$PAKETIERUNG" = eigen ]; then D=$W/dl; mkdir -p "$D"; else quelle_holen; fi
+	[ -z "$UPSTREAM_GIT" ] || upstream_holen "$W/dateien"
 	dateien_kopieren "$W/dateien"
 	schluessel_teile > "$W/EINGABEN"
 	local innen=bau-innen.sh apt="deb $APT_OPT$APT_BASIS $SUITE main" eigen= alle=
@@ -468,15 +512,18 @@ pruefen() {
 		elif [ "$v" = - ]; then s="nicht in $SUITE"
 		elif [ "$v" = "$DEBIAN" ]; then s=aktuell
 		elif [ "$ART" = git ]; then s="Paketierung neuer: DEBIAN und DSC_SHA256 in $q/paket.conf von Hand heben"
+		elif [ -n "$ENTFAELLT_AB" ] && dpkg --compare-versions "$v" ge "$ENTFAELLT_AB"; then
+			s="ENTFAELLT: Debian hat $v (>= $ENTFAELLT_AB), Rezept $q entfernen"; rc=3
 		elif dpkg --compare-versions "$v" gt "$DEBIAN"; then s="NEUER: ./bau.sh nachziehen $q"; rc=3
 		else s="aelter in Debian"; fi
-		# Git-Rezepte: Stand des Upstream-Zweigs (nur Meldung, kein rc 3)
-		if [ -n "$GIT" ]; then
-			local kopf
-			kopf=$(timeout 60 git ls-remote "$GIT" "refs/heads/$GIT_ZWEIG" 2> /dev/null | cut -c1-40)
-			if [ -z "$kopf" ]; then s="$s; $GIT_ZWEIG nicht abfragbar"
-			elif [ "$kopf" = "$COMMIT" ]; then s="$s; $GIT_ZWEIG unveraendert"
-			else s="$s; $GIT_ZWEIG jetzt ${kopf:0:7} (Pin ${COMMIT:0:7}): ./bau.sh anheben $q"; fi
+		# Git-Rezepte und Rezepte mit Upstream-Pfaden: Stand des Upstream-Zweigs (nur Meldung, kein rc 3)
+		local ug=$GIT uz=$GIT_ZWEIG uc=$COMMIT kopf
+		[ -z "$UPSTREAM_GIT" ] || { ug=$UPSTREAM_GIT uz=$UPSTREAM_ZWEIG uc=$UPSTREAM_COMMIT; }
+		if [ -n "$ug" ]; then
+			kopf=$(timeout 60 git ls-remote "$ug" "refs/heads/$uz" 2> /dev/null | cut -c1-40)
+			if [ -z "$kopf" ]; then s="$s; $uz nicht abfragbar"
+			elif [ "$kopf" = "$uc" ]; then s="$s; $uz unveraendert"
+			else s="$s; $uz jetzt ${kopf:0:7} (Pin ${uc:0:7}): ./bau.sh anheben $q"; fi
 		fi
 		printf '%-14s %-22s %-22s %s\n' "$q" "${DEBIAN:--}" "$v" "$s"
 	done < <(debian_fassung "$SUITE" $qs)
@@ -500,8 +547,27 @@ print(v)'
 }
 anheben_eins() {   # anheben_eins <quelle> [<commit>]: neuen Commit eintragen; rc 0 geaendert, 4 unveraendert
 	lade_conf "$1"
-	[ -n "$GIT" ] || fehler "$1 ist kein Git-Rezept"
+	[ -n "$GIT$UPSTREAM_GIT" ] || fehler "$1 ist kein Git-Rezept und hat keine Upstream-Pfade"
 	local c=${2:-} g=$O/git/$QUELLE.git d v
+	if [ -n "$UPSTREAM_GIT" ]; then
+		# Upstream-Pfade eines Debian-Rezepts: die Fassung bleibt <debian>+pd<n>, also neue REVISION
+		[ -d "$g" ] || git init -q --bare "$g"
+		if [ -z "$c" ]; then
+			timeout 900 git -C "$g" fetch -q --depth 1 "$UPSTREAM_GIT" "refs/heads/$UPSTREAM_ZWEIG" \
+				|| fehler "$QUELLE: $UPSTREAM_ZWEIG aus $UPSTREAM_GIT nicht ladbar"
+			c=$(git -C "$g" rev-parse FETCH_HEAD)
+		else
+			git -C "$g" cat-file -e "$c^{commit}" 2> /dev/null || timeout 900 git -C "$g" fetch -q --depth 1 "$UPSTREAM_GIT" "$c" \
+				|| fehler "$QUELLE: $c aus $UPSTREAM_GIT nicht ladbar (volle Commit-ID angeben)"
+			c=$(git -C "$g" rev-parse "$c^{commit}")
+		fi
+		if [ "$c" = "$UPSTREAM_COMMIT" ]; then echo "$QUELLE: unveraendert ${c:0:7}"; return 4; fi
+		d=$(TZ=UTC git -C "$g" log -1 --date=format-local:%Y%m%d --format=%cd "$c")
+		sed -i -e "s|^UPSTREAM_COMMIT=.*|UPSTREAM_COMMIT=$c|" -e "s|^UPSTREAM_DATUM=.*|UPSTREAM_DATUM=$d|" \
+			-e "s|^REVISION=.*|REVISION=$((REVISION + 1))|" "$R/$QUELLE/paket.conf"
+		echo "$QUELLE: ${UPSTREAM_COMMIT:0:7} -> ${c:0:7} ($UPSTREAM_ZWEIG, $d), REVISION $((REVISION + 1))"
+		return 0
+	fi
 	[ -d "$g" ] || git init -q --bare "$g"
 	if [ -z "$c" ]; then
 		timeout 900 git -C "$g" fetch -q --depth 1 "$GIT" "refs/heads/$GIT_ZWEIG" || fehler "$QUELLE: $GIT_ZWEIG aus $GIT nicht ladbar"
@@ -523,7 +589,7 @@ anheben() {   # anheben <quelle...>|alle [<commit>]
 	local qs= c= a q f geaendert=" " rc
 	for a in "$@"; do
 		case $a in alle) for f in "$R"/*/paket.conf; do
-				q=$(basename "$(dirname "$f")"); ( lade_conf "$q"; [ -n "$GIT" ] && [ "$STATUS" = aktiv ] ) && qs="$qs $q"
+				q=$(basename "$(dirname "$f")"); ( lade_conf "$q"; [ -n "$GIT$UPSTREAM_GIT" ] && [ "$STATUS" = aktiv ] ) && qs="$qs $q"
 			done ;;
 			*) if [[ $a =~ ^[0-9a-f]{7,40}$ ]] && [ ! -d "$R/$a" ]; then c=$a; else qs="$qs $a"; fi ;;
 		esac
@@ -572,6 +638,7 @@ nachziehen() {   # nachziehen <quelle> [<fassung>] [--suite <s>] [--uebernehmen]
 	neu_sum=$(sha256sum < "$O/dl/$q/$oe/${q}_$oe.dsc" | cut -d' ' -f1)
 	local N=$O/nachziehen/$q/$oe W
 	rm -rf "$N"; mkdir -p "$N/out" "$N/dateien"
+	[ -z "$UPSTREAM_GIT" ] || upstream_holen "$N/dateien"
 	dateien_kopieren "$N/dateien"
 	local rc=0
 	docker run --rm -e QUELLE -e DEBIAN="$ziel" -e FASSUNG="$ziel+${VERSION_TAG}1" -e MODUS=nachziehen \
@@ -593,7 +660,7 @@ nachziehen() {   # nachziehen <quelle> [<fassung>] [--suite <s>] [--uebernehmen]
 		elif cmp -s "$p" "$N/out/patches-neu/$n"; then echo "  $n: unveraendert"
 		else echo "  $n: aufgefrischt ($N/out/patches-neu/$n)"; fi
 	done
-	[ -n "$(ls "$N"/out/patches-neu/ 2>/dev/null)" ] || [ -n "$(dateien)" ] \
+	[ -n "$(ls "$N"/out/patches-neu/ 2>/dev/null)" ] || [ -n "$(dateien)" ] || [ -n "$UPSTREAM_GIT" ] \
 		|| echo "HINWEIS: keine Patches mehr noetig, das Paket kann entfallen (Debian-Fassung nehmen)"
 	if [ $ueb = 1 ]; then
 		for p in "$R/$q"/patches/*.patch; do

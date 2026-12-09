@@ -1,0 +1,256 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 20:00:00 +0100
+Subject: [PATCH] workspace: do not rotate the screen while a finger is on a touch screen
+Description:
+ A bump of the device during a swipe or a tap turned the screen. Take a
+ new orientation of the accelerometer only when no finger is on a touch
+ screen and the last touch ended 500 ms ago or more, as Android does; a
+ change that arrives earlier is taken once that holds.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: no
+License: GPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-08
+---
+ src/CMakeLists.txt         |  1 +
+ src/rotationtouchguard.cpp | 70 ++++++++++++++++++++++++++++++++++++++++++++++
+ src/rotationtouchguard.h   | 54 +++++++++++++++++++++++++++++++++++
+ src/workspace.cpp          | 23 +++++++++++++--
+ src/workspace.h            |  4 +++
+ 5 files changed, 149 insertions(+), 3 deletions(-)
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index ac1a3a566..bd46c975b 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -164,6 +164,7 @@ target_sources(kwin PRIVATE
+     qpainter/qpainterswapchain.cpp
+     renderloopdrivenqanimationdriver.cpp
+     resources.qrc
++    rotationtouchguard.cpp
+     rulebooksettings.cpp
+     rules.cpp
+     scene/atlas.cpp
+diff --git a/src/rotationtouchguard.cpp b/src/rotationtouchguard.cpp
+new file mode 100644
+index 000000000..5171b059d
+--- /dev/null
++++ b/src/rotationtouchguard.cpp
+@@ -0,0 +1,70 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "rotationtouchguard.h"
++#include "input.h"
++#include "touch_input.h"
++
++namespace KWin
++{
++
++static constexpr qint64 s_timeAfterTouch = 500; // ms
++
++RotationTouchGuard::RotationTouchGuard()
++{
++    m_timer.setSingleShot(true);
++    connect(&m_timer, &QTimer::timeout, this, &RotationTouchGuard::check);
++}
++
++bool RotationTouchGuard::isHolding() const
++{
++    if (input()->touch()->touchPointCount() > 0) {
++        return true;
++    }
++    return m_lastTouch.isValid() && m_lastTouch.elapsed() < s_timeAfterTouch;
++}
++
++void RotationTouchGuard::waitForRelease()
++{
++    if (!m_timer.isActive()) {
++        check();
++    }
++}
++
++void RotationTouchGuard::check()
++{
++    if (!isHolding()) {
++        Q_EMIT released();
++        return;
++    }
++    if (input()->touch()->touchPointCount() > 0) {
++        m_timer.start(s_timeAfterTouch);
++    } else {
++        m_timer.start(std::max<qint64>(s_timeAfterTouch - m_lastTouch.elapsed(), 1));
++    }
++}
++
++void RotationTouchGuard::touchDown(TouchDownEvent *event)
++{
++    m_lastTouch.start();
++}
++
++void RotationTouchGuard::touchMotion(TouchMotionEvent *event)
++{
++    m_lastTouch.start();
++}
++
++void RotationTouchGuard::touchUp(TouchUpEvent *event)
++{
++    m_lastTouch.start();
++    if (m_timer.isActive() && input()->touch()->touchPointCount() == 0) {
++        m_timer.start(s_timeAfterTouch);
++    }
++}
++
++} // namespace KWin
++
++#include "moc_rotationtouchguard.cpp"
+diff --git a/src/rotationtouchguard.h b/src/rotationtouchguard.h
+new file mode 100644
+index 000000000..d683d8cc9
+--- /dev/null
++++ b/src/rotationtouchguard.h
+@@ -0,0 +1,54 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#pragma once
++
++#include "input_event_spy.h"
++
++#include <QElapsedTimer>
++#include <QObject>
++#include <QTimer>
++
++namespace KWin
++{
++
++/**
++ * Holds back a change of the screen orientation while a finger is on a touch screen and for
++ * 500 ms after the last touch. A bump of the device during a swipe or a tap is no request to
++ * rotate the screen; Android applies the same rule.
++ */
++class RotationTouchGuard : public QObject, public InputEventSpy
++{
++    Q_OBJECT
++
++public:
++    RotationTouchGuard();
++
++    /**
++     * Whether a change of the orientation has to wait.
++     */
++    bool isHolding() const;
++
++    /**
++     * Emits released() once isHolding() is false.
++     */
++    void waitForRelease();
++
++    void touchDown(TouchDownEvent *event) override;
++    void touchMotion(TouchMotionEvent *event) override;
++    void touchUp(TouchUpEvent *event) override;
++
++Q_SIGNALS:
++    void released();
++
++private:
++    void check();
++
++    QElapsedTimer m_lastTouch;
++    QTimer m_timer;
++};
++
++} // namespace KWin
+diff --git a/src/workspace.cpp b/src/workspace.cpp
+index be2aada31..30478175e 100644
+--- a/src/workspace.cpp
++++ b/src/workspace.cpp
+@@ -59,6 +59,7 @@
+ #include "utils/kernel.h"
+ #include "utils/lightsensor.h"
+ #include "utils/orientationsensor.h"
++#include "rotationtouchguard.h"
+ #include "virtualdesktops.h"
+ #include "wayland/externalbrightness_v1.h"
+ #include "wayland/surface.h"
+@@ -228,11 +229,14 @@ void Workspace::init()
+ 
+     m_outputConfigStore = std::make_unique<OutputConfigurationStore>();
+ 
++    m_rotationTouchGuard = std::make_unique<RotationTouchGuard>();
++    input()->installInputEventSpy(m_rotationTouchGuard.get());
++
+     const auto applySensorChanges = [this]() {
+         const auto outputs = kwinApp()->outputBackend()->outputs();
+         m_orientationSensor->setEnabled(m_outputConfigStore->isAutoRotateActive(outputs, kwinApp()->tabletModeManager()->effectiveTabletMode()));
+         m_lightSensor->setEnabled(m_outputConfigStore->isAutoBrightnessActive(outputs));
+-        auto opt = m_outputConfigStore->queryConfig(outputs, m_lidSwitchTracker->isLidClosed(), m_orientationSensor->reading(), kwinApp()->tabletModeManager()->effectiveTabletMode());
++        auto opt = m_outputConfigStore->queryConfig(outputs, m_lidSwitchTracker->isLidClosed(), m_orientation, kwinApp()->tabletModeManager()->effectiveTabletMode());
+         if (!opt) {
+             return;
+         }
+@@ -243,7 +247,20 @@ void Workspace::init()
+     connect(kwinApp()->tabletModeManager(), &TabletModeManager::tabletModeChanged, this, applySensorChanges);
+     // NOTE that enabling or disabling the orientation sensor can trigger the orientation to change immediately.
+     // As we do enable or disable it in applySensorChanges, it must be done asynchronously / with a queued connection!
+-    connect(m_orientationSensor.get(), &OrientationSensor::readingReceived, this, applySensorChanges, Qt::QueuedConnection);
++    // A new orientation is taken over only while no finger is on a touch screen (RotationTouchGuard).
++    const auto takeOrientation = [this, applySensorChanges]() {
++        if (m_orientationSensor->reading() == m_orientation) {
++            return;
++        }
++        if (m_rotationTouchGuard->isHolding()) {
++            m_rotationTouchGuard->waitForRelease();
++            return;
++        }
++        m_orientation = m_orientationSensor->reading();
++        applySensorChanges();
++    };
++    connect(m_orientationSensor.get(), &OrientationSensor::readingReceived, this, takeOrientation, Qt::QueuedConnection);
++    connect(m_rotationTouchGuard.get(), &RotationTouchGuard::released, this, takeOrientation);
+     m_orientationSensor->setEnabled(m_outputConfigStore->isAutoRotateActive(kwinApp()->outputBackend()->outputs(), kwinApp()->tabletModeManager()->effectiveTabletMode()));
+ 
+     const auto applyLightChanges = [this]() {
+@@ -641,7 +658,7 @@ void Workspace::updateOutputConfiguration()
+     QList<BackendOutput *> toEnable = outputs;
+     OutputConfigurationError error = OutputConfigurationError::None;
+     do {
+-        auto opt = m_outputConfigStore->queryConfig(toEnable, m_lidSwitchTracker->isLidClosed(), m_orientationSensor->reading(), kwinApp()->tabletModeManager()->effectiveTabletMode());
++        auto opt = m_outputConfigStore->queryConfig(toEnable, m_lidSwitchTracker->isLidClosed(), m_orientation, kwinApp()->tabletModeManager()->effectiveTabletMode());
+         if (!opt) {
+             return;
+         }
+diff --git a/src/workspace.h b/src/workspace.h
+index 7d092498f..ecbcc13d3 100644
+--- a/src/workspace.h
++++ b/src/workspace.h
+@@ -18,6 +18,7 @@
+ #include "sm.h"
+ #include "utils/common.h"
+ #include "utils/filedescriptor.h"
++#include "utils/orientationsensor.h"
+ #include "utils/serial.h"
+ // KF
+ #include <netwm_def.h>
+@@ -92,6 +93,7 @@ class OutputConfigurationStore;
+ class LidSwitchTracker;
+ class DpmsInputEventFilter;
+ class OrientationSensor;
++class RotationTouchGuard;
+ class BrightnessDevice;
+ class BackendOutput;
+ class LightSensor;
+@@ -743,6 +745,8 @@ private:
+     std::unique_ptr<OutputConfigurationStore> m_outputConfigStore;
+     std::unique_ptr<LidSwitchTracker> m_lidSwitchTracker;
+     std::unique_ptr<OrientationSensor> m_orientationSensor;
++    std::unique_ptr<RotationTouchGuard> m_rotationTouchGuard;
++    AccelerometerOrientation m_orientation = AccelerometerOrientation::Undefined;
+     std::unique_ptr<LightSensor> m_lightSensor;
+     std::unique_ptr<QTimer> m_delayedLightTimer;
+     std::optional<double> m_luxAtLastBrightnessAdjust;

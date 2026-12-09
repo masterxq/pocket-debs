@@ -1,0 +1,203 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:00 +0100
+Subject: [PATCH] iio-buffer-accel: read every scan when it arrives
+Description:
+ The driver read the buffer every 700 ms and passed on only the newest
+ scan. The orientation filter needs every reading, at the rate the
+ device delivers them (at least 10 Hz, see iio_fixup_sampling_frequency()).
+ .
+ Keep the device file open while the sensor is claimed, read it when it
+ becomes readable and pass every scan to the callback.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: no
+License: GPL-3 (as the patched files)
+Last-Update: 2026-12-09
+---
+diff --git a/src/drv-iio-buffer-accel.c b/src/drv-iio-buffer-accel.c
+index 5900ac5..b9c045a 100644
+--- a/src/drv-iio-buffer-accel.c
++++ b/src/drv-iio-buffer-accel.c
+@@ -11,13 +11,15 @@
+ #include "accel-mount-matrix.h"
+ #include "utils.h"
+ 
++#include <glib-unix.h>
+ #include <fcntl.h>
+ #include <unistd.h>
+ #include <string.h>
+ #include <errno.h>
+ 
+ typedef struct {
+-	guint              timeout_id;
++	guint              watch_id;
++	int                fd;
+ 
+ 	GUdevDevice *dev;
+ 	char *dev_path;
+@@ -27,35 +29,19 @@ typedef struct {
+ 	BufferDrvData *buffer_data;
+ } DrvData;
+ 
+-static int
+-process_scan (IIOSensorData data, SensorDevice *sensor_device)
++static void
++process_scan (char *scan, SensorDevice *sensor_device)
+ {
+ 	DrvData *drv_data = (DrvData *) sensor_device->priv;
+-	int i;
+ 	int accel_x, accel_y, accel_z;
+ 	gboolean present_x, present_y, present_z;
+ 	AccelReadings readings;
+ 	AccelVec3 tmp;
+ 	AccelScale scale;
+ 
+-	if (data.read_size < 0) {
+-		g_warning ("Couldn't read from device '%s': %s", sensor_device->name, g_strerror (errno));
+-		return 0;
+-	}
+-
+-	/* Rather than read everything:
+-	 * for (i = 0; i < data.read_size / drv_data->scan_size; i++)...
+-	 * Just read the last one */
+-	i = (data.read_size / drv_data->buffer_data->scan_size) - 1;
+-	if (i < 0) {
+-		g_debug ("Not enough data to read from '%s' (read_size: %d scan_size: %d)", sensor_device->name,
+-			 (int) data.read_size, drv_data->buffer_data->scan_size);
+-		return 0;
+-	}
+-
+-	process_scan_1(data.data + drv_data->buffer_data->scan_size*i, drv_data->buffer_data, "in_accel_x", &accel_x, &scale.x, &present_x);
+-	process_scan_1(data.data + drv_data->buffer_data->scan_size*i, drv_data->buffer_data, "in_accel_y", &accel_y, &scale.y, &present_y);
+-	process_scan_1(data.data + drv_data->buffer_data->scan_size*i, drv_data->buffer_data, "in_accel_z", &accel_z, &scale.z, &present_z);
++	process_scan_1(scan, drv_data->buffer_data, "in_accel_x", &accel_x, &scale.x, &present_x);
++	process_scan_1(scan, drv_data->buffer_data, "in_accel_y", &accel_y, &scale.y, &present_y);
++	process_scan_1(scan, drv_data->buffer_data, "in_accel_z", &accel_z, &scale.z, &present_z);
+ 
+ 	g_debug ("Accel read from IIO on '%s': %d, %d, %d (scale %lf,%lf,%lf)", sensor_device->name,
+ 		 accel_x, accel_y, accel_z,
+@@ -74,48 +60,41 @@ process_scan (IIOSensorData data, SensorDevice *sensor_device)
+ 	readings.accel_z = tmp.z;
+ 	copy_accel_scale (&readings.scale, scale);
+ 	sensor_device->callback_func (sensor_device, (gpointer) &readings, sensor_device->user_data);
+-
+-	return 1;
+-}
+-
+-static void
+-prepare_output (SensorDevice *sensor_device,
+-		const char   *dev_dir_name,
+-		const char   *trigger_name)
+-{
+-	DrvData *drv_data = (DrvData *) sensor_device->priv;
+-	g_autoptr(IIOSensorData) data = NULL;
+-	g_auto(IioFd) fp = -1;
+-
+-	int buf_len = 127;
+-
+-	data = iio_sensor_data_new (drv_data->buffer_data->scan_size * buf_len);
+-
+-	/* Attempt to open non blocking to access dev */
+-	fp = open (drv_data->dev_path, O_RDONLY | O_NONBLOCK);
+-	if (fp == -1) { /* If it isn't there make the node */
+-		if (!IS_TEST)
+-			g_warning ("Failed to open '%s' at %s: %s", sensor_device->name, drv_data->dev_path, g_strerror (errno));
+-		return;
+-	}
+-
+-	/* Actually read the data */
+-	data->read_size = read (fp, data->data, buf_len * drv_data->buffer_data->scan_size);
+-	if (data->read_size == -1 && errno == EAGAIN) {
+-		g_debug ("No new data available on '%s'", sensor_device->name);
+-		return;
+-	}
+-
+-	process_scan (*data, sensor_device);
+ }
+ 
++/* Every scan goes to the callback: the orientation filter needs each reading */
+ static gboolean
+-read_orientation (gpointer user_data)
++read_scans (int           fd,
++	    GIOCondition  condition,
++	    gpointer      user_data)
+ {
+ 	SensorDevice *sensor_device = user_data;
+ 	DrvData *drv_data = (DrvData *) sensor_device->priv;
++	int scan_size = drv_data->buffer_data->scan_size;
++	int buf_len = 127;
++	g_autoptr(IIOSensorData) data = NULL;
++	int i;
+ 
+-	prepare_output (sensor_device, drv_data->buffer_data->dev_dir_name, drv_data->buffer_data->trigger_name);
++	data = iio_sensor_data_new (scan_size * buf_len);
++
++	for (;;) {
++		data->read_size = read (fd, data->data, buf_len * scan_size);
++		if (data->read_size < 0) {
++			if (errno == EINTR)
++				continue;
++			if (errno != EAGAIN)
++				g_warning ("Couldn't read from device '%s': %s", sensor_device->name, g_strerror (errno));
++			break;
++		}
++		if (data->read_size < scan_size)
++			break;
++
++		for (i = 0; i < data->read_size / scan_size; i++)
++			process_scan (data->data + scan_size * i, sensor_device);
++
++		if (data->read_size < buf_len * scan_size)
++			break;
++	}
+ 
+ 	return G_SOURCE_CONTINUE;
+ }
+@@ -126,23 +105,31 @@ iio_buffer_accel_set_polling (SensorDevice *sensor_device,
+ {
+ 	DrvData *drv_data = (DrvData *) sensor_device->priv;
+ 
+-	if (drv_data->timeout_id > 0 && state)
++	if (drv_data->watch_id > 0 && state)
+ 		return;
+-	if (drv_data->timeout_id == 0 && !state)
++	if (drv_data->watch_id == 0 && !state)
+ 		return;
+ 
+-	if (drv_data->timeout_id) {
+-		g_source_remove (drv_data->timeout_id);
+-		drv_data->timeout_id = 0;
++	if (drv_data->watch_id) {
++		g_source_remove (drv_data->watch_id);
++		drv_data->watch_id = 0;
++		g_clear_fd (&drv_data->fd, NULL);
+ 		disable_ring_buffer (drv_data->buffer_data);
+ 	}
+ 
+ 	if (state) {
+ 		enable_ring_buffer (drv_data->buffer_data);
+-		drv_data->timeout_id = g_timeout_add (700, read_orientation, sensor_device);
+-		g_source_set_name_by_id (drv_data->timeout_id, "[iio_buffer_accel_set_polling] read_orientation");
+-
+-		read_orientation (sensor_device);
++		drv_data->fd = open (drv_data->dev_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++		if (drv_data->fd < 0) {
++			if (!IS_TEST)
++				g_warning ("Failed to open '%s' at %s: %s", sensor_device->name, drv_data->dev_path, g_strerror (errno));
++			disable_ring_buffer (drv_data->buffer_data);
++			return;
++		}
++		drv_data->watch_id = g_unix_fd_add (drv_data->fd, G_IO_IN, read_scans, sensor_device);
++		g_source_set_name_by_id (drv_data->watch_id, "[iio_buffer_accel_set_polling] read_scans");
++
++		read_scans (drv_data->fd, G_IO_IN, sensor_device);
+ 	}
+ }
+ 
+@@ -167,6 +154,7 @@ iio_buffer_accel_open (GUdevDevice *device)
+ 	sensor_device->priv = g_new0 (DrvData, 1);
+ 	drv_data = (DrvData *) sensor_device->priv;
+ 	drv_data->buffer_data = buffer_data;
++	drv_data->fd = -1;
+ 	drv_data->mount_matrix = setup_mount_matrix (device);
+ 	drv_data->location = setup_accel_location (device);
+ 	drv_data->dev = g_object_ref (device);
