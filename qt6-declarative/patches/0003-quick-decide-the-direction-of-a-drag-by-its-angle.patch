@@ -1,0 +1,576 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:00 +0100
+Subject: [PATCH] Qt Quick: decide the direction of a drag by its angle where two axes compete
+Description:
+ Items that drag along one axis decided on their own whether a touch point
+ had moved past the drag threshold along that axis: whichever axis got there
+ first took the point, and when both got there in the same event, the order
+ of the filtering items decided. A fingertip rolls a few pixels in any
+ direction when it touches down, and a swipe along one axis is rarely
+ straight, so a slightly curved swipe up a vertical list inside a horizontal
+ view (pages, tabs) often turned the page, a slider in a vertical Flickable
+ moved instead of scrolling, and a tap that rolled sideways was taken as a
+ swipe.
+ .
+ QQuickDeliveryAgentPrivate::dragDirection() looks at both components of
+ the movement together. Nothing is decided below the drag threshold. Past
+ it, the angle decides: at the threshold a movement within 20 degrees of an
+ axis goes along that axis and one between 20 and 70 degrees stays
+ undecided; the undecided band narrows linearly with the length of the
+ movement and closes at three times the threshold, from where the larger
+ component decides. The edge of the band comes from a table of five slopes
+ with linear interpolation (within 0.2 degrees), so an event costs a few
+ multiplications and one square root.
+ .
+ The angle only matters where items dragging along different axes compete
+ for the same point. Each item records the axes it drags along for the
+ touch sequence of the point (addDragOrientations(), kept per device and
+ point id, reset by a new press timestamp): Flickable and Drawer on the
+ press, every item whenever it checks for a started drag.
+ dragOverThreshold() with orientations then reports a started drag for an
+ item along one axis once the direction is decided for that axis if an item
+ along the other axis has been recorded, and as before once its own axis
+ passes the threshold otherwise, so that a lone list still scrolls with a
+ flat or oblique swipe. Along both axes it is unchanged.
+ .
+ It is used where items dragging along one axis compete for a point:
+ Flickable (ListView, GridView, SwipeView, ...), SwipeDelegate, Drawer,
+ Slider, RangeSlider, Switch, SwitchDelegate, MouseArea dragging along one
+ axis and DragHandler with one axis enabled. Items that drag along both
+ axes, PathView (along its path) and Dial keep the threshold per axis.
+Origin: other
+Forwarded: no
+License: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only (as the patched files)
+Last-Update: 2026-12-09
+---
+diff --git a/src/quick/handlers/qquickdraghandler.cpp b/src/quick/handlers/qquickdraghandler.cpp
+index 4dd3350a..18b69183 100644
+--- a/src/quick/handlers/qquickdraghandler.cpp
++++ b/src/quick/handlers/qquickdraghandler.cpp
+@@ -225,22 +225,19 @@ void QQuickDragHandler::handlePointerEventImpl(QPointerEvent *event)
+             };
+             QVector2D accumulatedDragDelta = QVector2D(mapFromScene(point->scenePosition())
+                                                        - mapFromScene(point->scenePressPosition()));
+-            if (!m_xAxis.enabled()) {
+-                // If horizontal dragging is disallowed, but the user is dragging
+-                // mostly horizontally, then don't activate.
+-                if (qAbs(accumulatedDragDelta.x()) > qAbs(accumulatedDragDelta.y()))
+-                    accumulatedDragDelta.setY(0);
++            // With one axis enabled and a Flickable along the other axis competing for the point, activate only
++            // once the drag is decided for that axis.
++            Qt::Orientations orientations;
++            if (m_xAxis.enabled())
++                orientations |= Qt::Horizontal;
++            if (m_yAxis.enabled())
++                orientations |= Qt::Vertical;
++            bool overThreshold = d_func()->dragOverThreshold(accumulatedDragDelta, orientations, *point);
++            if (!m_xAxis.enabled())
+                 accumulatedDragDelta.setX(0);
+-            }
+-            if (!m_yAxis.enabled()) {
+-                // If vertical dragging is disallowed, but the user is dragging
+-                // mostly vertically, then don't activate.
+-                if (qAbs(accumulatedDragDelta.y()) > qAbs(accumulatedDragDelta.x()))
+-                    accumulatedDragDelta.setX(0);
++            if (!m_yAxis.enabled())
+                 accumulatedDragDelta.setY(0);
+-            }
+             qreal angle = std::atan2(accumulatedDragDelta.y(), accumulatedDragDelta.x()) * 180 / M_PI;
+-            bool overThreshold = d_func()->dragOverThreshold(accumulatedDragDelta);
+             qCDebug(lcDragHandler) << "movement" << accumulatedDragDelta << "angle" << angle << "of point" << point
+                                    << "pressed @" << point->scenePressPosition() << "over threshold?" << overThreshold;
+             minAngle = qMin(angle, minAngle);
+diff --git a/src/quick/handlers/qquickpointerhandler.cpp b/src/quick/handlers/qquickpointerhandler.cpp
+index 27b8f39d..b2cf4fa4 100644
+--- a/src/quick/handlers/qquickpointerhandler.cpp
++++ b/src/quick/handlers/qquickpointerhandler.cpp
+@@ -961,6 +961,27 @@ bool QQuickPointerHandlerPrivate::dragOverThreshold(QVector2D delta) const
+     return qAbs(delta.x()) > threshold || qAbs(delta.y()) > threshold;
+ }
+ 
++/*!
++    Returns \c true if the movement \a delta in pixels of \a point starts a drag
++    along \a orientations, with QQuickPointerHandler::dragThreshold() as
++    threshold and without regard to the velocity.
++
++    \sa QQuickDeliveryAgentPrivate::dragOverThreshold()
++*/
++bool QQuickPointerHandlerPrivate::dragOverThreshold(QVector2D delta, Qt::Orientations orientations,
++                                                    const QEventPoint &point) const
++{
++    Q_Q(const QQuickPointerHandler);
++    if (orientations == (Qt::Horizontal | Qt::Vertical))
++        return dragOverThreshold(delta);
++    const Qt::Orientations competing = QQuickDeliveryAgentPrivate::addDragOrientations(point, orientations);
++    if (!orientations)
++        return false;
++    if (!(competing & ~orientations))
++        return qAbs(orientations == Qt::Horizontal ? delta.x() : delta.y()) > q->dragThreshold();
++    return QQuickDeliveryAgentPrivate::dragDirection(delta, q->dragThreshold()) == orientations;
++}
++
+ /*!
+     Returns \c true if the movement delta of \a point in pixels
+     (calculated as QEventPoint::scenePosition() - QEventPoint::scenePressPosition())
+diff --git a/src/quick/handlers/qquickpointerhandler_p_p.h b/src/quick/handlers/qquickpointerhandler_p_p.h
+index 64365e1e..a4ba1373 100644
+--- a/src/quick/handlers/qquickpointerhandler_p_p.h
++++ b/src/quick/handlers/qquickpointerhandler_p_p.h
+@@ -38,6 +38,7 @@ public:
+     bool dragOverThreshold(qreal d, Qt::Axis axis, const TEventPoint &p) const;
+ 
+     bool dragOverThreshold(QVector2D delta) const;
++    bool dragOverThreshold(QVector2D delta, Qt::Orientations orientations, const QEventPoint &point) const;
+     bool dragOverThreshold(const QEventPoint &point) const;
+ 
+     virtual void onParentChanged(QQuickItem * /*oldParent*/, QQuickItem * /*newParent*/) {}
+diff --git a/src/quick/items/qquickflickable.cpp b/src/quick/items/qquickflickable.cpp
+index 9b444173..3c818b93 100644
+--- a/src/quick/items/qquickflickable.cpp
++++ b/src/quick/items/qquickflickable.cpp
+@@ -1130,6 +1130,14 @@ void QQuickFlickablePrivate::handlePressEvent(QPointerEvent *event)
+ {
+     Q_Q(QQuickFlickable);
+     timer.start();
++    // Items inside that drag along the other axis decide by the direction of the drag from the first move on
++    Qt::Orientations orientations;
++    if (q->xflick())
++        orientations |= Qt::Horizontal;
++    if (q->yflick())
++        orientations |= Qt::Vertical;
++    if (orientations && event->pointCount())
++        QQuickDeliveryAgentPrivate::addDragOrientations(event->point(0), orientations);
+     if (interactive && timeline.isActive()
+         && ((qAbs(hData.smoothVelocity.value()) > RetainGrabVelocity && !hData.fixingUp && !hData.inOvershoot)
+             || (qAbs(vData.smoothVelocity.value()) > RetainGrabVelocity && !vData.fixingUp && !vData.inOvershoot))) {
+@@ -1457,10 +1465,14 @@ void QQuickFlickablePrivate::handleMoveEvent(QPointerEvent *event)
+         */
+         overThreshold = true;
+     } else if (event->pointCount() == 1) {
+-        if (q->yflick())
+-            overThreshold |= QQuickDeliveryAgentPrivate::dragOverThreshold(deltas.y(), Qt::YAxis, firstPoint);
++        // A Flickable along one axis competing with an item along the other axis takes the point only once the
++        // drag is decided for its axis.
++        Qt::Orientations orientations;
+         if (q->xflick())
+-            overThreshold |= QQuickDeliveryAgentPrivate::dragOverThreshold(deltas.x(), Qt::XAxis, firstPoint);
++            orientations |= Qt::Horizontal;
++        if (q->yflick())
++            orientations |= Qt::Vertical;
++        overThreshold = QQuickDeliveryAgentPrivate::dragOverThreshold(deltas, orientations, firstPoint);
+     } else {
+         qCDebug(lcFilter) << q->objectName() << "ignoring multi-touch" << event;
+     }
+diff --git a/src/quick/items/qquickmousearea.cpp b/src/quick/items/qquickmousearea.cpp
+index 892b1982..617d0fed 100644
+--- a/src/quick/items/qquickmousearea.cpp
++++ b/src/quick/items/qquickmousearea.cpp
+@@ -723,6 +723,15 @@ void QQuickMouseArea::mouseMoveEvent(QMouseEvent *event)
+                                                                                 Qt::XAxis, event, d->drag->threshold());
+         bool dragOverThresholdY = QQuickDeliveryAgentPrivate::dragOverThreshold(dragPos.y() - startPos.y(),
+                                                                                 Qt::YAxis, event, d->drag->threshold());
++        if (dragX != dragY) {
++            // Dragging along one axis starts only once the drag is decided for that axis, so that it does not
++            // compete with a Flickable around it that flicks along the other axis for the same movement.
++            const bool overThreshold = QQuickDeliveryAgentPrivate::dragOverThreshold(
++                    QVector2D(curLocalPos - startLocalPos), dragX ? Qt::Horizontal : Qt::Vertical, event,
++                    d->drag->threshold());
++            dragOverThresholdX = dragX && overThreshold;
++            dragOverThresholdY = dragY && overThreshold;
++        }
+ 
+         if (!d->overThreshold && (((targetPos.x() != boundedDragPos.x()) && dragOverThresholdX) ||
+                                   ((targetPos.y() != boundedDragPos.y()) && dragOverThresholdY)))
+diff --git a/src/quick/util/qquickdeliveryagent.cpp b/src/quick/util/qquickdeliveryagent.cpp
+index 397810aa..e65294be 100644
+--- a/src/quick/util/qquickdeliveryagent.cpp
++++ b/src/quick/util/qquickdeliveryagent.cpp
+@@ -22,6 +22,7 @@
+ #include <QtCore/qpointer.h>
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <memory>
+ 
+ QT_BEGIN_NAMESPACE
+@@ -254,6 +255,8 @@ bool QQuickDeliveryAgentPrivate::deliverTouchAsMouse(QQuickItem *item, QTouchEve
+ 
+                     deliverHoverEvent(me.scenePosition(), last, me.modifiers(), me.timestamp());
+                     break;
++                } else {
++                    break;
+                 }
+             } else if (p.state() & QEventPoint::State::Released) {
+                 // currently handled point was released
+@@ -3094,6 +3097,138 @@ bool QQuickDeliveryAgentPrivate::dragOverThreshold(QVector2D delta)
+     return qAbs(delta.x()) > threshold || qAbs(delta.y()) > threshold;
+ }
+ 
++/*! \internal
++    Returns the direction of a drag that has moved by \a delta since the press:
++    Qt::Horizontal, Qt::Vertical, or no orientation while it is undecided.
++
++    Nothing is decided until \a delta exceeds \a startDragThreshold (or
++    QStyleHints::startDragDistance() if it is negative) along one axis. From
++    there on the angle of \a delta decides: at the threshold, a movement within
++    20 degrees of an axis goes along that axis, and one between 20 and 70
++    degrees stays undecided. The undecided band narrows linearly with the length
++    of \a delta and closes at three times the threshold, from where the larger
++    component decides. A fingertip that rolls on touch-down, or a slightly
++    curved swipe along one axis, no longer gives the point to an item that
++    drags along the other axis because that axis reached the threshold first.
++
++    Items that drag along one axis only take a point only once it is decided for
++    their axis while an item dragging along the other axis competes for it (a
++    vertical list in a horizontal view), see dragOverThreshold().
++    Needs a few multiplications and one square root per event, no trigonometry.
++*/
++Qt::Orientations QQuickDeliveryAgentPrivate::dragDirection(QVector2D delta, int startDragThreshold)
++{
++    const float threshold = startDragThreshold >= 0 ? startDragThreshold : qApp->styleHints()->startDragDistance();
++    const float dx = qAbs(delta.x());
++    const float dy = qAbs(delta.y());
++    const float major = qMax(dx, dy);
++    const float minor = qMin(dx, dy);
++    if (major <= threshold || minor == major)
++        return {};
++    const Qt::Orientation orientation = dx > dy ? Qt::Horizontal : Qt::Vertical;
++    const float end = 3 * threshold;
++    const float lengthSquared = dx * dx + dy * dy;
++    if (lengthSquared >= end * end)
++        return orientation;
++    // tan() of the edge of the undecided band, from 20 degrees at the threshold to 45 degrees at three times the
++    // threshold, at every quarter of that range; linear interpolation in between is within 0.2 degrees
++    static constexpr float edgeSlope[] = { 0.36397f, 0.49315f, 0.63707f, 0.80258f, 1.0f };
++    const float step = (std::sqrt(lengthSquared) - threshold) * 2 / threshold;
++    const int i = qBound(0, int(step), 3);
++    const float slope = edgeSlope[i] + (edgeSlope[i + 1] - edgeSlope[i]) * (step - i);
++    if (minor < major * slope)
++        return orientation;
++    return {};
++}
++
++/*! \internal
++    Records that an item dragging along \a orientations competes for the point
++    \a tp, and returns the orientations of all items recorded for the touch
++    sequence of \a tp (identified by its press timestamp) so far, including
++    \a orientations. Items record themselves on the press, if they see it, and
++    whenever they check whether a drag has started.
++*/
++Qt::Orientations QQuickDeliveryAgentPrivate::addDragOrientations(const QEventPoint &tp, Qt::Orientations orientations)
++{
++    if (!tp.device())
++        return orientations;
++    auto &list = deviceExtra(tp.device())->dragOrientations;
++    for (auto &entry : list) {
++        if (entry.pointId != tp.id())
++            continue;
++        if (entry.pressTimestamp != tp.pressTimestamp()) {
++            entry.pressTimestamp = tp.pressTimestamp();
++            entry.orientations = {};
++        }
++        entry.orientations |= orientations;
++        return entry.orientations;
++    }
++    list.append({tp.id(), tp.pressTimestamp(), orientations});
++    return orientations;
++}
++
++static bool dragOverThresholdInDirection(QVector2D delta, Qt::Orientations orientations, Qt::Orientations competing,
++                                         QVector2D velocity, bool velocityAvailable, int startDragThreshold)
++{
++    QStyleHints *styleHints = qApp->styleHints();
++    const int threshold = startDragThreshold >= 0 ? startDragThreshold : styleHints->startDragDistance();
++    const int velocityThreshold = velocityAvailable ? styleHints->startDragVelocity() : 0;
++    if (orientations == (Qt::Horizontal | Qt::Vertical)) {
++        // dragging along both axes, the direction does not matter
++        return qAbs(delta.x()) > threshold || qAbs(delta.y()) > threshold
++                || (velocityThreshold > 0
++                    && (qAbs(velocity.x()) > velocityThreshold || qAbs(velocity.y()) > velocityThreshold));
++    }
++    if (!orientations)
++        return false;
++    const bool horizontal = orientations == Qt::Horizontal;
++    const float along = qAbs(horizontal ? delta.x() : delta.y());
++    const float alongVelocity = qAbs(horizontal ? velocity.x() : velocity.y());
++    if (!(competing & ~orientations)) {
++        // nothing competes along the other axis: the axis alone decides, at any angle
++        return along > threshold || (velocityThreshold > 0 && alongVelocity > velocityThreshold);
++    }
++    if (qMax(qAbs(delta.x()), qAbs(delta.y())) > threshold)
++        return QQuickDeliveryAgentPrivate::dragDirection(delta, threshold) == orientations;
++    if (velocityThreshold <= 0)
++        return false;
++    // below the distance threshold, a velocity past QStyleHints::startDragVelocity() along the axis, faster than
++    // along the other axis, starts the drag
++    const float across = qAbs(horizontal ? velocity.y() : velocity.x());
++    return alongVelocity > velocityThreshold && alongVelocity > across;
++}
++
++/*! \internal
++    Returns \c true if a drag that has moved by \a delta since the press starts
++    for an item that drags along \a orientations: along both axes, once \a delta
++    exceeds \a startDragThreshold (or QStyleHints::startDragDistance()) along
++    one of them. Along one axis, while no item dragging along the other axis
++    competes for \a tp (see addDragOrientations()), once \a delta exceeds the
++    threshold along that axis, as for the per-axis overloads; with such an item,
++    once dragDirection() decides for that axis. Below the threshold a
++    QEventPoint::velocity() of \a tp beyond QStyleHints::startDragVelocity()
++    also starts it.
++*/
++bool QQuickDeliveryAgentPrivate::dragOverThreshold(QVector2D delta, Qt::Orientations orientations,
++                                                   const QEventPoint &tp, int startDragThreshold)
++{
++    return dragOverThresholdInDirection(delta, orientations, addDragOrientations(tp, orientations), tp.velocity(),
++                                        true, startDragThreshold);
++}
++
++/*! \internal
++    \overload
++    The velocity of the point of \a event counts only if its device reports it.
++*/
++bool QQuickDeliveryAgentPrivate::dragOverThreshold(QVector2D delta, Qt::Orientations orientations,
++                                                   QMouseEvent *event, int startDragThreshold)
++{
++    const QEventPoint &tp = event->point(0);
++    const bool velocityAvailable = event->device()->capabilities().testFlag(QInputDevice::Capability::Velocity);
++    return dragOverThresholdInDirection(delta, orientations, addDragOrientations(tp, orientations), tp.velocity(),
++                                        velocityAvailable, startDragThreshold);
++}
++
+ /*!
+     \internal
+     Returns all items that could potentially want \a event.
+diff --git a/src/quick/util/qquickdeliveryagent_p_p.h b/src/quick/util/qquickdeliveryagent_p_p.h
+index 6b564ea0..c1f794b8 100644
+--- a/src/quick/util/qquickdeliveryagent_p_p.h
++++ b/src/quick/util/qquickdeliveryagent_p_p.h
+@@ -49,6 +49,13 @@ class QQuickWindow;
+ */
+ struct QQuickPointingDeviceExtra {
+     QList<QObject *> deliveryTargets;
++    // per touch sequence of a point: the axes along which items that compete for it drag
++    struct DragOrientations {
++        int pointId;
++        ulong pressTimestamp;
++        Qt::Orientations orientations;
++    };
++    QVarLengthArray<DragOrientations, 2> dragOrientations;
+ };
+ 
+ class Q_QUICK_EXPORT QQuickDeliveryAgentPrivate : public QObjectPrivate
+@@ -218,6 +225,16 @@ public:
+ 
+     static bool dragOverThreshold(QVector2D delta);
+ 
++    static Qt::Orientations dragDirection(QVector2D delta, int startDragThreshold = -1);
++
++    static Qt::Orientations addDragOrientations(const QEventPoint &tp, Qt::Orientations orientations);
++
++    static bool dragOverThreshold(QVector2D delta, Qt::Orientations orientations, const QEventPoint &tp,
++                                  int startDragThreshold = -1);
++
++    static bool dragOverThreshold(QVector2D delta, Qt::Orientations orientations, QMouseEvent *event,
++                                  int startDragThreshold = -1);
++
+     // context menu events
+     QList<QQuickItem *> contextMenuTargets(QQuickItem *item, const QContextMenuEvent *event) const;
+     void deliverContextMenuEvent(QContextMenuEvent *event);
+diff --git a/src/quicktemplates/qquickdrawer.cpp b/src/quicktemplates/qquickdrawer.cpp
+index 2734f113..8fd70214 100644
+--- a/src/quicktemplates/qquickdrawer.cpp
++++ b/src/quicktemplates/qquickdrawer.cpp
+@@ -296,6 +296,7 @@ bool QQuickDrawerPrivate::startDrag(QEvent *event)
+             // watch future events and grab the mouse once it has moved
+             // sufficiently fast or far (in grabMouse).
+             delayedEnterTransition = true;
++            QQuickDeliveryAgentPrivate::addDragOrientations(mouseEvent->point(0), dragOrientation());
+             mouseEvent->addPassiveGrabber(mouseEvent->point(0), popupItem);
+             handleMouseEvent(window->contentItem(), mouseEvent);
+             return false;
+@@ -309,6 +310,7 @@ bool QQuickDrawerPrivate::startDrag(QEvent *event)
+         for (const QTouchEvent::TouchPoint &point : touchEvent->points()) {
+             if (point.state() == QEventPoint::Pressed && isWithinDragMargin(point.scenePosition())) {
+                 delayedEnterTransition = true;
++                QQuickDeliveryAgentPrivate::addDragOrientations(point, dragOrientation());
+                 touchEvent->addPassiveGrabber(point, popupItem);
+                 handleTouchEvent(window->contentItem(), touchEvent);
+                 return false;
+@@ -325,6 +327,12 @@ bool QQuickDrawerPrivate::startDrag(QEvent *event)
+     return false;
+ }
+ 
++Qt::Orientation QQuickDrawerPrivate::dragOrientation() const
++{
++    const Qt::Edge edge = effectiveEdge();
++    return edge == Qt::LeftEdge || edge == Qt::RightEdge ? Qt::Horizontal : Qt::Vertical;
++}
++
+ static inline bool keepGrab(QQuickItem *item)
+ {
+     return item->keepMouseGrab() || item->keepTouchGrab();
+@@ -347,14 +355,8 @@ bool QQuickDrawerPrivate::grabMouse(QQuickItem *item, QMouseEvent *event)
+     bool overThreshold = false;
+     Qt::Edge effEdge = effectiveEdge();
+     if (position > 0 || dragMargin > 0) {
+-        const bool xOverThreshold = QQuickDeliveryAgentPrivate::dragOverThreshold(movePoint.x() - pressPoint.x(),
+-                                                                    Qt::XAxis, event, threshold);
+-        const bool yOverThreshold = QQuickDeliveryAgentPrivate::dragOverThreshold(movePoint.y() - pressPoint.y(),
+-                                                                    Qt::YAxis, event, threshold);
+-        if (effEdge == Qt::LeftEdge || effEdge == Qt::RightEdge)
+-            overThreshold = xOverThreshold && !yOverThreshold;
+-        else
+-            overThreshold = yOverThreshold && !xOverThreshold;
++        overThreshold = QQuickDeliveryAgentPrivate::dragOverThreshold(QVector2D(movePoint - pressPoint),
++                                                                      dragOrientation(), event, threshold);
+     }
+ 
+     // Don't be too eager to steal presses outside the drawer (QTBUG-53929)
+@@ -402,14 +404,8 @@ bool QQuickDrawerPrivate::grabTouch(QQuickItem *item, QTouchEvent *event)
+         const int threshold = qMax(20, QGuiApplication::styleHints()->startDragDistance() + 5);
+         const Qt::Edge effEdge = effectiveEdge();
+         if (position > 0 || dragMargin > 0) {
+-            const bool xOverThreshold = QQuickDeliveryAgentPrivate::dragOverThreshold(movePoint.x() - pressPoint.x(),
+-                                                                    Qt::XAxis, point, threshold);
+-            const bool yOverThreshold = QQuickDeliveryAgentPrivate::dragOverThreshold(movePoint.y() - pressPoint.y(),
+-                                                                    Qt::YAxis, point, threshold);
+-            if (effEdge == Qt::LeftEdge || effEdge == Qt::RightEdge)
+-                overThreshold = xOverThreshold && !yOverThreshold;
+-            else
+-                overThreshold = yOverThreshold && !xOverThreshold;
++            overThreshold = QQuickDeliveryAgentPrivate::dragOverThreshold(QVector2D(movePoint - pressPoint),
++                                                                          dragOrientation(), point, threshold);
+         }
+ 
+         // Don't be too eager to steal presses outside the drawer (QTBUG-53929)
+diff --git a/src/quicktemplates/qquickdrawer_p_p.h b/src/quicktemplates/qquickdrawer_p_p.h
+index bdd79759..3fb302df 100644
+--- a/src/quicktemplates/qquickdrawer_p_p.h
++++ b/src/quicktemplates/qquickdrawer_p_p.h
+@@ -41,6 +41,7 @@ public:
+     void resizeDimmer() override;
+ 
+     bool startDrag(QEvent *event);
++    Qt::Orientation dragOrientation() const;
+     bool grabMouse(QQuickItem *item, QMouseEvent *event);
+ #if QT_CONFIG(quicktemplates2_multitouch)
+     bool grabTouch(QQuickItem *item, QTouchEvent *event);
+diff --git a/src/quicktemplates/qquickrangeslider.cpp b/src/quicktemplates/qquickrangeslider.cpp
+index 40bb7680..bc802a43 100644
+--- a/src/quicktemplates/qquickrangeslider.cpp
++++ b/src/quicktemplates/qquickrangeslider.cpp
+@@ -1247,13 +1247,8 @@ void QQuickRangeSlider::touchEvent(QTouchEvent *event)
+                 break;
+             case QEventPoint::Updated:
+                 if (!keepTouchGrab()) {
+-                    if (d->orientation == Qt::Horizontal) {
+-                        setKeepTouchGrab(QQuickDeliveryAgentPrivate::dragOverThreshold(point.position().x() - point.pressPosition().x(),
+-                                            Qt::XAxis, point, qRound(d->touchDragThreshold)));
+-                    } else {
+-                        setKeepTouchGrab(QQuickDeliveryAgentPrivate::dragOverThreshold(point.position().y() - point.pressPosition().y(),
+-                                            Qt::YAxis, point, qRound(d->touchDragThreshold)));
+-                    }
++                    setKeepTouchGrab(QQuickDeliveryAgentPrivate::dragOverThreshold(QVector2D(point.position() - point.pressPosition()),
++                                        d->orientation, point, qRound(d->touchDragThreshold)));
+                 }
+                 if (keepTouchGrab())
+                     d->handleMove(point.position(), event->timestamp());
+diff --git a/src/quicktemplates/qquickslider.cpp b/src/quicktemplates/qquickslider.cpp
+index 6d15a307..22bd0521 100644
+--- a/src/quicktemplates/qquickslider.cpp
++++ b/src/quicktemplates/qquickslider.cpp
+@@ -818,13 +818,8 @@ void QQuickSlider::touchEvent(QTouchEvent *event)
+                 break;
+             case QEventPoint::Updated:
+                 if (!keepTouchGrab()) {
+-                    if (d->orientation == Qt::Horizontal) {
+-                        setKeepTouchGrab(QQuickDeliveryAgentPrivate::dragOverThreshold(point.position().x() - d->pressPoint.x(),
+-                                            Qt::XAxis, point, qRound(d->touchDragThreshold)));
+-                    } else {
+-                        setKeepTouchGrab(QQuickDeliveryAgentPrivate::dragOverThreshold(point.position().y() - d->pressPoint.y(),
+-                                            Qt::YAxis, point, qRound(d->touchDragThreshold)));
+-                    }
++                    setKeepTouchGrab(QQuickDeliveryAgentPrivate::dragOverThreshold(QVector2D(point.position() - d->pressPoint),
++                                        d->orientation, point, qRound(d->touchDragThreshold)));
+                 }
+                 if (keepTouchGrab())
+                     d->handleMove(point.position(), event->timestamp());
+diff --git a/src/quicktemplates/qquickswipedelegate.cpp b/src/quicktemplates/qquickswipedelegate.cpp
+index 72ba8668..94f193a6 100644
+--- a/src/quicktemplates/qquickswipedelegate.cpp
++++ b/src/quicktemplates/qquickswipedelegate.cpp
+@@ -789,15 +789,18 @@ bool QQuickSwipeDelegatePrivate::handleMouseMoveEvent(QQuickItem *item, QMouseEv
+         return false;
+ 
+     static constexpr QGuiApplicationPrivate::QLastCursorPosition uninitializedCursorPosition;
+-    const qreal distance = (event->globalPosition() == uninitializedCursorPosition ? 0 :
++    const QPointF movement = (event->globalPosition() == uninitializedCursorPosition ? QPointF() :
+                               (item->mapFromGlobal(event->globalPosition()) -
+-                               item->mapFromGlobal(event->points().first().globalPressPosition())).x());
++                               item->mapFromGlobal(event->points().first().globalPressPosition())));
++    const qreal distance = movement.x();
+     if (!q->keepMouseGrab()) {
+         // We used to use the custom threshold that QQuickDrawerPrivate::grabMouse used,
+         // but since it's larger than what Flickable uses, it results in Flickable
+         // stealing events from us (QTBUG-50045), so now we use the default.
+-        const bool overThreshold = QQuickDeliveryAgentPrivate::dragOverThreshold(distance,
+-                                                                                 Qt::XAxis, event);
++        // The swipe starts only once the drag is decided for the horizontal axis, so that it does not compete with
++        // a vertical ListView around the delegate for the same movement.
++        const bool overThreshold = QQuickDeliveryAgentPrivate::dragOverThreshold(QVector2D(movement),
++                                                                                 Qt::Horizontal, event);
+         if (window && overThreshold) {
+             QQuickItem *grabber = q->window()->mouseGrabberItem();
+             if (!grabber || !grabber->keepMouseGrab()) {
+diff --git a/src/quicktemplates/qquickswitch.cpp b/src/quicktemplates/qquickswitch.cpp
+index 0af48eb9..b60312b6 100644
+--- a/src/quicktemplates/qquickswitch.cpp
++++ b/src/quicktemplates/qquickswitch.cpp
+@@ -162,8 +162,8 @@ void QQuickSwitch::mouseMoveEvent(QMouseEvent *event)
+     if (!keepMouseGrab()) {
+         const QPointF movePoint = event->position();
+         if (d->canDrag(movePoint)) {
+-            setKeepMouseGrab(QQuickDeliveryAgentPrivate::dragOverThreshold(movePoint.x() - d->pressPoint.x(),
+-                                                                           Qt::XAxis, event));
++            setKeepMouseGrab(QQuickDeliveryAgentPrivate::dragOverThreshold(QVector2D(movePoint - d->pressPoint),
++                                                                           Qt::Horizontal, event));
+         }
+     }
+     QQuickAbstractButton::mouseMoveEvent(event);
+@@ -178,8 +178,8 @@ void QQuickSwitch::touchEvent(QTouchEvent *event)
+             if (point.id() != d->touchId || point.state() != QEventPoint::Updated)
+                 continue;
+             if (d->canDrag(point.position())) {
+-                setKeepTouchGrab(QQuickDeliveryAgentPrivate::dragOverThreshold(point.position().x() - d->pressPoint.x(),
+-                                                                               Qt::XAxis, point));
++                setKeepTouchGrab(QQuickDeliveryAgentPrivate::dragOverThreshold(QVector2D(point.position() - d->pressPoint),
++                                                                               Qt::Horizontal, point));
+             }
+         }
+     }
+diff --git a/src/quicktemplates/qquickswitchdelegate.cpp b/src/quicktemplates/qquickswitchdelegate.cpp
+index e5c2990a..39cf8594 100644
+--- a/src/quicktemplates/qquickswitchdelegate.cpp
++++ b/src/quicktemplates/qquickswitchdelegate.cpp
+@@ -152,8 +152,8 @@ void QQuickSwitchDelegate::mouseMoveEvent(QMouseEvent *event)
+     if (!keepMouseGrab()) {
+         const QPointF movePoint = event->position();
+         if (d->canDrag(movePoint)) {
+-            setKeepMouseGrab(QQuickDeliveryAgentPrivate::dragOverThreshold(movePoint.x() - d->pressPoint.x(),
+-                                                                           Qt::XAxis, event));
++            setKeepMouseGrab(QQuickDeliveryAgentPrivate::dragOverThreshold(QVector2D(movePoint - d->pressPoint),
++                                                                           Qt::Horizontal, event));
+         }
+     }
+     QQuickItemDelegate::mouseMoveEvent(event);
+@@ -168,8 +168,8 @@ void QQuickSwitchDelegate::touchEvent(QTouchEvent *event)
+             if (point.id() != d->touchId || point.state() != QEventPoint::Updated)
+                 continue;
+             if (d->canDrag(point.position())) {
+-                setKeepTouchGrab(QQuickDeliveryAgentPrivate::dragOverThreshold(point.position().x() - d->pressPoint.x(),
+-                                                                               Qt::XAxis, point));
++                setKeepTouchGrab(QQuickDeliveryAgentPrivate::dragOverThreshold(QVector2D(point.position() - d->pressPoint),
++                                                                               Qt::Horizontal, point));
+             }
+         }
+     }

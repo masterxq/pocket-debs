@@ -1,0 +1,143 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:00:00 +0100
+Subject: [PATCH] QQuickDeliveryAgent: end the hover of a touch point when it starts to drag
+Description:
+ While a touch point is down, the frame-synchronous hover at its position
+ hovers the items under it, and every TouchUpdate refreshes the hover of the
+ items in hoverItems. When the finger swipes a view, the item it was pressed
+ on stays hovered during the whole swipe and is drawn like an item under a
+ mouse cursor (the hover highlight of delegates in most styles), in the same
+ moment as the press highlight or the start of the scroll.
+ .
+ The hover of a touch point now lasts only while the point rests: once it
+ has moved past the drag threshold from its press position, the hover is
+ cleared and neither the frame-synchronous hover, nor the TouchUpdate
+ refresh, nor the hover of touch-to-mouse synthesis hover anything until the
+ point is released. It is cleared before the move is delivered, so that an
+ item keeping the point (MouseArea) sets its own containsMouse again. A
+ cancelled touch point ends its hover like a released one.
+ .
+ Controls no longer take hovered from the moves of a touch point
+ (QQuickControlPrivate::handleMove()): under a touch point they are hovered
+ only through hover events, which end with the touch hover. Taken from the
+ moves, hovered stayed set after a view stole the point, since nothing
+ delivered a HoverLeave afterwards.
+ .
+ A tap and a press and hold still hover the item while the finger rests,
+ and the press highlight is unchanged. Mouse hover is unchanged.
+Origin: other
+Forwarded: no
+License: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only (as the patched files)
+Last-Update: 2026-12-09
+---
+diff --git a/src/quick/util/qquickdeliveryagent.cpp b/src/quick/util/qquickdeliveryagent.cpp
+index 79ecc7da..397810aa 100644
+--- a/src/quick/util/qquickdeliveryagent.cpp
++++ b/src/quick/util/qquickdeliveryagent.cpp
+@@ -241,7 +241,7 @@ bool QQuickDeliveryAgentPrivate::deliverTouchAsMouse(QQuickItem *item, QTouchEve
+                     if (me.isAccepted())
+                         qCDebug(lcTouchTarget) << q << device << "TP (mouse)" << Qt::hex << p.id() << "->" << mouseGrabberItem;
+                     return event.isAccepted();
+-                } else {
++                } else if (touchHover != TouchHover::Ended) {
+                     // no grabber, check if we care about mouse hover
+                     // FIXME: this should only happen once, not recursively... I'll ignore it just ignore hover now.
+                     // hover for touch???
+@@ -1419,6 +1419,11 @@ bool QQuickDeliveryAgentPrivate::deliverTouchCancelEvent(QTouchEvent *event)
+ 
+     cancelTouchMouseSynthesis();
+ 
++    // A cancelled touch point no longer hovers, as on release
++    if (touchHover == TouchHover::Active)
++        endTouchHover(event->timestamp());
++    touchHover = TouchHover::None;
++
+     return true;
+ }
+ 
+@@ -1474,6 +1479,17 @@ void QQuickDeliveryAgentPrivate::handleWindowDeactivate(QQuickWindow *win)
+     }
+ }
+ 
++/*! \internal
++    Ends the hover that the frame-synchronous hover at the position of a touch
++    point established, and stops it for the rest of the touch sequence.
++*/
++void QQuickDeliveryAgentPrivate::endTouchHover(ulong timestamp)
++{
++    clearHover(timestamp);
++    lastMousePosition = QPointF();
++    touchHover = TouchHover::Ended;
++}
++
+ void QQuickDeliveryAgentPrivate::handleWindowHidden(QQuickWindow *win)
+ {
+     qCDebug(lcFocus)  << "hidden" << win->title();
+@@ -1761,8 +1777,19 @@ void QQuickDeliveryAgentPrivate::handleTouchEvent(QTouchEvent *event)
+         if (point.state() == QEventPoint::State::Released) {
+             lastMousePosition = QPointF();
+             released = true;
++            touchHover = TouchHover::None;
++        } else if (touchHover == TouchHover::Ended && point.state() != QEventPoint::State::Pressed) {
++            // the touch point is dragging: no hover until it is released
++        } else if (point.state() != QEventPoint::State::Pressed
++                   && dragOverThreshold(QVector2D(point.scenePosition() - point.scenePressPosition()))) {
++            // Once the touch point has moved past the drag threshold, it drags (a view, a slider, a swipe) and
++            // no longer rests on an item: the hover of the items under it ends, and the items that pass under it
++            // while it drags are not hovered. Cleared before delivery, so that an item that keeps the point (a
++            // MouseArea) can set its own containsMouse again on this move.
++            endTouchHover(event->timestamp());
+         } else {
+             lastMousePosition = point.position();
++            touchHover = TouchHover::Active;
+         }
+     }
+     // While the touch point is down, the frame-synchronous hover at lastMousePosition hovers the items under it. That
+@@ -2352,8 +2379,9 @@ void QQuickDeliveryAgentPrivate::deliverUpdatedPoints(QPointerEvent *event)
+         if (!relevantPassiveGrabbers.isEmpty())
+             deliverToPassiveGrabbers(relevantPassiveGrabbers, event);
+ 
+-        // Ensure that HoverHandlers are updated, in case no items got dirty so far and there's no update request
+-        if (event->type() == QEvent::TouchUpdate) {
++        // Ensure that HoverHandlers are updated, in case no items got dirty so far and there's no update request;
++        // not while the touch point drags, which ended its hover
++        if (event->type() == QEvent::TouchUpdate && touchHover != TouchHover::Ended) {
+             for (const auto &[item, id] : hoverItems) {
+                 if (item) {
+                     bool res = deliverHoverEventToItem(item, item->mapFromScene(point.scenePosition()), point.scenePosition(), point.sceneLastPosition(),
+diff --git a/src/quick/util/qquickdeliveryagent_p_p.h b/src/quick/util/qquickdeliveryagent_p_p.h
+index 516dc9d3..6b564ea0 100644
+--- a/src/quick/util/qquickdeliveryagent_p_p.h
++++ b/src/quick/util/qquickdeliveryagent_p_p.h
+@@ -221,6 +221,15 @@ public:
+     // context menu events
+     QList<QQuickItem *> contextMenuTargets(QQuickItem *item, const QContextMenuEvent *event) const;
+     void deliverContextMenuEvent(QContextMenuEvent *event);
++
++    // Hover at the position of the first touch point: Active while it rests, Ended once it drags (until release)
++    enum class TouchHover : uint8_t {
++        None,
++        Active,
++        Ended,
++    };
++    TouchHover touchHover = TouchHover::None;
++    void endTouchHover(ulong timestamp);
+ };
+ Q_DECLARE_TYPEINFO(QQuickDeliveryAgentPrivate::HoverItemState, Q_RELOCATABLE_TYPE);
+ 
+diff --git a/src/quicktemplates/qquickcontrol.cpp b/src/quicktemplates/qquickcontrol.cpp
+index 25767974..a4bff2d6 100644
+--- a/src/quicktemplates/qquickcontrol.cpp
++++ b/src/quicktemplates/qquickcontrol.cpp
+@@ -168,7 +168,10 @@ bool QQuickControlPrivate::handleMove(const QPointF &point, ulong)
+ {
+ #if QT_CONFIG(quicktemplates2_hover)
+     Q_Q(QQuickControl);
+-    q->setHovered(hoverEnabled && q->contains(point));
++    // A touch point hovers only through the hover events of the delivery agent, which end when it is released or
++    // starts to drag. Taken from the moves of the touch point, hovered would stay set after a view stole the point.
++    if (touchId == -1)
++        q->setHovered(hoverEnabled && q->contains(point));
+ #else
+     Q_UNUSED(point);
+ #endif
