@@ -1,0 +1,176 @@
+From: Paul Olav Tvete <paul.tvete@qt.io>
+Date: Tue, 14 Apr 2026 17:52:18 +0200
+Subject: [PATCH] [Wayland] Give focus to embedded windows
+Description:
+ The Wayland specification was changed to specify that sub-surfaces
+ should no longer receive keyboard focus. Since Qt assumes that all
+ windows will get focus/activation, we have to emulate that in the
+ platform plugin. This change gives the active focus to a window
+ with a sub-surface if it is pressed while its toplevel surface
+ is active.
+Origin: backport, https://code.qt.io/cgit/qt/qtbase.git/commit/?id=d789b1467c84580f18fec9f97818f3974aae3d3a (dev), without the auto test
+Bug: https://bugreports.qt.io/browse/QTBUG-123455
+License: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only (as the patched files)
+Last-Update: 2026-12-04
+---
+diff --git a/src/plugins/platforms/wayland/qwaylanddisplay.cpp b/src/plugins/platforms/wayland/qwaylanddisplay.cpp
+index 353597d1..466bace6 100644
+--- a/src/plugins/platforms/wayland/qwaylanddisplay.cpp
++++ b/src/plugins/platforms/wayland/qwaylanddisplay.cpp
+@@ -459,6 +459,7 @@ void QWaylandDisplay::reconnect()
+     mLastInputWindow.clear();
+     mLastKeyboardFocus.clear();
+     mActiveWindows.clear();
++    mActiveSubSurface.clear();
+ 
+     const auto windows = QGuiApplication::allWindows();
+     QList<QWaylandWindow *> allPlatformWindows;
+@@ -974,7 +975,7 @@ void QWaylandDisplay::setLastInputDevice(QWaylandInputDevice *device, uint32_t s
+ 
+ bool QWaylandDisplay::isWindowActivated(const QWaylandWindow *window)
+ {
+-    return mActiveWindows.contains(const_cast<QWaylandWindow *>(window));
++    return mActiveWindows.contains(const_cast<QWaylandWindow *>(window)) || mActiveSubSurface == window;
+ }
+ 
+ void QWaylandDisplay::handleWindowActivated(QWaylandWindow *window)
+@@ -983,6 +984,7 @@ void QWaylandDisplay::handleWindowActivated(QWaylandWindow *window)
+         return;
+ 
+     mActiveWindows.append(window);
++    mActiveSubSurface.clear();
+     requestWaylandSync();
+ 
+     if (auto *decoration = window->decoration())
+@@ -997,6 +999,7 @@ void QWaylandDisplay::handleWindowDeactivated(QWaylandWindow *window)
+         requestWaylandSync();
+ 
+     mActiveWindows.removeOne(window);
++    mActiveSubSurface.clear();
+ 
+     if (QCoreApplication::closingDown())
+         return;
+@@ -1024,6 +1027,24 @@ void QWaylandDisplay::handleWindowDestroyed(QWaylandWindow *window)
+ {
+     if (mActiveWindows.contains(window))
+         handleWindowDeactivated(window);
++    if (mActiveSubSurface) {
++        auto *parent = mActiveSubSurface.get();
++        while (parent && parent != window)
++            parent = static_cast<QWaylandWindow *>(parent->QPlatformWindow::parent());
++        if (parent)
++            mActiveSubSurface.clear();
++    }
++}
++
++void QWaylandDisplay::setActiveSubSurface(QWaylandWindow *window)
++{
++    mActiveSubSurface = window;
++    requestWaylandSync();
++}
++
++QWaylandWindow *QWaylandDisplay::activeSubSurface() const
++{
++    return mActiveSubSurface;
+ }
+ 
+ void QWaylandDisplay::handleWaylandSync()
+@@ -1032,6 +1053,8 @@ void QWaylandDisplay::handleWaylandSync()
+     // pair, and the latter one would be lost in the QWindowSystemInterface queue, if we issue the
+     // handleWindowActivated() calls immediately.
+     QWindow *activeWindow = mActiveWindows.empty() ? nullptr : mActiveWindows.last()->window();
++    if (mActiveSubSurface)
++        activeWindow = mActiveSubSurface->window();
+     if (activeWindow != QGuiApplication::focusWindow())
+         QWindowSystemInterface::handleFocusWindowChanged(activeWindow);
+ }
+diff --git a/src/plugins/platforms/wayland/qwaylanddisplay_p.h b/src/plugins/platforms/wayland/qwaylanddisplay_p.h
+index 17edc7c9..e11cfed7 100644
+--- a/src/plugins/platforms/wayland/qwaylanddisplay_p.h
++++ b/src/plugins/platforms/wayland/qwaylanddisplay_p.h
+@@ -284,6 +284,9 @@ public:
+ 
+     void initEventThread();
+ 
++    QWaylandWindow *activeSubSurface() const;
++    void setActiveSubSurface(QWaylandWindow *window);
++
+ public Q_SLOTS:
+     void flushRequests();
+ 
+@@ -385,6 +388,7 @@ private:
+     QPointer<QWaylandWindow> mLastInputWindow;
+     QPointer<QWaylandWindow> mLastKeyboardFocus;
+     QList<QWaylandWindow *> mActiveWindows;
++    QPointer<QWaylandWindow> mActiveSubSurface;
+     struct wl_callback *mSyncCallback = nullptr;
+     static const wl_callback_listener syncCallbackListener;
+     bool mWaylandTryReconnect = false;
+diff --git a/src/plugins/platforms/wayland/qwaylandinputdevice.cpp b/src/plugins/platforms/wayland/qwaylandinputdevice.cpp
+index 8475d747..970f7a0e 100644
+--- a/src/plugins/platforms/wayland/qwaylandinputdevice.cpp
++++ b/src/plugins/platforms/wayland/qwaylandinputdevice.cpp
+@@ -867,6 +867,8 @@ void QWaylandInputDevice::Pointer::pointer_button(uint32_t serial, uint32_t time
+         window = grab;
+     }
+ 
++    if (state)
++        window->handleMousePressActivation();
+     if (state)
+         setFrameEvent(new PressEvent(window, time, pos, global, mButtons, qt_button, mParent->modifiers()));
+     else
+@@ -1338,7 +1340,9 @@ void QWaylandInputDevice::Keyboard::handleKey(ulong timestamp, QEvent::Type type
+     }
+ 
+     if (!filtered) {
+-        auto window = focusWindow()->window();
++        auto window = mParent->mQDisplay->activeSubSurface()
++                ? mParent->mQDisplay->activeSubSurface()->window()
++                : focusWindow()->window();
+ 
+         if (type == QEvent::KeyPress && key == Qt::Key_Menu) {
+             auto cursor = window->screen()->handle()->cursor();
+diff --git a/src/plugins/platforms/wayland/qwaylandwindow.cpp b/src/plugins/platforms/wayland/qwaylandwindow.cpp
+index 7a83eb2d..23f902d7 100644
+--- a/src/plugins/platforms/wayland/qwaylandwindow.cpp
++++ b/src/plugins/platforms/wayland/qwaylandwindow.cpp
+@@ -1979,6 +1979,26 @@ QRect QWaylandWindow::parentControlGeometry() const
+     return m_popupInfo.parentControlGeometry;
+ }
+ 
++void QWaylandWindow::handleMousePressActivation()
++{
++    if (!window() || window()->flags() & Qt::WindowDoesNotAcceptFocus)
++        return;
++
++    const QWaylandWindow *currentActiveSubSurface = mDisplay->activeSubSurface();
++    const bool isSubsurface = !!subSurfaceWindow();
++
++    auto toplevelIsActive = [&](QWaylandWindow *w) -> bool {
++        while (w && w->subSurfaceWindow())
++            w = static_cast<QWaylandWindow *>(w->QPlatformWindow::parent());
++        return mDisplay->isWindowActivated(w);
++    };
++
++    if (isSubsurface && currentActiveSubSurface != this && toplevelIsActive(this))
++        mDisplay->setActiveSubSurface(this);
++    else if (!isSubsurface && currentActiveSubSurface)
++        mDisplay->setActiveSubSurface(nullptr);
++}
++
+ }
+ 
+ QT_END_NAMESPACE
+diff --git a/src/plugins/platforms/wayland/qwaylandwindow_p.h b/src/plugins/platforms/wayland/qwaylandwindow_p.h
+index 670a7cba..60f11c7e 100644
+--- a/src/plugins/platforms/wayland/qwaylandwindow_p.h
++++ b/src/plugins/platforms/wayland/qwaylandwindow_p.h
+@@ -263,6 +263,8 @@ public:
+     void setParentControlGeometry(const QRect &parentAnchor) override;
+     QRect parentControlGeometry() const;
+ 
++    void handleMousePressActivation();
++
+ public Q_SLOTS:
+     void applyConfigure();
+ 
