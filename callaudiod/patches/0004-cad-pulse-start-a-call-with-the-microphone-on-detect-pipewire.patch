@@ -1,0 +1,166 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 12:00:00 +0100
+Subject: [PATCH] cad-pulse: start a call with the microphone on, detect PipeWire
+Description:
+ The session manager stores the mute state of each route and restores it
+ when it selects the voice call profile, and the unmute request at the end
+ of the previous call may come when the source of that profile is already
+ gone: a call that follows a muted call started muted. Unmute the source of
+ the voice call profile at the start of a call, as soon as it exists, also
+ when the stored state is applied shortly after it appeared. A mute request
+ ends this.
+ .
+ PipeWire reports its server name as "PulseAudio (on PipeWire x.y.z)", the
+ check for "Pipewire" never matched, so callaudiod switched the card profile
+ itself next to WirePlumber. Compare without case, so that with WirePlumber
+ newer than 0.5.10 the profile is left to WirePlumber and callaudiod only
+ keeps track of the call mode.
+Forwarded: no
+License: GPL-3.0-or-later (as the patched files)
+Last-Update: 2026-12-11
+---
+ src/cad-pulse.c | 82 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 81 insertions(+), 1 deletion(-)
+
+diff --git a/src/cad-pulse.c b/src/cad-pulse.c
+--- a/src/cad-pulse.c
++++ b/src/cad-pulse.c
+@@ -50,6 +50,13 @@ struct _CadPulse
+      * call profile (see set_speaker_profile()).
+      */
+     gboolean call_ending;
++    /*
++     * A call started (call mode selected) and its microphone has not been
++     * unmuted yet: the source of the voice call profile gets unmuted as soon as
++     * it is there (see unmute_call_source()).
++     */
++    gboolean call_unmute_pending;
++    gint64 call_unmute_until;
+     gchar *speaker_port;
+     gchar *earpiece_port;
+ 
+@@ -79,6 +86,70 @@ static gboolean is_voice_profile(const pa_card_info *info)
+            g_str_has_prefix(info->active_profile2->name, SND_USE_CASE_VERB_VOICECALL);
+ }
+ 
++/*
++ * A call starts with the microphone on. The session manager stores the mute
++ * state of each route and restores it when it selects the voice call profile,
++ * and the request to unmute at the end of the previous call may come when
++ * the source of that profile is already gone. Unmute the source of the voice
++ * call profile at the start of a call instead, as soon as it exists. The
++ * stored route is applied a moment after the source appears, so a source
++ * muted within CALL_UNMUTE_WINDOW_US after that is unmuted again. A request
++ * to mute ends this.
++ */
++#define CALL_UNMUTE_WINDOW_US (2 * G_USEC_PER_SEC)
++
++static void unmute_call_source_cb(pa_context *ctx, const pa_card_info *info, int eol, void *data)
++{
++    CadPulse *self = data;
++    pa_operation *op;
++    gint64 now;
++
++    if (eol != 0 || !info || info->index != self->card_id)
++        return;
++
++    if (!self->call_unmute_pending || self->source_id < 0 || !is_voice_profile(info))
++        return;
++
++    now = g_get_monotonic_time();
++    if (self->call_unmute_until == 0) {
++        self->call_unmute_until = now + CALL_UNMUTE_WINDOW_US;
++    } else if (now > self->call_unmute_until) {
++        self->call_unmute_pending = FALSE;
++        return;
++    }
++
++    g_debug("unmuting the source of the call");
++    op = pa_context_set_source_mute_by_index(ctx, self->source_id, 0, NULL, NULL);
++    if (op)
++        pa_operation_unref(op);
++}
++
++static void unmute_call_source(CadPulse *self)
++{
++    pa_operation *op;
++
++    if (!self->call_unmute_pending || self->card_id < 0 || !self->ctx)
++        return;
++
++    op = pa_context_get_card_info_by_index(self->ctx, self->card_id, unmute_call_source_cb, self);
++    if (op)
++        pa_operation_unref(op);
++}
++
++static void note_call_start(CadPulse *self, CallAudioMode mode)
++{
++    if (mode != CALL_AUDIO_MODE_CALL) {
++        self->call_unmute_pending = FALSE;
++        return;
++    }
++    if (self->audio_mode == CALL_AUDIO_MODE_CALL)
++        return;
++
++    self->call_unmute_pending = TRUE;
++    self->call_unmute_until = 0;
++    unmute_call_source(self);
++}
++
+ /* Once the card has left the voice call profile, the call has ended for good. */
+ static void track_card_profile(pa_context *ctx, const pa_card_info *info, int eol, void *data)
+ {
+@@ -166,6 +237,8 @@ static void change_source_info(pa_context *ctx, const pa_source_info *info, int
+         return;
+ 
+     update_mic_state(self, info);
++    if (info->mute)
++        unmute_call_source(self);
+ 
+     for (i = 0; i < info->n_ports; i++) {
+         pa_source_port_info *port = info->ports[i];
+@@ -246,6 +319,7 @@ static void init_source_info(pa_context *ctx, const pa_source_info *info, int eo
+         pa_operation_unref(op);
+ 
+     update_mic_state(self, info);
++    unmute_call_source(self);
+ 
+     target_port = get_available_source_port(info, NULL);
+     if (target_port) {
+@@ -602,8 +676,10 @@ static void init_server_info(pa_context *ctx, const pa_server_info *info, void *
+ {
+     CadPulse *self = data;
+     static void *wireplumber_dll;
++    g_autofree gchar *server_name = g_ascii_strdown(info->server_name, -1);
+ 
+-    if (g_strrstr(info->server_name, "Pipewire") == NULL)
++    /* PipeWire calls itself "PulseAudio (on PipeWire x.y.z)" */
++    if (g_strrstr(server_name, "pipewire") == NULL)
+         return;
+ 
+     if (!wireplumber_dll)
+@@ -1172,6 +1248,7 @@ void cad_pulse_select_mode(CallAudioMode mode, CadOperation *cad_op)
+     operation->op = cad_op;
+     operation->value = mode;
+     operation->pulse->call_ending = mode != CALL_AUDIO_MODE_CALL;
++    note_call_start(operation->pulse, mode);
+ 
+     if (mode != CALL_AUDIO_MODE_CALL) {
+         /*
+@@ -1288,6 +1365,8 @@ void cad_pulse_mute_mic(gboolean mute, CadOperation *cad_op)
+     g_assert(cad_op->type == CAD_OPERATION_MUTE_MIC);
+ 
+     operation->pulse = cad_pulse_get_default();
++    if (mute)
++        operation->pulse->call_unmute_pending = FALSE;
+ 
+     if (operation->pulse->source_id < 0) {
+         g_warning("card has no usable source");
+@@ -1335,6 +1414,7 @@ void cad_pulse_note_mode(CallAudioMode mode)
+     CadPulse *self = cad_pulse_get_default();
+ 
+     self->call_ending = mode != CALL_AUDIO_MODE_CALL;
++    note_call_start(self, mode);
+ 
+     if (self->audio_mode != mode) {
+         self->audio_mode = mode;

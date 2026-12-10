@@ -1,0 +1,438 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:21:51 +0100
+Subject: [PATCH] call screen: unlock the phone during a call
+Description:
+ While the screen was locked, the call screen covered the lock screen with no
+ way to it: the phone could only be unlocked after the call had ended.
+ Besides, the back button of the call screen led to the dial pad above the
+ lock screen.
+ .
+ Above the lock screen the call screen has no header and an "Unlock" button.
+ It hides the window, so the lock screen and its PIN pad can be used while
+ the call goes on; once unlocked, the call screen comes back. Each new
+ surface of the window is allowed above the lock screen again when it gets
+ its role, so the call screen still comes above the lock screen when the
+ screen is locked again. The window handling moves from main.cpp into
+ CallWindow.
+Forwarded: no
+License: LGPL-2.0-or-later (as the patched and new files)
+Last-Update: 2026-12-11
+---
+ plasma-dialer/src/CMakeLists.txt        |   1 +
+ plasma-dialer/src/callwindow.cpp        | 162 ++++++++++++++++++++++++
+ plasma-dialer/src/callwindow.h          |  54 ++++++++
+ plasma-dialer/src/main.cpp              |  86 +------------
+ plasma-dialer/src/qml/call/CallPage.qml |  25 ++--
+ 5 files changed, 236 insertions(+), 92 deletions(-)
+ create mode 100644 plasma-dialer/src/callwindow.cpp
+ create mode 100644 plasma-dialer/src/callwindow.h
+
+diff --git a/plasma-dialer/src/CMakeLists.txt b/plasma-dialer/src/CMakeLists.txt
+index c6bfa9a..a26ae46 100644
+--- a/plasma-dialer/src/CMakeLists.txt
++++ b/plasma-dialer/src/CMakeLists.txt
+@@ -3,6 +3,7 @@
+ # SPDX-License-Identifier: LicenseRef-KDE-Accepted-GPL
+ 
+ set(dialer_SRCS
++    callwindow.cpp
+     contactsapp.cpp
+     lockscreenutils.cpp
+     ringtoneutils.cpp
+diff --git a/plasma-dialer/src/callwindow.cpp b/plasma-dialer/src/callwindow.cpp
+new file mode 100644
+index 0000000..47181a8
+--- /dev/null
++++ b/plasma-dialer/src/callwindow.cpp
+@@ -0,0 +1,162 @@
++// SPDX-FileCopyrightText: 2021 Alexey Andreyev <aa13q@ya.ru>
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++// SPDX-License-Identifier: LGPL-2.0-or-later
++
++#include "callwindow.h"
++
++#include "lockscreenutils.h"
++
++#include <QGuiApplication>
++#include <QQmlEngine>
++
++#ifdef DIALER_BUILD_SHELL_OVERLAY
++#include "qwayland-kde-lockscreen-overlay-v1.h"
++#include <KWaylandExtras>
++#include <KWindowSystem>
++#include <QWaylandClientExtensionTemplate>
++#include <qpa/qplatformnativeinterface.h>
++#include <qpa/qplatformwindow_p.h>
++
++class WaylandAboveLockscreen : public QWaylandClientExtensionTemplate<WaylandAboveLockscreen>, public QtWayland::kde_lockscreen_overlay_v1
++{
++public:
++    WaylandAboveLockscreen()
++        : QWaylandClientExtensionTemplate<WaylandAboveLockscreen>(1)
++    {
++        initialize();
++    }
++
++    void allowWindow(QWindow *window)
++    {
++        QPlatformNativeInterface *native = qGuiApp->platformNativeInterface();
++        wl_surface *surface = reinterpret_cast<wl_surface *>(native->nativeResourceForWindow(QByteArrayLiteral("surface"), window));
++
++        if (!surface) {
++            qDebug() << "Failed to retrieve surface to allow lockscreen overlay, returned nullptr";
++            return;
++        }
++        allow(surface);
++    }
++};
++#endif // DIALER_BUILD_SHELL_OVERLAY
++
++CallWindow *CallWindow::instance()
++{
++    static auto singleton = new CallWindow;
++    return singleton;
++}
++
++CallWindow *CallWindow::create(QQmlEngine *qmlEngine, QJSEngine *jsEngine)
++{
++    Q_UNUSED(qmlEngine);
++    Q_UNUSED(jsEngine);
++    auto *callWindow = instance();
++    QQmlEngine::setObjectOwnership(callWindow, QQmlEngine::CppOwnership);
++    return callWindow;
++}
++
++CallWindow::CallWindow(QObject *parent)
++    : QObject{parent}
++{
++    connect(LockScreenUtils::instance(), &LockScreenUtils::lockscreenUnlocked, this, &CallWindow::onUnlocked);
++}
++
++void CallWindow::setWindow(QWindow *window)
++{
++    m_window = window;
++#ifdef DIALER_BUILD_SHELL_OVERLAY
++    // A hidden window gets a new surface when it is shown again: allow that
++    // one as soon as it has its role, before its first frame.
++    if (auto *waylandWindow = window->nativeInterface<QNativeInterface::Private::QWaylandWindow>()) {
++        connect(waylandWindow, &QNativeInterface::Private::QWaylandWindow::surfaceRoleCreated, this, &CallWindow::allowAboveLockScreen);
++    }
++#endif // DIALER_BUILD_SHELL_OVERLAY
++    allowAboveLockScreen();
++}
++
++bool CallWindow::hiddenForUnlock() const
++{
++    return m_hiddenForUnlock;
++}
++
++void CallWindow::setHiddenForUnlock(bool hidden)
++{
++    if (m_hiddenForUnlock == hidden) {
++        return;
++    }
++    m_hiddenForUnlock = hidden;
++    Q_EMIT hiddenForUnlockChanged();
++}
++
++// The lock screen overlay protocol takes a surface that is not mapped yet.
++void CallWindow::allowAboveLockScreen()
++{
++#ifdef DIALER_BUILD_SHELL_OVERLAY
++    if (!m_window) {
++        return;
++    }
++    if (KWindowSystem::isPlatformWayland()) {
++        WaylandAboveLockscreen aboveLockscreen;
++        if (!aboveLockscreen.isInitialized()) {
++            qDebug() << "failed to initialize lockscreen overlay object";
++            return;
++        }
++        aboveLockscreen.allowWindow(m_window);
++    } else {
++        qDebug() << Q_FUNC_INFO << "Dialer shell overlay is supported only for Wayland";
++    }
++#endif // DIALER_BUILD_SHELL_OVERLAY
++}
++
++void CallWindow::raise()
++{
++    if (!m_window) {
++        return;
++    }
++    setHiddenForUnlock(false);
++#ifdef DIALER_BUILD_SHELL_OVERLAY
++    if (LockScreenUtils::instance()->lockscreenActive()) {
++        if (KWindowSystem::isPlatformWayland()) {
++            QWindow *window = m_window;
++            window->setVisibility(QWindow::Visibility::FullScreen);
++            KWaylandExtras::requestXdgActivationToken(window, 0, QStringLiteral("org.kde.plasma.dialer.desktop"));
++            QObject::connect(KWaylandExtras::self(), &KWaylandExtras::xdgActivationTokenArrived, window, [window](int, const QString &token) {
++                KWindowSystem::setCurrentXdgActivationToken(token);
++                KWindowSystem::activateWindow(window);
++            });
++        } else {
++            qDebug() << Q_FUNC_INFO << "Screen is locked. Dialer shell overlay is supported only for Wayland";
++        }
++        return;
++    }
++#endif // DIALER_BUILD_SHELL_OVERLAY
++    if (!m_window->isVisible()) {
++        m_window->setVisibility(QWindow::Visibility::Windowed);
++    }
++    m_window->raise();
++#ifdef DIALER_BUILD_SHELL_OVERLAY
++    // with the activation token of the request (D-Bus activation, notification)
++    KWindowSystem::activateWindow(m_window);
++#endif // DIALER_BUILD_SHELL_OVERLAY
++}
++
++void CallWindow::showLockScreen()
++{
++    if (!m_window || !LockScreenUtils::instance()->lockscreenActive()) {
++        return;
++    }
++    setHiddenForUnlock(true);
++    m_window->hide();
++}
++
++void CallWindow::onUnlocked()
++{
++    if (!m_window || !m_hiddenForUnlock) {
++        return;
++    }
++    setHiddenForUnlock(false);
++    // a newly shown window is activated by the compositor
++    m_window->setVisibility(QWindow::Visibility::Windowed);
++}
++
++#include "moc_callwindow.cpp"
+diff --git a/plasma-dialer/src/callwindow.h b/plasma-dialer/src/callwindow.h
+new file mode 100644
+index 0000000..fbe0fc9
+--- /dev/null
++++ b/plasma-dialer/src/callwindow.h
+@@ -0,0 +1,54 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++// SPDX-License-Identifier: LGPL-2.0-or-later
++
++#pragma once
++
++#include <QObject>
++#include <QPointer>
++#include <QWindow>
++#include <qqmlregistration.h>
++
++class QQmlEngine;
++class QJSEngine;
++
++// The window of the dialer and the lock screen: while the screen is locked the
++// window is shown above the lock screen. It can step aside to let the lock
++// screen be unlocked during a call and comes back once it is.
++class CallWindow : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++    QML_SINGLETON
++
++    // the window is hidden so that the lock screen can be unlocked
++    Q_PROPERTY(bool hiddenForUnlock READ hiddenForUnlock NOTIFY hiddenForUnlockChanged)
++
++public:
++    static CallWindow *instance();
++    static CallWindow *create(QQmlEngine *qmlEngine, QJSEngine *jsEngine);
++
++    // the window, not yet mapped: it is allowed above the lock screen, also
++    // with each new surface
++    void setWindow(QWindow *window);
++
++    bool hiddenForUnlock() const;
++
++    // brings the window to the front, above the lock screen while the screen is locked
++    Q_INVOKABLE void raise();
++    // while the screen is locked: hides the window to show the lock screen and
++    // its PIN pad; the window comes back when the screen is unlocked
++    Q_INVOKABLE void showLockScreen();
++
++Q_SIGNALS:
++    void hiddenForUnlockChanged();
++
++private:
++    explicit CallWindow(QObject *parent = nullptr);
++
++    void allowAboveLockScreen();
++    void setHiddenForUnlock(bool hidden);
++    void onUnlocked();
++
++    QPointer<QWindow> m_window;
++    bool m_hiddenForUnlock = false;
++};
+diff --git a/plasma-dialer/src/main.cpp b/plasma-dialer/src/main.cpp
+index b9ac4ce..7c68119 100644
+--- a/plasma-dialer/src/main.cpp
++++ b/plasma-dialer/src/main.cpp
+@@ -5,8 +5,8 @@
+ 
+ #include <QGuiApplication>
+ 
++#include "callwindow.h"
+ #include "config.h"
+-#include "lockscreenutils.h"
+ #include "version.h"
+ 
+ #include <KAboutData>
+@@ -23,17 +23,6 @@
+ #include <QQmlContext>
+ #include <QQuickStyle>
+ 
+-#ifdef DIALER_BUILD_SHELL_OVERLAY
+-#include "qwayland-kde-lockscreen-overlay-v1.h"
+-#include <KWaylandExtras>
+-#include <KWindowSystem>
+-#include <QDBusConnection>
+-#include <QDBusMessage>
+-#include <QDBusReply>
+-#include <QWaylandClientExtensionTemplate>
+-#include <qpa/qplatformnativeinterface.h>
+-#endif // DIALER_BUILD_SHELL_OVERLAY
+-
+ static QString parseTelArgument(const QString &numberArg)
+ {
+     QString result;
+@@ -51,73 +40,6 @@ static void inputCallNumber(QWindow *window, const QString &number)
+     QMetaObject::invokeMethod(window, "call", Q_ARG(QVariant, number));
+ }
+ 
+-#ifdef DIALER_BUILD_SHELL_OVERLAY
+-class WaylandAboveLockscreen : public QWaylandClientExtensionTemplate<WaylandAboveLockscreen>, public QtWayland::kde_lockscreen_overlay_v1
+-{
+-public:
+-    WaylandAboveLockscreen()
+-        : QWaylandClientExtensionTemplate<WaylandAboveLockscreen>(1)
+-    {
+-        initialize();
+-    }
+-
+-    void allowWindow(QWindow *window)
+-    {
+-        QPlatformNativeInterface *native = qGuiApp->platformNativeInterface();
+-        wl_surface *surface = reinterpret_cast<wl_surface *>(native->nativeResourceForWindow(QByteArrayLiteral("surface"), window));
+-
+-        Q_ASSERT(surface);
+-        if (!surface) {
+-            qDebug() << "Failed to retrieve surface to allow lockscreen overlay, returned nullptr";
+-            return;
+-        }
+-        allow(surface);
+-    }
+-};
+-#endif // DIALER_BUILD_SHELL_OVERLAY
+-
+-static void allowAboveLockscreen(QWindow *window)
+-{
+-#ifdef DIALER_BUILD_SHELL_OVERLAY
+-    if (KWindowSystem::isPlatformWayland()) {
+-        Q_ASSERT(!window->isVisible());
+-        WaylandAboveLockscreen aboveLockscreen;
+-        Q_ASSERT(aboveLockscreen.isInitialized());
+-        if (!aboveLockscreen.isInitialized()) {
+-            qDebug() << "failed to initialize lockscreen overlay object";
+-            return;
+-        }
+-        aboveLockscreen.allowWindow(window);
+-    } else {
+-        qDebug() << Q_FUNC_INFO << "Dialer shell overlay is supported only for Wayland";
+-    }
+-#endif // DIALER_BUILD_SHELL_OVERLAY
+-}
+-
+-// raiseWindow with lockscreen support if possible
+-static void raiseWindow(QWindow *window)
+-{
+-#ifdef DIALER_BUILD_SHELL_OVERLAY
+-    bool screenLocked = LockScreenUtils::instance()->lockscreenActive();
+-    if (screenLocked) {
+-        if (KWindowSystem::isPlatformWayland()) {
+-            window->setVisibility(QWindow::Visibility::FullScreen);
+-            KWaylandExtras::requestXdgActivationToken(window, 0, QStringLiteral("org.kde.plasma.dialer.desktop"));
+-            QObject::connect(KWaylandExtras::self(), &KWaylandExtras::xdgActivationTokenArrived, window, [window](int, const QString &token) {
+-                KWindowSystem::setCurrentXdgActivationToken(token);
+-                KWindowSystem::activateWindow(window);
+-            });
+-        } else {
+-            qDebug() << Q_FUNC_INFO << "Screen is locked. Dialer shell overlay is supported only for Wayland";
+-        }
+-    } else {
+-        window->raise();
+-    }
+-#else // DIALER_BUILD_SHELL_OVERLAY
+-    window->raise();
+-#endif // DIALER_BUILD_SHELL_OVERLAY
+-}
+-
+ int main(int argc, char **argv)
+ {
+     QGuiApplication app(argc, argv);
+@@ -174,8 +96,8 @@ int main(int argc, char **argv)
+     QWindow *window = qobject_cast<QWindow *>(engine.rootObjects().at(0));
+     Q_ASSERT(window);
+ 
+-    // Register with lockscreen overlay protocol at startup before window is visible
+-    allowAboveLockscreen(window);
++    // Register with lockscreen overlay protocol at startup before the window is mapped
++    CallWindow::instance()->setWindow(window);
+ 
+     QObject::connect(&service, &KDBusService::activateRequested, window, [&window](const QStringList &arguments) {
+         qDebug() << "Window activation requested over DBus";
+@@ -188,7 +110,7 @@ int main(int argc, char **argv)
+             }
+         }
+ 
+-        raiseWindow(window);
++        CallWindow::instance()->raise();
+     });
+ 
+     if (!parser.positionalArguments().isEmpty()) {
+diff --git a/plasma-dialer/src/qml/call/CallPage.qml b/plasma-dialer/src/qml/call/CallPage.qml
+index b9559d1..3b311f1 100644
+--- a/plasma-dialer/src/qml/call/CallPage.qml
++++ b/plasma-dialer/src/qml/call/CallPage.qml
+@@ -53,16 +53,8 @@ Kirigami.Page {
+     }
+ 
+     title: i18nc("This is a noun", "Call")
+-
+-    actions: [
+-        // Allow user to close window if the window is open and no call is ongoing
+-        Kirigami.Action {
+-            visible: applicationWindow().lockscreenMode
+-            text: i18n("Close")
+-            icon.name: "window-close"
+-            onTriggered: Qt.quit()
+-        }
+-    ]
++    // above the lock screen: no way back to the pages of the dialer
++    globalToolBarStyle: applicationWindow().lockscreenMode ? Kirigami.ApplicationHeaderStyle.None : Kirigami.ApplicationHeaderStyle.ToolBar
+ 
+     ColumnLayout {
+         id: activeCallUi
+@@ -232,6 +224,19 @@ Kirigami.Page {
+ 
+         }
+ 
++        // above the lock screen: the call goes on while the lock screen is
++        // unlocked, the call screen comes back after unlocking
++        Controls.Button {
++            id: unlockButton
++
++            Layout.alignment: Qt.AlignHCenter
++            visible: callPage.callControls && applicationWindow().lockscreenMode
++            flat: true
++            icon.name: "object-unlocked-symbolic"
++            text: i18nc("@action:button show the lock screen to unlock the phone during a call", "Unlock")
++            onClicked: CallWindow.showLockScreen()
++        }
++
+     }
+ 
+ }
