@@ -1,0 +1,574 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 02:09:33 +0100
+Subject: [PATCH] opengl: let the driver convert YUV buffers whose planes are external-only
+Description:
+ KWin samples the planes of a YUV buffer as GL_TEXTURE_2D and converts
+ them in the shader. It also advertises modifiers that the driver can
+ only import as external images, such as the MediaTek MM21 tiled video
+ format on panfrost; those planes cannot be sampled as GL_TEXTURE_2D and
+ the surface showed a flat green.
+ Import such a buffer as a whole with the YUV conversion matrix and range
+ of the surface as EGL hints and sample the external texture, which the
+ driver converts to RGB. Other buffers keep the per-plane path. The
+ #extension for external textures moves into the shader header on OpenGL
+ ES, where it has to come before the precision statements.
+ KWin 6.8 converts every YUV buffer in the driver (89796b361), which
+ replaces this.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: not-needed (KWin 6.8 converts every YUV buffer in the driver, 89796b361)
+License: GPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-10
+---
+diff --git a/src/opengl/base.frag b/src/opengl/base.frag
+index fc2274ec4..348d914d7 100644
+--- a/src/opengl/base.frag
++++ b/src/opengl/base.frag
+@@ -14,7 +14,9 @@ uniform sampler2D sampler1;
+ #endif
+ 
+ #if TRAIT_MAP_EXTERNAL_TEXTURE
++#ifndef GL_ES
+ #extension GL_OES_EGL_image_external : require
++#endif
+ uniform samplerExternalOES sampler;
+ in vec2 texcoord0;
+ #endif
+diff --git a/src/opengl/egldisplay.cpp b/src/opengl/egldisplay.cpp
+index 067e92ec1..017d7bab0 100644
+--- a/src/opengl/egldisplay.cpp
++++ b/src/opengl/egldisplay.cpp
+@@ -141,6 +141,9 @@ EglDisplay::~EglDisplay()
+     for (const auto &image : m_importCache) {
+         destroyImage(image);
+     }
++    for (const auto &[key, image] : m_yuvImportCache) {
++        destroyImage(image);
++    }
+     eglTerminate(m_handle);
+ }
+ 
+@@ -203,9 +206,14 @@ bool EglDisplay::isSoftwareRenderer() const
+ }
+ 
+ EGLImageKHR EglDisplay::importDmaBufAsImage(const DmaBufAttributes &dmabuf) const
++{
++    return importDmaBufAsImage(dmabuf, YUVMatrixCoefficients::Identity, EncodingRange::Full);
++}
++
++EGLImageKHR EglDisplay::importDmaBufAsImage(const DmaBufAttributes &dmabuf, YUVMatrixCoefficients coefficients, EncodingRange range) const
+ {
+     QList<EGLint> attribs;
+-    attribs.reserve(6 + dmabuf.planeCount * 10 + 1);
++    attribs.reserve(6 + dmabuf.planeCount * 10 + 4 + 1);
+ 
+     attribs << EGL_WIDTH << dmabuf.width
+             << EGL_HEIGHT << dmabuf.height
+@@ -249,6 +257,23 @@ EGLImageKHR EglDisplay::importDmaBufAsImage(const DmaBufAttributes &dmabuf) cons
+         }
+     }
+ 
++    switch (coefficients) {
++    case YUVMatrixCoefficients::Identity:
++        break;
++    case YUVMatrixCoefficients::BT601:
++        attribs << EGL_YUV_COLOR_SPACE_HINT_EXT << EGL_ITU_REC601_EXT;
++        break;
++    case YUVMatrixCoefficients::BT709:
++        attribs << EGL_YUV_COLOR_SPACE_HINT_EXT << EGL_ITU_REC709_EXT;
++        break;
++    case YUVMatrixCoefficients::BT2020:
++        attribs << EGL_YUV_COLOR_SPACE_HINT_EXT << EGL_ITU_REC2020_EXT;
++        break;
++    }
++    if (coefficients != YUVMatrixCoefficients::Identity) {
++        attribs << EGL_SAMPLE_RANGE_HINT_EXT << (range == EncodingRange::Limited ? EGL_YUV_NARROW_RANGE_EXT : EGL_YUV_FULL_RANGE_EXT);
++    }
++
+     attribs << EGL_NONE;
+ 
+     return createImage(EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, attribs.data());
+@@ -417,6 +442,25 @@ EGLImageKHR EglDisplay::importBufferAsImage(GraphicsBuffer *buffer)
+     return image;
+ }
+ 
++EGLImageKHR EglDisplay::importBufferAsImage(GraphicsBuffer *buffer, YUVMatrixCoefficients coefficients, EncodingRange range)
++{
++    Q_ASSERT(buffer->dmabufAttributes());
++
++    const std::tuple key(buffer, coefficients, range);
++    if (auto it = m_yuvImportCache.find(key); Q_LIKELY(it != m_yuvImportCache.end())) {
++        return it->second;
++    }
++
++    EGLImageKHR image = importDmaBufAsImage(*buffer->dmabufAttributes(), coefficients, range);
++    m_yuvImportCache[key] = image;
++    connect(buffer, &QObject::destroyed, this, [this, key]() {
++        if (auto node = m_yuvImportCache.extract(key)) {
++            destroyImage(node.mapped());
++        }
++    });
++    return image;
++}
++
+ EGLImageKHR EglDisplay::importBufferAsImage(GraphicsBuffer *buffer, int plane, int format, const QSize &size)
+ {
+     Q_ASSERT(buffer->dmabufAttributes());
+diff --git a/src/opengl/egldisplay.h b/src/opengl/egldisplay.h
+index 1de384b24..c5deb12e9 100644
+--- a/src/opengl/egldisplay.h
++++ b/src/opengl/egldisplay.h
+@@ -8,6 +8,7 @@
+ */
+ #pragma once
+ 
++#include "core/colorspace.h"
+ #include "core/drm_formats.h"
+ #include "kwin_export.h"
+ 
+@@ -17,6 +18,8 @@
+ #include <QObject>
+ #include <QSize>
+ #include <epoxy/egl.h>
++#include <map>
++#include <tuple>
+ #include <sys/types.h>
+ 
+ namespace KWin
+@@ -54,9 +57,15 @@ public:
+     void destroyImage(EGLImageKHR image) const;
+ 
+     EGLImageKHR importDmaBufAsImage(const DmaBufAttributes &dmabuf) const;
++    EGLImageKHR importDmaBufAsImage(const DmaBufAttributes &dmabuf, YUVMatrixCoefficients coefficients, EncodingRange range) const;
+     EGLImageKHR importDmaBufAsImage(const DmaBufAttributes &dmabuf, int plane, int format, const QSize &size) const;
+ 
+     EGLImageKHR importBufferAsImage(GraphicsBuffer *buffer);
++    /**
++     * Imports a YUV dma-buf as one image that the driver samples as RGB, using the given
++     * conversion matrix and range.
++     */
++    EGLImageKHR importBufferAsImage(GraphicsBuffer *buffer, YUVMatrixCoefficients coefficients, EncodingRange range);
+     EGLImageKHR importBufferAsImage(GraphicsBuffer *buffer, int plane, int format, const QSize &size);
+ 
+     static bool shouldUseOpenGLES();
+@@ -94,6 +103,7 @@ private:
+     } m_functions;
+ 
+     QHash<std::pair<GraphicsBuffer *, int>, EGLImageKHR> m_importCache;
++    std::map<std::tuple<GraphicsBuffer *, YUVMatrixCoefficients, EncodingRange>, EGLImageKHR> m_yuvImportCache;
+ };
+ 
+ }
+diff --git a/src/opengl/glshader.cpp b/src/opengl/glshader.cpp
+index 388e7026e..675748bb5 100644
+--- a/src/opengl/glshader.cpp
++++ b/src/opengl/glshader.cpp
+@@ -94,6 +94,8 @@ std::optional<QByteArray> GLShader::preprocess(const QByteArray &src, GLenum sha
+             }
+         }
+         if (context->isOpenGLES()) {
++            // must come before the first declaration
++            ret.append("#extension GL_OES_EGL_image_external : enable\n");
+             ret.append("precision highp float;\n");
+             ret.append("precision highp sampler2D;\n");
+             ret.append("precision highp sampler3D;\n");
+diff --git a/src/scene/itemrenderer.h b/src/scene/itemrenderer.h
+index 1eb7b3259..09cc33fe3 100644
+--- a/src/scene/itemrenderer.h
++++ b/src/scene/itemrenderer.h
+@@ -29,6 +29,7 @@ class Scene;
+ class Texture;
+ class WindowPaintData;
+ class SyncReleasePoint;
++class ColorDescription;
+ 
+ class KWIN_EXPORT ItemRenderer
+ {
+@@ -38,7 +39,8 @@ public:
+ 
+     virtual QPainter *painter() const;
+ 
+-    virtual std::unique_ptr<Texture> createTexture(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint) = 0;
++    virtual std::unique_ptr<Texture> createTexture(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                                                   const std::shared_ptr<ColorDescription> &color) = 0;
+     virtual std::unique_ptr<Texture> createTexture(const QImage &image) = 0;
+ 
+     virtual std::unique_ptr<NinePatch> createNinePatch(const QImage &image) = 0;
+diff --git a/src/scene/itemrenderer_opengl.cpp b/src/scene/itemrenderer_opengl.cpp
+index d9ba3a723..5cde2a710 100644
+--- a/src/scene/itemrenderer_opengl.cpp
++++ b/src/scene/itemrenderer_opengl.cpp
+@@ -36,9 +36,10 @@ ItemRendererOpenGL::ItemRendererOpenGL(EglDisplay *eglDisplay)
+     }
+ }
+ 
+-std::unique_ptr<Texture> ItemRendererOpenGL::createTexture(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint)
++std::unique_ptr<Texture> ItemRendererOpenGL::createTexture(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                                                           const std::shared_ptr<ColorDescription> &color)
+ {
+-    return BufferTextureOpenGL::create(buffer, releasePoint);
++    return BufferTextureOpenGL::create(buffer, releasePoint, color);
+ }
+ 
+ std::unique_ptr<Texture> ItemRendererOpenGL::createTexture(const QImage &image)
+@@ -248,8 +249,12 @@ void ItemRendererOpenGL::createRenderNode(Item *item, RenderContext *context, co
+         auto texture = static_cast<TextureOpenGL *>(surfaceItem->texture());
+         if (texture && !texture->planes().isEmpty()) {
+             if (!geometry.isEmpty()) {
++                // an external texture holds RGB, the driver did any YUV conversion
++                const bool external = texture->planes().count() == 1 && texture->planes().front()->target() == GL_TEXTURE_EXTERNAL_OES;
+                 RenderNode &renderNode = context->renderNodes.emplace_back(RenderNode{
+-                    .traits = texture->planes().count() == 1 ? ShaderTrait::MapTexture : ShaderTrait::MapMultiPlaneTexture,
++                    .traits = external                        ? ShaderTrait::MapExternalTexture
++                        : texture->planes().count() == 1 ? ShaderTrait::MapTexture
++                                                         : ShaderTrait::MapMultiPlaneTexture,
+                     .textures = texture->planes(),
+                     .geometry = geometry,
+                     .transformMatrix = context->transformStack.top(),
+@@ -263,7 +268,7 @@ void ItemRendererOpenGL::createRenderNode(Item *item, RenderContext *context, co
+                     .layerDebugBox = m_debug.layerEnabled ? std::optional(item->rect()) : std::nullopt,
+                 });
+                 renderNode.geometry.postProcessTextureCoordinates(texture->planes().at(0)->matrix(UnnormalizedCoordinates));
+-                if (surfaceItem->colorDescription()->yuvCoefficients() != YUVMatrixCoefficients::Identity) {
++                if (!external && surfaceItem->colorDescription()->yuvCoefficients() != YUVMatrixCoefficients::Identity) {
+                     renderNode.traits |= ShaderTrait::YuvConversion;
+                 }
+ 
+@@ -469,7 +474,7 @@ void ItemRendererOpenGL::renderItem(const RenderTarget &renderTarget, const Rend
+                 shader->setUniform(GLShader::Vec3Uniform::PrimaryBrightness, QVector3D(toXYZ(1, 0), toXYZ(1, 1), toXYZ(1, 2)));
+             }
+ 
+-            if (traits & ShaderTrait::MapTexture) {
++            if (traits & (ShaderTrait::MapTexture | ShaderTrait::MapExternalTexture)) {
+                 shader->setUniform(GLShader::IntUniform::Sampler, 0);
+             } else if (traits & ShaderTrait::MapMultiPlaneTexture) {
+                 shader->setUniform(GLShader::IntUniform::Sampler, 0);
+diff --git a/src/scene/itemrenderer_opengl.h b/src/scene/itemrenderer_opengl.h
+index 09015929e..037bc78cf 100644
+--- a/src/scene/itemrenderer_opengl.h
++++ b/src/scene/itemrenderer_opengl.h
+@@ -65,7 +65,8 @@ public:
+ 
+     ItemRendererOpenGL(EglDisplay *eglDisplay);
+ 
+-    std::unique_ptr<Texture> createTexture(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint) override;
++    std::unique_ptr<Texture> createTexture(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                                           const std::shared_ptr<ColorDescription> &color) override;
+     std::unique_ptr<Texture> createTexture(const QImage &image) override;
+ 
+     std::unique_ptr<NinePatch> createNinePatch(const QImage &image) override;
+diff --git a/src/scene/itemrenderer_qpainter.cpp b/src/scene/itemrenderer_qpainter.cpp
+index 0924586b5..2b6dc932a 100644
+--- a/src/scene/itemrenderer_qpainter.cpp
++++ b/src/scene/itemrenderer_qpainter.cpp
+@@ -31,7 +31,8 @@ ItemRendererQPainter::~ItemRendererQPainter()
+ {
+ }
+ 
+-std::unique_ptr<Texture> ItemRendererQPainter::createTexture(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint)
++std::unique_ptr<Texture> ItemRendererQPainter::createTexture(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                                                             const std::shared_ptr<ColorDescription> &color)
+ {
+     return BufferTextureQPainter::create(buffer);
+ }
+diff --git a/src/scene/itemrenderer_qpainter.h b/src/scene/itemrenderer_qpainter.h
+index 1ccfd4532..5781f2cc8 100644
+--- a/src/scene/itemrenderer_qpainter.h
++++ b/src/scene/itemrenderer_qpainter.h
+@@ -24,7 +24,8 @@ public:
+ 
+     QPainter *painter() const override;
+ 
+-    std::unique_ptr<Texture> createTexture(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint) override;
++    std::unique_ptr<Texture> createTexture(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                                           const std::shared_ptr<ColorDescription> &color) override;
+     std::unique_ptr<Texture> createTexture(const QImage &image) override;
+ 
+     std::unique_ptr<NinePatch> createNinePatch(const QImage &image) override;
+diff --git a/src/scene/opengl/texture.cpp b/src/scene/opengl/texture.cpp
+index c0ee802a4..d3b1a7489 100644
+--- a/src/scene/opengl/texture.cpp
++++ b/src/scene/opengl/texture.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "scene/opengl/texture.h"
+ #include "compositor.h"
++#include "core/colorspace.h"
+ #include "core/drm_formats.h"
+ #include "core/graphicsbufferview.h"
+ #include "core/syncobjtimeline.h"
+@@ -38,7 +39,8 @@ std::unique_ptr<ImageTextureOpenGL> ImageTextureOpenGL::create(const QImage &ima
+     return nullptr;
+ }
+ 
+-void ImageTextureOpenGL::attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint)
++void ImageTextureOpenGL::attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                                const std::shared_ptr<ColorDescription> &color)
+ {
+     Q_UNREACHABLE();
+ }
+@@ -69,16 +71,23 @@ BufferTextureOpenGL::BufferTextureOpenGL(EglBackend *backend)
+ {
+ }
+ 
+-std::unique_ptr<BufferTextureOpenGL> BufferTextureOpenGL::create(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint)
++std::unique_ptr<BufferTextureOpenGL> BufferTextureOpenGL::create(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                                                                 const std::shared_ptr<ColorDescription> &color)
+ {
+     auto texture = std::make_unique<BufferTextureOpenGL>(static_cast<EglBackend *>(Compositor::self()->backend()));
+-    if (texture->attach(buffer, releasePoint)) {
++    if (texture->attach(buffer, releasePoint, color)) {
+         return texture;
+     }
+ 
+     return nullptr;
+ }
+ 
++bool BufferTextureOpenGL::attach(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint, const std::shared_ptr<ColorDescription> &color)
++{
++    m_color = color;
++    return attach(buffer, releasePoint);
++}
++
+ bool BufferTextureOpenGL::attach(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint)
+ {
+     if (buffer->dmabufAttributes()) {
+@@ -97,8 +106,10 @@ bool BufferTextureOpenGL::attach(GraphicsBuffer *buffer, const std::shared_ptr<S
+     }
+ }
+ 
+-void BufferTextureOpenGL::attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint)
++void BufferTextureOpenGL::attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                                 const std::shared_ptr<ColorDescription> &color)
+ {
++    m_color = color;
+     if (buffer->dmabufAttributes()) {
+         updateDmabufTexture(buffer, releasePoint);
+     } else if (buffer->shmAttributes()) {
+@@ -202,10 +213,40 @@ void BufferTextureOpenGL::updateShmTexture(GraphicsBuffer *buffer, const Region
+     m_isFloatingPoint = info && info->floatingPoint;
+ }
+ 
++bool BufferTextureOpenGL::convertsYuvInDriver(GraphicsBuffer *buffer) const
++{
++    // The planes of a YUV buffer are sampled as GL_TEXTURE_2D and converted in
++    // the shader. A modifier that the driver imports only as an external image
++    // (such as the MediaTek tiled video formats) cannot be sampled that way, so
++    // such a buffer is imported as a whole and the driver converts it to RGB.
++    const auto attribs = buffer->dmabufAttributes();
++    const auto itConv = FormatInfo::s_drmConversions.find(attribs->format);
++    if (itConv == FormatInfo::s_drmConversions.end()) {
++        return false;
++    }
++    for (const auto &plane : itConv->plane) {
++        if (m_backend->eglDisplayObject()->isExternalOnly(plane.format, attribs->modifier)) {
++            return true;
++        }
++    }
++    return false;
++}
++
++EGLImageKHR BufferTextureOpenGL::importDmabuf(GraphicsBuffer *buffer) const
++{
++    if (m_convertsYuvInDriver) {
++        return m_backend->eglDisplayObject()->importBufferAsImage(buffer,
++                                                                  m_color ? m_color->yuvCoefficients() : YUVMatrixCoefficients::Identity,
++                                                                  m_color ? m_color->range() : EncodingRange::Full);
++    }
++    return m_backend->importBufferAsImage(buffer);
++}
++
+ bool BufferTextureOpenGL::loadDmabufTexture(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint)
+ {
+     const auto attribs = buffer->dmabufAttributes();
+-    if (auto itConv = FormatInfo::s_drmConversions.find(buffer->dmabufAttributes()->format); itConv != FormatInfo::s_drmConversions.end()) {
++    m_convertsYuvInDriver = convertsYuvInDriver(buffer);
++    if (auto itConv = FormatInfo::s_drmConversions.find(buffer->dmabufAttributes()->format); !m_convertsYuvInDriver && itConv != FormatInfo::s_drmConversions.end()) {
+         std::vector<std::unique_ptr<GLTexture>> textures;
+         Q_ASSERT(itConv->plane.count() == uint(buffer->dmabufAttributes()->planeCount));
+ 
+@@ -226,8 +267,8 @@ bool BufferTextureOpenGL::loadDmabufTexture(GraphicsBuffer *buffer, const std::s
+             m_planes.append(texture.release());
+         }
+     } else {
+-        const bool isExternal = m_backend->eglDisplayObject()->isExternalOnly(attribs->format, attribs->modifier);
+-        auto texture = createTexture(m_backend->importBufferAsImage(buffer), buffer->size(), isExternal);
++        const bool isExternal = m_convertsYuvInDriver || m_backend->eglDisplayObject()->isExternalOnly(attribs->format, attribs->modifier);
++        auto texture = createTexture(importDmabuf(buffer), buffer->size(), isExternal);
+         if (!texture) {
+             return false;
+         }
+@@ -245,14 +286,14 @@ bool BufferTextureOpenGL::loadDmabufTexture(GraphicsBuffer *buffer, const std::s
+ 
+ void BufferTextureOpenGL::updateDmabufTexture(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint)
+ {
+-    if (Q_UNLIKELY(m_bufferType != BufferType::DmaBuf)) {
++    if (Q_UNLIKELY(m_bufferType != BufferType::DmaBuf || m_convertsYuvInDriver != convertsYuvInDriver(buffer))) {
+         reset();
+         attach(buffer, releasePoint);
+         return;
+     }
+ 
+     const GLint target = GL_TEXTURE_2D;
+-    if (auto itConv = FormatInfo::s_drmConversions.find(buffer->dmabufAttributes()->format); itConv != FormatInfo::s_drmConversions.end()) {
++    if (auto itConv = FormatInfo::s_drmConversions.find(buffer->dmabufAttributes()->format); !m_convertsYuvInDriver && itConv != FormatInfo::s_drmConversions.end()) {
+         Q_ASSERT(itConv->plane.count() == uint(buffer->dmabufAttributes()->planeCount));
+         for (uint plane = 0; plane < itConv->plane.count(); ++plane) {
+             const auto &currentPlane = itConv->plane[plane];
+@@ -267,7 +308,7 @@ void BufferTextureOpenGL::updateDmabufTexture(GraphicsBuffer *buffer, const std:
+     } else {
+         Q_ASSERT(m_planes.count() == 1);
+         m_planes[0]->bind();
+-        glEGLImageTargetTexture2DOES(target, static_cast<GLeglImageOES>(m_backend->importBufferAsImage(buffer)));
++        glEGLImageTargetTexture2DOES(m_planes[0]->target(), static_cast<GLeglImageOES>(importDmabuf(buffer)));
+         m_planes[0]->unbind();
+     }
+     const auto info = FormatInfo::get(buffer->dmabufAttributes()->format);
+diff --git a/src/scene/opengl/texture.h b/src/scene/opengl/texture.h
+index c705284a1..86d55946d 100644
+--- a/src/scene/opengl/texture.h
++++ b/src/scene/opengl/texture.h
+@@ -14,6 +14,7 @@
+ namespace KWin
+ {
+ 
++class ColorDescription;
+ class EglBackend;
+ class GLTexture;
+ class GraphicsBuffer;
+@@ -37,7 +38,8 @@ class ImageTextureOpenGL : public TextureOpenGL
+ public:
+     static std::unique_ptr<ImageTextureOpenGL> create(const QImage &image);
+ 
+-    void attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint) override;
++    void attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                const std::shared_ptr<ColorDescription> &color) override;
+ 
+     bool upload(const QImage &image);
+     void upload(const QImage &image, const Rect &region) override;
+@@ -46,17 +48,22 @@ public:
+ class BufferTextureOpenGL : public TextureOpenGL
+ {
+ public:
+-    static std::unique_ptr<BufferTextureOpenGL> create(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint);
++    static std::unique_ptr<BufferTextureOpenGL> create(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                                                       const std::shared_ptr<ColorDescription> &color);
+ 
+     explicit BufferTextureOpenGL(EglBackend *backend);
+ 
+-    bool attach(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint);
+-    void attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint) override;
++    bool attach(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint, const std::shared_ptr<ColorDescription> &color);
++    void attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                const std::shared_ptr<ColorDescription> &color) override;
+ 
+     void upload(const QImage &image, const Rect &region) override;
+ 
+ private:
+     void reset();
++    bool attach(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint);
++    bool convertsYuvInDriver(GraphicsBuffer *buffer) const;
++    EGLImageKHR importDmabuf(GraphicsBuffer *buffer) const;
+ 
+     bool loadShmTexture(GraphicsBuffer *buffer);
+     void updateShmTexture(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint);
+@@ -77,6 +84,8 @@ private:
+ 
+     BufferType m_bufferType = BufferType::None;
+     EglBackend *m_backend;
++    std::shared_ptr<ColorDescription> m_color;
++    bool m_convertsYuvInDriver = false;
+ };
+ 
+ } // namespace KWin
+diff --git a/src/scene/qpainter/texture.cpp b/src/scene/qpainter/texture.cpp
+index 9c17cd52f..db5316aca 100644
+--- a/src/scene/qpainter/texture.cpp
++++ b/src/scene/qpainter/texture.cpp
+@@ -25,7 +25,8 @@ std::unique_ptr<ImageTextureQPainter> ImageTextureQPainter::create(const QImage
+     return texture;
+ }
+ 
+-void ImageTextureQPainter::attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint)
++void ImageTextureQPainter::attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                                  const std::shared_ptr<ColorDescription> &color)
+ {
+     Q_UNREACHABLE();
+ }
+@@ -62,7 +63,8 @@ bool BufferTextureQPainter::attach(GraphicsBuffer *buffer, const std::shared_ptr
+     return !m_image.isNull();
+ }
+ 
+-void BufferTextureQPainter::attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint)
++void BufferTextureQPainter::attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                                   const std::shared_ptr<ColorDescription> &color)
+ {
+     const GraphicsBufferView view(buffer);
+     if (Q_UNLIKELY(view.isNull())) {
+diff --git a/src/scene/qpainter/texture.h b/src/scene/qpainter/texture.h
+index 23f9e2a21..9b9872b24 100644
+--- a/src/scene/qpainter/texture.h
++++ b/src/scene/qpainter/texture.h
+@@ -31,7 +31,8 @@ class ImageTextureQPainter : public TextureQPainter
+ public:
+     static std::unique_ptr<ImageTextureQPainter> create(const QImage &image);
+ 
+-    void attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint) override;
++    void attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                const std::shared_ptr<ColorDescription> &color) override;
+ 
+     void upload(const QImage &image);
+     void upload(const QImage &image, const Rect &rect) override;
+@@ -43,7 +44,8 @@ public:
+     static std::unique_ptr<BufferTextureQPainter> create(GraphicsBuffer *buffer);
+ 
+     bool attach(GraphicsBuffer *buffer, const std::shared_ptr<SyncReleasePoint> &releasePoint);
+-    void attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint) override;
++    void attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                const std::shared_ptr<ColorDescription> &color) override;
+ 
+     void upload(const QImage &image, const Rect &rect) override;
+ };
+diff --git a/src/scene/surfaceitem.cpp b/src/scene/surfaceitem.cpp
+index e2a752d76..ceb64f232 100644
+--- a/src/scene/surfaceitem.cpp
++++ b/src/scene/surfaceitem.cpp
+@@ -185,7 +185,7 @@ void SurfaceItem::preprocess()
+     ItemRenderer *itemRenderer = scene()->renderer();
+ 
+     if (!m_texture || m_texture->size() != m_bufferSize) {
+-        m_texture = itemRenderer->createTexture(buffer(), m_bufferReleasePoint);
++        m_texture = itemRenderer->createTexture(buffer(), m_bufferReleasePoint, colorDescription());
+         if (m_texture) {
+             resetDamage();
+         }
+@@ -194,7 +194,7 @@ void SurfaceItem::preprocess()
+ 
+     const Region region = damage();
+     if (!region.isEmpty()) {
+-        m_texture->attach(buffer(), region, m_bufferReleasePoint);
++        m_texture->attach(buffer(), region, m_bufferReleasePoint, colorDescription());
+         resetDamage();
+     }
+ }
+diff --git a/src/scene/texture.h b/src/scene/texture.h
+index 7fae972f9..3be4f2a65 100644
+--- a/src/scene/texture.h
++++ b/src/scene/texture.h
+@@ -17,6 +17,7 @@ class GraphicsBuffer;
+ class Rect;
+ class Region;
+ class SyncReleasePoint;
++class ColorDescription;
+ 
+ class Texture
+ {
+@@ -28,7 +29,8 @@ public:
+     std::shared_ptr<SyncReleasePoint> releasePoint() const;
+     void setReleasePoint(const std::shared_ptr<SyncReleasePoint> &releasePoint);
+ 
+-    virtual void attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint) = 0;
++    virtual void attach(GraphicsBuffer *buffer, const Region &region, const std::shared_ptr<SyncReleasePoint> &releasePoint,
++                        const std::shared_ptr<ColorDescription> &color) = 0;
+     virtual void upload(const QImage &image, const Rect &region) = 0;
+ 
+ protected:
