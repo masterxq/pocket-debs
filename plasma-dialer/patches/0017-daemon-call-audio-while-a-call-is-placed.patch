@@ -1,0 +1,242 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 00:21:40 +0100
+Subject: [PATCH] daemon: set up the call audio while a call is placed, reset
+ it after every call
+Description:
+ callaudiod was put into call mode only once a call was answered and back
+ into the default mode only after an answered call. While a call is placed
+ the network already plays its ringing tone and announcements, and the
+ speaker and the microphone can be switched; a call that ended before it was
+ answered left a speaker or mute request in place for the next call.
+ .
+ Select the call mode while any call is dialing, ringing out, active or
+ held, and the default mode as soon as none is. A speaker or mute request
+ that callaudiod could not carry out shows its actual state again.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-11
+---
+ kde-telephony-daemon/src/dialer-manager.cpp | 96 ++++++++++++++++-----
+ kde-telephony-daemon/src/dialer-manager.h   | 12 ++-
+ 2 files changed, 86 insertions(+), 22 deletions(-)
+
+diff --git a/kde-telephony-daemon/src/dialer-manager.cpp b/kde-telephony-daemon/src/dialer-manager.cpp
+index fe7a606..5db15bc 100644
+--- a/kde-telephony-daemon/src/dialer-manager.cpp
++++ b/kde-telephony-daemon/src/dialer-manager.cpp
+@@ -5,6 +5,8 @@
+ 
+ #include "dialer-manager.h"
+ 
++#include <algorithm>
++
+ #include <glib.h>
+ 
+ #ifndef LOWER_LIBCALLAUDIO_VERSION
+@@ -38,27 +40,62 @@ static void enable_default_mode()
+     call_audio_select_mode_async(CALL_AUDIO_MODE_DEFAULT, nullptr, nullptr);
+ }
+ 
+-static void mute_mic(bool want_mute)
++// A request callaudiod could not carry out (e.g. while the card switches its
++// profile) leaves its state as it was: show that state again instead of the
++// requested one.
++static void mute_mic_done(gboolean success, GError *error, gpointer data)
++{
++    g_clear_error(&error);
++    if (!success) {
++        QMetaObject::invokeMethod(static_cast<DialerManager *>(data), "onUtilsMuteRequested", Qt::QueuedConnection);
++    }
++}
++
++static void enable_speaker_done(gboolean success, GError *error, gpointer data)
++{
++    g_clear_error(&error);
++    if (!success) {
++        QMetaObject::invokeMethod(static_cast<DialerManager *>(data), "onUtilsSpeakerModeRequested", Qt::QueuedConnection);
++    }
++}
++
++static void mute_mic(bool want_mute, DialerManager *manager)
+ {
+ #ifdef LOWER_LIBCALLAUDIO_VERSION
+     qWarning() << "callaudio version is not supported";
+     return;
+ #endif // LOWER_LIBCALLAUDIO_VERSION
+-    call_audio_mute_mic_async(want_mute, nullptr, nullptr);
++    call_audio_mute_mic_async(want_mute, mute_mic_done, manager);
+ }
+ 
+-static void enable_speaker(bool want_speaker)
++static void enable_speaker(bool want_speaker, DialerManager *manager)
+ {
+ #ifdef LOWER_LIBCALLAUDIO_VERSION
+     qWarning() << "callaudio version is not supported";
+     return;
+ #endif // LOWER_LIBCALLAUDIO_VERSION
+-    call_audio_enable_speaker_async(want_speaker, nullptr, nullptr);
++    call_audio_enable_speaker_async(want_speaker, enable_speaker_done, manager);
++}
++
++// The audio of a call is set up as soon as the call is placed: the network plays
++// its ringing tone and announcements while the call is dialing or ringing out,
++// and the speaker and the microphone can be switched from then on. An incoming
++// call gets it once it is answered.
++static bool needsCallAudio(DialerTypes::CallState state)
++{
++    switch (state) {
++    case DialerTypes::CallState::Dialing:
++    case DialerTypes::CallState::RingingOut:
++    case DialerTypes::CallState::Active:
++    case DialerTypes::CallState::Held:
++        return true;
++    default:
++        return false;
++    }
+ }
+ 
+ DialerManager::DialerManager(QObject *parent)
+     : QObject(parent)
+-    , m_needsDefaultAudioMode(false)
+ {
+     GError *err = nullptr;
+     if (!call_audio_init(&err)) {
+@@ -78,6 +115,7 @@ void DialerManager::setCallUtils(org::kde::telephony::CallUtils *callUtils)
+     m_callUtils = callUtils;
+ 
+     connect(m_callUtils, &org::kde::telephony::CallUtils::callAdded, this, &DialerManager::onUtilsCallAdded);
++    connect(m_callUtils, &org::kde::telephony::CallUtils::callDeleted, this, &DialerManager::onUtilsCallDeleted);
+     connect(m_callUtils, &org::kde::telephony::CallUtils::callsChanged, this, &DialerManager::onUtilsCallsChanged);
+     connect(m_callUtils, &org::kde::telephony::CallUtils::callStateChanged, this, &DialerManager::onUtilsCallStateChanged);
+ }
+@@ -156,6 +194,9 @@ void DialerManager::onUtilsCallAdded(const QString &deviceUni,
+     }
+     qDebug() << Q_FUNC_INFO << "call added" << deviceUni << callUni << callDirection << callState << callStateReason;
+ 
++    m_callStates.insert(callUni, callState);
++    updateAudioMode();
++
+     if (callDirection == DialerTypes::CallDirection::Incoming) {
+         if (callState == DialerTypes::CallState::RingingIn) {
+             pauseMedia();
+@@ -163,8 +204,21 @@ void DialerManager::onUtilsCallAdded(const QString &deviceUni,
+     }
+ }
+ 
++void DialerManager::onUtilsCallDeleted(const QString &deviceUni, const QString &callUni)
++{
++    Q_UNUSED(deviceUni);
++    m_callStates.remove(callUni);
++    updateAudioMode();
++}
++
+ void DialerManager::onUtilsCallsChanged(const DialerTypes::CallDataVector &calls)
+ {
++    m_callStates.clear();
++    for (const auto &call : calls) {
++        m_callStates.insert(call.id, call.state);
++    }
++    updateAudioMode();
++
+     if (calls.isEmpty()) {
+         unpauseMedia();
+     }
+@@ -176,20 +230,22 @@ void DialerManager::onUtilsCallStateChanged(const DialerTypes::CallData &callDat
+         qCritical() << Q_FUNC_INFO;
+     }
+     qDebug() << Q_FUNC_INFO << "new call state:" << callData.state;
+-    switch (callData.state) {
+-    case DialerTypes::CallState::Active:
+-        enable_call_mode();
+-        m_needsDefaultAudioMode = true;
+-        break;
+-    case DialerTypes::CallState::Terminated:
+-        if (m_needsDefaultAudioMode) {
+-            enable_default_mode();
+-            m_needsDefaultAudioMode = false;
+-        }
++    m_callStates.insert(callData.id, callData.state);
++    updateAudioMode();
++}
+ 
+-        break;
+-    default:
+-        break;
++void DialerManager::updateAudioMode()
++{
++    const bool callAudio = std::any_of(m_callStates.cbegin(), m_callStates.cend(), needsCallAudio);
++    if (callAudio == m_callAudio) {
++        return;
++    }
++    m_callAudio = callAudio;
++    qDebug() << Q_FUNC_INFO << "call audio" << callAudio;
++    if (callAudio) {
++        enable_call_mode();
++    } else {
++        enable_default_mode();
+     }
+ }
+ 
+@@ -224,7 +280,7 @@ void DialerManager::onUtilsSpeakerModeChanged(bool enabled)
+     if (m_syncingState) {
+         return;
+     }
+-    enable_speaker(enabled);
++    enable_speaker(enabled, this);
+ }
+ 
+ void DialerManager::onUtilsMuteChanged(bool muted)
+@@ -232,7 +288,7 @@ void DialerManager::onUtilsMuteChanged(bool muted)
+     if (m_syncingState) {
+         return;
+     }
+-    mute_mic(muted);
++    mute_mic(muted, this);
+ }
+ 
+ void DialerManager::pauseMedia()
+diff --git a/kde-telephony-daemon/src/dialer-manager.h b/kde-telephony-daemon/src/dialer-manager.h
+index 06d5ff2..86ff38c 100644
+--- a/kde-telephony-daemon/src/dialer-manager.h
++++ b/kde-telephony-daemon/src/dialer-manager.h
+@@ -5,6 +5,7 @@
+ #ifndef CALL_MANAGER_H
+ #define CALL_MANAGER_H
+ 
++#include <QHash>
+ #include <QObject>
+ #include <kTelephonyMetaTypes/dialer-types.h>
+ 
+@@ -29,15 +30,20 @@ private Q_SLOTS:
+                           const DialerTypes::CallState &callState,
+                           const DialerTypes::CallStateReason &callStateReason,
+                           const QString communicationWith);
++    void onUtilsCallDeleted(const QString &deviceUni, const QString &callUni);
+     void onUtilsCallsChanged(const DialerTypes::CallDataVector &calls);
+     void onUtilsCallStateChanged(const DialerTypes::CallData &callData);
+     void onUtilsMuteChanged(bool muted);
+     void onUtilsSpeakerModeChanged(bool enabled);
++    void onCallAudioPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated);
++
++public Q_SLOTS:
++    // show the state of callaudiod
+     void onUtilsMuteRequested();
+     void onUtilsSpeakerModeRequested();
+-    void onCallAudioPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated);
+ 
+ private:
++    void updateAudioMode();
+     void pauseMedia();
+     void unpauseMedia();
+     void showMute(bool muted);
+@@ -47,7 +53,9 @@ private:
+     DialerUtils *m_dialerUtils;
+     QSet<QString> m_pausedSources;
+ 
+-    bool m_needsDefaultAudioMode;
++    // the calls and their states; callaudiod is in call mode while one of them needs the call audio
++    QHash<QString, DialerTypes::CallState> m_callStates;
++    bool m_callAudio = false;
+     // the state shown by DialerUtils comes from callaudiod, not from a client
+     bool m_syncingState = false;
+ };
