@@ -1,0 +1,212 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 01:44:22 +0100
+Subject: [PATCH] opengl: sample external-only YUV planes through samplerExternalOES
+Description:
+ KWin advertises a YUV format with a modifier when every plane format
+ supports that modifier, including modifiers the driver only imports as
+ external images (MediaTek MM21 tiled video frames on panfrost). The plane
+ textures are then GL_TEXTURE_EXTERNAL_OES, but the multi-plane shader
+ sampled them as sampler2D and read zeros, and updating the texture bound
+ the images to GL_TEXTURE_2D. The surface showed a flat green.
+ Pick the external variant of the shader trait when the plane textures are
+ external, sample both planes through samplerExternalOES (with
+ GL_OES_EGL_image_external_essl3 and texture() on GLSL ES 3.00), bind each
+ plane to its own target when updating, and move the leading preprocessor
+ lines of a shader in front of the precision statements so that its
+ #extension directives stay valid on OpenGL ES.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: no
+License: GPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-10
+---
+diff --git a/src/opengl/base.frag b/src/opengl/base.frag
+index fc2274ec4..1e911e39c 100644
+--- a/src/opengl/base.frag
++++ b/src/opengl/base.frag
+@@ -4,19 +4,30 @@
+ #extension GL_OES_standard_derivatives : enable
+ #endif
+ 
+-#if TRAIT_MAP_TEXTURE || TRAIT_MAP_MULTI_PLANE_TEXTURE
+-uniform sampler2D sampler;
+-in vec2 texcoord0;
++#if TRAIT_MAP_EXTERNAL_TEXTURE
++#if defined(GL_ES) && __VERSION__ >= 300
++#extension GL_OES_EGL_image_external_essl3 : require
++#define sampleExternal texture
++#else
++#extension GL_OES_EGL_image_external : require
++#define sampleExternal texture2D
++#endif
+ #endif
+ 
+-#if TRAIT_MAP_MULTI_PLANE_TEXTURE
+-uniform sampler2D sampler1;
++#if TRAIT_MAP_TEXTURE || TRAIT_MAP_MULTI_PLANE_TEXTURE || TRAIT_MAP_EXTERNAL_TEXTURE
++in vec2 texcoord0;
+ #endif
+ 
+ #if TRAIT_MAP_EXTERNAL_TEXTURE
+-#extension GL_OES_EGL_image_external : require
+ uniform samplerExternalOES sampler;
+-in vec2 texcoord0;
++#elif TRAIT_MAP_TEXTURE || TRAIT_MAP_MULTI_PLANE_TEXTURE
++uniform sampler2D sampler;
++#endif
++
++#if TRAIT_MAP_MULTI_PLANE_TEXTURE && TRAIT_MAP_EXTERNAL_TEXTURE
++uniform samplerExternalOES sampler1;
++#elif TRAIT_MAP_MULTI_PLANE_TEXTURE
++uniform sampler2D sampler1;
+ #endif
+ 
+ #if TRAIT_UNIFORM_COLOR
+@@ -60,12 +71,12 @@ void main(void)
+ #if TRAIT_MAP_TEXTURE
+     result = texture(sampler, texcoord0);
+ #endif
+-#if TRAIT_MAP_MULTI_PLANE_TEXTURE
++#if TRAIT_MAP_MULTI_PLANE_TEXTURE && TRAIT_MAP_EXTERNAL_TEXTURE
++    result = vec4(sampleExternal(sampler, texcoord0).x, sampleExternal(sampler1, texcoord0).rg, 1.0);
++#elif TRAIT_MAP_MULTI_PLANE_TEXTURE
+     result = vec4(texture(sampler, texcoord0).x, texture(sampler1, texcoord0).rg, 1.0);
+-#endif
+-#if TRAIT_MAP_EXTERNAL_TEXTURE
+-    // external textures require texture2D for sampling
+-    result = texture2D(sampler, texcoord0);
++#elif TRAIT_MAP_EXTERNAL_TEXTURE
++    result = sampleExternal(sampler, texcoord0);
+ #endif
+ #if TRAIT_UNIFORM_COLOR
+     result = geometryColor;
+diff --git a/src/opengl/glshader.cpp b/src/opengl/glshader.cpp
+index 388e7026e..455c2ce68 100644
+--- a/src/opengl/glshader.cpp
++++ b/src/opengl/glshader.cpp
+@@ -83,6 +83,7 @@ std::optional<QByteArray> GLShader::preprocess(const QByteArray &src, GLenum sha
+     const bool coreShader = (context->isOpenGLES() && context->glslVersion() >= Version(3, 0))
+         || (!context->isOpenGLES() && context->glslVersion() >= Version(1, 40));
+ 
++    auto it = split.begin();
+     if (recursionDepth == 1) {
+         if (coreShader) {
+             if (context->isOpenGLES()) {
+@@ -93,6 +94,34 @@ std::optional<QByteArray> GLShader::preprocess(const QByteArray &src, GLenum sha
+                 ret.append("#version 140\n");
+             }
+         }
++
++        // #extension directives must come before any declaration, so the
++        // leading preprocessor lines of the source (trait defines, extension
++        // blocks) go in front of the precision statements below. Only whole
++        // conditional blocks are moved.
++        int depth = 0;
++        auto movedEnd = it;
++        for (auto lead = it; lead != split.end(); lead++) {
++            const QByteArray line = lead->trimmed();
++            if (!line.isEmpty() && (!line.startsWith('#') || line.startsWith("#include"))) {
++                break;
++            }
++            if (line.startsWith("#if")) {
++                depth++;
++            } else if (line.startsWith("#endif")) {
++                depth--;
++            }
++            if (depth == 0) {
++                movedEnd = std::next(lead);
++            }
++        }
++        for (; it != movedEnd; it++) {
++            if (!it->startsWith("#version")) {
++                ret.append(*it);
++                ret.append("\n");
++            }
++        }
++
+         if (context->isOpenGLES()) {
+             ret.append("precision highp float;\n");
+             ret.append("precision highp sampler2D;\n");
+@@ -110,7 +139,7 @@ std::optional<QByteArray> GLShader::preprocess(const QByteArray &src, GLenum sha
+         }
+     }
+ 
+-    for (auto it = split.begin(); it != split.end(); it++) {
++    for (; it != split.end(); it++) {
+         const auto &line = *it;
+         if (line.startsWith("#version")) {
+             // this is intentionally ignored!
+diff --git a/src/scene/itemrenderer_opengl.cpp b/src/scene/itemrenderer_opengl.cpp
+index d9ba3a723..54a371a9f 100644
+--- a/src/scene/itemrenderer_opengl.cpp
++++ b/src/scene/itemrenderer_opengl.cpp
+@@ -26,6 +26,18 @@
+ namespace KWin
+ {
+ 
++static ShaderTraits textureTraits(const QVarLengthArray<GLTexture *, 4> &planes)
++{
++    // Buffers that the driver can only import as external images, such as
++    // the planes of a tiled video frame, must be sampled through
++    // samplerExternalOES.
++    const bool external = planes.constFirst()->target() == GL_TEXTURE_EXTERNAL_OES;
++    if (planes.count() == 1) {
++        return external ? ShaderTrait::MapExternalTexture : ShaderTrait::MapTexture;
++    }
++    return external ? ShaderTrait::MapMultiPlaneTexture | ShaderTrait::MapExternalTexture : ShaderTrait::MapMultiPlaneTexture;
++}
++
+ ItemRendererOpenGL::ItemRendererOpenGL(EglDisplay *eglDisplay)
+     : m_eglDisplay(eglDisplay)
+ {
+@@ -249,7 +261,7 @@ void ItemRendererOpenGL::createRenderNode(Item *item, RenderContext *context, co
+         if (texture && !texture->planes().isEmpty()) {
+             if (!geometry.isEmpty()) {
+                 RenderNode &renderNode = context->renderNodes.emplace_back(RenderNode{
+-                    .traits = texture->planes().count() == 1 ? ShaderTrait::MapTexture : ShaderTrait::MapMultiPlaneTexture,
++                    .traits = textureTraits(texture->planes()),
+                     .textures = texture->planes(),
+                     .geometry = geometry,
+                     .transformMatrix = context->transformStack.top(),
+@@ -469,11 +481,11 @@ void ItemRendererOpenGL::renderItem(const RenderTarget &renderTarget, const Rend
+                 shader->setUniform(GLShader::Vec3Uniform::PrimaryBrightness, QVector3D(toXYZ(1, 0), toXYZ(1, 1), toXYZ(1, 2)));
+             }
+ 
+-            if (traits & ShaderTrait::MapTexture) {
+-                shader->setUniform(GLShader::IntUniform::Sampler, 0);
+-            } else if (traits & ShaderTrait::MapMultiPlaneTexture) {
++            if (traits & ShaderTrait::MapMultiPlaneTexture) {
+                 shader->setUniform(GLShader::IntUniform::Sampler, 0);
+                 shader->setUniform(GLShader::IntUniform::Sampler1, 1);
++            } else if (traits & (ShaderTrait::MapTexture | ShaderTrait::MapExternalTexture)) {
++                shader->setUniform(GLShader::IntUniform::Sampler, 0);
+             }
+         }
+         shader->setUniform(GLShader::Mat4Uniform::ModelViewProjectionMatrix, renderContext.projectionMatrix * renderNode.transformMatrix);
+diff --git a/src/scene/opengl/texture.cpp b/src/scene/opengl/texture.cpp
+index c0ee802a4..4a9b02621 100644
+--- a/src/scene/opengl/texture.cpp
++++ b/src/scene/opengl/texture.cpp
+@@ -251,7 +251,6 @@ void BufferTextureOpenGL::updateDmabufTexture(GraphicsBuffer *buffer, const std:
+         return;
+     }
+ 
+-    const GLint target = GL_TEXTURE_2D;
+     if (auto itConv = FormatInfo::s_drmConversions.find(buffer->dmabufAttributes()->format); itConv != FormatInfo::s_drmConversions.end()) {
+         Q_ASSERT(itConv->plane.count() == uint(buffer->dmabufAttributes()->planeCount));
+         for (uint plane = 0; plane < itConv->plane.count(); ++plane) {
+@@ -261,13 +260,13 @@ void BufferTextureOpenGL::updateDmabufTexture(GraphicsBuffer *buffer, const std:
+             size.rheight() /= currentPlane.heightDivisor;
+ 
+             m_planes[plane]->bind();
+-            glEGLImageTargetTexture2DOES(target, static_cast<GLeglImageOES>(m_backend->importBufferAsImage(buffer, plane, currentPlane.format, size)));
++            glEGLImageTargetTexture2DOES(m_planes[plane]->target(), static_cast<GLeglImageOES>(m_backend->importBufferAsImage(buffer, plane, currentPlane.format, size)));
+             m_planes[plane]->unbind();
+         }
+     } else {
+         Q_ASSERT(m_planes.count() == 1);
+         m_planes[0]->bind();
+-        glEGLImageTargetTexture2DOES(target, static_cast<GLeglImageOES>(m_backend->importBufferAsImage(buffer)));
++        glEGLImageTargetTexture2DOES(m_planes[0]->target(), static_cast<GLeglImageOES>(m_backend->importBufferAsImage(buffer)));
+         m_planes[0]->unbind();
+     }
+     const auto info = FormatInfo::get(buffer->dmabufAttributes()->format);
