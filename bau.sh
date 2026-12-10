@@ -6,6 +6,8 @@
 # <debian>+pd<n>) und Git (GIT= und COMMIT= dazu: Quelltext eines Upstream-Commits mit der Paketierung des
 # Debian-Quellpakets, Fassung [<epoche>:]<git_fassung>.git<datum>.<commit>-0pd<n>; siehe bau-innen-git.sh). Ein
 # Git-Rezept ohne DEBIAN bringt seine Paketierung selbst mit (<quelle>/debian/), fuer Software, die Debian nicht hat.
+# Ein Release-Rezept (RELEASE_FASSUNG= und RELEASE_DATEIEN=: Dateien eines Upstream-Releases mit URL und sha256, eine
+# je Zeile) packt fertige Dateien eines Releases mit eigener Paketierung, Fassung <release_fassung>-0pd<n>.
 # Ein Debian-Rezept kann zusaetzlich Pfade eines Upstream-Commits uebernehmen (UPSTREAM_GIT, UPSTREAM_ZWEIG,
 # UPSTREAM_COMMIT, UPSTREAM_DATUM, UPSTREAM_PFADE: Git-Pathspecs, eine je Zeile): ihre Dateien gehen wie die aus
 # <quelle>/dateien/ in den Patch 0000-pocket-debs-files.patch (ersetzen die gleichnamigen, kommen dazu).
@@ -40,7 +42,8 @@
 # Schluessel ein).
 # Architektur: ARCH in pakete.conf (Standard arm64), lokal ueberschreibbar mit PAKETE_ARCH (z. B. amd64 fuer eine
 # native Bauprobe auf amd64); eine andere Architektur als arm64 geht in den Schluessel ein.
-# Ausgaben unter $PAKETE_OUT (Standard: out/ in diesem Repo): dl/ (Debian-Quellen), bau/<quelle>/<fassung>/,
+# Ausgaben unter $PAKETE_OUT (Standard: out/ in diesem Repo): dl/ (Debian-Quellen), release/ (Release-Dateien),
+# bau/<quelle>/<fassung>/,
 # repo/ (reprepro, Suite wie in pakete.conf, arm64 + source; repo/stand/<quelle> = Fassung und Schluessel), nachziehen/.
 # Umgebung: PAKETE_OUT, PAKETE_ERGEBNIS (Ordner: Ergebnis jedes Baus zusaetzlich nach <ordner>/<quelle>/, fuer einlegen),
 #   PAKETE_STRENG=1 (gleiche Fassung mit anderem Inhalt ist ein Fehler statt einer Warnung),
@@ -96,6 +99,7 @@ lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf; ART=deb
 	[ -f "$R/$q/paket.conf" ] || fehler "unbekanntes Paket $q ($R/$q/paket.conf fehlt)"
 	QUELLE= DEBIAN= DSC_SHA256= REVISION= OPTIONEN=nocheck PROFILE= BAUART=source,any IMAGE= IMAGE_AN=0 STATUS=aktiv DATEIEN_KOPF= CHANGELOG= PRUEFEN= FEHLT_ERLAUBT=
 	GIT= COMMIT= GIT_ZWEIG=master GIT_FASSUNG= GIT_DATUM= NATIV_FASSUNG= DEBIAN_PATCHES_AUS= BAUT_AUF=
+	RELEASE_FASSUNG= RELEASE_DATEIEN=
 	UPSTREAM_GIT= UPSTREAM_ZWEIG= UPSTREAM_COMMIT= UPSTREAM_DATUM= UPSTREAM_PFADE= ENTFAELLT_AB=
 	. "$R/$q/paket.conf"
 	PAKETIERUNG=debian
@@ -121,6 +125,24 @@ lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf; ART=deb
 		fi
 		[ -z "$UPSTREAM_GIT" ] || fehler "$q/paket.conf: UPSTREAM_GIT nur in Debian-Rezepten (ein Git-Rezept nimmt den ganzen Commit)"
 		UPSTREAM_FASSUNG=$GIT_FASSUNG.git$GIT_DATUM.${COMMIT:0:7}
+		FASSUNG=$e$UPSTREAM_FASSUNG-0$VERSION_TAG$REVISION
+		[ -z "$RELEASE_FASSUNG" ] || fehler "$q/paket.conf: GIT und RELEASE_FASSUNG schliessen sich aus"
+	elif [ -n "$RELEASE_FASSUNG" ]; then
+		# Release-Rezept: fertige Dateien eines Upstream-Releases (RELEASE_DATEIEN: "<url> <sha256>" je Zeile) als
+		# .orig.tar.xz, Paketierung aus <quelle>/debian/; wie ein Git-Rezept mit eigener Paketierung gebaut
+		ART=git
+		PAKETIERUNG=eigen
+		[[ $RELEASE_FASSUNG =~ ^[0-9][A-Za-z0-9.+~]*$ ]] || fehler "$q/paket.conf: RELEASE_FASSUNG ist ungueltig"
+		[ -z "$DEBIAN$DSC_SHA256$NATIV_FASSUNG$UPSTREAM_GIT$DEBIAN_PATCHES_AUS" ] \
+			|| fehler "$q/paket.conf: ein Release-Rezept hat kein DEBIAN, DSC_SHA256, NATIV_FASSUNG, UPSTREAM_GIT, DEBIAN_PATCHES_AUS"
+		[ -f "$R/$q/debian/control" ] || fehler "$q/paket.conf: die Paketierung eines Release-Rezepts gehoert nach $q/debian/"
+		[ ! -d "$R/$q/debian-patches" ] || fehler "$q: debian-patches/ nur mit DEBIAN"
+		release_dateien | while read -r u h; do
+			[[ $u =~ ^https://[^[:space:]]+/[^/[:space:]]+$ && $h =~ ^[0-9a-f]{64}$ ]] \
+				|| fehler "$q/paket.conf: RELEASE_DATEIEN: \"<url> <sha256>\" je Zeile erwartet"
+		done || exit 1
+		[ -n "$(release_dateien)" ] || fehler "$q/paket.conf: RELEASE_DATEIEN fehlt"
+		UPSTREAM_FASSUNG=$RELEASE_FASSUNG
 		FASSUNG=$e$UPSTREAM_FASSUNG-0$VERSION_TAG$REVISION
 	elif [ -n "$NATIV_FASSUNG" ]; then
 		# natives Debian-Quellpaket unter eigener Fassung (deren Nummer Bedeutung hat, z. B. plasma-version), sonst
@@ -150,9 +172,10 @@ Forwarded: not-needed"
 	FASSUNG=$FASSUNG${PAKETE_TEST:+~test.${PAKETE_TEST:0:7}}
 	FASSUNG_DATEI=${FASSUNG#*:}
 	export QUELLE DEBIAN FASSUNG OPTIONEN PROFILE BAUART MAINTAINER SUITE CHANGELOG DATEIEN_KOPF FEHLT_ERLAUBT
-	export GIT COMMIT GIT_FASSUNG DEBIAN_PATCHES_AUS FEHLT_ERLAUBT_ALLE PAKETIERUNG
+	export GIT COMMIT GIT_FASSUNG DEBIAN_PATCHES_AUS FEHLT_ERLAUBT_ALLE PAKETIERUNG RELEASE_FASSUNG
 	POOL=$(pool "$QUELLE")
 }
+release_dateien() { printf '%s\n' "$RELEASE_DATEIEN" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d'; }
 pool() { case $1 in lib?*) echo "main/${1:0:4}/$1" ;; *) echo "main/${1:0:1}/$1" ;; esac; }
 
 # Zusaetzliche Dateien eines Pakets: <quelle>/dateien/ bildet den Quellbaum ab (<quelle>/dateien/a/b.c -> a/b.c),
@@ -215,6 +238,29 @@ git_holen() {   # git_holen <ziel>: <ziel>/<quelle>_<upstream>.orig.tar.xz aus C
 	fi
 	git -C "$g" archive --format=tar --prefix="$QUELLE-$UPSTREAM_FASSUNG/" "$COMMIT" | xz -6 -T1 > "$1/$f.part"
 	mv "$1/$f.part" "$1/$f"
+}
+
+# Dateien eines Releases (RELEASE_DATEIEN): einmal nach $O/release/<quelle>/<fassung>/ geladen und gegen ihre sha256
+# geprueft (liegt dort schon eine Datei mit der Pruefsumme, wird nichts geladen), dann als
+# <ziel>/<quelle>_<fassung>.orig.tar.xz mit dem Ordner <quelle>-<fassung>/ (Dateien 644, ohne Zeitstempel und Besitzer,
+# damit jede Revision dasselbe .orig.tar.xz hat)
+release_holen() {   # release_holen <ziel>
+	local c=$O/release/$QUELLE/$RELEASE_FASSUNG t=$1/release f=${QUELLE}_$UPSTREAM_FASSUNG.orig.tar.xz u h n
+	mkdir -p "$c" "$t/$QUELLE-$UPSTREAM_FASSUNG"
+	while read -r u h; do
+		n=${u##*/}
+		if ! echo "$h  $c/$n" | sha256sum -c --status 2> /dev/null; then
+			echo "hole $u"
+			timeout 900 curl -fsSL -o "$c/$n.part" "$u" || fehler "$QUELLE: $u nicht ladbar"
+			echo "$h  $c/$n.part" | sha256sum -c --status || { rm -f "$c/$n.part"; fehler "$QUELLE: Pruefsumme von $u falsch"; }
+			mv "$c/$n.part" "$c/$n"
+		fi
+		install -m 644 "$c/$n" "$t/$QUELLE-$UPSTREAM_FASSUNG/$n"
+	done < <(release_dateien)
+	tar -C "$t" --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - \
+		"$QUELLE-$UPSTREAM_FASSUNG" | xz -6 -T1 > "$1/$f.part"
+	mv "$1/$f.part" "$1/$f"
+	rm -rf "$t"
 }
 
 # Pfade eines Upstream-Commits fuer ein Debian-Rezept (UPSTREAM_*): dasselbe flache Bare-Repository je Quelle,
@@ -380,6 +426,7 @@ bau() {   # bau <quelle> <neu 0|1>
 	if [ "$ART" = git ]; then
 		innen=bau-innen-git.sh
 		[ -z "$GIT" ] || git_holen "$W/orig"
+		[ -z "$RELEASE_FASSUNG" ] || release_holen "$W/orig"
 	fi
 	# Pakete aus dem eigenen Repo als Bauabhaengigkeit: jedes Rezept aus BAUT_AUF (auch mittelbar) muss mit seinem
 	# aktuellen Schluessel im Repo liegen; der Bau darf nur aus diesen Quellen etwas aus dem Repo nehmen.
@@ -398,7 +445,7 @@ deb [trusted=yes] file:/eigen $SUITE $REPO_COMPONENT"
 	rc=0
 	timeout "$TIMEOUT" docker run --rm --platform "linux/$ARCH" ${PAKETE_DOCKER_OPT:-} \
 		-e QUELLE -e DEBIAN -e FASSUNG -e MODUS=bau -e OPTIONEN -e PROFILE -e BAUART -e MAINTAINER -e SUITE -e CHANGELOG -e DATEIEN_KOPF -e FEHLT_ERLAUBT \
-		-e GIT -e COMMIT -e GIT_FASSUNG -e DEBIAN_PATCHES_AUS -e FEHLT_ERLAUBT_ALLE -e PAKETIERUNG -e BAUT_AUF_ALLE="$alle" \
+		-e GIT -e COMMIT -e GIT_FASSUNG -e DEBIAN_PATCHES_AUS -e FEHLT_ERLAUBT_ALLE -e PAKETIERUNG -e RELEASE_FASSUNG -e BAUT_AUF_ALLE="$alle" \
 		-e PATCH_ORDNER="$REPO_LABEL" -e REPO_COMPONENT="$REPO_COMPONENT" -e REPO_ORIGIN="$REPO_ORIGIN" \
 		-e DATUM="$(datum)" -e APT_QUELLE="$apt" -e HUID="$(id -u)" -e HGID="$(id -g)" \
 		-v "$M:/pakete:ro" -v "$R/$QUELLE:/rezept:ro" -v "$D:/dl:ro" -v "$W/dateien:/dateien:ro" -v "$W/out:/out" \
