@@ -3,7 +3,9 @@
 # Git-Rezept: Upstream-Quelltext eines festen Commits (/orig, von bau.sh mit git archive erzeugt) mit der Paketierung
 # (debian/) des Debian-Quellpakets DEBIAN. Ohne /orig (NATIV_FASSUNG) wird das Debian-Quellpaket selbst unter der
 # eigenen Fassung gebaut. PAKETIERUNG=eigen: kein Debian-Quellpaket, die Paketierung kommt aus /rezept/debian/ (fuer
-# Software, die Debian nicht hat); Schritte 1 und 2 und der Vergleich mit Debian entfallen. Ablauf:
+# Software, die Debian nicht hat); Schritte 1 und 2 und der Vergleich mit Debian entfallen. Ein Release-Rezept
+# (RELEASE_FASSUNG) ist eine eigene Paketierung, deren /orig die Dateien eines Releases statt eines Commits enthaelt.
+# Ablauf:
 #   1. Debian-Patches, die auf diesem Stand entfallen, aus debian/patches/series nehmen (DEBIAN_PATCHES_AUS)
 #   2. Aenderungen an der Paketierung anwenden (<quelle>/debian-patches/*.patch, auf debian/, ohne Unschaerfe)
 #   3. die uebrigen Debian-Patches anwenden (ohne Unschaerfe; was nicht passt, ist ein Fehler)
@@ -19,7 +21,7 @@
 # Umgebung: QUELLE DEBIAN FASSUNG GIT COMMIT GIT_FASSUNG DEBIAN_PATCHES_AUS OPTIONEN PROFILE BAUART MAINTAINER DATUM
 #           SUITE APT_QUELLE (eine oder mehrere sources.list-Zeilen) CHANGELOG DATEIEN_KOPF FEHLT_ERLAUBT
 #           FEHLT_ERLAUBT_ALLE (fuer alle Rezepte des Repos, aus pakete.conf) BAUT_AUF_ALLE REPO_COMPONENT
-#           REPO_ORIGIN PATCH_ORDNER HUID HGID CCACHE_MAXSIZE PAKETIERUNG (debian oder eigen)
+#           REPO_ORIGIN PATCH_ORDNER HUID HGID CCACHE_MAXSIZE PAKETIERUNG (debian oder eigen) RELEASE_FASSUNG
 # Vergleich: Dateilisten (ohne usr/share/doc) und Namen in Depends/Pre-Depends/Recommends jedes Binaerpakets, das die
 # Basisfassung in Debian fuer diese Architektur hat (ein wegen neuer SONAME umbenanntes Bibliothekspaket mit seinem
 # alten Namen). Die Upstream-Fassungen (Debian und unsere) werden in Dateinamen
@@ -60,7 +62,7 @@ else
 fi
 FORMAT=$(cat debian-quelle/debian/source/format 2>/dev/null || echo "1.0")
 ORIG=$(ls /orig/*.orig.tar.* 2>/dev/null || true)
-[ $EIGEN = 0 ] || [ -n "$ORIG" ] || fehler "eigene Paketierung braucht den Upstream-Quelltext (GIT, COMMIT)"
+[ $EIGEN = 0 ] || [ -n "$ORIG" ] || fehler "eigene Paketierung braucht den Upstream-Quelltext (GIT und COMMIT, oder RELEASE_FASSUNG)"
 if [ -n "$ORIG" ]; then
 	[ "$FORMAT" = "3.0 (quilt)" ] || fehler "Quellformat $FORMAT der Paketierung: mit Upstream-Quelltext nur 3.0 (quilt)"
 	cp "$ORIG" $B/
@@ -156,7 +158,7 @@ fi
 # beides, nimmt der Bau die Uebersetzungen aus debian/*.install (sonst bricht dh_install ab) und der Vergleich
 # erwartet sie nicht.
 OHNE_PO=0
-if [ -n "$ORIG" ] && [ ! -d po ] && [ ! -d poqm ]; then
+if [ -n "$ORIG" ] && [ -z "${RELEASE_FASSUNG:-}" ] && [ ! -d po ] && [ ! -d poqm ]; then
 	OHNE_PO=1
 	for f in debian/*.install; do
 		[ -f "$f" ] || continue
@@ -172,7 +174,9 @@ cat /out/patches.txt
 # braucht keinen debian/changelog, der Eintrag ist dann der einzige
 {
 	printf '%s (%s) %s; urgency=medium\n\n' "$QUELLE" "$FASSUNG" "$SUITE"
-	if [ $EIGEN = 1 ]; then
+	if [ $EIGEN = 1 ] && [ -n "${RELEASE_FASSUNG:-}" ]; then
+		printf '  * %s build of the files of release %s, own packaging.\n' "$Z" "$RELEASE_FASSUNG"
+	elif [ $EIGEN = 1 ]; then
 		printf '  * %s build of %s at commit %s (%s), own packaging.\n' "$Z" "$GIT" "$COMMIT" "$GIT_FASSUNG"
 	elif [ -n "$ORIG" ]; then
 		printf '  * %s build of %s at commit %s (%s), packaging of Debian %s.\n' "$Z" "$GIT" "$COMMIT" "$GIT_FASSUNG" "$DEBIAN"
