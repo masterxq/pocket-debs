@@ -31,6 +31,12 @@
 #   ./bau.sh nachziehen <quelle> [<fassung>] [--suite <suite>] [--uebernehmen]
 #                                                  neue Debian-Fassung holen, Patches darauf anwenden (ohne Bau);
 #                                                  --uebernehmen schreibt paket.conf und aufgefrischte Patches
+#   ./bau.sh veraltet [--ergebnis <ordner>] [<quelle...>]
+#                                                  veroeffentlichte Pakete (oder die .deb unter <ordner>) gegen den
+#                                                  aktuellen Stand der Suite pruefen: nicht erfuellbare Abhaengigkeit,
+#                                                  Uebergang einer Bibliothek in Debians Neubau (rc 3: Neubau noetig)
+#   ./bau.sh neubau <quelle...>                   REVISION + 1 (Neubau gegen die Suite), ebenso fuer Rezepte, die
+#                                                  darauf bauen (BAUT_AUF)
 #   ./bau.sh anlegen <quelle> [<fassung>]          neues Rezept, Fassung und .dsc-Pruefsumme aus Debian
 #   ./bau.sh liste                                Pakete, Fassungen, Stand im Repo
 #   ./bau.sh namen alle|image                     Namen der Pakete (ohne Docker)
@@ -56,7 +62,8 @@
 #   Schluessel ein. Die CI setzt es nicht: Pull Requests bauen die endgueltige Fassung.)
 # Compiler-Cache: $PAKETE_OUT/ccache/<quelle>/ (ccache), bleibt ueber Bauten erhalten; geht nicht in den Schluessel ein,
 #   weil ein Treffer dieselbe Objektdatei liefert wie der Compiler.
-# Rueckgabe: 0 gut, 1 Fehler, 2 Aufruf, 3 neuere Debian-Fassung (pruefen) bzw. Patch-Konflikt (nachziehen).
+# Rueckgabe: 0 gut, 1 Fehler, 2 Aufruf, 3 neuere Debian-Fassung (pruefen), Patch-Konflikt (nachziehen) bzw. Neubau
+# noetig (veraltet).
 set -euo pipefail
 { # ganzes Skript als ein Block: bash liest es vor dem Start vollstaendig (Aenderungen waehrend eines Laufs schaden nicht)
 M=$(cd "$(dirname "$0")" && pwd)   # Baumaschinerie: Dockerfile, bau-innen*.sh
@@ -647,8 +654,12 @@ anheben() {   # anheben <quelle...>|alle [<commit>]
 		rc=0; ( anheben_eins "$q" $c ) || rc=$?
 		case $rc in 0) geaendert="$geaendert$q " ;; 4) ;; *) exit $rc ;; esac
 	done
-	# Rezepte, die auf einem geaenderten bauen und selbst nicht neu gepinnt wurden: neuer Schluessel bei gleicher
-	# Fassung, daher neue REVISION (eine veroeffentlichte Fassung wird nicht ersetzt)
+	folgen "$geaendert"
+}
+# folgen " <quelle> ... ": Rezepte, die auf einer der geaenderten Quellen bauen und selbst nicht geaendert wurden,
+# bekommen eine neue REVISION (neuer Schluessel bei gleicher Fassung; eine veroeffentlichte Fassung wird nicht ersetzt)
+folgen() {
+	local geaendert=$1 f q a
 	for f in "$R"/*/paket.conf; do
 		q=$(basename "$(dirname "$f")")
 		case $geaendert in *" $q "*) continue ;; esac
@@ -660,6 +671,46 @@ anheben() {   # anheben <quelle...>|alle [<commit>]
 			esac
 		done
 	done
+}
+
+# ---------------- Veraltete Abhaengigkeiten der veroeffentlichten Pakete ----------------
+# veraltet [--ergebnis <ordner>] [<quelle...>]: Binaerpakete unserer Rezepte in der Registry gegen den aktuellen Stand
+# der Suite (Spiegel bzw. SNAPSHOT) und der Registry pruefen (veraltet.py: nicht erfuellbare Abhaengigkeit, Uebergang
+# einer Bibliothek in Debians Neubau derselben Grundfassung). Mit --ergebnis die .deb eines Baus (Ordner mit .deb,
+# auch in Unterordnern) statt der Registry-Pakete gleichen Namens. Rueckgabe 3: ein Rezept braucht einen Neubau.
+veraltet() {
+	local e= qs= a t d
+	while [ $# -gt 0 ]; do
+		case $1 in --ergebnis) e=$2; shift ;; -*) fehler "unbekannte Option $1" ;; *) qs="$qs $1" ;; esac
+		shift
+	done
+	[ -n "${qs// /}" ] || qs=$(alle_pakete alle | tr '\n' ' ')
+	local reg=${REGISTRY:-https://codeberg.org/api/packages/tuxling/debian} suite=${REG_SUITE:-testing}
+	local V=$O/veraltet
+	rm -rf "$V"; mkdir -p "$V"
+	for t in "$ARCH" all; do
+		hole "$APT_BASIS/dists/$SUITE/main/binary-$t/Packages.xz" "$V/debian-$t.xz" && xz -d "$V/debian-$t.xz" \
+			|| fehler "Paketindex $SUITE/$t nicht ladbar"
+		timeout 300 curl -fsSL -o "$V/registry-$t" "$reg/dists/$suite/main/binary-$t/Packages" \
+			|| fehler "Paketindex der Registry ($suite/$t) nicht ladbar"
+	done
+	if [ -n "$e" ]; then
+		mkdir -p "$V/ergebnis"
+		find "$e" -name '*.deb' ! -name '*-dbgsym_*' -exec cp {} "$V/ergebnis/" \;
+		[ -n "$(ls "$V/ergebnis")" ] || fehler "keine .deb unter $e"
+	fi
+	ARCH=$ARCH EIGEN="$(alle_pakete alle | tr '\n' ' ')" python3 -I "$M/veraltet.py" "$V" $qs
+}
+# neubau <quelle...>: neue REVISION, damit das Rezept gegen den aktuellen Stand der Suite neu gebaut und
+# veroeffentlicht wird (Abhaengigkeiten aus veraltet); Rezepte, die darauf bauen, ebenso
+neubau() {
+	local q geaendert=" "
+	for q in "$@"; do
+		( lade_conf "$q"; sed -i "s|^REVISION=.*|REVISION=$((REVISION + 1))|" "$R/$q/paket.conf"
+		  echo "$q: REVISION $((REVISION + 1)) (Neubau)" )
+		geaendert="$geaendert$q "
+	done
+	folgen "$geaendert"
 }
 
 nachziehen() {   # nachziehen <quelle> [<fassung>] [--suite <s>] [--uebernehmen]
@@ -787,6 +838,8 @@ case "$CMD" in
 	pruefen) pruefen ;;
 	nachziehen) [ $# -ge 1 ] || hilfe; nachziehen "$@" ;;
 	anheben) [ $# -ge 1 ] || hilfe; anheben "$@" ;;
+	veraltet) veraltet "$@" ;;
+	neubau) [ $# -ge 1 ] || hilfe; for q in "$@"; do lade_conf "$q"; done; neubau "$@" ;;
 	liste) liste ;;
 	anlegen) [ $# -ge 1 ] || hilfe; anlegen "$@" ;;
 	namen) [ $# = 1 ] || hilfe; alle_pakete "$1" ;;
