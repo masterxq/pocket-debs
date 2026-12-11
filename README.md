@@ -250,6 +250,14 @@ different build of the same version (for example after a rebuild without the cac
 
 The packages are built against Debian `forky` and are test builds for development, not a stable release.
 
+## App list
+
+`apps.list` is the choice of apps that tuxling-installer offers on a new installation: one app per line with
+package name, display name, description, models (codenames, comma separated) and whether it is preselected
+(`yes`/`no`), separated by tabs. The installer reads it from the `main` branch of this repository when it starts,
+so a new app is a new line here. The packages come from the APT repository below or from Debian; apps that every
+image already contains are not listed.
+
 ## License
 
 The build scripts, the workflow and the documentation of this repository are under the GNU General Public License,
