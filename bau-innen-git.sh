@@ -3,7 +3,9 @@
 # Git-Rezept: Upstream-Quelltext eines festen Commits (/orig, von bau.sh mit git archive erzeugt) mit der Paketierung
 # (debian/) des Debian-Quellpakets DEBIAN. Ohne /orig (NATIV_FASSUNG) wird das Debian-Quellpaket selbst unter der
 # eigenen Fassung gebaut. PAKETIERUNG=eigen: kein Debian-Quellpaket, die Paketierung kommt aus /rezept/debian/ (fuer
-# Software, die Debian nicht hat); Schritte 1 und 2 und der Vergleich mit Debian entfallen. Ein Release-Rezept
+# Software, die Debian nicht hat); Schritte 1 und 2 und der Vergleich mit Debian entfallen. PAKETIERUNG=commit
+# (NATIVE_TO_QUILT): a native package whose packaging is debian/ of the commit (/orig/*.packaging.tar), built in
+# source format 3.0 (quilt); /dl holds the Debian source package DEBIAN only if the recipe names one to compare with. Ein Release-Rezept
 # (RELEASE_FASSUNG) ist eine eigene Paketierung, deren /orig die Dateien eines Releases statt eines Commits enthaelt.
 # Ablauf:
 #   1. Debian-Patches, die auf diesem Stand entfallen, aus debian/patches/series nehmen (DEBIAN_PATCHES_AUS)
@@ -46,7 +48,22 @@ mkdir -p $B
 cd $B
 EIGEN=0
 [ "${PAKETIERUNG:-debian}" != eigen ] || EIGEN=1
-if [ $EIGEN = 1 ]; then
+if [ "${PAKETIERUNG:-debian}" = commit ]; then
+	# packaging of the commit: native format becomes 3.0 (quilt), so that our patches go to debian/patches/
+	P=$(ls /orig/*.packaging.tar 2>/dev/null || true)
+	[ -n "$P" ] || fehler "packaging of the commit: /orig/*.packaging.tar missing"
+	mkdir debian-quelle
+	tar -xf "$P" -C debian-quelle --no-same-owner
+	[ -f debian-quelle/debian/control ] || fehler "packaging of the commit: no debian/control"
+	mkdir -p debian-quelle/debian/source
+	echo "3.0 (quilt)" > debian-quelle/debian/source/format
+	DSC=
+	if [ -n "$(ls /dl)" ]; then
+		cp /dl/* $B/
+		DSC=$(ls $B/*.dsc)
+		[ "$(echo "$DSC" | wc -l)" = 1 ] || fehler "genau eine .dsc in /dl erwartet"
+	fi
+elif [ $EIGEN = 1 ]; then
 	# eigene Paketierung: debian/ aus dem Rezept, kein Debian-Quellpaket
 	[ -z "$(ls /dl)" ] || fehler "eigene Paketierung: /dl muss leer sein"
 	[ -z "$DEBIAN_PATCHES_AUS" ] && [ -z "$(ls /rezept/debian-patches 2>/dev/null)" ] \
@@ -62,7 +79,7 @@ else
 fi
 FORMAT=$(cat debian-quelle/debian/source/format 2>/dev/null || echo "1.0")
 ORIG=$(ls /orig/*.orig.tar.* 2>/dev/null || true)
-[ $EIGEN = 0 ] || [ -n "$ORIG" ] || fehler "eigene Paketierung braucht den Upstream-Quelltext (GIT und COMMIT, oder RELEASE_FASSUNG)"
+[ "${PAKETIERUNG:-debian}" = debian ] || [ -n "$ORIG" ] || fehler "eigene Paketierung braucht den Upstream-Quelltext (GIT und COMMIT, oder RELEASE_FASSUNG)"
 if [ -n "$ORIG" ]; then
 	[ "$FORMAT" = "3.0 (quilt)" ] || fehler "Quellformat $FORMAT der Paketierung: mit Upstream-Quelltext nur 3.0 (quilt)"
 	cp "$ORIG" $B/
@@ -178,6 +195,9 @@ cat /out/patches.txt
 		printf '  * %s build of the files of release %s, own packaging.\n' "$Z" "$RELEASE_FASSUNG"
 	elif [ $EIGEN = 1 ]; then
 		printf '  * %s build of %s at commit %s (%s), own packaging.\n' "$Z" "$GIT" "$COMMIT" "$GIT_FASSUNG"
+	elif [ "${PAKETIERUNG:-debian}" = commit ]; then
+		printf '  * %s build of %s at commit %s (%s), packaging of the commit in source format 3.0 (quilt).\n' \
+			"$Z" "$GIT" "$COMMIT" "$GIT_FASSUNG"
 	elif [ -n "$ORIG" ]; then
 		printf '  * %s build of %s at commit %s (%s), packaging of Debian %s.\n' "$Z" "$GIT" "$COMMIT" "$GIT_FASSUNG" "$DEBIAN"
 	else
@@ -292,12 +312,12 @@ for p in $(comm -23 $B/debian-pakete.txt $B/eigene-pakete.txt); do
 	[ -z "$rest" ] || { echo "$p FEHLT: Paket wird nicht mehr gebaut" >> $V; abw=1; }
 done
 for p in $(comm -13 $B/debian-pakete.txt $B/eigene-pakete.txt); do
-	[ $EIGEN = 0 ] || continue
+	[ -n "$DSC" ] || continue
 	awk -v n="$p" '$2 == n {f = 1} END {exit !f}' $B/umbenannt.txt || echo "$p: neues Paket (nicht in Debian $DEBIAN)" >> $V
 done
-if [ $EIGEN = 1 ]; then
+if [ -z "$DSC" ]; then
 	for d in $B/*.deb; do
-		echo "$(dpkg-deb -f "$d" Package): eigene Paketierung, nicht verglichen; Dateien:"
+		echo "$(dpkg-deb -f "$d" Package): no Debian package to compare with; files:"
 		dpkg-deb --fsys-tarfile "$d" | tar -t | sed 's|^\./||; \|/$|d; /^$/d; s/^/  /'
 	done >> $V
 fi
