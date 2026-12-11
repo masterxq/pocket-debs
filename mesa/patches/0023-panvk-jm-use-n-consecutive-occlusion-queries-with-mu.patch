@@ -1,0 +1,102 @@
+From fb8428d34e3d2aaebc8064fa15fc33db2066f918 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 19:17:48 +0100
+Subject: [PATCH] panvk/jm: use N consecutive occlusion queries with multiview
+
+With multiview, a query inside a render pass instance uses as many
+consecutive query indices as there are views in the view mask. The JM
+backend only zeroed and signalled the first one, so the others never
+became available.
+
+All views share the occlusion pointer, so the first query keeps the sum
+over all views. Zero the reports of all N queries when the query begins
+and mark all of them available when it ends.
+
+Reset the view mask when a render pass instance ends, so that queries
+recorded after it use a single index.
+---
+ src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c  |  4 +++
+ src/panfrost/vulkan/jm/panvk_vX_cmd_query.c | 31 +++++++++++++++++++--
+ 2 files changed, 32 insertions(+), 3 deletions(-)
+
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+index ed8f4909c03..5fd140204a5 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_draw.c
+@@ -1930,5 +1930,9 @@ panvk_per_arch(CmdEndRendering2KHR)(
+       panvk_per_arch(cmd_close_batch)(cmdbuf);
+       cmdbuf->cur_batch = NULL;
+       panvk_per_arch(cmd_meta_resolve_attachments)(cmdbuf);
++
++      /* Queries outside of a render pass instance use a single query index,
++       * so the view mask must not outlive the render pass. */
++      cmdbuf->state.gfx.render.view_mask = 0;
+    }
+ }
+diff --git a/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c b/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c
+index b42d1f2eb23..faef5497aaf 100644
+--- a/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c
++++ b/src/panfrost/vulkan/jm/panvk_vX_cmd_query.c
+@@ -87,6 +87,22 @@ flush_available(struct panvk_cmd_buffer *cmd)
+       panvk_per_arch(cmd_close_batch)(cmd);
+ }
+ 
++/* From the Vulkan spec:
++ *
++ *   "If queries are used while executing a render pass instance that has
++ *    multiview enabled, the query uses N consecutive query indices in the
++ *    query pool (starting at query) where N is the number of bits set in the
++ *    view mask in the subpass the query is used in."
++ *
++ * All views are rendered with the same occlusion pointer, so the first query
++ * receives the sum over all views and the remaining N - 1 queries are zero.
++ */
++static uint32_t
++panvk_query_view_count(const struct panvk_cmd_buffer *cmd)
++{
++   return MAX2(1, util_bitcount(cmd->state.gfx.render.view_mask));
++}
++
+ static void
+ panvk_emit_clear_queries(struct panvk_cmd_buffer *cmd,
+                          struct panvk_query_pool *pool, bool availaible,
+@@ -165,8 +181,13 @@ panvk_per_arch(CmdBeginQueryIndexedEXT)(VkCommandBuffer commandBuffer,
+        *   "When an occlusion query begins, the count of passing samples
+        *    always starts at zero."
+        *
++       * With multiview, this also zeroes the reports of the other N - 1
++       * queries, which are adjacent to the first one.
+        */
+-      for (unsigned i = 0; i < pool->reports_per_query; i++) {
++      const uint32_t report_count =
++         panvk_query_view_count(cmd) * pool->reports_per_query;
++
++      for (unsigned i = 0; i < report_count; i++) {
+          panvk_emit_write_job(
+             cmd, batch, MALI_WRITE_VALUE_TYPE_IMMEDIATE_64,
+             report_addr + i * sizeof(struct panvk_query_report), 0);
+@@ -191,7 +212,7 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
+    /* TODO: transform feedback */
+    assert(index == 0);
+ 
+-   uint64_t available_addr = panvk_query_available_dev_addr(pool, query);
++   const uint32_t view_count = panvk_query_view_count(cmd);
+    bool had_batch;
+    struct panvk_batch *batch = open_batch(cmd, &had_batch);
+ 
+@@ -206,7 +227,11 @@ panvk_per_arch(CmdEndQueryIndexedEXT)(VkCommandBuffer commandBuffer,
+       UNREACHABLE("Unsupported query type");
+    }
+ 
+-   util_dynarray_append(&batch->oq_available, available_addr);
++   for (uint32_t i = 0; i < view_count; i++) {
++      util_dynarray_append(&batch->oq_available,
++                           panvk_query_available_dev_addr(pool, query + i));
++   }
++
+    close_batch(cmd, had_batch);
+ }
+ 
+-- 
+2.53.0
+
