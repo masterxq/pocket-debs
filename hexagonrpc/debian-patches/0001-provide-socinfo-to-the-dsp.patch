@@ -1,0 +1,174 @@
+diff --git a/debian/README.Debian b/debian/README.Debian
+index 7c23825..514a88a 100644
+--- a/debian/README.Debian
++++ b/debian/README.Debian
+@@ -12,6 +12,15 @@ variables, default values in parenthesis:
+ The `hexagonrpc_fw_dir` argument is set to the path where droid-juicer extracts
+ the needed files from the original Android partitions.
+ 
++Before the daemon starts, /usr/libexec/hexagonrpc/hexagonrpcd-root (run as
++root) prepares /run/hexagonrpcd/root, which hexagonrpcd serves to the DSP: links
++to the entries of the firmware directory and a `socinfo` directory with the SoC
++information Android kernels export in /sys/devices/soc0 (hw_platform,
++platform_subtype, platform_subtype_id, platform_version, soc_id, revision),
++taken from /sys/devices/soc0 and the qcom_socinfo debugfs directory. The sensor
++DSP needs hw_platform and soc_id to select the sensor configuration of the
++board. A `socinfo` directory in the firmware directory is used as it is.
++
+ Two services are also provided to stop the daemon on suspend and restart it on
+ resume, some devices (google sargo ...) being known to crash if hexagonrpcd is
+ active during suspend:
+diff --git a/debian/bin/hexagonrpcd b/debian/bin/hexagonrpcd
+index 4c414ba..2078659 100755
+--- a/debian/bin/hexagonrpcd
++++ b/debian/bin/hexagonrpcd
+@@ -20,7 +20,13 @@ if [ -z "$@" ]; then
+ 	hexagonrpcd_fw_dir=${hexagonrpcd_fw_dir:-"/var/lib/droid-juicer/sensors/"}
+ 	hexagonrpcd_extra=${hexagonrpcd_extra-"-s"}
+ 
+-	/usr/libexec/hexagonrpc/hexagonrpcd -f ${hexagonrpcd_device} -d ${hexagonrpcd_dsp} ${hexagonrpcd_extra} -R ${hexagonrpcd_fw_dir}
++	# Tree prepared by hexagonrpcd-root: the firmware directory plus socinfo
++	hexagonrpcd_root=${hexagonrpcd_fw_dir}
++	if [ -n "${RUNTIME_DIRECTORY}" ] && [ -d "${RUNTIME_DIRECTORY}/root" ]; then
++		hexagonrpcd_root=${RUNTIME_DIRECTORY}/root
++	fi
++
++	/usr/libexec/hexagonrpc/hexagonrpcd -f ${hexagonrpcd_device} -d ${hexagonrpcd_dsp} ${hexagonrpcd_extra} -R ${hexagonrpcd_root}
+ else
+ 	/usr/libexec/hexagonrpc/hexagonrpcd $@
+ fi
+diff --git a/debian/bin/hexagonrpcd-root b/debian/bin/hexagonrpcd-root
+new file mode 100755
+index 0000000..09eceda
+--- /dev/null
++++ b/debian/bin/hexagonrpcd-root
+@@ -0,0 +1,107 @@
++#!/bin/sh
++# Prepare the directory tree hexagonrpcd serves to the DSP: the firmware
++# directory plus the SoC information of the board.
++#
++# The DSP reads the SoC information that Android kernels export in
++# /sys/devices/soc0; hexagonrpcd serves it from <root>/socinfo. The sensors
++# registry of the sensor DSP selects the configuration files that apply to the
++# board by hw_platform and soc_id. Without them it applies every file,
++# including those for other boards and SoCs, and the calibration and fusion
++# sensors (rotation vector, gravity, calibrated gyroscope and magnetometer)
++# do not come up. Mainline kernels export soc_id and revision in
++# /sys/devices/soc0 and the platform type, subtype and version only in the
++# socinfo debugfs directory, which is readable by root only. This script runs
++# as root before hexagonrpcd and writes the files in the format of the Android
++# kernels. A socinfo directory in the firmware directory takes precedence.
++set -e
++
++fw_dir=${hexagonrpcd_fw_dir:-/var/lib/droid-juicer/sensors/}
++fw_dir=${fw_dir%/}
++root=${RUNTIME_DIRECTORY:-/run/hexagonrpcd}/root
++soc=/sys/devices/soc0
++dbg=/sys/kernel/debug/qcom_socinfo
++
++# Platform type names of the SMEM socinfo platform type
++platform_name() {
++	case "$1" in
++	0) echo Unknown ;;
++	1) echo Surf ;;
++	2) echo FFA ;;
++	3) echo Fluid ;;
++	4) echo SVLTE_FFA ;;
++	5) echo SLVTE_SURF ;;
++	7) echo MDM_MTP_NO_DISPLAY ;;
++	8) echo MTP ;;
++	9) echo Liquid ;;
++	10) echo Dragon ;;
++	11) echo QRD ;;
++	13) echo HRD ;;
++	14) echo DTV ;;
++	21) echo RCM ;;
++	23) echo STP ;;
++	24) echo SBC ;;
++	25) echo ADP ;;
++	30) echo TTP ;;
++	31) echo HDK ;;
++	*) return 1 ;;
++	esac
++}
++
++# Platform subtype names: QRD boards have their own list
++subtype_name() {
++	if [ "$1" = 11 ]; then
++		case "$2" in
++		0) echo QRD ;;
++		1) echo SKUAA ;;
++		2) echo SKUF ;;
++		3) echo SKUAB ;;
++		5) echo SKUG ;;
++		*) echo INVALID ;;
++		esac
++	else
++		case "$2" in
++		0) echo Unknown ;;
++		1) echo charm ;;
++		2) echo strange ;;
++		3) echo strange_2a ;;
++		*) echo Invalid ;;
++		esac
++	fi
++}
++
++socinfo() {
++	out=$1
++	mkdir "$out"
++	for f in soc_id revision; do
++		if [ -r "$soc/$f" ]; then
++			cat "$soc/$f" > "$out/$f"
++		fi
++	done
++	if [ -r "$dbg/hardware_platform" ]; then
++		type=$(cat "$dbg/hardware_platform")
++		if platform_name "$type" > "$out/hw_platform.new"; then
++			mv "$out/hw_platform.new" "$out/hw_platform"
++		else
++			rm -f "$out/hw_platform.new"
++		fi
++		if [ -r "$dbg/hardware_platform_subtype" ]; then
++			subtype=$(cat "$dbg/hardware_platform_subtype")
++			echo "$subtype" > "$out/platform_subtype_id"
++			subtype_name "$type" "$subtype" > "$out/platform_subtype"
++		fi
++	fi
++	if [ -r "$dbg/platform_version" ]; then
++		cat "$dbg/platform_version" > "$out/platform_version"
++	fi
++}
++
++rm -rf "$root"
++mkdir -p "$root"
++for entry in "$fw_dir"/*; do
++	if [ -e "$entry" ]; then
++		ln -s "$entry" "$root/${entry##*/}"
++	fi
++done
++if [ ! -e "$root/socinfo" ]; then
++	socinfo "$root/socinfo"
++fi
+diff --git a/debian/hexagonrpcd.install b/debian/hexagonrpcd.install
+index 4fb8c66..01afca8 100644
+--- a/debian/hexagonrpcd.install
++++ b/debian/hexagonrpcd.install
+@@ -1,3 +1,4 @@
+ usr/bin/hexagonrpcd usr/libexec/hexagonrpc
+ usr/libexec/hexagonrpc/chrecd usr/libexec/hexagonrpc
+ debian/bin/hexagonrpcd usr/bin
++debian/bin/hexagonrpcd-root usr/libexec/hexagonrpc
+diff --git a/debian/hexagonrpcd.service b/debian/hexagonrpcd.service
+index 66ba8ff..9b14082 100644
+--- a/debian/hexagonrpcd.service
++++ b/debian/hexagonrpcd.service
+@@ -30,6 +30,8 @@ RestrictSUIDSGID=yes
+ MemoryDenyWriteExecute=yes
+ LockPersonality=yes
+ CapabilityBoundingSet=
++RuntimeDirectory=hexagonrpcd
++ExecStartPre=+/usr/libexec/hexagonrpc/hexagonrpcd-root
+ ExecStart=/usr/bin/hexagonrpcd
+ User=fastrpc
+ Group=fastrpc
