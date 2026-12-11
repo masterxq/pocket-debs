@@ -8,6 +8,13 @@
 # that moves the package. An issue is also opened when a patch is dropped because Debian already contains the
 # change: the package may no longer be needed.
 #
+# Stale dependencies: ./bau.sh veraltet checks the published packages of our recipes against the current suite. A
+# dependency that nothing satisfies any more, or a library that Debian's rebuild of the same base version (binNMU)
+# has renamed (libx265-216 -> libx265-217), makes the recipe a rebuild: ./bau.sh neubau raises its REVISION (and
+# that of the recipes building on it), the package is built against the current suite and goes the same way as a
+# moved one (commit to main, bau publishes; issue "nachziehen: <source> rebuild" if it fails). Every build of this
+# workflow is checked the same way before it is committed.
+#
 # "Run workflow" with probe: everything except the commit to main, the start of bau and the issues.
 name: nachziehen
 
@@ -46,9 +53,16 @@ jobs:
           # only active packages; drafts are moved by hand
           aktiv=" $(./bau.sh namen alle | tr '\n' ' ') "
           qs=$(awk '/NEUER:/ {print $1}' pruefen.txt | while read -r q; do case $aktiv in *" $q "*) echo "$q" ;; esac; done)
-          matrix=$(printf '%s\n' $qs | jq -Rsc 'split("\n") | map(select(length > 0) | {quelle: .})')
+          # stale dependencies of the published packages: rebuild, unless the package is moved anyway
+          rc=0; ./bau.sh veraltet > veraltet.txt 2> veraltet.err || rc=$?
+          cat veraltet.txt
+          [ $rc = 0 ] || [ $rc = 3 ] || { cat veraltet.err; echo "::error::bau.sh veraltet failed"; exit 1; }
+          neu=$(awk '$1 != "FREMD" {print $1}' veraltet.txt | sort -u | while read -r q; do case " $qs " in *" $q "*) ;; *) echo "$q" ;; esac; done)
+          matrix=$( { for q in $qs; do echo "$q nachziehen"; done; for q in $neu; do echo "$q neubau"; done; } \
+            | jq -Rsc 'split("\n") | map(select(length > 0) | split(" ") | {quelle: .[0], art: .[1]})')
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
-          { echo '```'; cat pruefen.txt; echo '```'; echo "to move: ${qs:-nothing}"; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '```'; cat pruefen.txt; echo; cat veraltet.txt; echo '```'
+            echo "to move: ${qs:-nothing}"; echo; echo "to rebuild: ${neu:-nothing}"; } >> "$GITHUB_STEP_SUMMARY"
 
   nachziehen:
     needs: plan
@@ -65,6 +79,7 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       Q: ${{ matrix.quelle }}
+      ART: ${{ matrix.art }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
@@ -74,13 +89,19 @@ jobs:
         run: |
           echo "PAKETE_OUT=$RUNNER_TEMP/out" >> "$GITHUB_ENV"
           echo "PAKETE_ERGEBNIS=$RUNNER_TEMP/ergebnis" >> "$GITHUB_ENV"
-      - name: apply the patches to the new Debian version
+      - name: apply the patches to the new Debian version, or raise the revision for a rebuild
         id: nz
         run: |
           set -eu
-          rc=0; ./bau.sh nachziehen "$Q" --uebernehmen > "$RUNNER_TEMP/nz.txt" 2>&1 || rc=$?
+          rc=0
+          if [ "$ART" = neubau ]; then
+            { ./bau.sh veraltet "$Q" || true; ./bau.sh neubau "$Q"; } > "$RUNNER_TEMP/nz.txt" 2>&1 || rc=$?
+            ziel=rebuild
+          else
+            ./bau.sh nachziehen "$Q" --uebernehmen > "$RUNNER_TEMP/nz.txt" 2>&1 || rc=$?
+            ziel=$(sed -n 's/.* -> Debian \([^ ]*\) .*/\1/p' "$RUNNER_TEMP/nz.txt" | head -1)
+          fi
           cat "$RUNNER_TEMP/nz.txt"
-          ziel=$(sed -n 's/.* -> Debian \([^ ]*\) .*/\1/p' "$RUNNER_TEMP/nz.txt" | head -1)
           echo "ziel=${ziel:-unknown}" >> "$GITHUB_OUTPUT"
           echo "entfaellt=$(grep -c ': entfaellt$' "$RUNNER_TEMP/nz.txt" || true)" >> "$GITHUB_OUTPUT"
           case $rc in
@@ -114,13 +135,18 @@ jobs:
           grep -qx "schluessel=$K" "$E/STAND" || { echo "::error::$Q: key in STAND differs from $K"; exit 1; }
           (cd "$E" && sha256sum -c --quiet SHA256SUMS)
           echo "schluessel=$K" >> "$GITHUB_OUTPUT"
-          # the changed recipe as a patch for the job that commits it
+          # the new packages must be installable with the current suite and registry
+          rc=0; ./bau.sh veraltet --ergebnis "$E" "$Q" > "$RUNNER_TEMP/veraltet.txt" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/veraltet.txt" | tee -a "$RUNNER_TEMP/nz.txt"
+          [ $rc = 0 ] || { echo "::error::$Q: the new packages still have stale dependencies"; exit 1; }
+          # the changed recipe (and the recipes building on it, after a rebuild) as a patch for the job that commits it
           mkdir -p "$RUNNER_TEMP/rezept"
-          git add -A "$Q"
+          git add -A -- "$Q" '*/paket.conf'
           git diff --cached --binary > "$RUNNER_TEMP/rezept/$Q.patch"
           { echo "ziel=${{ steps.nz.outputs.ziel }}"; echo "fassung=$(sed -n 's/^fassung=//p' "$E/STAND")"
+            [ "$ART" != neubau ] || grep "^$Q " "$RUNNER_TEMP/nz.txt" | sed 's/^[^ ]* /grund=/' || true
             grep ': entfaellt$' "$RUNNER_TEMP/nz.txt" | sed 's/^ */entfaellt=/; s/: entfaellt$//' || true; } > "$RUNNER_TEMP/rezept/$Q.txt"
-          { echo "### $Q: Debian ${{ steps.nz.outputs.ziel }}"; echo '```'; cat "$RUNNER_TEMP/nz.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### $Q: ${{ steps.nz.outputs.ziel }}"; echo '```'; cat "$RUNNER_TEMP/nz.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       # the workflow bau finds the build under the same key and does not build again
       - uses: actions/cache/save@v6
         with:
@@ -156,7 +182,8 @@ jobs:
           auszug() { echo '```'; tail -40 "$RUNNER_TEMP/nz.txt" 2>/dev/null || true; echo '```'; }
           if [ "$ERFOLG" = true ]; then
             for n in $(offen "nachziehen: $Q "); do
-              gh issue close "$n" --comment "Moved to Debian $ZIEL by $LAUF."
+              if [ "$ART" = neubau ]; then gh issue close "$n" --comment "Rebuilt by $LAUF."
+              else gh issue close "$n" --comment "Moved to Debian $ZIEL by $LAUF."; fi
             done
             if [ "${ENTFAELLT:-0}" != 0 ] && [ -z "$(offen "$Q $ZIEL: ")" ]; then
               { echo "The run $LAUF moved \`$Q\` to Debian $ZIEL. Debian already contains the change of at least one patch, so the patch was dropped. Check whether the package is still needed in this repository."; echo; auszug; } \
@@ -165,9 +192,11 @@ jobs:
           else
             titel="nachziehen: $Q $ZIEL"
             [ -z "$(offen "$titel")" ] || { echo "issue \"$titel\" is already open"; exit 0; }
-            if [ "$STAND" = konflikt ]; then was="The patches do not apply to Debian $ZIEL."; elif [ "$STAND" = ok ]; then was="The patches apply to Debian $ZIEL, but the build failed."; else was="Moving to the new Debian version failed."; fi
+            if [ "$ART" = neubau ]; then was="The published packages have stale dependencies (see below); the rebuild against the current suite failed or did not fix them."
+            elif [ "$STAND" = konflikt ]; then was="The patches do not apply to Debian $ZIEL."; elif [ "$STAND" = ok ]; then was="The patches apply to Debian $ZIEL, but the build failed or its packages are not installable."; else was="Moving to the new Debian version failed."; fi
             { echo "$was The recipe on main and the published version are unchanged. Log: $LAUF"; echo
-              echo "By hand: \`./bau.sh nachziehen $Q\`, adapt the patches, \`./bau.sh nachziehen $Q --uebernehmen\`, build, push."; echo; auszug; } \
+              if [ "$ART" = neubau ]; then echo "By hand: \`./bau.sh veraltet $Q\`, \`./bau.sh neubau $Q\`, build, push."
+              else echo "By hand: \`./bau.sh nachziehen $Q\`, adapt the patches, \`./bau.sh nachziehen $Q --uebernehmen\`, build, push."; fi; echo; auszug; } \
               | gh issue create --title "$titel" --body-file -
           fi
 
@@ -203,8 +232,13 @@ jobs:
             # main may have moved while the packages were built: a recipe changed in the meantime is left alone
             git apply --index "$p" || { echo "::warning::$q: the recipe on main changed in the meantime, not committed"; git reset -q --hard; continue; }
             weg=$(sed -n 's/^entfaellt=//p' "$t" | tr '\n' ' ')
-            git commit -q -m "$q: Debian $(sed -n 's/^ziel=//p' "$t")" \
-              -m "Moved by the workflow nachziehen: patches applied to the new Debian version and built as $(sed -n 's/^fassung=//p' "$t").${weg:+ Dropped, Debian contains the change: $weg}"
+            if [ "$(sed -n 's/^ziel=//p' "$t")" = rebuild ]; then
+              git commit -q -m "$q: rebuild against Debian $(sed -n 's/^SUITE=//p' pakete.conf)" \
+                -m "Rebuilt by the workflow nachziehen as $(sed -n 's/^fassung=//p' "$t"): $(sed -n 's/^grund=//p' "$t" | paste -sd ';' | sed 's/;/; /g')"
+            else
+              git commit -q -m "$q: Debian $(sed -n 's/^ziel=//p' "$t")" \
+                -m "Moved by the workflow nachziehen: patches applied to the new Debian version and built as $(sed -n 's/^fassung=//p' "$t").${weg:+ Dropped, Debian contains the change: $weg}"
+            fi
             echo "- $q: $(sed -n 's/^fassung=//p' "$t")" >> "$GITHUB_STEP_SUMMARY"
           done
           [ -n "$(git log --oneline origin/main..HEAD)" ] || exit 0
