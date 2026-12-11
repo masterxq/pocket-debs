@@ -1,0 +1,392 @@
+From: pocket-debs
+Date: Fri, 11 Dec 2026 12:00:00 +0100
+Subject: [PATCH] libcamera: software_isp: Replace the phase detection pixels of the IMX376
+Description:
+ The Sony IMX376 delivers its phase detection pixels uncorrected: eight
+ blue sites in every 16x16 tile of its 2592x1940 output read about 4.5
+ times their neighbours of the same colour. In the statistics they raise
+ the blue mean by about a quarter, which shifts the white balance; the
+ scaled down picture shows them as a coarse grid.
+ .
+ Replace each site, in place and before statistics and debayering, by the
+ rounded mean of its neighbours of the same colour two pixels away. The
+ sites come from a table per sensor model and output size; for other
+ sensors and sizes nothing changes.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files), CC0-1.0 (meson.build)
+Last-Update: 2026-12-11
+---
+diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
+index dc68def..0de7bb6 100644
+--- a/include/libcamera/internal/software_isp/software_isp.h
++++ b/include/libcamera/internal/software_isp/software_isp.h
+@@ -97,6 +97,7 @@ private:
+ 	void statsReady(uint32_t frame, uint32_t bufferId);
+ 	void inputReady(FrameBuffer *input);
+ 	void outputReady(FrameBuffer *output);
++	std::string sensorModel_;
+ 	std::unique_ptr<Debayer> debayer_;
+ 	Thread ispWorkerThread_;
+ 	SharedMemObject<DebayerParams> sharedParams_;
+diff --git a/src/libcamera/software_isp/debayer.cpp b/src/libcamera/software_isp/debayer.cpp
+index 27f96b7..491986b 100644
+--- a/src/libcamera/software_isp/debayer.cpp
++++ b/src/libcamera/software_isp/debayer.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include "debayer.h"
+ 
++#include "libcamera/internal/mapped_framebuffer.h"
++
+ namespace libcamera {
+ 
+ /**
+@@ -325,6 +327,33 @@ void Debayer::dmaSyncBegin(std::vector<DmaSyncer> &dmaSyncers, FrameBuffer *inpu
+ 	}
+ }
+ 
++/**
++ * \var Debayer::pdafCorrection_
++ * \brief Replacement of the phase detection pixels of the input frames
++ */
++
++/**
++ * \brief Replace the phase detection pixels of an input buffer in place
++ * \param[in] input The input buffer
++ *
++ * Does nothing unless pdafCorrection_ is active. Called before the statistics
++ * and the debayering read the buffer.
++ */
++void Debayer::correctPhaseDetectionPixels(FrameBuffer *input)
++{
++	if (!pdafCorrection_.active())
++		return;
++
++	DmaSyncer syncer(input->planes()[0].fd, DmaSyncer::SyncType::ReadWrite);
++	MappedFrameBuffer mapped(input, MappedFrameBuffer::MapFlag::ReadWrite);
++	if (!mapped.isValid()) {
++		LOG(Debayer, Error) << "mmap-ing the input buffer failed";
++		return;
++	}
++
++	pdafCorrection_.correct(mapped.planes()[0].data());
++}
++
+ /**
+  * \fn void Debayer::isStandardBayerOrder(BayerFormat::Order order)
+  * \brief Common method to validate standard 2x2 Bayer pattern of 2 Green, 1 Blue, 1 Red pixels
+diff --git a/src/libcamera/software_isp/debayer.h b/src/libcamera/software_isp/debayer.h
+index 8333d6c..36fc259 100644
+--- a/src/libcamera/software_isp/debayer.h
++++ b/src/libcamera/software_isp/debayer.h
+@@ -29,6 +29,8 @@
+ #include "libcamera/internal/software_isp/benchmark.h"
+ #include "libcamera/internal/software_isp/debayer_params.h"
+ 
++#include "pdaf_correction.h"
++
+ namespace libcamera {
+ 
+ class CameraManager;
+@@ -97,12 +99,14 @@ public:
+ 	PixelFormat outputPixelFormat_;
+ 	bool swapRedBlueGains_;
+ 	Benchmark bench_;
++	PdafCorrection pdafCorrection_;
+ 
+ private:
+ 	virtual Size patternSize(PixelFormat inputFormat) = 0;
+ 
+ protected:
+ 	void dmaSyncBegin(std::vector<DmaSyncer> &dmaSyncers, FrameBuffer *input, FrameBuffer *output);
++	void correctPhaseDetectionPixels(FrameBuffer *input);
+ 	static bool isStandardBayerOrder(BayerFormat::Order order);
+ };
+ 
+diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
+index fa9d9e6..ea37947 100644
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -1105,6 +1105,8 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ {
+ 	bench_.startFrame();
+ 
++	correctPhaseDetectionPixels(input);
++
+ 	std::vector<DmaSyncer> dmaSyncers;
+ 
+ 	dmaSyncBegin(dmaSyncers, input, output);
+diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
+index 6074664..55d9aa3 100644
+--- a/src/libcamera/software_isp/debayer_egl.cpp
++++ b/src/libcamera/software_isp/debayer_egl.cpp
+@@ -630,6 +630,8 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+ 	std::optional<MappedFrameBuffer> inMapped;
+ 	std::optional<DmaSyncer> inDmaSyncer;
+ 
++	correctPhaseDetectionPixels(input);
++
+ 	if (debayerGPU(input, output, params, &inMapped, &inDmaSyncer)) {
+ 		LOG(Debayer, Error) << "debayerGPU failed";
+ 		goto error;
+diff --git a/src/libcamera/software_isp/meson.build b/src/libcamera/software_isp/meson.build
+index 55a0eab..b626e84 100644
+--- a/src/libcamera/software_isp/meson.build
++++ b/src/libcamera/software_isp/meson.build
+@@ -25,6 +25,7 @@ libcamera_internal_sources += files([
+     'debayer_cpu.cpp',
+     'debayer_mtk_dip.cpp',
+     'mtk_dip_params.cpp',
++    'pdaf_correction.cpp',
+     'software_isp.cpp',
+     'swstats_cpu.cpp',
+ ])
+diff --git a/src/libcamera/software_isp/pdaf_correction.cpp b/src/libcamera/software_isp/pdaf_correction.cpp
+new file mode 100644
+index 0000000..8afb4e1
+--- /dev/null
++++ b/src/libcamera/software_isp/pdaf_correction.cpp
+@@ -0,0 +1,180 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Replacement of the phase detection pixels of image sensors
++ */
++
++#include "pdaf_correction.h"
++
++#include <errno.h>
++
++#include <libcamera/base/log.h>
++
++#include "libcamera/internal/bayer_format.h"
++
++/**
++ * \file pdaf_correction.h
++ * \brief Replacement of the phase detection pixels of image sensors
++ */
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(SoftwareIspPdaf)
++
++namespace {
++
++/*
++ * Phase detection pixels that a sensor delivers uncorrected in a sensor
++ * output size. The sites repeat with the period of a tile from the top left
++ * pixel of the output, the positions hold for the readout without flips.
++ * None of the sites has another site among its neighbours of the same colour
++ * (two pixels away), whose mean replaces it.
++ */
++struct PhaseDetectionPixels {
++	const char *sensor;
++	Size size;
++	Size tile;
++	std::vector<Point> sites;
++};
++
++const PhaseDetectionPixels phaseDetectionPixels[] = {
++	/*
++	 * Sony IMX376: eight blue sites per 16x16 tile, reading about 4.5
++	 * times their neighbours of the same colour.
++	 */
++	{
++		"imx376", { 2592, 1940 }, { 16, 16 },
++		{ { 1, 1 }, { 9, 1 }, { 5, 5 }, { 13, 5 },
++		  { 5, 9 }, { 13, 9 }, { 1, 13 }, { 9, 13 } },
++	},
++};
++
++/*
++ * 10-bit CSI-2 packed: four pixels in five bytes, a byte with the 8 most
++ * significant bits of each pixel followed by one with the 2 least
++ * significant bits of all four, those of the first pixel in bits 1:0.
++ */
++unsigned int readPixel10(const uint8_t *line, unsigned int x)
++{
++	const uint8_t *group = line + x / 4 * 5;
++	const unsigned int i = x % 4;
++
++	return (group[i] << 2) | ((group[4] >> (2 * i)) & 0x3);
++}
++
++void writePixel10(uint8_t *line, unsigned int x, unsigned int value)
++{
++	uint8_t *group = line + x / 4 * 5;
++	const unsigned int i = x % 4;
++
++	group[i] = value >> 2;
++	group[4] = (group[4] & ~(0x3 << (2 * i))) | ((value & 0x3) << (2 * i));
++}
++
++} /* namespace */
++
++/**
++ * \class PdafCorrection
++ * \brief Replace the phase detection pixels of a raw frame in place
++ *
++ * Some sensors deliver the pixels they use for phase detection autofocus
++ * uncorrected. Such a pixel is partly masked and reads a multiple or a
++ * fraction of its neighbours: in the statistics it shifts the white balance
++ * and in the picture it shows as a grid of dots, or as a coarse pattern when
++ * the frame is scaled down. Each site is replaced by the rounded mean of its
++ * neighbours of the same colour within the frame.
++ */
++
++/**
++ * \brief Look up the phase detection pixels of a sensor output
++ * \param[in] sensor The sensor model
++ * \param[in] format The raw pixel format of the frames
++ * \param[in] size The size of the frames
++ * \param[in] stride The line stride of the frames in bytes
++ *
++ * Without known phase detection pixels for \a sensor and \a size the
++ * correction is inactive.
++ *
++ * \return 0 on success or when there is nothing to correct, -ENOTSUP if the
++ * pixels are known but \a format is not supported
++ */
++int PdafCorrection::configure(const std::string &sensor, const PixelFormat &format,
++			      const Size &size, unsigned int stride)
++{
++	sites_.clear();
++
++	for (const PhaseDetectionPixels &p : phaseDetectionPixels) {
++		if (sensor != p.sensor || size != p.size)
++			continue;
++
++		const BayerFormat bayer = BayerFormat::fromPixelFormat(format);
++		if (bayer.bitDepth != 10 || bayer.packing != BayerFormat::Packing::CSI2) {
++			LOG(SoftwareIspPdaf, Warning)
++				<< "Phase detection pixels of " << sensor
++				<< " not replaced in " << format;
++			return -ENOTSUP;
++		}
++
++		size_ = size;
++		stride_ = stride;
++		tile_ = p.tile;
++		sites_ = p.sites;
++
++		LOG(SoftwareIspPdaf, Info)
++			<< "Replacing " << sites_.size() << " phase detection pixels per "
++			<< tile_ << " tile of " << sensor;
++		return 0;
++	}
++
++	return 0;
++}
++
++/**
++ * \fn PdafCorrection::active()
++ * \brief Check whether the frames have phase detection pixels to replace
++ * \return True if correct() changes the frames
++ */
++
++/**
++ * \brief Replace the phase detection pixels of a frame
++ * \param[in,out] data The frame, in the format, size and stride of configure()
++ */
++void PdafCorrection::correct(uint8_t *data) const
++{
++	for (unsigned int ty = 0; ty < size_.height; ty += tile_.height) {
++		for (const Point &site : sites_) {
++			const unsigned int y = ty + site.y;
++			if (y >= size_.height)
++				continue;
++
++			uint8_t *line = data + y * stride_;
++			const uint8_t *above = y >= 2 ? line - 2 * stride_ : nullptr;
++			const uint8_t *below = y + 2 < size_.height ? line + 2 * stride_ : nullptr;
++
++			for (unsigned int x = site.x; x < size_.width; x += tile_.width) {
++				unsigned int sum = 0;
++				unsigned int count = 0;
++
++				if (x >= 2) {
++					sum += readPixel10(line, x - 2);
++					count++;
++				}
++				if (x + 2 < size_.width) {
++					sum += readPixel10(line, x + 2);
++					count++;
++				}
++				if (above) {
++					sum += readPixel10(above, x);
++					count++;
++				}
++				if (below) {
++					sum += readPixel10(below, x);
++					count++;
++				}
++
++				writePixel10(line, x, (sum + count / 2) / count);
++			}
++		}
++	}
++}
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/software_isp/pdaf_correction.h b/src/libcamera/software_isp/pdaf_correction.h
+new file mode 100644
+index 0000000..6b0894f
+--- /dev/null
++++ b/src/libcamera/software_isp/pdaf_correction.h
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Replacement of the phase detection pixels of image sensors
++ */
++
++#pragma once
++
++#include <stdint.h>
++#include <string>
++#include <vector>
++
++#include <libcamera/geometry.h>
++#include <libcamera/pixel_format.h>
++
++namespace libcamera {
++
++class PdafCorrection
++{
++public:
++	int configure(const std::string &sensor, const PixelFormat &format,
++		      const Size &size, unsigned int stride);
++	bool active() const { return !sites_.empty(); }
++	void correct(uint8_t *data) const;
++
++private:
++	Size size_;
++	unsigned int stride_ = 0;
++	Size tile_;
++	std::vector<Point> sites_;
++};
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
+index 255f556..5b02c0a 100644
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -92,7 +92,7 @@ LOG_DEFINE_CATEGORY(SoftwareIsp)
+  */
+ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+ 			 ControlInfoMap *ipaControls, const CameraLens *lens)
+-	: ispWorkerThread_("SWIspWorker"),
++	: sensorModel_(sensor->model()), ispWorkerThread_("SWIspWorker"),
+ 	  dmaHeap_(DmaBufAllocator::DmaBufAllocatorFlag::CmaHeap |
+ 		   DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap |
+ 		   DmaBufAllocator::DmaBufAllocatorFlag::UDmaBuf)
+@@ -377,6 +377,11 @@ int SoftwareIsp::configure(const StreamConfiguration &inputCfg,
+ 	if (ret < 0)
+ 		return ret;
+ 
++	ret = debayer_->pdafCorrection_.configure(sensorModel_, inputCfg.pixelFormat,
++						  inputCfg.size, inputCfg.stride);
++	if (ret < 0)
++		return ret;
++
+ 	LOG(SoftwareIsp, Info)
+ 		<< "Input " << inputCfg.size
+ 		<< "-" << BayerFormat::fromPixelFormat(inputCfg.pixelFormat)
