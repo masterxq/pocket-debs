@@ -6,6 +6,9 @@
 # <debian>+pd<n>) und Git (GIT= und COMMIT= dazu: Quelltext eines Upstream-Commits mit der Paketierung des
 # Debian-Quellpakets, Fassung [<epoche>:]<git_fassung>.git<datum>.<commit>-0pd<n>; siehe bau-innen-git.sh). Ein
 # Git-Rezept ohne DEBIAN bringt seine Paketierung selbst mit (<quelle>/debian/), fuer Software, die Debian nicht hat.
+# A git recipe with NATIVE_TO_QUILT=1 builds a native Debian package from the repository that holds its packaging:
+# debian/ comes from the commit itself, in source format 3.0 (quilt) so that our patches apply; DEBIAN, if set,
+# only names the Debian package to compare with.
 # Ein Release-Rezept (RELEASE_FASSUNG= und RELEASE_DATEIEN=: Dateien eines Upstream-Releases mit URL und sha256, eine
 # je Zeile) packt fertige Dateien eines Releases mit eigener Paketierung, Fassung <release_fassung>-0pd<n>.
 # Ein Debian-Rezept kann zusaetzlich Pfade eines Upstream-Commits uebernehmen (UPSTREAM_GIT, UPSTREAM_ZWEIG,
@@ -105,7 +108,7 @@ lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf; ART=deb
 	local q=$1 e
 	[ -f "$R/$q/paket.conf" ] || fehler "unbekanntes Paket $q ($R/$q/paket.conf fehlt)"
 	QUELLE= DEBIAN= DSC_SHA256= REVISION= OPTIONEN=nocheck PROFILE= BAUART=source,any IMAGE= IMAGE_AN=0 STATUS=aktiv DATEIEN_KOPF= CHANGELOG= PRUEFEN= FEHLT_ERLAUBT=
-	GIT= COMMIT= GIT_ZWEIG=master GIT_FASSUNG= GIT_DATUM= NATIV_FASSUNG= DEBIAN_PATCHES_AUS= BAUT_AUF=
+	GIT= COMMIT= GIT_ZWEIG=master GIT_FASSUNG= GIT_DATUM= NATIV_FASSUNG= DEBIAN_PATCHES_AUS= BAUT_AUF= NATIVE_TO_QUILT=
 	RELEASE_FASSUNG= RELEASE_DATEIEN=
 	UPSTREAM_GIT= UPSTREAM_ZWEIG= UPSTREAM_COMMIT= UPSTREAM_DATUM= UPSTREAM_PFADE= ENTFAELLT_AB=
 	. "$R/$q/paket.conf"
@@ -114,6 +117,8 @@ lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf; ART=deb
 	[ -n "$REVISION" ] || fehler "$q/paket.conf: REVISION fehlt"
 	OHNE_EPOCHE=${DEBIAN#*:}
 	e=; case $DEBIAN in *:*) e=${DEBIAN%%:*}: ;; esac
+	case $NATIVE_TO_QUILT in '') ;; 1) [ -n "$GIT" ] || fehler "$q/paket.conf: NATIVE_TO_QUILT only in git recipes" ;;
+		*) fehler "$q/paket.conf: NATIVE_TO_QUILT is 1 or empty" ;; esac
 	if [ -n "$GIT" ]; then
 		# Git-Rezept: Upstream-Quelltext eines festen Commits, Paketierung aus dem Debian-Quellpaket DEBIAN.
 		# <git_fassung>.git<datum>.<commit> sortiert nach <git_fassung> und nach aelteren Commits; die ersten drei
@@ -123,7 +128,13 @@ lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf; ART=deb
 		[[ $GIT_DATUM =~ ^[0-9]{8}$ ]] || fehler "$q/paket.conf: GIT_DATUM (JJJJMMTT) fehlt"
 		[[ $GIT_FASSUNG =~ ^[0-9][A-Za-z0-9.~]*$ ]] || fehler "$q/paket.conf: GIT_FASSUNG fehlt oder ist ungueltig"
 		[ -z "$NATIV_FASSUNG" ] || fehler "$q/paket.conf: GIT und NATIV_FASSUNG schliessen sich aus"
-		if [ -z "$DEBIAN" ]; then
+		if [ -n "$NATIVE_TO_QUILT" ]; then
+			# packaging of the commit (debian/ of a native package); DEBIAN is optional, only for the comparison
+			PAKETIERUNG=commit
+			[ ! -e "$R/$q/debian" ] || fehler "$q: with NATIVE_TO_QUILT the packaging is debian/ of the commit, not $q/debian/"
+			[ -z "$DEBIAN" ] || [ -n "$DSC_SHA256" ] || fehler "$q/paket.conf: DEBIAN needs DSC_SHA256"
+			[ -n "$DEBIAN" ] || [ -z "$DSC_SHA256" ] || fehler "$q/paket.conf: DSC_SHA256 only with DEBIAN"
+		elif [ -z "$DEBIAN" ]; then
 			# eigene Paketierung unter <quelle>/debian/ statt der eines Debian-Quellpakets
 			PAKETIERUNG=eigen
 			[ -f "$R/$q/debian/control" ] || fehler "$q/paket.conf: ohne DEBIAN gehoert die Paketierung nach $q/debian/"
@@ -243,7 +254,15 @@ git_holen() {   # git_holen <ziel>: <ziel>/<quelle>_<upstream>.orig.tar.xz aus C
 		echo "hole $GIT $COMMIT"
 		timeout 1800 git -C "$g" fetch -q --depth 1 "$GIT" "$COMMIT" || fehler "$QUELLE: $COMMIT aus $GIT nicht ladbar"
 	fi
-	git -C "$g" archive --format=tar --prefix="$QUELLE-$UPSTREAM_FASSUNG/" "$COMMIT" | xz -6 -T1 > "$1/$f.part"
+	if [ "$PAKETIERUNG" = commit ]; then
+		# native package: the orig tarball without debian/, the packaging of the commit as a tar of its own
+		git -C "$g" archive --format=tar --prefix="$QUELLE-$UPSTREAM_FASSUNG/" "$COMMIT" -- . ':(exclude)debian' \
+			| xz -6 -T1 > "$1/$f.part"
+		git -C "$g" archive --format=tar -o "$1/${QUELLE}_$UPSTREAM_FASSUNG.packaging.tar" "$COMMIT" -- debian \
+			|| fehler "$QUELLE: commit ${COMMIT:0:7} has no debian/ (NATIVE_TO_QUILT)"
+	else
+		git -C "$g" archive --format=tar --prefix="$QUELLE-$UPSTREAM_FASSUNG/" "$COMMIT" | xz -6 -T1 > "$1/$f.part"
+	fi
 	mv "$1/$f.part" "$1/$f"
 }
 
@@ -424,8 +443,8 @@ bau() {   # bau <quelle> <neu 0|1>
 	log "$QUELLE $FASSUNG: bauen (Schluessel $K)"
 	W=$O/bau/$QUELLE/$FASSUNG_DATEI
 	rm -rf "$W"; mkdir -p "$W/out" "$W/dateien" "$W/orig"
-	# eigene Paketierung: kein Debian-Quellpaket, /dl bleibt leer
-	if [ "$PAKETIERUNG" = eigen ]; then D=$W/dl; mkdir -p "$D"; else quelle_holen; fi
+	# without DEBIAN (own packaging, or that of the commit) there is no Debian source package: /dl stays empty
+	if [ -z "$DEBIAN" ]; then D=$W/dl; mkdir -p "$D"; else quelle_holen; fi
 	[ -z "$UPSTREAM_GIT" ] || upstream_holen "$W/dateien"
 	dateien_kopieren "$W/dateien"
 	schluessel_teile > "$W/EINGABEN"
@@ -500,7 +519,7 @@ deb [trusted=yes] file:/eigen $SUITE $REPO_COMPONENT"
 	fi
 	cp "$E/STAND" "$E/BUILDINFO" "$E/SHA256SUMS" "$W/"
 	find "$E" "$W/dateien" "$W/orig" -delete
-	[ "$PAKETIERUNG" != eigen ] || rmdir "$W/dl"
+	[ -n "$DEBIAN" ] || rmdir "$W/dl"
 	find "$W/out" -maxdepth 1 -type f \( -name '*.orig.tar.*' -o -name '*.orig-*.tar.*' -o -name '*.debian.tar.*' \) -delete
 	find "$O/bau/$QUELLE" -mindepth 1 -maxdepth 1 -type d ! -name "$FASSUNG_DATEI" -exec rm -rf {} +
 }
@@ -633,8 +652,16 @@ anheben_eins() {   # anheben_eins <quelle> [<commit>]: neuen Commit eintragen; r
 	fi
 	if [ "$c" = "$COMMIT" ]; then echo "$QUELLE: unveraendert ${c:0:7}"; return 4; fi
 	d=$(TZ=UTC git -C "$g" log -1 --date=format-local:%Y%m%d --format=%cd "$c")
-	v=$(git -C "$g" show "$c:CMakeLists.txt" 2> /dev/null | cmake_fassung) \
-		|| fehler "$QUELLE: Fassung nicht aus CMakeLists.txt lesbar, COMMIT, GIT_DATUM und GIT_FASSUNG von Hand setzen"
+	if [ "$PAKETIERUNG" = commit ]; then
+		# native package: the version of the newest entry of debian/changelog in the commit
+		v=$(git -C "$g" show "$c:debian/changelog" 2> /dev/null | sed -n '1s/^[^ ]* (\([^)]*\)).*/\1/p')
+		v=${v#*:}
+		[[ $v =~ ^[0-9][A-Za-z0-9.~]*$ ]] \
+			|| fehler "$QUELLE: no version in debian/changelog of ${c:0:7}, set COMMIT, GIT_DATUM and GIT_FASSUNG by hand"
+	else
+		v=$(git -C "$g" show "$c:CMakeLists.txt" 2> /dev/null | cmake_fassung) \
+			|| fehler "$QUELLE: Fassung nicht aus CMakeLists.txt lesbar, COMMIT, GIT_DATUM und GIT_FASSUNG von Hand setzen"
+	fi
 	sed -i -e "s|^COMMIT=.*|COMMIT=$c|" -e "s|^GIT_DATUM=.*|GIT_DATUM=$d|" -e "s|^GIT_FASSUNG=.*|GIT_FASSUNG=$v|" \
 		-e "s|^REVISION=.*|REVISION=1|" "$R/$QUELLE/paket.conf"
 	echo "$QUELLE: ${COMMIT:0:7} -> ${c:0:7} ($v, $d)"
