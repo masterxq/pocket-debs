@@ -23,6 +23,8 @@
 #   ./bau.sh holen <quelle...>|alle|image [--trotzdem]
 #                                                  fertige Pakete aus der CI (GitHub Actions, Artefakt je Paket, gh)
 #                                                  pruefen und ins Repo legen, statt sie zu bauen
+#   ./bau.sh ccache <quelle>                      Compiler-Cache aus dem neuesten Artefakt ccache-<quelle> eines
+#                                                  CI-Laufs dieses Repositorys nach $PAKETE_OUT/ccache/<quelle>/ (gh)
 #   ./bau.sh einlegen <ordner...>                 Ergebnisordner (PAKETE_ERGEBNIS oder ein CI-Artefakt) ins Repo
 #   ./bau.sh pruefen                              Debian-Fassung der Suite mit unserer Basis vergleichen (rc 3: neuer,
 #                                                  oder ENTFAELLT_AB erreicht); Git-Rezepte und Rezepte mit
@@ -64,7 +66,9 @@
 #   der Fassung aus main, apt ersetzt einen Testbau also durch den spaeteren Bau aus main. Geht nicht in den
 #   Schluessel ein. Die CI setzt es nicht: Pull Requests bauen die endgueltige Fassung.)
 # Compiler-Cache: $PAKETE_OUT/ccache/<quelle>/ (ccache), bleibt ueber Bauten erhalten; geht nicht in den Schluessel ein,
-#   weil ein Treffer dieselbe Objektdatei liefert wie der Compiler.
+#   weil ein Treffer dieselbe Objektdatei liefert wie der Compiler. Die CI legt ihn nach jedem Bau als Artefakt
+#   ccache-<quelle> ab; ccache holt das neueste. Ein Treffer uebernimmt die Objektdatei ungeprueft, deshalb kommen
+#   Artefakte (Pakete wie Caches) nur aus Laeufen, deren Quell-Repository dieses ist, nie aus Forks.
 # Rueckgabe: 0 gut, 1 Fehler, 2 Aufruf, 3 neuere Debian-Fassung (pruefen), Patch-Konflikt (nachziehen) bzw. Neubau
 # noetig (veraltet).
 set -euo pipefail
@@ -534,7 +538,9 @@ holen() {   # holen <quelle> <trotzdem 0|1>
 	K=$(schluessel)
 	name=${QUELLE}_$FASSUNG_DATEI
 	z=$(cd "$R" && gh api -X GET "repos/{owner}/{repo}/actions/artifacts" -f name="$name" -f per_page=100 --jq \
-		'[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "main")] | sort_by(.created_at) | last | "\(.workflow_run.id) \(.id)"') \
+		'[.artifacts[] | select(.expired | not) | select(.workflow_run.head_branch == "main")
+		  | select(.workflow_run.repository_id != null and .workflow_run.head_repository_id == .workflow_run.repository_id)]
+		  | sort_by(.created_at) | last | "\(.workflow_run.id) \(.id)"') \
 		|| fehler "gh api: Artefakte nicht abfragbar (gh angemeldet, Remote auf GitHub?)"
 	run=${z%% *} art=${z#* }
 	[ -n "$run" ] && [ "$run" != null ] || fehler "$name: kein gueltiges Artefakt auf main (abgelaufen oder nie gebaut): CI-Lauf anstossen oder lokal bauen"
@@ -549,6 +555,26 @@ holen() {   # holen <quelle> <trotzdem 0|1>
 	log "$name: aus Lauf $run (Artefakt $art)"
 	ins_repo "$O/ci/$name"
 	find "$O/ci/$name" -delete
+}
+
+ccache_holen() {   # ccache_holen <quelle>: neuester Compiler-Cache aus der CI; ohne Artefakt bleibt der lokale
+	local q=$1 z run t
+	# Sicherheitsgrenze: nur Laeufe, deren Quell-Repository dieses ist (Push mit Schreibrecht). Ein Cache aus einem
+	# Fork koennte jeder Objektdatei fremden Code unterschieben, ohne dass Quelle oder Patches es zeigen.
+	z=$(cd "$R" && gh api -X GET "repos/{owner}/{repo}/actions/artifacts" -f name="ccache-$q" -f per_page=100 --jq \
+		'[.artifacts[] | select(.expired | not)
+		  | select(.workflow_run.repository_id != null and .workflow_run.head_repository_id == .workflow_run.repository_id)]
+		  | sort_by(.created_at) | last | "\(.workflow_run.id)"') \
+		|| fehler "gh api: Artefakte nicht abfragbar (gh angemeldet, Remote auf GitHub?)"
+	run=$z
+	if [ -z "$run" ] || [ "$run" = null ]; then echo "ccache-$q: kein Artefakt, Bau ohne Cache aus der CI"; return 0; fi
+	t=$O/ccache/.neu-$q
+	rm -rf "$t"; mkdir -p "$t"
+	if ! (cd "$R" && gh run download "$run" -n "ccache-$q" -D "$t"); then
+		rm -rf "$t"; echo "ccache-$q: Download aus Lauf $run fehlgeschlagen, Bau ohne Cache aus der CI"; return 0
+	fi
+	rm -rf "$O/ccache/$q"; mv "$t" "$O/ccache/$q"
+	log "ccache-$q: aus Lauf $run ($(du -sh "$O/ccache/$q" | cut -f1))"
 }
 
 # ---------------- Debian-Fassungen abfragen (signierte Quellen-Indizes ueber apt) ----------------
@@ -856,6 +882,12 @@ case "$CMD" in
 		command -v gh > /dev/null || fehler "holen braucht die GitHub-CLI gh (angemeldet)"
 		images
 		for q in $qs; do ( holen "$q" "$trotzdem" ); done
+		;;
+	ccache)
+		[ $# = 1 ] || hilfe
+		command -v gh > /dev/null || fehler "ccache braucht die GitHub-CLI gh (angemeldet)"
+		lade_conf "$1"
+		ccache_holen "$QUELLE"
 		;;
 	einlegen)
 		[ $# -ge 1 ] || hilfe

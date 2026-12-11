@@ -187,15 +187,17 @@ submodule (the header of the workflow shows the call); `bau.yml` adds the publis
   key, checks `SHA256SUMS` and stores it in its own cache. Artifacts of forks are never taken over. Only without
   such an artifact the package is built again.
 - **Compiler cache.** Builds run through ccache. Locally the cache lives in `$PAKETE_OUT/ccache/<source>/`
-  (`PAKETE_CCACHE=0` builds without it, `PAKETE_CCACHE_MAX` caps it per package, default 2G); in CI each built
-  package restores the newest `ccache-<source>-*` entry and saves the updated one, so rebuilding the same package
-  after a patch change mostly hits the cache. A hit yields the same object file as the compiler, so the cache is not
+  (`PAKETE_CCACHE=0` builds without it, `PAKETE_CCACHE_MAX` caps it per package, default 2G). In CI each build
+  fetches the newest artifact `ccache-<source>` of any run of this repository (`./bau.sh ccache <source>`, also
+  locally) and uploads its updated cache as a new artifact after the package (30 days), so the next build of the
+  package hits the cache whichever branch or pull request it comes from. Artifacts of forks are never used: a hit
+  takes the object file unchecked. A hit yields the same object file as the compiler, so the cache is not
   part of the input key. `BUILDINFO` records the hit rate (`ccache_treffer`).
 - **Expiry and upkeep.** Cache entries unused for 7 days and artifacts after 90 days (`apt-repo` after 30) are
   deleted by GitHub; the scheduled runs keep the cache in use, and a missing entry is taken over from an artifact or
   built again. The repository has 10 GB of cache. After every run on `main` the job `pflege` deletes the entries of
-  closed pull requests and deleted branches, all compiler caches but the newest per package and branch, and on
-  `main` the results of active packages whose key is no longer current.
+  closed pull requests and deleted branches and on `main` the results of active packages whose key is no longer
+  current, and all `ccache-<source>` artifacts but the newest of this repository per package.
 
 ### Following Debian
 

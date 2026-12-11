@@ -30,8 +30,9 @@
 # (the pull request before the merge, or an earlier run on main) whose STAND has the same key; it checks key and
 # SHA256SUMS and stores the result in its own cache. Only when there is no such artifact the package is built.
 # Cache entries not used for 7 days are evicted; a scheduled run of the caller twice a week uses them all.
-# A package that is built gets its compiler cache (ccache) from the newest entry ccache-<source>-*, and the run
-# saves the updated cache under a new key, also after a failed build. "neu" builds without the caches and without
+# A package that is built gets its compiler cache (ccache) from the newest artifact ccache-<source> of any run of
+# this repository (never of a fork: a cache hit takes the object file unchecked), and the run uploads the updated
+# cache as a new artifact after the package, also after a failed build. "neu" builds without the caches and without
 # taking over artifacts.
 # After a run on main the job pflege deletes cache entries nobody reads any more (see there).
 name: pakete
@@ -237,8 +238,7 @@ jobs:
           retention-days: 30
 
   # Cache upkeep after a run on main (a repository has 10 GB of cache; when it is full GitHub evicts entries that
-  # are still needed). Deletes the entries of closed pull requests and of deleted branches, all compiler caches
-  # but the newest per package and ref, and on main the results of active packages whose key is no longer current
+  # are still needed). Deletes the entries of closed pull requests and of deleted branches, and on main the results of active packages whose key is no longer current
   # (an artifact of the old state can still be taken over). Drafts and removed packages expire after 7 days unused.
   pflege:
     needs: [plan, stufe1, stufe2, stufe3, stufe4, stufe5, stufe6, stufe7, stufe8]
@@ -267,20 +267,14 @@ jobs:
           offen = set(open('offen.txt').read().split())
           zweige = set(open('zweige.txt').read().split())
           aktuell = {p['quelle']: p['schluessel'] for p in json.loads(os.environ['PLAN'])}
-          neueste = set()
           for c in sorted(caches, key=lambda c: c['created_at'], reverse=True):
               ref, key, grund = c['ref'], c['key'], None
               pr = re.fullmatch(r'refs/pull/(\d+)/\w+', ref)
-              cc = re.fullmatch(r'ccache-(.+)-\d+-\d+', key)
               pk = re.fullmatch(r'paket-(.+)-([0-9a-f]{16})', key)
               if pr and pr.group(1) not in offen:
                   grund = 'pull request closed'
               elif ref.startswith('refs/heads/') and ref[11:] not in zweige:
                   grund = 'branch deleted'
-              elif cc and (ref, cc.group(1)) in neueste:
-                  grund = 'older compiler cache'
-              elif cc:
-                  neueste.add((ref, cc.group(1)))
               elif pk and ref == 'refs/heads/main' and aktuell.get(pk.group(1), pk.group(2)) != pk.group(2):
                   grund = 'key no longer current'
               if grund:
@@ -299,4 +293,22 @@ jobs:
           done < weg.tsv
           nachher=$(gh api "$R/actions/cache/usage" --jq '.active_caches_size_in_bytes')
           echo "cache: $((vorher / 1048576)) MB before, $((nachher / 1048576)) MB after" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit $fehler
+      # compiler caches: only the newest artifact ccache-<source> of this repository is ever read; older ones and
+      # those of forks go
+      - name: prune the compiler caches
+        if: ${{ always() }}
+        run: |
+          set -eu
+          R=repos/$GITHUB_REPOSITORY
+          gh api --paginate "$R/actions/artifacts?per_page=100" --jq '.artifacts[]
+            | select((.expired | not) and (.name | startswith("ccache-")))
+            | [.id, .name, .created_at, (.workflow_run.head_repository_id == .workflow_run.repository_id)] | @tsv' \
+            | sort -t "$(printf '\t')" -k2,2 -k3,3r > "$RUNNER_TEMP/ccache.tsv"
+          fehler=0 vorher=
+          while IFS=$'\t' read -r id name erstellt eigen; do
+            if [ "$eigen" = true ] && [ "$name" != "$vorher" ]; then vorher=$name; continue; fi
+            gh api -X DELETE "$R/actions/artifacts/$id" > /dev/null && echo "deleted $name ($erstellt)" \
+              || { fehler=1; echo "::warning::artifact $id ($name) could not be deleted"; }
+          done < "$RUNNER_TEMP/ccache.tsv"
           exit $fehler
