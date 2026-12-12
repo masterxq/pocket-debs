@@ -1,0 +1,92 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 11:42:52 +0100
+Subject: [PATCH] xwayland/present: Retry queued flips after executing a copy
+
+Present requests which become ready while a flip is pending are put on
+the flip queue. They are only re-executed by xwl_present_flip_try_ready(),
+which re-executes a single request and is only called when a flip
+completes or when flips are stopped.
+
+If the re-executed request ends up being copied instead of flipped, e.g.
+because the window was unmapped or resized in the meantime, no flip is
+pending or active afterwards. The remaining requests on the flip queue
+are then never executed, and their PresentIdleNotify and
+PresentCompleteNotify events are never sent. Clients waiting for these
+events hang, e.g. the Mesa Vulkan WSI when destroying a swapchain.
+
+Retry the flip queue after executing a copy if no flip is pending. Do it
+once the copy has been executed and its completion has been queued, and
+no longer from xwl_present_flips_stop() before the copy, so the events of
+the copied request are sent before those of the requests queued after
+it.
+---
+ hw/xwayland/xwayland-present.c | 27 ++++++++++++++++++++++-----
+ 1 file changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/hw/xwayland/xwayland-present.c b/hw/xwayland/xwayland-present.c
+index 2d65c36..58f210a 100644
+--- a/hw/xwayland/xwayland-present.c
++++ b/hw/xwayland/xwayland-present.c
+@@ -363,9 +363,8 @@ xwl_present_toplvl_pixmap_window(WindowPtr window)
+ }
+ 
+ static void
+-xwl_present_flips_stop(WindowPtr window)
++xwl_present_free_flips(struct xwl_present_window *xwl_present_window)
+ {
+-    struct xwl_present_window *xwl_present_window = xwl_present_window_priv(window);
+     present_vblank_ptr vblank, tmp;
+ 
+     /* Change back to the fast refresh rate */
+@@ -387,7 +386,14 @@ xwl_present_flips_stop(WindowPtr window)
+ 
+         xwl_present_window->flip_active = NULL;
+     }
++}
++
++static void
++xwl_present_flips_stop(WindowPtr window)
++{
++    struct xwl_present_window *xwl_present_window = xwl_present_window_priv(window);
+ 
++    xwl_present_free_flips(xwl_present_window);
+     xwl_present_flip_try_ready(xwl_present_window);
+ }
+ 
+@@ -1158,10 +1164,11 @@ retry:
+         DebugPresent(("\tc %p %" PRIu64 ": %08" PRIx32 " -> %08" PRIx32 "\n",
+                       vblank, crtc_msc, vblank->pixmap->drawable.id, vblank->window->drawable.id));
+ 
++        /* Requests waiting in the flip queue are retried after the copy */
+         if (flip_pending)
+             flip_pending->abort_flip = TRUE;
+         else if (xwl_present_window->flip_active)
+-            xwl_present_flips_stop(window);
++            xwl_present_free_flips(xwl_present_window);
+ 
+         present_execute_copy(vblank, crtc_msc);
+         assert(!vblank->queued);
+@@ -1174,8 +1181,18 @@ retry:
+ 
+         xwl_present_flush_blocked(xwl_present_window, crtc_msc);
+ 
+-        if (ret == Success)
+-            return;
++        if (ret != Success)
++            present_execute_post(vblank, ust, crtc_msc);
++
++        /* Requests queued behind a pending flip are only re-executed when a
++         * flip completes or flips are stopped. Without a pending flip after
++         * this copy, nothing else would retry them, so do it here. Doing it
++         * after the copy keeps the events of this request ahead of theirs.
++         */
++        if (!xwl_present_get_pending_flip(xwl_present_window))
++            xwl_present_flip_try_ready(xwl_present_window);
++
++        return;
+     }
+ 
+     present_execute_post(vblank, ust, crtc_msc);
+-- 
+2.53.0
+
