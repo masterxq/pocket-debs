@@ -20,8 +20,10 @@
  * approved (+EAIC) and single calls hung up (AT+CHLD=1<id>).
  *
  * Dual SIM: the system service runs the 27.010 multiplexer on the AT channel
- * and there is one modem object per SIM (udev: ID_MM_PHYSDEV_UID
- * mtk-eccci-sim1/-sim2, see 77-mm-mtk-eccci.rules). Each has the command
+ * and there is one modem object per SIM slot, also for an empty slot (udev:
+ * ID_MM_PHYSDEV_UID mtk-eccci-sim1/-sim2, see 77-mm-mtk-eccci.rules); the
+ * object of an empty slot stays without SIM (failed, SIM missing) until a SIM
+ * is pushed in (see "SIM hot swap"). Each has the command
  * channel of its SIM as primary and the URC channel as secondary port: the
  * modem sends unsolicited messages only on the URC channel, so every handler
  * goes on both ports. Measured on the device: AT+CFUN=4/1 on the channel of
@@ -90,11 +92,13 @@
 #define ERAT_2G          "0"
 #define ERAT_4G          "6,4"
 
-/* Attach APN of the device: first line "<apn> [IP|IPV6|IPV4V6]", the same
- * file the modem tools (lisbon-modem nv protokoll) write. */
-#define APN_CONFIG_FILE  "/etc/lisbon/modem-apn"
-#define APN_DEFAULT      "internet"
-#define APN_DEFAULT_PROT "IP"
+/* Attach APN per SIM, set with the initial EPS bearer settings (see "Attach
+ * APN and APN table"): a key file with one group per SIM (ICCID) and the keys
+ * apn, protocol (IP|IPV6|IPV4V6), user, password and auth (APN table authtype),
+ * readable by root only. */
+#define APN_STORE_FILE   "/var/lib/lisbon-modem/attach-apn"
+/* PDN type of the attach without settings for the SIM */
+#define APN_DEFAULT_PROT "IPV4V6"
 /* PDN types of all bearers for "any bearer" in the APN table */
 #define PS_ANY_BEARER    "2147483647"
 /* The SMS part of the modem answers ERROR for some seconds after READY */
@@ -1096,7 +1100,42 @@ modem_cleanup_sim_hot_swap (MMIfaceModem *_self)
  * from its provider database) adds a second entry instead of replacing it:
  * changing the attach APN entry while attached cost the LTE packet service
  * on the device, and with a wrong APN the modem fell back to 2G without
- * packet service until it was restarted. */
+ * packet service until it was restarted.
+ *
+ * The attach APN is set per SIM with the initial EPS bearer settings
+ * (NetworkManager sets them from the connection before it connects): they
+ * are kept in APN_STORE_FILE under the ICCID of the SIM. ModemManager
+ * switches the radio off (AT+CFUN=4) before it sets them and back on
+ * afterwards, so the new attach APN goes to the modem with the packet service
+ * set-up of the next power-up, as at every start; settings equal to the
+ * stored ones are skipped. Without settings for the SIM the attach APN is
+ * empty: the network attaches with the default APN of the subscription, and
+ * the APN table has no attach entry. Some networks refuse a data
+ * connection with another APN than the attach APN (+CME ERROR: 4102 on
+ * AT+EAPNACT); a connection with the attach APN reuses the PDN of the attach,
+ * whatever credentials it gives. User and password of the settings are kept
+ * (they are part of the settings compared) but not given to the modem for the
+ * attach: with PAP/CHAP credentials of a provider database in the attach APN
+ * entry the network did not take the LTE attach and the modem fell back to 2G
+ * after some 45 s, with the same APN without credentials it attached at once. */
+
+typedef struct {
+    gchar *apn;
+    gchar *protocol;
+    gchar *user;
+    gchar *password;
+    guint  auth;
+} AttachSettings;
+
+static void
+attach_settings_clear (AttachSettings *s)
+{
+    g_clear_pointer (&s->apn, g_free);
+    g_clear_pointer (&s->protocol, g_free);
+    g_clear_pointer (&s->user, g_free);
+    g_clear_pointer (&s->password, g_free);
+    s->auth = 0;
+}
 
 static gboolean
 apn_name_usable (const gchar *apn)
@@ -1109,36 +1148,88 @@ apn_name_usable (const gchar *apn)
     return TRUE;
 }
 
-/* attach APN from the configuration file, else the default */
-static void
-read_apn_config (gchar **apn,
-                 gchar **protocol)
+/* user and password go into quoted AT command arguments */
+static gboolean
+apn_credential_usable (const gchar *s)
 {
-    g_autofree gchar *contents = NULL;
-    g_auto(GStrv)     fields = NULL;
-    gchar            *nl;
+    return !s || !strpbrk (s, "\";\r\n");
+}
 
-    *apn = g_strdup (APN_DEFAULT);
-    *protocol = g_strdup (APN_DEFAULT_PROT);
-    if (!g_file_get_contents (APN_CONFIG_FILE, &contents, NULL, NULL))
-        return;
-    nl = strchr (contents, '\n');
-    if (nl)
-        *nl = '\0';
-    fields = g_strsplit_set (g_strstrip (contents), " \t", -1);
-    if (!fields[0] || !apn_name_usable (fields[0]))
-        return;
-    g_free (*apn);
-    *apn = g_strdup (fields[0]);
-    if (fields[1]) {
-        gchar *p = g_ascii_strup (fields[1], -1);
+/* IP, IPV6 or IPV4V6 (static strings), NULL for anything else */
+static const gchar *
+protocol_name (const gchar *p)
+{
+    if (!p)
+        return NULL;
+    if (g_ascii_strcasecmp (p, "IP") == 0)
+        return "IP";
+    if (g_ascii_strcasecmp (p, "IPV6") == 0)
+        return "IPV6";
+    if (g_ascii_strcasecmp (p, "IPV4V6") == 0)
+        return "IPV4V6";
+    return NULL;
+}
 
-        if (g_str_equal (p, "IP") || g_str_equal (p, "IPV6") || g_str_equal (p, "IPV4V6")) {
-            g_free (*protocol);
-            *protocol = p;
-        } else
-            g_free (p);
+static gchar *
+sim_iccid (MMBroadbandModemMtkEccci *self)
+{
+    g_autoptr(MMBaseSim)  sim = NULL;
+    const gchar          *iccid = NULL;
+
+    g_object_get (self, MM_IFACE_MODEM_SIM, &sim, NULL);
+    if (sim)
+        iccid = mm_gdbus_sim_get_sim_identifier (MM_GDBUS_SIM (sim));
+    return (iccid && iccid[0]) ? g_strdup (iccid) : NULL;
+}
+
+/* attach APN of the SIM of this modem object: stored for its ICCID, else none */
+static void
+read_attach_settings (MMBroadbandModemMtkEccci *self,
+                      AttachSettings           *s)
+{
+    g_autoptr(GKeyFile)  store = g_key_file_new ();
+    g_autofree gchar    *iccid = sim_iccid (self);
+    g_autofree gchar    *apn = NULL;
+    g_autofree gchar    *protocol = NULL;
+    g_autofree gchar    *user = NULL;
+    g_autofree gchar    *password = NULL;
+    gint                 auth;
+
+    memset (s, 0, sizeof (*s));
+    if (iccid && g_key_file_load_from_file (store, APN_STORE_FILE, G_KEY_FILE_NONE, NULL) &&
+        (apn = g_key_file_get_string (store, iccid, "apn", NULL)) && apn_name_usable (apn)) {
+        protocol = g_key_file_get_string (store, iccid, "protocol", NULL);
+        user = g_key_file_get_string (store, iccid, "user", NULL);
+        password = g_key_file_get_string (store, iccid, "password", NULL);
+        auth = g_key_file_get_integer (store, iccid, "auth", NULL);
+        if (apn_credential_usable (user) && apn_credential_usable (password)) {
+            s->apn = g_steal_pointer (&apn);
+            s->protocol = g_strdup (protocol_name (protocol) ? protocol_name (protocol) : "IPV4V6");
+            s->user = g_strdup (user ? user : "");
+            s->password = g_strdup (password ? password : "");
+            s->auth = (s->user[0] && auth >= 0 && auth <= 3) ? (guint) auth : 0;
+            return;
+        }
     }
+    s->apn = g_strdup ("");
+    s->protocol = g_strdup (APN_DEFAULT_PROT);
+    s->user = g_strdup ("");
+    s->password = g_strdup ("");
+}
+
+/* the attach APN of this modem object as it will be set at the next power-up */
+static void
+load_attach_settings (MMBroadbandModemMtkEccci *self)
+{
+    AttachSettings s;
+
+    read_attach_settings (self, &s);
+    g_free (self->priv->ia_apn);
+    g_free (self->priv->ia_protocol);
+    /* the credentials are not given to the modem for the attach */
+    self->priv->ia_apn = g_steal_pointer (&s.apn);
+    self->priv->ia_protocol = g_steal_pointer (&s.protocol);
+    attach_settings_clear (&s);
 }
 
 gboolean
@@ -1147,10 +1238,8 @@ mm_broadband_modem_mtk_eccci_get_attach_apn (MMBroadbandModemMtkEccci  *self,
                                              const gchar              **protocol)
 {
     /* not powered up by this plugin yet: the configured APN */
-    if (!self->priv->ia_apn) {
-        g_clear_pointer (&self->priv->ia_protocol, g_free);
-        read_apn_config (&self->priv->ia_apn, &self->priv->ia_protocol);
-    }
+    if (!self->priv->ia_apn)
+        load_attach_settings (self);
     *apn = self->priv->ia_apn;
     *protocol = self->priv->ia_protocol;
     return self->priv->table_loaded;
@@ -1203,11 +1292,189 @@ mm_broadband_modem_mtk_eccci_apn_table_commands (MMBroadbandModemMtkEccci *self,
     cmds = g_ptr_array_new_with_free_func (g_free);
     g_ptr_array_add (cmds, g_strdup ("+EAPNLOCK=1"));
     g_ptr_array_add (cmds, g_strdup ("+EAPNSET"));
-    add_apn_entry (cmds, ia_apn, ia_protocol, NULL, NULL, 0);
-    if (apn && g_ascii_strcasecmp (apn, ia_apn) != 0)
+    /* the attach APN entry without credentials, see above */
+    if (ia_apn[0])
+        add_apn_entry (cmds, ia_apn, ia_protocol, NULL, NULL, 0);
+    if (apn && apn[0] && g_ascii_strcasecmp (apn, ia_apn) != 0)
         add_apn_entry (cmds, apn, protocol, user, password, authtype);
     g_ptr_array_add (cmds, g_strdup ("+EAPNLOCK=0"));
     return cmds;
+}
+
+/* bearer properties of attach settings */
+static MMBearerProperties *
+attach_properties (const gchar *apn,
+                   const gchar *protocol,
+                   const gchar *user,
+                   const gchar *password,
+                   guint        auth)
+{
+    MMBearerProperties *props = mm_bearer_properties_new ();
+    MMBearerIpFamily    family = MM_BEARER_IP_FAMILY_IPV4;
+
+    if (g_strcmp0 (protocol, "IPV6") == 0)
+        family = MM_BEARER_IP_FAMILY_IPV6;
+    else if (g_strcmp0 (protocol, "IPV4V6") == 0)
+        family = MM_BEARER_IP_FAMILY_IPV4V6;
+    /* no APN (the default APN of the network) is no APN in the settings, as requested */
+    if (apn && apn[0])
+        mm_bearer_properties_set_apn (props, apn);
+    mm_bearer_properties_set_ip_type (props, family);
+    if (user && user[0]) {
+        mm_bearer_properties_set_user (props, user);
+        mm_bearer_properties_set_password (props, password);
+        mm_bearer_properties_set_allowed_auth (props, auth == 1 ? MM_BEARER_ALLOWED_AUTH_PAP :
+                                                      auth == 2 ? MM_BEARER_ALLOWED_AUTH_CHAP :
+                                                      auth == 3 ? (MM_BEARER_ALLOWED_AUTH_PAP | MM_BEARER_ALLOWED_AUTH_CHAP) :
+                                                                  MM_BEARER_ALLOWED_AUTH_NONE);
+    }
+    return props;
+}
+
+/* Initial EPS bearer settings (3GPP interface): the attach APN of the SIM for the next power-up */
+static MMBearerProperties *
+modem_3gpp_load_initial_eps_bearer_settings_finish (MMIfaceModem3gpp  *self,
+                                                    GAsyncResult      *res,
+                                                    GError           **error)
+{
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
+static void
+modem_3gpp_load_initial_eps_bearer_settings (MMIfaceModem3gpp    *self,
+                                             GAsyncReadyCallback  callback,
+                                             gpointer             user_data)
+{
+    GTask          *task = g_task_new (self, NULL, callback, user_data);
+    AttachSettings  s;
+
+    read_attach_settings (MM_BROADBAND_MODEM_MTK_ECCCI (self), &s);
+    g_task_return_pointer (task, attach_properties (s.apn, s.protocol, s.user, s.password, s.auth), g_object_unref);
+    attach_settings_clear (&s);
+    g_object_unref (task);
+}
+
+static gboolean
+modem_3gpp_set_initial_eps_bearer_settings_finish (MMIfaceModem3gpp  *self,
+                                                   GAsyncResult      *res,
+                                                   GError           **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+modem_3gpp_set_initial_eps_bearer_settings (MMIfaceModem3gpp    *_self,
+                                            MMBearerProperties  *config,
+                                            GAsyncReadyCallback  callback,
+                                            gpointer             user_data)
+{
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (_self);
+    GTask                    *task = g_task_new (self, NULL, callback, user_data);
+    g_autoptr(GKeyFile)       store = g_key_file_new ();
+    g_autoptr(GError)         error = NULL;
+    g_autofree gchar         *iccid = sim_iccid (self);
+    g_autofree gchar         *data = NULL;
+    const gchar              *apn = mm_bearer_properties_get_apn (config);
+    const gchar              *user = mm_bearer_properties_get_user (config);
+    const gchar              *password = mm_bearer_properties_get_password (config);
+    const gchar              *protocol;
+    MMBearerAllowedAuth       auth = mm_bearer_properties_get_allowed_auth (config);
+    guint                     authtype;
+    gsize                     len;
+    gboolean                  stored;
+
+    if (!iccid) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                 "no SIM: the attach APN is kept per SIM");
+        g_object_unref (task);
+        return;
+    }
+    if ((apn && apn[0] && !apn_name_usable (apn)) || !apn_credential_usable (user) || !apn_credential_usable (password)) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_INVALID_ARGS,
+                                 "APN, user or password contain characters the modem cannot take");
+        g_object_unref (task);
+        return;
+    }
+    switch (mm_bearer_properties_get_ip_type (config)) {
+    case MM_BEARER_IP_FAMILY_IPV4:
+        protocol = "IP";
+        break;
+    case MM_BEARER_IP_FAMILY_IPV6:
+        protocol = "IPV6";
+        break;
+    case MM_BEARER_IP_FAMILY_IPV4V6:
+    case MM_BEARER_IP_FAMILY_NONE:
+    case MM_BEARER_IP_FAMILY_ANY:
+    default:
+        protocol = "IPV4V6";
+        break;
+    }
+    /* authtype: 0 none, 1 PAP, 2 CHAP, 3 PAP or CHAP */
+    if (!user || !user[0] || auth == MM_BEARER_ALLOWED_AUTH_NONE)
+        authtype = 0;
+    else if (auth == MM_BEARER_ALLOWED_AUTH_PAP)
+        authtype = 1;
+    else if (auth == MM_BEARER_ALLOWED_AUTH_CHAP)
+        authtype = 2;
+    else
+        authtype = 3;
+
+    g_key_file_load_from_file (store, APN_STORE_FILE, G_KEY_FILE_KEEP_COMMENTS, NULL);
+    if (!apn || !apn[0]) {
+        /* no APN: the default APN of the network */
+        g_key_file_remove_group (store, iccid, NULL);
+    } else {
+        g_key_file_remove_group (store, iccid, NULL);
+        g_key_file_set_string (store, iccid, "apn", apn);
+        g_key_file_set_string (store, iccid, "protocol", protocol);
+        g_key_file_set_string (store, iccid, "user", user ? user : "");
+        g_key_file_set_string (store, iccid, "password", password ? password : "");
+        g_key_file_set_integer (store, iccid, "auth", (gint) authtype);
+    }
+    data = g_key_file_to_data (store, &len, NULL);
+    /* created with its final mode, credentials never readable by others; GLib 2.66 and later */
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    stored = g_file_set_contents_full (APN_STORE_FILE, data, (gssize) len, G_FILE_SET_CONTENTS_CONSISTENT, 0600, &error);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    if (!stored) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                 "attach APN not stored: %s", error->message);
+        g_object_unref (task);
+        return;
+    }
+    mm_obj_msg (self, "attach APN of the SIM: '%s' (%s), set at the next power-up",
+                (apn && apn[0]) ? mm_log_str_personal_info (apn) : "network default", protocol);
+    g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+/* Initial EPS bearer (3GPP interface): the attach APN set at the last power-up */
+static MMBearerProperties *
+modem_3gpp_load_initial_eps_bearer_finish (MMIfaceModem3gpp  *self,
+                                           GAsyncResult      *res,
+                                           GError           **error)
+{
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
+static void
+modem_3gpp_load_initial_eps_bearer (MMIfaceModem3gpp    *_self,
+                                    GAsyncReadyCallback  callback,
+                                    gpointer             user_data)
+{
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (_self);
+    GTask                    *task = g_task_new (self, NULL, callback, user_data);
+
+    if (!self->priv->table_loaded) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                 "packet service not set up yet");
+        g_object_unref (task);
+        return;
+    }
+    g_task_return_pointer (task,
+                           attach_properties (self->priv->ia_apn, self->priv->ia_protocol, NULL, NULL, 0),
+                           g_object_unref);
+    g_object_unref (task);
 }
 
 /*****************************************************************************/
@@ -1813,10 +2080,8 @@ modem_power_up (MMIfaceModem        *_self,
     ctx = g_new0 (PowerUpContext, 1);
     g_task_set_task_data (task, ctx, (GDestroyNotify) power_up_context_free);
 
-    /* the attach APN is read again at every power-up */
-    g_clear_pointer (&self->priv->ia_apn, g_free);
-    g_clear_pointer (&self->priv->ia_protocol, g_free);
-    read_apn_config (&self->priv->ia_apn, &self->priv->ia_protocol);
+    /* the attach APN of the SIM is read again at every power-up */
+    load_attach_settings (self);
     g_clear_pointer (&self->priv->table_extra, g_free);
     self->priv->table_loaded = FALSE;
 
@@ -2323,10 +2588,10 @@ modem_load_model (MMIfaceModem        *self,
 
 /*****************************************************************************/
 /* SIM slots (Modem interface): in dual SIM mode each modem object serves
- * exactly one of the two slots. The SIM slot list has both slots, the SIM
- * object of this modem object in its own slot and none in the other one,
- * which belongs to the other modem object; the own slot is the primary
- * slot. Clients can show the slot number this way and list every SIM once.
+ * exactly one of the two slots, also while the slot is empty. The SIM slot
+ * list has both slots, the SIM object of this modem object in its own slot
+ * (none while it is empty) and none in the other one, which belongs to the
+ * other modem object; the own slot is the primary slot. Clients can show the slot number this way and list every SIM once.
  * The primary slot cannot be changed (no set_primary_sim_slot). Single SIM
  * mode has no slot list: which slot holds the card is not known here. */
 
@@ -2373,16 +2638,40 @@ parent_create_sim_ready (GObject      *source,
     GPtrArray                *slots;
     guint                     i;
 
+    /* an empty slot (no SIM object) is still the slot of this modem object */
     sim = iface_modem_parent->create_sim_finish (MM_IFACE_MODEM (self), res, &error);
     if (!sim) {
-        g_task_return_error (task, error);
-        g_object_unref (task);
-        return;
+        mm_obj_dbg (self, "no SIM in slot %u: %s", self->priv->sim, error->message);
+        g_clear_error (&error);
     }
     slots = g_ptr_array_new_full (SIM_SLOT_COUNT, (GDestroyNotify) sim_slot_free);
     for (i = 1; i <= SIM_SLOT_COUNT; i++)
-        g_ptr_array_add (slots, i == self->priv->sim ? g_object_ref (sim) : NULL);
-    g_object_unref (sim);
+        g_ptr_array_add (slots, (sim && i == self->priv->sim) ? g_object_ref (sim) : NULL);
+    g_clear_object (&sim);
+    g_task_return_pointer (task, slots, (GDestroyNotify) g_ptr_array_unref);
+    g_object_unref (task);
+}
+
+/* an empty slot gets no SIM object: AT+CPIN? answers +CME ERROR: 10 (SIM not inserted) */
+static void
+sim_slots_cpin_ready (MMBaseModem  *_self,
+                      GAsyncResult *res,
+                      GTask        *task)
+{
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (_self);
+    g_autoptr(GError)         error = NULL;
+    GPtrArray                *slots;
+    guint                     i;
+
+    if (mm_base_modem_at_command_finish (_self, res, &error) ||
+        !g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_SIM_NOT_INSERTED)) {
+        iface_modem_parent->create_sim (MM_IFACE_MODEM (self), (GAsyncReadyCallback) parent_create_sim_ready, task);
+        return;
+    }
+    mm_obj_info (self, "SIM slot %u is empty", self->priv->sim);
+    slots = g_ptr_array_new_full (SIM_SLOT_COUNT, (GDestroyNotify) sim_slot_free);
+    for (i = 1; i <= SIM_SLOT_COUNT; i++)
+        g_ptr_array_add (slots, NULL);
     g_task_return_pointer (task, slots, (GDestroyNotify) g_ptr_array_unref);
     g_object_unref (task);
 }
@@ -2400,8 +2689,9 @@ modem_load_sim_slots (MMIfaceModem        *_self,
                                  "single SIM mode: SIM slot not known");
         return;
     }
-    iface_modem_parent->create_sim (_self, (GAsyncReadyCallback) parent_create_sim_ready,
-                                    g_task_new (self, NULL, callback, user_data));
+    mm_base_modem_at_command (MM_BASE_MODEM (self), "+CPIN?", 5, FALSE,
+                              (GAsyncReadyCallback) sim_slots_cpin_ready,
+                              g_task_new (self, NULL, callback, user_data));
 }
 
 /*****************************************************************************/
@@ -3214,10 +3504,13 @@ iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface)
     iface->register_in_network_finish = modem_3gpp_register_in_network_finish;
     iface->set_packet_service_state = modem_3gpp_set_packet_service_state;
     iface->set_packet_service_state_finish = modem_3gpp_set_packet_service_state_finish;
-    /* the generic implementation writes +CGDCONT; NULL makes the D-Bus
-     * method report "unsupported" */
-    iface->set_initial_eps_bearer_settings = NULL;
-    iface->set_initial_eps_bearer_settings_finish = NULL;
+    /* the attach APN per SIM instead of the generic +CGDCONT profiles (see "Attach APN and APN table") */
+    iface->load_initial_eps_bearer = modem_3gpp_load_initial_eps_bearer;
+    iface->load_initial_eps_bearer_finish = modem_3gpp_load_initial_eps_bearer_finish;
+    iface->load_initial_eps_bearer_settings = modem_3gpp_load_initial_eps_bearer_settings;
+    iface->load_initial_eps_bearer_settings_finish = modem_3gpp_load_initial_eps_bearer_settings_finish;
+    iface->set_initial_eps_bearer_settings = modem_3gpp_set_initial_eps_bearer_settings;
+    iface->set_initial_eps_bearer_settings_finish = modem_3gpp_set_initial_eps_bearer_settings_finish;
 }
 
 static void

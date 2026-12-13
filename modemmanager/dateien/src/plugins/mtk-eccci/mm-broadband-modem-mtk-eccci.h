@@ -67,9 +67,10 @@ gboolean mm_broadband_modem_mtk_eccci_eif_take (MMBroadbandModemMtkEccci *self,
                                                 guint                    *mtu);
 
 /* Attach APN ("<apn>", protocol "IP", "IPV6" or "IPV4V6"): the one the modem
- * was set up with at power-up, else the configured one (/etc/lisbon/modem-apn,
- * default "internet" "IP"). Returns TRUE when the modem's APN table holds it
- * as loaded at power-up (no further table write needed). */
+ * was set up with at power-up, else the one for the SIM (stored per SIM, else
+ * /etc/lisbon/modem-apn, default "internet" "IP"). Returns TRUE when the
+ * modem's APN table holds it as loaded at power-up (no further table write
+ * needed). */
 gboolean mm_broadband_modem_mtk_eccci_get_attach_apn (MMBroadbandModemMtkEccci  *self,
                                                       const gchar              **apn,
                                                       const gchar              **protocol);

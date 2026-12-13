@@ -6,8 +6,8 @@
  * Data PDNs are not set up with +CGDCONT/+CGACT but with the MediaTek PDN
  * commands, in the order the modem expects them:
  *
- *   1. APN table, only for an APN other than the attach APN (an empty APN
- *      means the attach APN): the attach APN entry and one for this APN
+ *   1. APN table, only for an APN other than the attach APN of the SIM (an
+ *      empty APN means the attach APN): the attach APN entry and one for this APN
  *      (see mm-broadband-modem-mtk-eccci.c), only when that changed:
  *        AT+EAPNLOCK=1
  *        AT+EAPNSET
@@ -1339,9 +1339,15 @@ connect_3gpp (MMBroadbandBearer   *_self,
     table_loaded = mm_broadband_modem_mtk_eccci_get_attach_apn (MM_BROADBAND_MODEM_MTK_ECCCI (modem),
                                                                 &ia_apn, &ia_protocol);
     if (!apn || !apn[0]) {
-        /* no APN in the connection: the attach APN of the device */
+        /* no APN in the connection: the attach APN of the SIM */
         mm_obj_dbg (self, "no APN given: using the attach APN");
         apn = ia_apn;
+    }
+    if (!apn || !apn[0]) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_INVALID_ARGS,
+                                 "no APN: the connection gives none and the SIM has no attach APN");
+        g_object_unref (task);
+        return;
     }
     if (!string_usable (apn) ||
         !string_usable (mm_bearer_properties_get_user (config)) ||
@@ -1368,8 +1374,8 @@ connect_3gpp (MMBroadbandBearer   *_self,
     ctx->dns6 = g_ptr_array_new_with_free_func (g_free);
     g_task_set_task_data (task, ctx, (GDestroyNotify) connect_context_free);
 
-    is_attach_apn = (g_ascii_strcasecmp (apn, ia_apn) == 0 &&
-                     (!ctx->user || !ctx->user[0]) && (!ctx->password || !ctx->password[0]));
+    /* the attach APN: its PDN is reused, whatever credentials are given (the attach goes without them) */
+    is_attach_apn = (g_ascii_strcasecmp (apn, ia_apn) == 0);
     if (is_attach_apn) {
         guint want, have, both;
 
@@ -1384,7 +1390,7 @@ connect_3gpp (MMBroadbandBearer   *_self,
         if (!both) {
             g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
                                      "the attach APN is set up as %s, the requested IP type is not available "
-                                     "(lisbon-modem nv protokoll changes the PDN type)", ia_protocol);
+                                     "(the initial EPS bearer settings set it)", ia_protocol);
             g_object_unref (task);
             return;
         }
