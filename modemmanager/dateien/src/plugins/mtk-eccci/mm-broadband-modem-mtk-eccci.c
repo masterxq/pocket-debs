@@ -2694,6 +2694,73 @@ modem_load_sim_slots (MMIfaceModem        *_self,
                               g_task_new (self, NULL, callback, user_data));
 }
 
+#if defined WITH_SUSPEND_RESUME
+/* Resume synchronization: ModemManager takes a failed modem without SIM for a
+ * modem with a new SIM (unlock state unknown) and probes it again at every
+ * resume, also while the slot stays empty. The modem object of an empty slot
+ * stays as it is while AT+CPIN? reports no SIM; with a SIM it is synchronized
+ * (and probed again) as usual. */
+
+static gboolean
+modem_sync_finish (MMBaseModem   *self,
+                   GAsyncResult  *res,
+                   GError       **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+parent_sync_ready (MMBaseModem  *self,
+                   GAsyncResult *res,
+                   GTask        *task)
+{
+    GError *error = NULL;
+
+    if (!MM_BASE_MODEM_CLASS (mm_broadband_modem_mtk_eccci_parent_class)->sync_finish (self, res, &error))
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+sync_cpin_ready (MMBaseModem  *self,
+                 GAsyncResult *res,
+                 GTask        *task)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!mm_base_modem_at_command_finish (self, res, &error) &&
+        g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_SIM_NOT_INSERTED)) {
+        mm_obj_dbg (self, "SIM slot still empty, nothing to synchronize");
+        g_task_return_boolean (task, TRUE);
+        g_object_unref (task);
+        return;
+    }
+    MM_BASE_MODEM_CLASS (mm_broadband_modem_mtk_eccci_parent_class)->sync (
+        self, g_task_get_cancellable (task), (GAsyncReadyCallback) parent_sync_ready, task);
+}
+
+static void
+modem_sync (MMBaseModem         *self,
+            GCancellable        *cancellable,
+            GAsyncReadyCallback  callback,
+            gpointer             user_data)
+{
+    g_autoptr(MMBaseSim) sim = NULL;
+    MMModemState         state = MM_MODEM_STATE_UNKNOWN;
+    GTask               *task = g_task_new (self, cancellable, callback, user_data);
+
+    g_object_get (self, MM_IFACE_MODEM_SIM, &sim, MM_IFACE_MODEM_STATE, &state, NULL);
+    if (sim || state != MM_MODEM_STATE_FAILED) {
+        MM_BASE_MODEM_CLASS (mm_broadband_modem_mtk_eccci_parent_class)->sync (
+            self, cancellable, (GAsyncReadyCallback) parent_sync_ready, task);
+        return;
+    }
+    mm_base_modem_at_command (self, "+CPIN?", 5, FALSE, (GAsyncReadyCallback) sync_cpin_ready, task);
+}
+#endif
+
 /*****************************************************************************/
 /* Register in network (3GPP interface): wait for the network
  *
@@ -3567,6 +3634,10 @@ mm_broadband_modem_mtk_eccci_class_init (MMBroadbandModemMtkEccciClass *klass)
     MMBroadbandModemClass *broadband_modem_class = MM_BROADBAND_MODEM_CLASS (klass);
 
     object_class->finalize = finalize;
+#if defined WITH_SUSPEND_RESUME
+    MM_BASE_MODEM_CLASS (klass)->sync = modem_sync;
+    MM_BASE_MODEM_CLASS (klass)->sync_finish = modem_sync_finish;
+#endif
     broadband_modem_class->setup_ports = setup_ports;
     broadband_modem_class->initialization_started = initialization_started;
     broadband_modem_class->initialization_started_finish = initialization_started_finish;
