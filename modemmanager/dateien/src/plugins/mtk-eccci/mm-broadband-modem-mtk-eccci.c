@@ -553,6 +553,7 @@ ecpi_received (MMPortSerialAt           *port,
     g_autoptr(GPtrArray)  fields = NULL;
     g_autoptr(MMCallList) list = NULL;
     g_autofree gchar     *rest = NULL;
+    g_autofree gchar     *number = NULL;
     MMCallInfo            info = { 0 };
     MMBaseCall           *call;
     guint                 id = 0;
@@ -560,9 +561,9 @@ ecpi_received (MMPortSerialAt           *port,
     guint                 dir = 0;
     guint                 cause = 0;
     guint                 ibt = 0;
+    guint                 toa = 0;
     gboolean              has_dir;
     gboolean              has_cause;
-    const gchar          *number = NULL;
 
     if (!mm_get_uint_from_match_info (match_info, 1, &id) ||
         !mm_get_uint_from_match_info (match_info, 2, &type))
@@ -572,8 +573,13 @@ ecpi_received (MMPortSerialAt           *port,
     ecpi_field_uint (fields, 0, &ibt);
     has_dir = ecpi_field_uint (fields, 2, &dir);
     has_cause = ecpi_field_uint (fields, 7, &cause);
-    if (fields->len > 4 && *(const gchar *) g_ptr_array_index (fields, 4))
-        number = g_ptr_array_index (fields, 4);
+    /* the number comes without '+', the type of address (145) says it is international */
+    if (fields->len > 4 && *(const gchar *) g_ptr_array_index (fields, 4)) {
+        if (ecpi_field_uint (fields, 5, &toa))
+            number = mm_voice_number_with_type (g_ptr_array_index (fields, 4), toa);
+        else
+            number = g_strdup (g_ptr_array_index (fields, 4));
+    }
 
     if (type == ECPI_DISCONNECTED || type == ECPI_ALERT || type == ECPI_CONNECTED || type == ECPI_SETUP)
         mm_obj_info (self, "call %u progress: type %u, direction %s%s%u", id, type,
@@ -605,7 +611,7 @@ ecpi_received (MMPortSerialAt           *port,
             info.state = busy ? MM_CALL_STATE_WAITING : MM_CALL_STATE_RINGING_IN;
         }
         info.direction = MM_CALL_DIRECTION_INCOMING;
-        info.number = (gchar *) number;
+        info.number = number;
         break;
     case ECPI_ID_ASSIGNED:
         info.direction = MM_CALL_DIRECTION_OUTGOING;
