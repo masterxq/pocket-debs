@@ -1,0 +1,243 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 04:49:43 +0100
+Subject: [PATCH] PlatformTheme: share the data of a disabled subtree, notify
+ watchers once per change set
+Description:
+ A disabled item gets its own data for the Disabled color group. Disabled
+ items below the topmost disabled item with a theme now share its data
+ instead of each creating and syncing their own.
+ .
+ When the data of an instance changes, only the properties that differ
+ between the old and new data are marked as changed. An owner that keeps
+ its data does not mark anything, the subclass sync marks what it changes.
+ .
+ The palette is built when it is asked for instead of after every color.
+ Color changes made inside a change tracker reach the watchers as one
+ notification when the tracker of the owner ends.
+ .
+ Add PlatformTheme::ownsData() so that platform plugins can skip syncing
+ instances that share the data of their parent.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: no
+License: LGPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-13
+---
+diff --git a/src/platform/platformtheme.cpp b/src/platform/platformtheme.cpp
+index 80d02411..9ae17ec0 100644
+--- a/src/platform/platformtheme.cpp
++++ b/src/platform/platformtheme.cpp
+@@ -121,7 +121,24 @@ public:
+     QFont smallFont = QFontDatabase::systemFont(QFontDatabase::SmallestReadableFont);
+     QFont fixedWidthFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+ 
+-    QPalette palette;
++    // The palette follows the colors and the color group. It is built when it is asked for, a
++    // style sets all colors one after the other.
++    const QPalette &palette()
++    {
++        if (paletteDirty) {
++            updatePalette(paletteCache, colors);
++            paletteCache.setCurrentColorGroup(QPalette::ColorGroup(colorGroup));
++            paletteDirty = false;
++        }
++        return paletteCache;
++    }
++
++    QPalette paletteCache;
++    bool paletteDirty = true;
++
++    // Set while the owner changes colors inside a PlatformThemeChangeTracker: the watchers get
++    // one notification when the outermost tracker of the owner ends.
++    bool colorNotificationPending = false;
+ 
+     // A list of PlatformTheme instances that want to be notified when the data
+     // changes. This is used instead of signal/slots as this way we only store
+@@ -154,7 +171,7 @@ public:
+         auto oldValue = colorGroup;
+ 
+         colorGroup = group;
+-        palette.setCurrentColorGroup(QPalette::ColorGroup(group));
++        paletteDirty = true;
+ 
+         notifyWatchers<PlatformTheme::ColorGroup>(sender, oldValue, group);
+     }
+@@ -168,11 +185,34 @@ public:
+         auto oldValue = colors[role];
+ 
+         colors[role] = color;
+-        updatePalette(palette, colors);
++        paletteDirty = true;
++
++        if (PlatformThemeChangeTracker::s_blockedChanges.contains(sender)) {
++            colorNotificationPending = true;
++            return;
++        }
+ 
+         notifyWatchers<QColor>(sender, oldValue, colors[role]);
+     }
+ 
++    // Sends the color notification held back while the owner was changing colors.
++    inline void flushColorNotification(PlatformTheme *sender)
++    {
++        if (!colorNotificationPending || sender != owner) {
++            return;
++        }
++        colorNotificationPending = false;
++        const QColor color;
++        for (auto object : std::as_const(watchers)) {
++            // The owner has marked its own changes already.
++            if (object == sender) {
++                continue;
++            }
++            PlatformThemeEvents::ColorChangedEvent event(sender, color, color);
++            QCoreApplication::sendEvent(object, &event);
++        }
++    }
++
+     inline void setDefaultFont(PlatformTheme *sender, const QFont &font)
+     {
+         if (sender != owner || font == defaultFont) {
+@@ -282,6 +322,33 @@ public:
+         }
+     }
+ 
++    // What a theme instance has to announce when it switches from data a to data b. Items
++    // inheriting from it have to follow the switch in any case (Data).
++    static PlatformThemeChangeTracker::PropertyChanges differences(const PlatformThemeData *a, const PlatformThemeData *b)
++    {
++        using Change = PlatformThemeChangeTracker::PropertyChange;
++        if (!a || !b) {
++            return Change::All;
++        }
++        PlatformThemeChangeTracker::PropertyChanges changes = Change::Data;
++        if (a->colorSet != b->colorSet) {
++            changes |= Change::ColorSet;
++        }
++        if (a->colorGroup != b->colorGroup) {
++            changes |= Change::ColorGroup | Change::Palette;
++        }
++        if (a->colors != b->colors) {
++            changes |= Change::Color | Change::Palette;
++        }
++        if (a->defaultFont != b->defaultFont || a->smallFont != b->smallFont || a->fixedWidthFont != b->fixedWidthFont) {
++            changes |= Change::Font;
++        }
++        if (a->frameContrast != b->frameContrast) {
++            changes |= Change::FrameContrast;
++        }
++        return changes;
++    }
++
+     inline void setFrameContrast(PlatformTheme *sender, qreal contrast)
+     {
+         if (sender != owner || contrast == frameContrast) {
+@@ -492,6 +559,11 @@ bool PlatformTheme::inherit() const
+     return d->inherit;
+ }
+ 
++bool PlatformTheme::ownsData() const
++{
++    return d->data && d->data->owner == this;
++}
++
+ void PlatformTheme::setInherit(bool inherit)
+ {
+     if (inherit == d->inherit) {
+@@ -901,7 +973,7 @@ QPalette PlatformTheme::palette() const
+         return QPalette{};
+     }
+ 
+-    auto palette = d->data->palette;
++    auto palette = d->data->palette();
+ 
+     if (d->localOverrides) {
+         PlatformThemeData::updatePalette(palette, *d->localOverrides);
+@@ -976,7 +1048,7 @@ void PlatformTheme::emitSignalsForChanges(int changes)
+     }
+ 
+     if (propertyChanges & PlatformThemeChangeTracker::PropertyChange::Palette) {
+-        Q_EMIT paletteChanged(d->data->palette);
++        Q_EMIT paletteChanged(d->data->palette());
+     }
+ 
+     if (propertyChanges & PlatformThemeChangeTracker::PropertyChange::Font) {
+@@ -1005,6 +1077,12 @@ bool PlatformTheme::event(QEvent *event)
+             return false;
+         }
+ 
++        // The same data again (an owner updating itself): the subclass syncs its values, the changes
++        // of those mark themselves; the items inheriting from it keep that data.
++        if (changeEvent->oldValue == changeEvent->newValue) {
++            return true;
++        }
++
+         if (changeEvent->oldValue) {
+             changeEvent->oldValue->removeChangeWatcher(this);
+         }
+@@ -1014,7 +1092,7 @@ bool PlatformTheme::event(QEvent *event)
+             data->addChangeWatcher(this);
+         }
+ 
+-        tracker.markDirty(PlatformThemeChangeTracker::PropertyChange::All);
++        tracker.markDirty(PlatformThemeData::differences(changeEvent->oldValue.get(), changeEvent->newValue.get()));
+         return true;
+     }
+ 
+@@ -1061,7 +1139,19 @@ void PlatformTheme::update()
+     if (parentItem) {
+         // For inactive windows it should work already, as also the non inherit themes get it
+         if (colorGroup() != Disabled && !parentItem->isEnabled()) {
++            // A disabled item uses the Disabled color group. The topmost item with a theme in a
++            // disabled subtree owns that data, the disabled items with a theme below it share it.
+             actualInherit = false;
++            if (d->inherit) {
++                QObject *candidate = parent();
++                while ((candidate = determineParent(candidate))) {
++                    if (qmlAttachedPropertiesObject<PlatformTheme>(candidate, false)) {
++                        auto candidateItem = qobject_cast<QQuickItem *>(candidate);
++                        actualInherit = candidateItem && !candidateItem->isEnabled();
++                        break;
++                    }
++                }
++            }
+         }
+     }
+ 
+@@ -1198,6 +1288,9 @@ PlatformThemeChangeTracker::~PlatformThemeChangeTracker() noexcept
+             m_theme->emitSignalsForChanges(changes);
+         }
+         s_blockedChanges.remove(m_theme);
++        if (auto data = m_theme->d->data) {
++            data->flushColorNotification(m_theme);
++        }
+     }
+ }
+ 
+diff --git a/src/platform/platformtheme.h b/src/platform/platformtheme.h
+index 673758ed..1475d7ef 100644
+--- a/src/platform/platformtheme.h
++++ b/src/platform/platformtheme.h
+@@ -605,6 +605,14 @@ protected:
+     /// To set in the constructors so the changes trackers can avoid emitting
+     void setConstructing(bool isConstructing);
+ 
++    /*!
++     * Whether this instance owns the data it uses, that is whether its color and font setters
++     * have an effect. An instance that inherits from a parent item shares the data of that item
++     * and the setters do nothing.
++     * \since 6.32
++     */
++    bool ownsData() const;
++
+     // Setters, not accessible from QML but from implementations
+     void setSupportsIconColoring(bool support);
+ 
+@@ -717,6 +725,8 @@ private:
+     std::shared_ptr<Data> m_data;
+ 
+     inline static QHash<PlatformTheme *, std::weak_ptr<Data>> s_blockedChanges;
++
++    friend class PlatformThemeData;
+ };
+ 
+ namespace PlatformThemeEvents
