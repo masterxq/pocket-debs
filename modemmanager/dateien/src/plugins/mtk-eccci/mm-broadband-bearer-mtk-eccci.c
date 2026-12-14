@@ -98,6 +98,7 @@
 struct _MMBroadbandBearerMtkEccciPrivate {
     gint aid;    /* active PDN, -1: none */
     gint eif_id; /* interface id from +EIF of that PDN, -1: none */
+    gint released_eif_id; /* interface of the last PDN this bearer deactivated, -1: none */
 };
 
 G_DEFINE_TYPE_WITH_PRIVATE (MMBroadbandBearerMtkEccci, mm_broadband_bearer_mtk_eccci, MM_TYPE_BROADBAND_BEARER)
@@ -1549,6 +1550,7 @@ disconnect_3gpp (MMBroadbandBearer   *_self,
     ctx->eif_id = self->priv->eif_id;
     g_task_set_task_data (task, ctx, g_free);
     self->priv->aid = -1;
+    self->priv->released_eif_id = self->priv->eif_id;
     self->priv->eif_id = -1;
 
     if (ctx->aid < 0) {
@@ -1586,15 +1588,23 @@ report_connection_status (MMBaseBearer             *self,
     MM_BASE_BEARER_CLASS (mm_broadband_bearer_mtk_eccci_parent_class)->report_connection_status (self, status, connection_error);
 }
 
-void
+/* Returns whether the interface is the one of this bearer */
+gboolean
 mm_broadband_bearer_mtk_eccci_eif_ifdown (MMBroadbandBearerMtkEccci *self,
                                           gint                       eif_id)
 {
-    if (eif_id < 0 || self->priv->eif_id != eif_id ||
-        mm_base_bearer_get_status (MM_BASE_BEARER (self)) != MM_BEARER_STATUS_CONNECTED)
-        return;
+    if (eif_id < 0)
+        return FALSE;
+    /* the bearer deactivated that PDN and confirms the interface itself */
+    if (eif_id == self->priv->released_eif_id)
+        return TRUE;
+    if (self->priv->eif_id != eif_id)
+        return FALSE;
+    if (mm_base_bearer_get_status (MM_BASE_BEARER (self)) != MM_BEARER_STATUS_CONNECTED)
+        return TRUE;
     mm_obj_msg (self, "PDN %d: the modem took interface %d down", self->priv->aid, eif_id);
     mm_base_bearer_report_connection_status (MM_BASE_BEARER (self), MM_BEARER_CONNECTION_STATUS_DISCONNECTED);
+    return TRUE;
 }
 
 #if defined WITH_SUSPEND_RESUME
@@ -1730,6 +1740,7 @@ mm_broadband_bearer_mtk_eccci_init (MMBroadbandBearerMtkEccci *self)
     self->priv = mm_broadband_bearer_mtk_eccci_get_instance_private (self);
     self->priv->aid = -1;
     self->priv->eif_id = -1;
+    self->priv->released_eif_id = -1;
 }
 
 static void

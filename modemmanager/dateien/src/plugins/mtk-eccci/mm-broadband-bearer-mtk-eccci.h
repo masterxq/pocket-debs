@@ -49,8 +49,9 @@ void          mm_broadband_bearer_mtk_eccci_new        (MMBroadbandModem     *mo
 MMBaseBearer *mm_broadband_bearer_mtk_eccci_new_finish (GAsyncResult         *res,
                                                         GError              **error);
 
-/* "+EIF: <id>, ifdown": disconnects the bearer if it is connected on interface <id> */
-void          mm_broadband_bearer_mtk_eccci_eif_ifdown (MMBroadbandBearerMtkEccci *self,
+/* "+EIF: <id>, ifdown": disconnects the bearer if it is connected on interface <id>;
+ * returns whether <id> is the interface of the bearer */
+gboolean      mm_broadband_bearer_mtk_eccci_eif_ifdown (MMBroadbandBearerMtkEccci *self,
                                                         gint                       eif_id);
 
 #endif /* MM_BROADBAND_BEARER_MTK_ECCCI_H */

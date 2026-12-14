@@ -1,0 +1,442 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 03:49:36 +0100
+Subject: [PATCH] autodetectapn: detection for new SIMs, without user binding, D-Bus method
+Description:
+ The detection ran once, when kded started: a SIM inserted later, a modem
+ found again or a SIM read later got no connection until the next login.
+ It runs again a few seconds after ModemManager adds a modem, a modem
+ changes its SIM or NetworkManager adds a device; runs are serialized.
+ A SIM counts as configured when a connection is bound to it (gsm.sim-id)
+ or the modem has one for any SIM; connections for another SIM no longer
+ count.
+ .
+ The connection is no longer bound to the user (permissions): it connects
+ before login and in other sessions. User name and password of the entry
+ are taken, the password stored by NetworkManager.
+ .
+ Entries for virtual operators are only taken for the SIMs they name,
+ matched as Android does (GID1 prefix, SPN ignoring case, IMSI prefix
+ with 'x' for any digit); otherwise the first entry of the network without
+ mvno_type is taken, no longer the first entry of any virtual operator.
+ Entries of type "*" are for internet too.
+ .
+ detect(simIdentifier) on /modules/kded_plasma_mobile_autodetect_apn
+ (org.kde.plasma.mobile.AutoDetectAPN) gives the SIM a connection with
+ the APN of its provider unless one of the SIM has that APN, and replies
+ its UUID (empty: no APN known), for "Automatically detect APN" in the
+ cellular settings.
+Forwarded: no
+License: GPL-2.0-or-later OR LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-14
+---
+ kded/autodetectapn/autodetectapn.cpp | 274 ++++++++++++++++++++-------
+ kded/autodetectapn/autodetectapn.h   |  24 ++-
+ 2 files changed, 231 insertions(+), 67 deletions(-)
+
+diff --git a/kded/autodetectapn/autodetectapn.cpp b/kded/autodetectapn/autodetectapn.cpp
+index 2aa43f2ae..0ef614c9f 100644
+--- a/kded/autodetectapn/autodetectapn.cpp
++++ b/kded/autodetectapn/autodetectapn.cpp
+@@ -5,8 +5,10 @@
+ #include <KNotificationJobUiDelegate>
+ #include <KPluginFactory>
+ #include <KRuntimePlatform>
+-#include <KUser>
+ 
++#include <QCoroTimer>
++#include <QDBusConnection>
++#include <QDBusMessage>
+ #include <QDBusReply>
+ #include <QDebug>
+ #include <QDomDocument>
+@@ -31,12 +33,48 @@
+ 
+ K_PLUGIN_FACTORY_WITH_JSON(StartFactory, "kded_plasma_mobile_autodetectapn.json", registerPlugin<AutoDetectAPN>();)
+ 
++using namespace std::chrono_literals;
++
+ AutoDetectAPN::AutoDetectAPN(QObject *parent, const QList<QVariant> &)
+     : KDEDModule{parent}
+ {
++    // a modem or a SIM that comes later (SIM inserted, modem found again) is checked once things have settled
++    m_checkTimer.setSingleShot(true);
++    m_checkTimer.setInterval(3s);
++    connect(&m_checkTimer, &QTimer::timeout, this, &AutoDetectAPN::checkAndAddAutodetectedAPN);
++    connect(ModemManager::notifier(), &ModemManager::Notifier::modemAdded, this, [this](const QString &uni) {
++        followModem(uni);
++        m_checkTimer.start();
++    });
++    connect(NetworkManager::notifier(), &NetworkManager::Notifier::deviceAdded, this, [this]() {
++        m_checkTimer.start();
++    });
++    for (const ModemManager::ModemDevice::Ptr &mmDevice : ModemManager::modemDevices()) {
++        followModem(mmDevice->uni());
++    }
++
+     checkAndAddAutodetectedAPN();
+ }
+ 
++void AutoDetectAPN::followModem(const QString &uni)
++{
++    const ModemManager::ModemDevice::Ptr mmDevice = ModemManager::findModemDevice(uni);
++    const ModemManager::Modem::Ptr mmModem = mmDevice ? mmDevice->modemInterface() : ModemManager::Modem::Ptr{};
++    if (mmModem) {
++        connect(mmModem.data(), &ModemManager::Modem::simPathChanged, this, [this]() {
++            m_checkTimer.start();
++        });
++    }
++}
++
++QCoro::Task<void> AutoDetectAPN::waitForTurn()
++{
++    QPointer<AutoDetectAPN> guard(this);
++    while (guard && m_busy) {
++        co_await QCoro::sleepFor(100ms);
++    }
++}
++
+ QCoro::Task<void> AutoDetectAPN::checkAndAddAutodetectedAPN()
+ {
+     if (!KRuntimePlatform::runtimePlatform().contains(QStringLiteral("phone"))) {
+@@ -44,6 +82,13 @@ QCoro::Task<void> AutoDetectAPN::checkAndAddAutodetectedAPN()
+         co_return;
+     }
+ 
++    QPointer<AutoDetectAPN> guard(this);
++    co_await waitForTurn();
++    if (!guard) {
++        co_return;
++    }
++    m_busy = true;
++
+     qCDebug(AUTODETECTAPN_LOG) << "Running APN autodetection...";
+ 
+     // with several modems, mobile data is enabled on one of them by the user: connections are only added
+@@ -59,82 +104,157 @@ QCoro::Task<void> AutoDetectAPN::checkAndAddAutodetectedAPN()
+         const NetworkManager::ModemDevice::Ptr nmModem = findNMModem(mmModem);
+         const ModemManager::Sim::Ptr mmSim = mmDevice->sim();
+ 
+-        if (!nmModem || !mmSim) {
++        if (!nmModem || !mmSim || mmSim->operatorIdentifier().isEmpty()) {
+             continue;
+         }
+ 
+-        // Detect whether the modem already has an APN
+-        // TODO: currently just check if there are any NM connections, this doesn't work if the user swapped out their SIM.
+-        //       we need something that detects when this occurs
+-        if (!nmModem->availableConnections().empty()) {
++        // Detect whether the SIM already has an APN
++        if (hasConnection(mmSim->simIdentifier(), nmModem)) {
+             qCDebug(AUTODETECTAPN_LOG) << "Modem" << nmModem->uni() << "already has a connection configured";
+             continue;
+         }
+ 
+-        // MCCMNC value
+-        const QString operatorCode = mmSim->operatorIdentifier();
+-        const QString gid1 = mmSim->gid1(); // for carriers using MVNO, which could cause duplicate MCCMNC values
+-        const QString spn = mmSim->operatorName();
+-        const QString imsi = mmSim->imsi();
+-
+         // Autodetect an APN
+-        std::optional<APNEntry> detectedAPNOpt = findAPN(operatorCode, gid1, spn, imsi);
++        std::optional<APNEntry> detectedAPNOpt = findAPN(mmSim->operatorIdentifier(), mmSim->gid1(), mmSim->operatorName(), mmSim->imsi());
+         if (detectedAPNOpt == std::nullopt || (*detectedAPNOpt).apn.isEmpty()) {
+-            qCDebug(AUTODETECTAPN_LOG) << "Could not find an APN for the SIM with code" << operatorCode;
++            qCDebug(AUTODETECTAPN_LOG) << "Could not find an APN for the SIM with code" << mmSim->operatorIdentifier();
+             continue;
+         }
+ 
+-        APNEntry detectedAPN = *detectedAPNOpt;
+-
+-        // Create connection
+-        NetworkManager::ConnectionSettings::Ptr settings{new NetworkManager::ConnectionSettings(NetworkManager::ConnectionSettings::Gsm)};
+-        settings->setId(detectedAPN.carrier);
+-        settings->setUuid(NetworkManager::ConnectionSettings::createNewUuid());
+-        settings->setAutoconnect(!severalModems);
+-        settings->addToPermissions(KUser().loginName(), QString());
+-
+-        NetworkManager::GsmSetting::Ptr gsmSetting = settings->setting(NetworkManager::Setting::Gsm).dynamicCast<NetworkManager::GsmSetting>();
+-        gsmSetting->setApn(detectedAPN.apn);
+-        gsmSetting->setPasswordFlags(NetworkManager::Setting::NotRequired);
+-        gsmSetting->setNetworkType(NetworkManager::GsmSetting::NetworkType::Prefer4GLte);
+-        gsmSetting->setHomeOnly(false); // TODO respect modem roaming settings?
+-        if (!mmSim->simIdentifier().isEmpty()) {
+-            gsmSetting->setSimId(mmSim->simIdentifier()); // the connection is only used with this SIM
+-        }
+-        // On LTE the modem attaches with the APN of its initial EPS bearer and keeps the one it was given last,
+-        // possibly for another SIM. A data connection with another APN than the attach APN needs a second PDN
+-        // connection, which networks may refuse. NetworkManager sets the attach APN before connecting.
+-        gsmSetting->setInitialEpsBearerConfigure(true);
+-        gsmSetting->setInitialEpsBearerApn(detectedAPN.apn);
+-        gsmSetting->setInitialized(true);
+-
+-        if (
+-            detectedAPN.protocol == QStringLiteral("IPV6")
+-            || detectedAPN.protocol == QStringLiteral("IPV4V6")
+-        ) {
+-            NetworkManager::Ipv6Setting::Ptr ipv6Setting = settings->setting(NetworkManager::Setting::Ipv6).dynamicCast<NetworkManager::Ipv6Setting>();
+-            ipv6Setting->setMethod(NetworkManager::Ipv6Setting::ConfigMethod::Automatic);
+-            ipv6Setting->setInitialized(true);
++        co_await addConnection(mmDevice, *detectedAPNOpt, !severalModems, !severalModems);
++        if (!guard) {
++            co_return;
+         }
++    }
+ 
+-        QPointer<AutoDetectAPN> guard(this);
+-        QDBusReply<QDBusObjectPath> reply;
+-        if (severalModems) {
+-            reply = co_await NetworkManager::addConnection(settings->toMap());
+-        } else {
+-            reply = co_await NetworkManager::addAndActivateConnection(settings->toMap(), nmModem->uni(), "");
+-        }
++    m_busy = false;
++}
+ 
+-        if (!guard) {
+-            co_return;
++QString AutoDetectAPN::detect(const QString &simIdentifier)
++{
++    setDelayedReply(true);
++    replyDetect(simIdentifier, message());
++    return {};
++}
++
++QCoro::Task<void> AutoDetectAPN::replyDetect(QString simIdentifier, QDBusMessage message)
++{
++    QPointer<AutoDetectAPN> guard(this);
++    co_await waitForTurn();
++    if (!guard) {
++        co_return;
++    }
++    m_busy = true;
++
++    QString uuid;
++    ModemManager::ModemDevice::Ptr mmDevice;
++    for (const ModemManager::ModemDevice::Ptr &device : ModemManager::modemDevices()) {
++        if (!simIdentifier.isEmpty() && device->sim() && device->sim()->simIdentifier() == simIdentifier) {
++            mmDevice = device;
+         }
++    }
++    const ModemManager::Sim::Ptr mmSim = mmDevice ? mmDevice->sim() : ModemManager::Sim::Ptr{};
++    const std::optional<APNEntry> detectedAPN =
++        mmSim ? findAPN(mmSim->operatorIdentifier(), mmSim->gid1(), mmSim->operatorName(), mmSim->imsi()) : std::nullopt;
++
++    if (detectedAPN && !detectedAPN->apn.isEmpty()) {
++        // a connection of the SIM with this APN is kept
++        for (const NetworkManager::Connection::Ptr &connection : NetworkManager::listConnections()) {
++            const auto gsmSetting = connection->settings()->setting(NetworkManager::Setting::Gsm).dynamicCast<NetworkManager::GsmSetting>();
++            if (gsmSetting && gsmSetting->simId() == simIdentifier && gsmSetting->apn().compare(detectedAPN->apn, Qt::CaseInsensitive) == 0) {
++                uuid = connection->uuid();
++                break;
++            }
++        }
++        if (uuid.isEmpty()) {
++            uuid = co_await addConnection(mmDevice, *detectedAPN, ModemManager::modemDevices().count() == 1, false);
++            if (!guard) {
++                co_return;
++            }
++        }
++    } else {
++        qCDebug(AUTODETECTAPN_LOG) << "Could not find an APN for the SIM" << simIdentifier;
++    }
+ 
+-        if (!reply.isValid()) {
+-            qCWarning(AUTODETECTAPN_LOG) << "Error adding autodetected connection:" << reply.error().message();
+-        } else {
+-            qCDebug(AUTODETECTAPN_LOG) << "Successfully autodetected" << detectedAPN.carrier << "with APN" << detectedAPN.apn << ".";
++    m_busy = false;
++    QDBusConnection::sessionBus().send(message.createReply(uuid));
++}
++
++bool AutoDetectAPN::hasConnection(const QString &simIdentifier, NetworkManager::ModemDevice::Ptr nmModem) const
++{
++    // connections bound to the SIM, and those for any SIM the modem can use
++    for (const NetworkManager::Connection::Ptr &connection : NetworkManager::listConnections()) {
++        const auto gsmSetting = connection->settings()->setting(NetworkManager::Setting::Gsm).dynamicCast<NetworkManager::GsmSetting>();
++        if (gsmSetting && !simIdentifier.isEmpty() && gsmSetting->simId() == simIdentifier) {
++            return true;
++        }
++    }
++    for (const NetworkManager::Connection::Ptr &connection : nmModem->availableConnections()) {
++        const auto gsmSetting = connection->settings()->setting(NetworkManager::Setting::Gsm).dynamicCast<NetworkManager::GsmSetting>();
++        if (!gsmSetting || gsmSetting->simId().isEmpty()) {
++            return true;
+         }
+     }
++    return false;
++}
++
++QCoro::Task<QString> AutoDetectAPN::addConnection(ModemManager::ModemDevice::Ptr mmDevice, const APNEntry &detectedAPN, bool autoconnect, bool activate)
++{
++    const ModemManager::Sim::Ptr mmSim = mmDevice->sim();
++    const NetworkManager::ModemDevice::Ptr nmModem = mmDevice->modemInterface() ? findNMModem(mmDevice->modemInterface()) : nullptr;
++
++    // Create connection. It is not bound to a user, so that it also connects before login.
++    NetworkManager::ConnectionSettings::Ptr settings{new NetworkManager::ConnectionSettings(NetworkManager::ConnectionSettings::Gsm)};
++    settings->setId(detectedAPN.carrier);
++    settings->setUuid(NetworkManager::ConnectionSettings::createNewUuid());
++    settings->setAutoconnect(autoconnect);
++
++    // the password, if any, is stored by NetworkManager
++    const NetworkManager::Setting::SecretFlags passwordFlags =
++        detectedAPN.password.isEmpty() ? NetworkManager::Setting::NotRequired : NetworkManager::Setting::None;
++
++    NetworkManager::GsmSetting::Ptr gsmSetting = settings->setting(NetworkManager::Setting::Gsm).dynamicCast<NetworkManager::GsmSetting>();
++    gsmSetting->setApn(detectedAPN.apn);
++    gsmSetting->setUsername(detectedAPN.username);
++    gsmSetting->setPassword(detectedAPN.password);
++    gsmSetting->setPasswordFlags(passwordFlags);
++    gsmSetting->setNetworkType(NetworkManager::GsmSetting::NetworkType::Prefer4GLte);
++    gsmSetting->setHomeOnly(false); // TODO respect modem roaming settings?
++    if (mmSim && !mmSim->simIdentifier().isEmpty()) {
++        gsmSetting->setSimId(mmSim->simIdentifier()); // the connection is only used with this SIM
++    }
++    // On LTE the modem attaches with the APN of its initial EPS bearer and keeps the one it was given last,
++    // possibly for another SIM. A data connection with another APN than the attach APN needs a second PDN
++    // connection, which networks may refuse. NetworkManager sets the attach APN before connecting.
++    gsmSetting->setInitialEpsBearerConfigure(true);
++    gsmSetting->setInitialEpsBearerApn(detectedAPN.apn);
++    gsmSetting->setInitialEpsBearerUsername(detectedAPN.username);
++    gsmSetting->setInitialEpsBearerPassword(detectedAPN.password);
++    gsmSetting->setInitialEpsBearerPasswordFlags(passwordFlags);
++    gsmSetting->setInitialized(true);
++
++    if (
++        detectedAPN.protocol == QStringLiteral("IPV6")
++        || detectedAPN.protocol == QStringLiteral("IPV4V6")
++    ) {
++        NetworkManager::Ipv6Setting::Ptr ipv6Setting = settings->setting(NetworkManager::Setting::Ipv6).dynamicCast<NetworkManager::Ipv6Setting>();
++        ipv6Setting->setMethod(NetworkManager::Ipv6Setting::ConfigMethod::Automatic);
++        ipv6Setting->setInitialized(true);
++    }
++
++    QDBusReply<QDBusObjectPath> reply;
++    if (activate && nmModem) {
++        reply = co_await NetworkManager::addAndActivateConnection(settings->toMap(), nmModem->uni(), "");
++    } else {
++        reply = co_await NetworkManager::addConnection(settings->toMap());
++    }
++
++    if (!reply.isValid()) {
++        qCWarning(AUTODETECTAPN_LOG) << "Error adding autodetected connection:" << reply.error().message();
++        co_return QString();
++    }
++    qCDebug(AUTODETECTAPN_LOG) << "Successfully autodetected" << detectedAPN.carrier << "with APN" << detectedAPN.apn << ".";
++    co_return settings->uuid();
+ }
+ 
+ NetworkManager::ModemDevice::Ptr AutoDetectAPN::findNMModem(ModemManager::Modem::Ptr mmModem)
+@@ -148,6 +268,20 @@ NetworkManager::ModemDevice::Ptr AutoDetectAPN::findNMModem(ModemManager::Modem:
+     return nullptr;
+ }
+ 
++// the IMSI starts with the digits given, 'x' standing for any digit
++static bool imsiMatches(const QString &imsi, const QString &pattern)
++{
++    if (imsi.size() < pattern.size()) {
++        return false;
++    }
++    for (qsizetype i = 0; i < pattern.size(); ++i) {
++        if (pattern[i] != u'x' && pattern[i] != u'X' && pattern[i] != imsi[i]) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ std::optional<AutoDetectAPN::APNEntry> AutoDetectAPN::findAPN(const QString &operatorCode, const QString &gid1, const QString &spn, const QString &imsi) const
+ {
+     const QString providersFile = QStandardPaths::locate(QStandardPaths::GenericDataLocation, QStringLiteral("plasma-mobile-apn-info/apns-full-conf.xml"));
+@@ -172,7 +306,7 @@ std::optional<AutoDetectAPN::APNEntry> AutoDetectAPN::findAPN(const QString &ope
+         QDomElement element = node.toElement();
+ 
+         // only entries for internet
+-        if (!element.attribute("type").contains("default")) {
++        if (!element.attribute("type").contains("default") && element.attribute("type") != QStringLiteral("*")) {
+             node = node.nextSibling();
+             continue;
+         }
+@@ -180,13 +314,21 @@ std::optional<AutoDetectAPN::APNEntry> AutoDetectAPN::findAPN(const QString &ope
+         QString mccmnc = element.attribute("mcc") + element.attribute("mnc");
+ 
+         if (mccmnc == operatorCode) {
+-            APNEntry entry{element.attribute("apn"), element.attribute("carrier"), element.attribute("protocol", "IPV4V6")};
+-            candidates.push_back(entry);
+-
+-            // check if we have an MVNO match and prioritize that
+-            if ((!gid1.isEmpty() && element.attribute("mvno_type") == "gid" && element.attribute("mvno_match_data") == gid1)
+-                || (!spn.isEmpty() && element.attribute("mvno_type") == "spn" && element.attribute("mvno_match_data") == spn)
+-                || (!imsi.isEmpty() && element.attribute("mvno_type") == "imsi" && imsi.startsWith(element.attribute("mvno_match_data")))) {
++            APNEntry entry{element.attribute("apn"),
++                           element.attribute("carrier"),
++                           element.attribute("protocol", "IPV4V6"),
++                           element.attribute("user"),
++                           element.attribute("password")};
++            const QString mvnoType = element.attribute("mvno_type");
++            const QString mvnoData = element.attribute("mvno_match_data");
++
++            // an entry for a virtual operator is only for the SIMs it names (matched as Android does), the others
++            // are for any SIM of the network
++            if (mvnoType.isEmpty()) {
++                candidates.push_back(entry);
++            } else if ((mvnoType == "gid" && !gid1.isEmpty() && !mvnoData.isEmpty() && gid1.startsWith(mvnoData, Qt::CaseInsensitive))
++                       || (mvnoType == "spn" && !spn.isEmpty() && spn.compare(mvnoData, Qt::CaseInsensitive) == 0)
++                       || (mvnoType == "imsi" && !imsi.isEmpty() && !mvnoData.isEmpty() && imsiMatches(imsi, mvnoData))) {
+                 return {entry};
+             }
+         }
+diff --git a/kded/autodetectapn/autodetectapn.h b/kded/autodetectapn/autodetectapn.h
+index c7b6bb1be..f829012a8 100644
+--- a/kded/autodetectapn/autodetectapn.h
++++ b/kded/autodetectapn/autodetectapn.h
+@@ -6,14 +6,17 @@
+ #include <kdedmodule.h>
+ 
+ #include <QCoroDBusPendingReply>
++#include <QDBusContext>
++#include <QTimer>
+ 
+ #include <ModemManagerQt/GenericTypes>
+ #include <ModemManagerQt/ModemDevice>
+ #include <NetworkManagerQt/ModemDevice>
+ 
+-class AutoDetectAPN : public KDEDModule
++class AutoDetectAPN : public KDEDModule, protected QDBusContext
+ {
+     Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.kde.plasma.mobile.AutoDetectAPN")
+ 
+ public:
+     AutoDetectAPN(QObject *parent, const QList<QVariant> &);
+@@ -22,11 +25,30 @@ public:
+         QString apn;
+         QString carrier;
+         QString protocol;
++        QString username;
++        QString password;
+     };
+ 
+     std::optional<APNEntry> findAPN(const QString &operatorCode, const QString &gid1, const QString &spn, const QString &imsi) const;
+ 
++public Q_SLOTS:
++    /**
++     * Gives the SIM a connection with the APN of its provider, unless it has one with that APN already.
++     * Replies the UUID of that connection, or an empty string if no APN is known for the SIM.
++     */
++    Q_SCRIPTABLE QString detect(const QString &simIdentifier);
++
+ private:
+     QCoro::Task<void> checkAndAddAutodetectedAPN();
++    QCoro::Task<void> replyDetect(QString simIdentifier, QDBusMessage message);
++    QCoro::Task<QString> addConnection(ModemManager::ModemDevice::Ptr mmDevice, const APNEntry &apn, bool autoconnect, bool activate);
++    QCoro::Task<void> waitForTurn();
+     NetworkManager::ModemDevice::Ptr findNMModem(ModemManager::Modem::Ptr mmModem);
++    bool hasConnection(const QString &simIdentifier, NetworkManager::ModemDevice::Ptr nmModem) const;
++    void followModem(const QString &uni);
++
++    // runs the detection again once modems, SIMs and NetworkManager devices have settled
++    QTimer m_checkTimer;
++    // a detection adds a connection: the next one waits for it
++    bool m_busy = false;
+ };

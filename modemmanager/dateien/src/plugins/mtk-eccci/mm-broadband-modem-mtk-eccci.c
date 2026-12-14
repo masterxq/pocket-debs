@@ -164,6 +164,8 @@ struct _MMBroadbandModemMtkEccciPrivate {
     GRegex *eaic_regex;
     GRegex *cmt_regex;
     GRegex *esims_regex;
+    /* URC channel kept open for the slot reports while the modem is not enabled */
+    MMPortSerialAt *esims_port;
     GRegex *sim_urc_regex;
     GRegex *sbp_regex;
     /* a SIM event was handed to ModemManager (the modem object is going away) */
@@ -389,13 +391,18 @@ mm_broadband_modem_mtk_eccci_pdn_act_take (MMBroadbandModemMtkEccci *self)
  * connected bearer means its PDN is gone (deactivated by the network or from
  * another channel): the bearer is disconnected. */
 
+typedef struct {
+    gint     id;
+    gboolean owned;
+} EifIfdownContext;
+
 static void
-bearer_eif_ifdown (MMBaseBearer *bearer,
-                   gpointer      id)
+bearer_eif_ifdown (MMBaseBearer     *bearer,
+                   EifIfdownContext *ctx)
 {
-    if (MM_IS_BROADBAND_BEARER_MTK_ECCCI (bearer))
-        mm_broadband_bearer_mtk_eccci_eif_ifdown (MM_BROADBAND_BEARER_MTK_ECCCI (bearer),
-                                                  (gint) GPOINTER_TO_UINT (id));
+    if (MM_IS_BROADBAND_BEARER_MTK_ECCCI (bearer) &&
+        mm_broadband_bearer_mtk_eccci_eif_ifdown (MM_BROADBAND_BEARER_MTK_ECCCI (bearer), ctx->id))
+        ctx->owned = TRUE;
 }
 
 static void
@@ -423,13 +430,30 @@ eif_received (MMPortSerialAt           *port,
             self->priv->eif_mtu = val;
     } else {
         g_autoptr(MMBearerList) list = NULL;
+        EifIfdownContext        ctx = { (gint) id, FALSE };
 
         /* ifdown */
         if (self->priv->eif_id == (gint) id)
             self->priv->eif_id = -1;
         g_object_get (self, MM_IFACE_MODEM_BEARER_LIST, &list, NULL);
         if (list)
-            mm_bearer_list_foreach (list, (MMBearerListForeachFunc) bearer_eif_ifdown, GUINT_TO_POINTER (id));
+            mm_bearer_list_foreach (list, (MMBearerListForeachFunc) bearer_eif_ifdown, &ctx);
+        /* The interface of a PDN no bearer knows, e.g. one set up before
+         * ModemManager started: confirmed as down all the same, else the
+         * modem keeps its interface in use and moves the next PDNs to
+         * ccmni interfaces further up. */
+        if (!ctx.owned) {
+            g_autofree gchar *cmd = NULL;
+            MMPortSerialAt   *at;
+
+            at = self->priv->nw_cmd ? self->priv->nw_cmd : mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
+            if (at) {
+                mm_obj_msg (self, "interface %u of an unknown PDN went down: confirmed", id);
+                cmd = g_strdup_printf ("+EIF=%u,\"ifst\",\"down\",0", id);
+                mm_base_modem_at_command_full (MM_BASE_MODEM (self), MM_IFACE_PORT_AT (at), cmd, 5,
+                                               FALSE, FALSE, NULL, NULL, NULL);
+            }
+        }
     }
 }
 
@@ -990,9 +1014,11 @@ sbp_received (MMPortSerialAt           *port,
  * only when ModemManager has no usable SIM (e.g. the push-in report came
  * while the modem object was being created anew). Other causes are only
  * logged. The serial ports stay open while the modem has no SIM, so a SIM
- * pushed in later is seen as well. In dual SIM mode a SIM pulled out or
- * pushed in is also passed on to the system service (SIM_CHECK_FILE): the
- * number of SIMs may have changed, and with it the modem objects. */
+ * pushed in later is seen as well; the modem object of an empty slot (failed,
+ * nothing to disable) is probed anew at once. A SIM pulled out or pushed in
+ * is also passed on to the system service (SIM_CHECK_FILE), from the modem
+ * object of an empty slot as well: the number of SIMs may have changed, and
+ * with it the roles of the SIMs. */
 
 static gboolean
 modem_setup_sim_hot_swap_finish (MMIfaceModem  *self,
@@ -1001,6 +1027,8 @@ modem_setup_sim_hot_swap_finish (MMIfaceModem  *self,
 {
     return g_task_propagate_boolean (G_TASK (res), error);
 }
+
+static void modem_cleanup_sim_hot_swap (MMIfaceModem *_self);
 
 static void
 esims_received (MMPortSerialAt           *port,
@@ -1023,7 +1051,8 @@ esims_received (MMPortSerialAt           *port,
         event = (cause == 12 || (cause == 29 && state == MM_MODEM_STATE_FAILED));
     mm_obj_info (self, "SIM slot report: %s, cause %u%s", present ? "SIM present" : "no SIM", cause,
                  event ? (self->priv->sim_event_sent ? " (SIM event already handled)" : ": SIM changed") : "");
-    if (self->priv->sim && (cause == 11 || cause == 12)) {
+    /* the system service checks the slots (also for a SIM pushed into an empty slot, cause 29) */
+    if (cause == 11 || cause == 12 || event) {
         g_autoptr(GError) error = NULL;
 
         if (!g_file_set_contents (SIM_CHECK_FILE, "", 0, &error))
@@ -1032,6 +1061,13 @@ esims_received (MMPortSerialAt           *port,
     if (!event || self->priv->sim_event_sent)
         return;
     self->priv->sim_event_sent = TRUE;
+    /* a failed modem (no SIM) has nothing to disable: probed anew right away */
+    if (state == MM_MODEM_STATE_FAILED) {
+        modem_cleanup_sim_hot_swap (MM_IFACE_MODEM (self));
+        mm_base_modem_set_reprobe (MM_BASE_MODEM (self), TRUE);
+        mm_base_modem_set_valid (MM_BASE_MODEM (self), FALSE);
+        return;
+    }
     mm_iface_modem_process_sim_event (MM_IFACE_MODEM (self));
 }
 
@@ -1055,6 +1091,20 @@ esims_enable_ready (MMBaseModem  *_self,
         mm_obj_warn (self, "SIM hot swap: ports not kept open: %s", error->message);
         g_clear_error (&error);
     }
+    /* That context holds the primary port only. The reports come on the URC
+     * channel (secondary port), and the modem sends the URCs of a SIM only
+     * while all its channels are open: without a SIM (modem not enabled) a
+     * SIM pushed in was never reported. */
+    if (!self->priv->esims_port) {
+        MMPortSerialAt *port = mm_base_modem_get_port_secondary (MM_BASE_MODEM (self));
+
+        if (port && !mm_port_serial_open (MM_PORT_SERIAL (port), &error)) {
+            mm_obj_warn (self, "SIM hot swap: URC channel not kept open: %s", error->message);
+            g_clear_error (&error);
+            g_clear_object (&port);
+        }
+        self->priv->esims_port = port;
+    }
     g_task_return_boolean (task, TRUE);
     g_object_unref (task);
 }
@@ -1076,6 +1126,10 @@ modem_cleanup_sim_hot_swap (MMIfaceModem *_self)
 
     add_urc_handler (self, self->priv->esims_regex, NULL);
     mm_broadband_modem_sim_hot_swap_ports_context_reset (MM_BROADBAND_MODEM (self));
+    if (self->priv->esims_port) {
+        mm_port_serial_close (MM_PORT_SERIAL (self->priv->esims_port));
+        g_clear_object (&self->priv->esims_port);
+    }
 }
 
 /*****************************************************************************/
@@ -2139,7 +2193,9 @@ modem_power_up (MMIfaceModem        *_self,
  *
  * The radio follows the enabled state of the modem in ModemManager (and so
  * the WWAN setting of NetworkManager). Whatever state the modem came up
- * with, it starts in flight mode (AT+CFUN=4) until ModemManager enables it. */
+ * with, it starts in flight mode (AT+CFUN=4) until ModemManager enables it,
+ * unless a call of the SIM is running (ModemManager started anew during a
+ * call): flight mode would end the call, so the radio stays on. */
 
 static gpointer
 initialization_started_finish (MMBroadbandModem  *self,
@@ -2165,6 +2221,23 @@ init_flight_mode_ready (MMBaseModem  *self,
 }
 
 static void
+init_clcc_ready (MMBaseModem  *self,
+                 GAsyncResult *res,
+                 GTask        *task)
+{
+    const gchar *response;
+
+    response = mm_base_modem_at_command_finish (self, res, NULL);
+    if (response && strstr (response, "+CLCC:")) {
+        mm_obj_msg (self, "a call is running: the radio stays on");
+        g_task_return_pointer (task, g_task_get_task_data (task), NULL);
+        g_object_unref (task);
+        return;
+    }
+    radio_command (self, "+CFUN=4", 20, (GAsyncReadyCallback) init_flight_mode_ready, task);
+}
+
+static void
 init_cfun_ready (MMBaseModem  *self,
                  GAsyncResult *res,
                  GTask        *task)
@@ -2185,6 +2258,11 @@ init_cfun_ready (MMBaseModem  *self,
     if (cfun == 4) {
         g_task_return_pointer (task, g_task_get_task_data (task), NULL);
         g_object_unref (task);
+        return;
+    }
+    if (cfun == 1) {
+        mm_base_modem_at_command (self, "+CLCC", 5, FALSE,
+                                  (GAsyncReadyCallback) init_clcc_ready, task);
         return;
     }
     radio_command (self, "+CFUN=4", 20, (GAsyncReadyCallback) init_flight_mode_ready, task);
@@ -3373,6 +3451,40 @@ voice_load_call_list_finish (MMIfaceModemVoice  *self,
     return TRUE;
 }
 
+/* A call that is active or held but unknown was set up before ModemManager
+ * started (a restart during the call). The generic call list handling only
+ * takes new incoming calls (ringing or waiting); these get a call object too,
+ * so that they can be hung up and their audio is followed. */
+static void
+voice_adopt_running_calls (MMBroadbandModemMtkEccci *self,
+                           GList                    *call_info_list)
+{
+    g_autoptr(MMCallList)  calls = NULL;
+    GList                 *l;
+
+    g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &calls, NULL);
+    if (!calls)
+        return;
+    for (l = call_info_list; l; l = g_list_next (l)) {
+        MMCallInfo *info = l->data;
+        MMBaseCall *call;
+
+        if ((info->state != MM_CALL_STATE_ACTIVE && info->state != MM_CALL_STATE_HELD) ||
+            info->direction == MM_CALL_DIRECTION_UNKNOWN ||
+            mm_call_list_get_call_by_index (calls, info->index))
+            continue;
+        mm_obj_msg (self, "call %u was set up before: %s, %s", info->index,
+                    mm_call_direction_get_string (info->direction),
+                    mm_call_state_get_string (info->state));
+        call = voice_create_call (MM_IFACE_MODEM_VOICE (self), info->direction, info->number);
+        mm_base_call_set_index (call, info->index);
+        mm_base_call_change_state (call, info->state, MM_CALL_STATE_REASON_UNKNOWN);
+        mm_base_call_export (call);
+        mm_call_list_add_call (calls, call);
+        g_object_unref (call);
+    }
+}
+
 static void
 parent_voice_load_call_list_ready (MMIfaceModemVoice *_self,
                                    GAsyncResult      *res,
@@ -3395,6 +3507,7 @@ parent_voice_load_call_list_ready (MMIfaceModemVoice *_self,
             (self->priv->inband_calls & (1u << info->index)))
             info->state = MM_CALL_STATE_RINGING_OUT;
     }
+    voice_adopt_running_calls (self, list);
     g_task_return_pointer (task, list, (GDestroyNotify) mm_3gpp_call_info_list_free);
     g_object_unref (task);
 }
@@ -3407,6 +3520,44 @@ voice_load_call_list (MMIfaceModemVoice   *self,
     iface_modem_voice_parent->load_call_list (self,
                                               (GAsyncReadyCallback) parent_voice_load_call_list_ready,
                                               g_task_new (self, NULL, callback, user_data));
+}
+
+/*****************************************************************************/
+/* Voice: support check
+ *
+ * The generic check probes with ATH, which hangs up a call that is running
+ * when ModemManager starts. Voice works on this modem; only +CLCC is checked,
+ * for the periodic call list. */
+
+static gboolean
+voice_check_support_finish (MMIfaceModemVoice  *self,
+                            GAsyncResult       *res,
+                            GError            **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+voice_clcc_check_ready (MMBaseModem  *self,
+                        GAsyncResult *res,
+                        GTask        *task)
+{
+    gboolean clcc;
+
+    clcc = !!mm_base_modem_at_command_finish (self, res, NULL);
+    g_object_set (self, MM_IFACE_MODEM_VOICE_PERIODIC_CALL_LIST_CHECK_DISABLED, !clcc, NULL);
+    g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+voice_check_support (MMIfaceModemVoice   *self,
+                     GAsyncReadyCallback  callback,
+                     gpointer             user_data)
+{
+    mm_base_modem_at_command (MM_BASE_MODEM (self), "+CLCC=?", 3, FALSE,
+                              (GAsyncReadyCallback) voice_clcc_check_ready,
+                              g_task_new (self, NULL, callback, user_data));
 }
 
 /*****************************************************************************/
@@ -3431,6 +3582,9 @@ ecpi_enable_ready (MMBaseModem  *self,
         mm_obj_warn (self, "couldn't enable call progress reports: %s", error->message);
     g_task_return_boolean (task, TRUE);
     g_object_unref (task);
+    /* a call can be running already (ModemManager started anew during a call):
+     * read the calls of the modem once, they are only reported on changes */
+    mm_iface_modem_voice_reload_all_calls (MM_IFACE_MODEM_VOICE (self), NULL, NULL);
 }
 
 static void
@@ -3527,6 +3681,10 @@ finalize (GObject *object)
 {
     MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (object);
 
+    if (self->priv->esims_port) {
+        mm_port_serial_close (MM_PORT_SERIAL (self->priv->esims_port));
+        g_clear_object (&self->priv->esims_port);
+    }
     g_regex_unref (self->priv->pdn_act_regex);
     g_regex_unref (self->priv->eif_regex);
     g_regex_unref (self->priv->ignored_urc_regex);
@@ -3620,6 +3778,8 @@ iface_modem_voice_init (MMIfaceModemVoiceInterface *iface)
 {
     iface_modem_voice_parent = g_type_interface_peek_parent (iface);
 
+    iface->check_support = voice_check_support;
+    iface->check_support_finish = voice_check_support_finish;
     iface->enable_unsolicited_events = voice_enable_unsolicited_events;
     iface->enable_unsolicited_events_finish = voice_enable_unsolicited_events_finish;
     iface->create_call = voice_create_call;
