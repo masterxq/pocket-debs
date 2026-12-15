@@ -29,9 +29,9 @@
  *      A refusal while the modem is not attached for packet service is
  *      retried once after the attach.
  *   4. AT+EPDN=<aid>,"ifst",<class + 16> (class 1 IP, 2 IPV6, 4 IPV4V6),
- *      which may answer +EPDN: <aid>,"new"|"update",<rat>,<transIntfId>,<mtu>
- *      and then the PDN is on ccmni<transIntfId % 100>. Without that line
- *      ccmni<aid> (then ccmni0) is used. Dual SIM: the interface report
+ *      which may answer +EPDN: <aid>,"new",<rat>,<transIntfId>,<mtu>,<type>
+ *      or +EPDN: <aid>,"update",<transIntfId>,<type>. Use the interface
+ *      report or a fresh driver indication. Dual SIM: the interface report
  *      (+EIF) comes on the network channel of the data SIM's modem object
  *      (see mm-broadband-modem-mtk-eccci.c, "Network channels"), usually
  *      before the answer to AT+EAPNACT; without it after a short wait, this
@@ -240,6 +240,15 @@ split_fields (const gchar *line,
         g_strstrip (fields[i]);
     }
     return fields;
+}
+
+static gboolean
+cid_matches (const gchar *field,
+             gint         aid)
+{
+    guint cid;
+
+    return field && mm_get_uint_from_str (field, &cid) && aid >= 0 && cid == (guint) aid;
 }
 
 /* "+CGEV: ME PDN ACT <aid>" inside a response, -1 if none */
@@ -617,7 +626,7 @@ cgcontrdp_ready (MMBaseModem  *modem,
             continue;
         fields = split_fields (lines[i], "+CGCONTRDP:");
         n = g_strv_length (fields);
-        if (n < 1 || !fields[0][0] || atoi (fields[0]) != ctx->aid)
+        if (!cid_matches (fields[0], ctx->aid))
             continue;
 
         had_ipv4 = !!ctx->ipv4;
@@ -675,7 +684,7 @@ cgpaddr_ready (MMBaseModem  *modem,
         if (!g_str_has_prefix (lines[i], "+CGPADDR:"))
             continue;
         fields = split_fields (lines[i], "+CGPADDR:");
-        if (!fields[0] || atoi (fields[0]) != ctx->aid)
+        if (!cid_matches (fields[0], ctx->aid))
             continue;
         for (f = 1; fields[f]; f++)
             take_address (self, ctx, fields[f], "+CGPADDR");
@@ -709,7 +718,8 @@ epdn_addr_ready (MMBaseModem  *modem,
         if (!g_str_has_prefix (lines[i], "+EPDN:"))
             continue;
         fields = split_fields (lines[i], "+EPDN:");
-        if (g_strv_length (fields) < 4 || !g_str_equal (fields[1], "addr"))
+        if (g_strv_length (fields) < 4 || !cid_matches (fields[0], ctx->aid) ||
+            !g_str_equal (fields[1], "addr"))
             continue;
         take_address (self, ctx, fields[3], "+EPDN addr");
     }
@@ -719,8 +729,8 @@ epdn_addr_ready (MMBaseModem  *modem,
 /* --- 4. interface ------------------------------------------------------- */
 
 /*
- * The modem moves every new PDN to the next ccmni (ccmni0, ccmni1, ...) and
- * announces that only to the kernel driver (queue mapping RPC), which keeps
+ * The modem also reports the ccmni index to the kernel driver (queue
+ * mapping RPC). When there is no AT indication, the driver keeps
  * the last one in /sys/module/eccci/parameters/pdn_netif and counts the
  * reports in pdn_seq. -1 when the file is missing (older driver).
  */
@@ -731,55 +741,44 @@ read_eccci_param (const gchar *name)
 {
     g_autofree gchar *path = NULL;
     g_autofree gchar *contents = NULL;
-    gint64            val;
+    guint             val;
 
     path = g_strconcat (ECCCI_PARAMS, name, NULL);
-    if (!g_file_get_contents (path, &contents, NULL, NULL))
+    if (!g_file_get_contents (path, &contents, NULL, NULL) ||
+        !mm_get_uint_from_str (g_strstrip (contents), &val) || val > G_MAXINT)
         return -1;
-    val = g_ascii_strtoll (g_strstrip (contents), NULL, 10);
-    return (val < 0 || val > G_MAXINT) ? -1 : (gint) val;
+    return (gint) val;
 }
 
 static gboolean
 select_data_port (MMBroadbandBearerMtkEccci *self,
                   ConnectContext            *ctx)
 {
-    gint  candidates[4];
-    guint n = 0, n_reported, i;
-    gint  seq;
+    g_autofree gchar *name = NULL;
+    MMPort           *port;
+    gint              netif;
 
-    seq = read_eccci_param ("pdn_seq");
-    if (seq >= 0 && ctx->pdn_seq0 >= 0 && seq != ctx->pdn_seq0) {
-        gint netif = read_eccci_param ("pdn_netif");
-
-        mm_obj_dbg (self, "driver reports the new PDN on ccmni%d", netif);
-        if (netif >= 0)
-            candidates[n++] = netif;
-    } else
-        mm_obj_dbg (self, "no PDN interface report from the driver (seq %d -> %d)",
-                    ctx->pdn_seq0, seq);
+    /* The low two decimal digits identify the interface. The driver's
+     * last report is global, so only use a fresh one without an AT id.
+     * A CID is not an interface index. */
     if (ctx->trans_id >= 0)
-        candidates[n++] = ctx->trans_id % 100;
-    n_reported = n;
-    candidates[n++] = ctx->aid;
-    candidates[n++] = 0;
+        netif = ctx->trans_id % 100;
+    else {
+        gint seq = read_eccci_param ("pdn_seq");
 
-    for (i = 0; i < n; i++) {
-        g_autofree gchar *name = NULL;
-        MMPort           *port;
-
-        name = g_strdup_printf ("ccmni%d", candidates[i]);
-        port = mm_base_modem_peek_port (MM_BASE_MODEM (ctx->modem), name);
-        if (!port || mm_port_get_port_type (port) != MM_PORT_TYPE_NET) {
-            mm_obj_dbg (self, "%s is not a net port of this modem", name);
-            continue;
-        }
-        if (i >= n_reported)
-            mm_obj_dbg (self, "no interface report, assuming %s", name);
-        ctx->data = g_object_ref (port);
-        return TRUE;
+        if (ctx->pdn_seq0 < 0 || seq < 0 || seq - ctx->pdn_seq0 != 1)
+            return FALSE;
+        netif = read_eccci_param ("pdn_netif");
+        if (netif < 0 || read_eccci_param ("pdn_seq") != seq)
+            return FALSE;
+        mm_obj_dbg (self, "driver reports the new PDN on ccmni%d", netif);
     }
-    return FALSE;
+    name = g_strdup_printf ("ccmni%d", netif);
+    port = mm_base_modem_peek_port (MM_BASE_MODEM (ctx->modem), name);
+    if (!port || mm_port_get_port_type (port) != MM_PORT_TYPE_NET)
+        return FALSE;
+    ctx->data = g_object_ref (port);
+    return TRUE;
 }
 
 static void
@@ -796,6 +795,36 @@ eif_up_ready (MMBaseModem  *modem,
     else
         mm_obj_dbg (self, "interface up confirmed to the modem");
     connect_next (task);
+}
+
+/* "update" omits both RAT and MTU. Addresses follow the family field. */
+static gboolean
+parse_epdn_interface (ConnectContext *ctx,
+                      GStrv           fields)
+{
+    guint n = g_strv_length (fields);
+    guint id, type, mtu = 0;
+
+    if (n < 4 || !cid_matches (fields[0], ctx->aid))
+        return FALSE;
+    if (g_str_equal (fields[1], "new")) {
+        if (n < 6 || !mm_get_uint_from_str (fields[3], &id) ||
+            !mm_get_uint_from_str (fields[4], &mtu) ||
+            !mm_get_uint_from_str (fields[5], &type))
+            return FALSE;
+    } else if (g_str_equal (fields[1], "update")) {
+        if (!mm_get_uint_from_str (fields[2], &id) ||
+            !mm_get_uint_from_str (fields[3], &type))
+            return FALSE;
+    } else
+        return FALSE;
+    if (id > G_MAXINT || type > 3)
+        return FALSE;
+    ctx->trans_id = (gint) id;
+    ctx->eif_type = type;
+    if (mtu)
+        ctx->mtu = mtu;
+    return TRUE;
 }
 
 static void
@@ -817,29 +846,20 @@ ifst_ready (MMBaseModem  *modem,
         connect_next (task);
         return;
     }
-    /* +EPDN: <aid>,"new"|"update",<rat>,<transIntfId>,<mtu>,...  or  +EPDN: <aid>,"err",<cause> */
     lines = g_strsplit_set (response, "\r\n", -1);
     for (i = 0; lines[i] && !seen; i++) {
         g_auto(GStrv) fields = NULL;
-        guint         n;
 
         if (!g_str_has_prefix (lines[i], "+EPDN:"))
             continue;
-        seen = TRUE;
         fields = split_fields (lines[i], "+EPDN:");
-        n = g_strv_length (fields);
-        mm_obj_dbg (self, "+EPDN ifst reply: %s", lines[i]);
-        if (n >= 4 && (g_str_equal (fields[1], "new") || g_str_equal (fields[1], "update"))) {
-            ctx->trans_id = atoi (fields[3]);
-            if (n >= 5)
-                ctx->mtu = (guint) atoi (fields[4]);
-        } else if (n >= 2 && g_str_equal (fields[1], "err"))
-            mm_obj_warn (self, "AT+EPDN ifst: error %s", n >= 3 ? fields[2] : "?");
-        else
-            mm_obj_warn (self, "AT+EPDN ifst: unexpected reply '%s'", lines[i]);
+        seen = parse_epdn_interface (ctx, fields);
+        if (!seen && g_strv_length (fields) >= 3 && cid_matches (fields[0], ctx->aid) &&
+            g_str_equal (fields[1], "err"))
+            mm_obj_warn (self, "AT+EPDN ifst: error %s", fields[2]);
     }
     if (!seen)
-        mm_obj_dbg (self, "AT+EPDN=%d,\"ifst\": no +EPDN line in the reply", ctx->aid);
+        mm_obj_dbg (self, "AT+EPDN=%d,\"ifst\": no matching interface in the reply", ctx->aid);
     connect_next (task);
 }
 
@@ -948,21 +968,19 @@ parse_eif (const gchar *response,
     for (i = 0; lines[i]; i++) {
         g_auto(GStrv) f = NULL;
         const gchar  *l = g_strstrip (lines[i]);
+        guint         interface_id, value;
 
         if (!g_str_has_prefix (l, "+EIF:"))
             continue;
-        f = g_strsplit (l + 5, ",", -1);
-        if (g_strv_length (f) < 3)
+        f = split_fields (l, "+EIF:");
+        if (g_strv_length (f) < 3 || !mm_get_uint_from_str (f[0], &interface_id) ||
+            interface_id > G_MAXINT || !mm_get_uint_from_str (f[2], &value))
             continue;
-        g_strstrip (f[0]);
-        g_strstrip (f[1]);
-        g_strstrip (f[2]);
         if (g_str_equal (f[1], "ifup") && *id < 0) {
-            *id = (gint) g_ascii_strtoll (f[0], NULL, 10);
-            *type = (guint) g_ascii_strtoull (f[2], NULL, 10);
-        }
-        else if (g_str_equal (f[1], "mtu"))
-            *mtu = (guint) g_ascii_strtoull (f[2], NULL, 10);
+            *id = (gint) interface_id;
+            *type = value;
+        } else if (g_str_equal (f[1], "mtu") && *id == (gint) interface_id)
+            *mtu = value;
     }
 }
 

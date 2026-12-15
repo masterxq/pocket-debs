@@ -2,32 +2,22 @@ From: masterxq <masterxq@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 10:45:00 +0100
 Subject: [PATCH] notifybypopup: close a notification that was closed before the server answered
 Description:
- The id of a notification is only known when the server answers the Notify
- call. A notification closed before that was not found by close(), and the
- answer registered it afterwards: it stayed shown until the user dismissed
- it, a persistent one with a looping sound for good. A notification deleted
- before the answer was never registered, because the watcher of the call
- was its child.
- .
- Keep the pending calls with their notification and close the notification
- on the server when the answer comes after it was closed. The call no
- longer times out: a shell that needed more than 25 seconds showed the
- notification all the same, and its id was lost with the late answer.
+ A notification closed before Notify returned its id stayed visible.
+ Track pending notifications until the reply and close discarded ones.
+ Keep waiting for persistent notifications even when the shell is busy
+ for longer than the default timeout. A late persistent incoming call
+ can keep ringing indefinitely. Preserve normal timeouts otherwise.
 Forwarded: no
 License: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL (as the patched files)
 Last-Update: 2026-12-15
 ---
- src/notifybypopup.cpp | 31 +++++++++++++++++++++++++------
- src/notifybypopup.h   |  5 +++++
- 2 files changed, 30 insertions(+), 6 deletions(-)
-
 diff --git a/src/notifybypopup.cpp b/src/notifybypopup.cpp
 --- a/src/notifybypopup.cpp
 +++ b/src/notifybypopup.cpp
 @@ -13,6 +13,7 @@
  #include "knotification.h"
  #include "knotificationreplyaction.h"
- 
+
 +#include <limits>
  #include <QDBusConnection>
  #include <QGuiApplication>
@@ -35,7 +25,7 @@ diff --git a/src/notifybypopup.cpp b/src/notifybypopup.cpp
 @@ -90,6 +91,13 @@
          }
      }
- 
+
 +    // The server has not told its id yet: close it when it does.
 +    for (auto it = m_pendingNotifications.begin(); it != m_pendingNotifications.end(); ++it) {
 +        if (it.value() == notification) {
@@ -44,31 +34,36 @@ diff --git a/src/notifybypopup.cpp b/src/notifybypopup.cpp
 +    }
 +
      uint id = m_notifications.key(notification, 0);
- 
+
      if (id == 0) {
-@@ -323,18 +331,29 @@
+@@ -323,18 +331,34 @@
      // CloseOnTimeout => -1 == let the server decide
      int timeout = (notification->flags() & KNotification::Persistent) ? 0 : -1;
- 
-+    // The server shows a notification also when it answers late (a busy shell). Without its id the
-+    // notification could never be closed or updated, so this call has no time limit.
-+    m_dbusInterface.setTimeout(std::numeric_limits<int>::max());
+
++    // A late persistent notification (e.g. a ringing call) can remain
++    // forever without its id. Transient notifications expire on the server.
++    const int previousTimeout = m_dbusInterface.timeout();
++    if (timeout == 0) {
++        m_dbusInterface.setTimeout(std::numeric_limits<int>::max());
++    }
      const QDBusPendingReply<uint> reply = m_dbusInterface.Notify(appCaption, updateId, iconName, title, text, actionList, hintsMap, timeout);
-+    m_dbusInterface.setTimeout(-1);
- 
++    if (timeout == 0) {
++        m_dbusInterface.setTimeout(previousTimeout);
++    }
+
 -    // parent is set to the notification so that no-one ever accesses a dangling pointer on the notificationObject property
 -    QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(reply, notification);
 +    // A notification closed (or deleted, which closes it) before the server answers is closed
 +    // once the answer tells its id; it would stay shown for good otherwise.
 +    QDBusPendingCallWatcher *watcher = new QDBusPendingCallWatcher(reply, this);
 +    m_pendingNotifications.insert(watcher, notification);
- 
+
 -    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, notification](QDBusPendingCallWatcher *watcher) {
 +    QObject::connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
          watcher->deleteLater();
 -        if (!watcher->isError()) {
 -            QDBusPendingReply<uint> reply = *watcher;
-+        KNotification *const notification = m_pendingNotifications.take(watcher);
++        const auto notification = m_pendingNotifications.take(watcher);
 +        if (watcher->isError()) {
 +            qCWarning(LOG_KNOTIFICATIONS) << "Failed to notify" << watcher->error().message();
 +            return;
@@ -81,11 +76,19 @@ diff --git a/src/notifybypopup.cpp b/src/notifybypopup.cpp
 +            m_dbusInterface.CloseNotification(reply.argumentAt<0>());
          }
      });
- 
+
 diff --git a/src/notifybypopup.h b/src/notifybypopup.h
 --- a/src/notifybypopup.h
 +++ b/src/notifybypopup.h
-@@ -87,6 +87,11 @@
+@@ -12,6 +12,7 @@
+ #include "knotificationplugin.h"
+
+ #include "knotifyconfig.h"
++#include <QPointer>
+ #include <QStringList>
+
+ #include "notifications_interface.h"
+@@ -87,6 +88,11 @@
       * we use only ids, this is for fast KNotifications lookup
       */
      QHash<uint, QPointer<KNotification>> m_notifications;
@@ -93,7 +96,7 @@ diff --git a/src/notifybypopup.h b/src/notifybypopup.h
 +     * Notify calls the server has not answered yet, with their notification;
 +     * null once that notification was closed.
 +     */
-+    QHash<QDBusPendingCallWatcher *, KNotification *> m_pendingNotifications;
- 
++    QHash<QDBusPendingCallWatcher *, QPointer<KNotification>> m_pendingNotifications;
+
      org::freedesktop::Notifications m_dbusInterface;
- 
+
