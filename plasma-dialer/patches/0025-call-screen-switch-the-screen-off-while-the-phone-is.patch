@@ -1,0 +1,217 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:50:24 +0100
+Subject: [PATCH] call screen: switch the screen off while the phone is held to the ear
+Description:
+ Claim the proximity sensor of iio-sensor-proxy while a call is placed or
+ answered and the speaker is off, and switch the screen off (DPMS) as long
+ as the sensor reports an object close to it. Without this the cheek
+ operated the call screen: speaker, mute, dial pad with its DTMF tones.
+Forwarded: no
+License: LicenseRef-KDE-Accepted-GPL (src/CMakeLists.txt), LGPL-2.0-or-later (CallPage.qml), as the patched files; new files GPL-2.0-or-later
+Last-Update: 2026-12-15
+---
+ plasma-dialer/src/CMakeLists.txt        |  3 +
+ plasma-dialer/src/proximityscreen.cpp   | 98 +++++++++++++++++++++++++
+ plasma-dialer/src/proximityscreen.h     | 47 ++++++++++++
+ plasma-dialer/src/qml/call/CallPage.qml |  5 ++
+ 4 files changed, 153 insertions(+)
+ create mode 100644 plasma-dialer/src/proximityscreen.cpp
+ create mode 100644 plasma-dialer/src/proximityscreen.h
+
+diff --git a/plasma-dialer/src/CMakeLists.txt b/plasma-dialer/src/CMakeLists.txt
+--- a/plasma-dialer/src/CMakeLists.txt
++++ b/plasma-dialer/src/CMakeLists.txt
+@@ -7,6 +7,7 @@ set(dialer_SRCS
+     contactsapp.cpp
+     lockscreenutils.cpp
+     ongoingcallnotification.cpp
++    proximityscreen.cpp
+     ringtoneutils.cpp
+     simidentities.cpp
+     simutils.cpp
+@@ -53,6 +54,7 @@ qt_target_qml_sources(plasma-dialer QML_FILES
+ find_package(Qt6 ${QT_MIN_VERSION} CONFIG REQUIRED Core Quick Qml QuickControls2 Multimedia)
+ find_package(KF6 ${KF_MIN_VERSION} REQUIRED COMPONENTS Config Crash CoreAddons I18n DBusAddons ModemManagerQt Notifications)
+ find_package(KF6KirigamiAddons 1.3 REQUIRED)
++find_package(KF6Screen REQUIRED)
+ 
+ if (DIALER_BUILD_SHELL_OVERLAY)
+     find_package(Qt6 ${QT_MIN_VERSION} CONFIG REQUIRED Gui WaylandClient)
+@@ -93,6 +95,7 @@ target_link_libraries(plasma-dialer PRIVATE
+     KF6::I18nQml
+     KF6::DBusAddons
+     KF6::Notifications
++    KF6::ScreenDpms
+ )
+ if (DIALER_BUILD_SHELL_OVERLAY)
+     target_link_libraries(plasma-dialer PRIVATE
+diff --git a/plasma-dialer/src/proximityscreen.cpp b/plasma-dialer/src/proximityscreen.cpp
+new file mode 100644
+--- /dev/null
++++ b/plasma-dialer/src/proximityscreen.cpp
+@@ -0,0 +1,98 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "proximityscreen.h"
++
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++
++using namespace Qt::StringLiterals;
++
++static const QString s_service = u"net.hadess.SensorProxy"_s;
++static const QString s_path = u"/net/hadess/SensorProxy"_s;
++static const QString s_properties = u"org.freedesktop.DBus.Properties"_s;
++
++ProximityScreen::ProximityScreen(QObject *parent)
++    : QObject(parent)
++    , m_sensorWatcher(s_service, QDBusConnection::systemBus(), QDBusServiceWatcher::WatchForOwnerChange)
++{
++    QDBusConnection::systemBus().connect(s_service, s_path, s_properties, u"PropertiesChanged"_s, this, SLOT(sensorPropertiesChanged(QString, QVariantMap, QStringList)));
++
++    // a restarted sensor service has forgotten the claim, and the screen must not stay off without a sensor
++    connect(&m_sensorWatcher, &QDBusServiceWatcher::serviceOwnerChanged, this, [this](const QString &, const QString &, const QString &newOwner) {
++        setNear(false);
++        if (m_active && !newOwner.isEmpty()) {
++            claim();
++        }
++    });
++}
++
++ProximityScreen::~ProximityScreen()
++{
++    setActive(false);
++}
++
++bool ProximityScreen::active() const
++{
++    return m_active;
++}
++
++void ProximityScreen::setActive(bool active)
++{
++    if (m_active == active) {
++        return;
++    }
++    m_active = active;
++    if (active) {
++        claim();
++    } else {
++        release();
++        setNear(false);
++    }
++    Q_EMIT activeChanged();
++}
++
++void ProximityScreen::claim()
++{
++    QDBusConnection::systemBus().asyncCall(QDBusMessage::createMethodCall(s_service, s_path, s_service, u"ClaimProximity"_s));
++
++    // the sensor reports changes only; an object may be close already
++    QDBusMessage get = QDBusMessage::createMethodCall(s_service, s_path, s_properties, u"Get"_s);
++    get.setArguments({s_service, u"ProximityNear"_s});
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(get), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++        const QDBusPendingReply<QVariant> reply = *watcher;
++        watcher->deleteLater();
++        if (m_active && reply.isValid()) {
++            setNear(reply.value().toBool());
++        }
++    });
++}
++
++void ProximityScreen::release()
++{
++    QDBusConnection::systemBus().asyncCall(QDBusMessage::createMethodCall(s_service, s_path, s_service, u"ReleaseProximity"_s));
++}
++
++void ProximityScreen::sensorPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated)
++{
++    Q_UNUSED(invalidated)
++    const auto near = changed.constFind(u"ProximityNear"_s);
++    if (m_active && interface == s_service && near != changed.constEnd()) {
++        setNear(near->toBool());
++    }
++}
++
++void ProximityScreen::setNear(bool near)
++{
++    // only a screen switched off here is switched on again
++    if (near == m_screenOff || !m_dpms.isSupported()) {
++        return;
++    }
++    m_screenOff = near;
++    m_dpms.switchMode(near ? KScreen::Dpms::Off : KScreen::Dpms::On);
++}
++
++#include "moc_proximityscreen.cpp"
+diff --git a/plasma-dialer/src/proximityscreen.h b/plasma-dialer/src/proximityscreen.h
+new file mode 100644
+--- /dev/null
++++ b/plasma-dialer/src/proximityscreen.h
+@@ -0,0 +1,47 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <KScreenDpms/Dpms>
++
++#include <QDBusServiceWatcher>
++#include <QObject>
++#include <QVariantMap>
++#include <qqmlregistration.h>
++
++/**
++ * Switches the screen off while the proximity sensor reports an object
++ * close to it, for a call held to the ear: the touch screen then ignores
++ * the cheek. While it is not active the sensor is not claimed.
++ */
++class ProximityScreen : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++
++    Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
++
++public:
++    explicit ProximityScreen(QObject *parent = nullptr);
++    ~ProximityScreen() override;
++
++    bool active() const;
++    void setActive(bool active);
++
++Q_SIGNALS:
++    void activeChanged();
++
++private Q_SLOTS:
++    void sensorPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated);
++
++private:
++    void claim();
++    void release();
++    void setNear(bool near);
++
++    KScreen::Dpms m_dpms;
++    QDBusServiceWatcher m_sensorWatcher;
++    bool m_active = false;
++    bool m_screenOff = false;
++};
+diff --git a/plasma-dialer/src/qml/call/CallPage.qml b/plasma-dialer/src/qml/call/CallPage.qml
+--- a/plasma-dialer/src/qml/call/CallPage.qml
++++ b/plasma-dialer/src/qml/call/CallPage.qml
+@@ -51,6 +51,11 @@ Kirigami.Page {
+         return '' + h + ':' + m + ':' + s;
+     }
+ 
++    // held to the ear the screen is off; on the speaker the phone is looked at
++    ProximityScreen {
++        active: callPage.callControls && !DialerUtils.speakerMode
++    }
++
+     title: i18nc("This is a noun", "Call")
+     // above the lock screen: no way back to the pages of the dialer
+     globalToolBarStyle: applicationWindow().lockscreenMode ? Kirigami.ApplicationHeaderStyle.None : Kirigami.ApplicationHeaderStyle.ToolBar
