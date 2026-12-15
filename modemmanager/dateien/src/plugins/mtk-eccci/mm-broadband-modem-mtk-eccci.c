@@ -20,8 +20,10 @@
  * approved (+EAIC) and single calls hung up (AT+CHLD=1<id>).
  *
  * Dual SIM: the system service runs the 27.010 multiplexer on the AT channel
- * and there is one modem object per SIM (udev: ID_MM_PHYSDEV_UID
- * mtk-eccci-sim1/-sim2, see 77-mm-mtk-eccci.rules). Each has the command
+ * and there is one modem object per SIM slot, also for an empty slot (udev:
+ * ID_MM_PHYSDEV_UID mtk-eccci-sim1/-sim2, see 77-mm-mtk-eccci.rules); the
+ * object of an empty slot stays without SIM (failed, SIM missing) until a SIM
+ * is pushed in (see "SIM hot swap"). Each has the command
  * channel of its SIM as primary and the URC channel as secondary port: the
  * modem sends unsolicited messages only on the URC channel, so every handler
  * goes on both ports. Measured on the device: AT+CFUN=4/1 on the channel of
@@ -79,9 +81,6 @@
 #define SIM_ROLES_FILE   "/run/lisbon-modem/rollen"
 /* Dual SIM: a SIM pulled out or pushed in; lisbon-mdinit then checks which slots have a card */
 #define SIM_CHECK_FILE   "/run/lisbon-modem/karten-pruefen"
-/* Request for another data SIM, handled by lisbon-modem-datensim.path/.service (see "Data SIM") */
-#define DATA_SIM_REQUEST_FILE "/run/lisbon-modem/datensim-wunsch"
-#define DATA_SIM_REQUEST_HOLDOFF 60 /* seconds between two requests of this process */
 /* Messages routed directly to the host (+CMT, +CDS), set for each SIM:
  * nothing goes to a message storage the two SIMs might share */
 #define CNMI_DUAL_SIM    "+CNMI=1,2,2,1,1"
@@ -90,11 +89,13 @@
 #define ERAT_2G          "0"
 #define ERAT_4G          "6,4"
 
-/* Attach APN of the device: first line "<apn> [IP|IPV6|IPV4V6]", the same
- * file the modem tools (lisbon-modem nv protokoll) write. */
-#define APN_CONFIG_FILE  "/etc/lisbon/modem-apn"
-#define APN_DEFAULT      "internet"
-#define APN_DEFAULT_PROT "IP"
+/* Attach APN per SIM, set with the initial EPS bearer settings (see "Attach
+ * APN and APN table"): a key file with one group per SIM (ICCID) and the keys
+ * apn, protocol (IP|IPV6|IPV4V6), user and auth (APN table authtype),
+ * readable by root only. */
+#define APN_STORE_FILE   "/var/lib/lisbon-modem/attach-apn"
+/* PDN type of the attach without settings for the SIM */
+#define APN_DEFAULT_PROT "IPV4V6"
 /* PDN types of all bearers for "any bearer" in the APN table */
 #define PS_ANY_BEARER    "2147483647"
 /* The SMS part of the modem answers ERROR for some seconds after READY */
@@ -160,12 +161,16 @@ struct _MMBroadbandModemMtkEccciPrivate {
     GRegex *eaic_regex;
     GRegex *cmt_regex;
     GRegex *esims_regex;
+    /* URC channel kept open for the slot reports while the modem is not enabled */
+    MMPortSerialAt *esims_port;
     GRegex *sim_urc_regex;
     GRegex *sbp_regex;
     /* a SIM event was handed to ModemManager (the modem object is going away) */
     gboolean sim_event_sent;
     /* the registration on 2G after the modem start was done (or tried) */
     gboolean two_g_done;
+    /* the radio stayed on when this object took the modem: PDNs may still be active */
+    gboolean pdn_inherited;
     gint    eif_id;
     /* outgoing calls (bit = call id) the network plays in-band tones for */
     guint   inband_calls;
@@ -277,7 +282,7 @@ is_phone_only_sim (MMBroadbandModemMtkEccci *self)
 }
 
 /* AT+ERAT value for the network mode of this SIM: netz_telefonkarte for a phone SIM that is not
- * the data SIM (default 2g-einmal: 4G after one registration on 2G, see two_g_needed(); 2g: 2G only),
+ * the data SIM (default 4G; 2g-einmal: 4G after one registration on 2G, see two_g_needed(); 2g: 2G only),
  * netz_datenkarte for the data SIM and every other SIM (default 4G) */
 static const gchar *
 sim_erat (MMBroadbandModemMtkEccci *self)
@@ -293,7 +298,7 @@ sim_erat (MMBroadbandModemMtkEccci *self)
     return ERAT_4G;
 }
 
-/* netz_telefonkarte=2g-einmal (default): the phone SIM registers on 2G once per modem object */
+/* netz_telefonkarte=2g-einmal: the phone SIM registers on 2G once per modem object */
 static gboolean
 sim_two_g_once (MMBroadbandModemMtkEccci *self)
 {
@@ -302,7 +307,7 @@ sim_two_g_once (MMBroadbandModemMtkEccci *self)
     if (!self->priv->sim || !is_phone_only_sim (self))
         return FALSE;
     v = sim_config_get ("netz_telefonkarte");
-    return !v || g_ascii_strcasecmp (v, "2g-einmal") == 0;
+    return v && g_ascii_strcasecmp (v, "2g-einmal") == 0;
 }
 
 /* unsolicited message handler on the primary and (dual SIM: URC channel) secondary AT port */
@@ -374,6 +379,19 @@ mm_broadband_modem_mtk_eccci_pdn_act_take (MMBroadbandModemMtkEccci *self)
     return aid;
 }
 
+gboolean
+mm_broadband_modem_mtk_eccci_get_pdn_inherited (MMBroadbandModemMtkEccci *self)
+{
+    return self->priv->pdn_inherited;
+}
+
+void
+mm_broadband_modem_mtk_eccci_set_pdn_inherited (MMBroadbandModemMtkEccci *self,
+                                                gboolean                  inherited)
+{
+    self->priv->pdn_inherited = inherited;
+}
+
 /*****************************************************************************/
 /* +EIF interface reports
  *
@@ -385,13 +403,18 @@ mm_broadband_modem_mtk_eccci_pdn_act_take (MMBroadbandModemMtkEccci *self)
  * connected bearer means its PDN is gone (deactivated by the network or from
  * another channel): the bearer is disconnected. */
 
+typedef struct {
+    gint     id;
+    gboolean owned;
+} EifIfdownContext;
+
 static void
-bearer_eif_ifdown (MMBaseBearer *bearer,
-                   gpointer      id)
+bearer_eif_ifdown (MMBaseBearer     *bearer,
+                   EifIfdownContext *ctx)
 {
-    if (MM_IS_BROADBAND_BEARER_MTK_ECCCI (bearer))
-        mm_broadband_bearer_mtk_eccci_eif_ifdown (MM_BROADBAND_BEARER_MTK_ECCCI (bearer),
-                                                  (gint) GPOINTER_TO_UINT (id));
+    if (MM_IS_BROADBAND_BEARER_MTK_ECCCI (bearer) &&
+        mm_broadband_bearer_mtk_eccci_eif_ifdown (MM_BROADBAND_BEARER_MTK_ECCCI (bearer), ctx->id))
+        ctx->owned = TRUE;
 }
 
 static void
@@ -419,13 +442,30 @@ eif_received (MMPortSerialAt           *port,
             self->priv->eif_mtu = val;
     } else {
         g_autoptr(MMBearerList) list = NULL;
+        EifIfdownContext        ctx = { (gint) id, FALSE };
 
         /* ifdown */
         if (self->priv->eif_id == (gint) id)
             self->priv->eif_id = -1;
         g_object_get (self, MM_IFACE_MODEM_BEARER_LIST, &list, NULL);
         if (list)
-            mm_bearer_list_foreach (list, (MMBearerListForeachFunc) bearer_eif_ifdown, GUINT_TO_POINTER (id));
+            mm_bearer_list_foreach (list, (MMBearerListForeachFunc) bearer_eif_ifdown, &ctx);
+        /* The interface of a PDN no bearer knows, e.g. one set up before
+         * ModemManager started: confirmed as down all the same, else the
+         * modem keeps its interface in use and moves the next PDNs to
+         * ccmni interfaces further up. */
+        if (!ctx.owned) {
+            g_autofree gchar *cmd = NULL;
+            MMPortSerialAt   *at;
+
+            at = self->priv->nw_cmd ? self->priv->nw_cmd : mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
+            if (at) {
+                mm_obj_msg (self, "interface %u of an unknown PDN went down: confirmed", id);
+                cmd = g_strdup_printf ("+EIF=%u,\"ifst\",\"down\",0", id);
+                mm_base_modem_at_command_full (MM_BASE_MODEM (self), MM_IFACE_PORT_AT (at), cmd, 5,
+                                               FALSE, FALSE, NULL, NULL, NULL);
+            }
+        }
     }
 }
 
@@ -986,9 +1026,11 @@ sbp_received (MMPortSerialAt           *port,
  * only when ModemManager has no usable SIM (e.g. the push-in report came
  * while the modem object was being created anew). Other causes are only
  * logged. The serial ports stay open while the modem has no SIM, so a SIM
- * pushed in later is seen as well. In dual SIM mode a SIM pulled out or
- * pushed in is also passed on to the system service (SIM_CHECK_FILE): the
- * number of SIMs may have changed, and with it the modem objects. */
+ * pushed in later is seen as well; the modem object of an empty slot (failed,
+ * nothing to disable) is probed anew at once. A SIM pulled out or pushed in
+ * is also passed on to the system service (SIM_CHECK_FILE), from the modem
+ * object of an empty slot as well: the number of SIMs may have changed, and
+ * with it the roles of the SIMs. */
 
 static gboolean
 modem_setup_sim_hot_swap_finish (MMIfaceModem  *self,
@@ -997,6 +1039,8 @@ modem_setup_sim_hot_swap_finish (MMIfaceModem  *self,
 {
     return g_task_propagate_boolean (G_TASK (res), error);
 }
+
+static void modem_cleanup_sim_hot_swap (MMIfaceModem *_self);
 
 static void
 esims_received (MMPortSerialAt           *port,
@@ -1019,7 +1063,8 @@ esims_received (MMPortSerialAt           *port,
         event = (cause == 12 || (cause == 29 && state == MM_MODEM_STATE_FAILED));
     mm_obj_info (self, "SIM slot report: %s, cause %u%s", present ? "SIM present" : "no SIM", cause,
                  event ? (self->priv->sim_event_sent ? " (SIM event already handled)" : ": SIM changed") : "");
-    if (self->priv->sim && (cause == 11 || cause == 12)) {
+    /* the system service checks the slots (also for a SIM pushed into an empty slot, cause 29) */
+    if (cause == 11 || cause == 12 || event) {
         g_autoptr(GError) error = NULL;
 
         if (!g_file_set_contents (SIM_CHECK_FILE, "", 0, &error))
@@ -1028,6 +1073,13 @@ esims_received (MMPortSerialAt           *port,
     if (!event || self->priv->sim_event_sent)
         return;
     self->priv->sim_event_sent = TRUE;
+    /* a failed modem (no SIM) has nothing to disable: probed anew right away */
+    if (state == MM_MODEM_STATE_FAILED) {
+        modem_cleanup_sim_hot_swap (MM_IFACE_MODEM (self));
+        mm_base_modem_set_reprobe (MM_BASE_MODEM (self), TRUE);
+        mm_base_modem_set_valid (MM_BASE_MODEM (self), FALSE);
+        return;
+    }
     mm_iface_modem_process_sim_event (MM_IFACE_MODEM (self));
 }
 
@@ -1051,6 +1103,20 @@ esims_enable_ready (MMBaseModem  *_self,
         mm_obj_warn (self, "SIM hot swap: ports not kept open: %s", error->message);
         g_clear_error (&error);
     }
+    /* That context holds the primary port only. The reports come on the URC
+     * channel (secondary port), and the modem sends the URCs of a SIM only
+     * while all its channels are open: without a SIM (modem not enabled) a
+     * SIM pushed in was never reported. */
+    if (!self->priv->esims_port) {
+        MMPortSerialAt *port = mm_base_modem_get_port_secondary (MM_BASE_MODEM (self));
+
+        if (port && !mm_port_serial_open (MM_PORT_SERIAL (port), &error)) {
+            mm_obj_warn (self, "SIM hot swap: URC channel not kept open: %s", error->message);
+            g_clear_error (&error);
+            g_clear_object (&port);
+        }
+        self->priv->esims_port = port;
+    }
     g_task_return_boolean (task, TRUE);
     g_object_unref (task);
 }
@@ -1072,6 +1138,10 @@ modem_cleanup_sim_hot_swap (MMIfaceModem *_self)
 
     add_urc_handler (self, self->priv->esims_regex, NULL);
     mm_broadband_modem_sim_hot_swap_ports_context_reset (MM_BROADBAND_MODEM (self));
+    if (self->priv->esims_port) {
+        mm_port_serial_close (MM_PORT_SERIAL (self->priv->esims_port));
+        g_clear_object (&self->priv->esims_port);
+    }
 }
 
 /*****************************************************************************/
@@ -1096,7 +1166,41 @@ modem_cleanup_sim_hot_swap (MMIfaceModem *_self)
  * from its provider database) adds a second entry instead of replacing it:
  * changing the attach APN entry while attached cost the LTE packet service
  * on the device, and with a wrong APN the modem fell back to 2G without
- * packet service until it was restarted. */
+ * packet service until it was restarted.
+ *
+ * The attach APN is set per SIM with the initial EPS bearer settings
+ * (NetworkManager sets them from the connection before it connects): they
+ * are kept in APN_STORE_FILE under the ICCID of the SIM. ModemManager
+ * switches the radio off (AT+CFUN=4) before it sets them and back on
+ * afterwards, so the new attach APN goes to the modem with the packet service
+ * set-up of the next power-up, as at every start; settings equal to the
+ * stored ones are skipped. Without settings for the SIM the attach APN is
+ * empty: the network attaches with the default APN of the subscription, and
+ * the APN table has no attach entry. Some networks refuse a data
+ * connection with another APN than the attach APN (+CME ERROR: 4102 on
+ * AT+EAPNACT); a connection with the attach APN reuses the PDN of the attach,
+ * whatever credentials it gives. MM compares user and auth but ignores the
+ * password for initial EPS settings. Keep the password in NetworkManager
+ * only. Neither user nor password is given to the modem for the
+ * attach: with PAP/CHAP credentials of a provider database in the attach APN
+ * entry the network did not take the LTE attach and the modem fell back to 2G
+ * after some 45 s, with the same APN without credentials it attached at once. */
+
+typedef struct {
+    gchar *apn;
+    gchar *protocol;
+    gchar *user;
+    guint  auth;
+} AttachSettings;
+
+static void
+attach_settings_clear (AttachSettings *s)
+{
+    g_clear_pointer (&s->apn, g_free);
+    g_clear_pointer (&s->protocol, g_free);
+    g_clear_pointer (&s->user, g_free);
+    s->auth = 0;
+}
 
 static gboolean
 apn_name_usable (const gchar *apn)
@@ -1109,36 +1213,69 @@ apn_name_usable (const gchar *apn)
     return TRUE;
 }
 
-/* attach APN from the configuration file, else the default */
-static void
-read_apn_config (gchar **apn,
-                 gchar **protocol)
+/* IP, IPV6 or IPV4V6 (static strings), NULL for anything else */
+static const gchar *
+protocol_name (const gchar *p)
 {
-    g_autofree gchar *contents = NULL;
-    g_auto(GStrv)     fields = NULL;
-    gchar            *nl;
+    if (!p)
+        return NULL;
+    if (g_ascii_strcasecmp (p, "IP") == 0)
+        return "IP";
+    if (g_ascii_strcasecmp (p, "IPV6") == 0)
+        return "IPV6";
+    if (g_ascii_strcasecmp (p, "IPV4V6") == 0)
+        return "IPV4V6";
+    return NULL;
+}
 
-    *apn = g_strdup (APN_DEFAULT);
-    *protocol = g_strdup (APN_DEFAULT_PROT);
-    if (!g_file_get_contents (APN_CONFIG_FILE, &contents, NULL, NULL))
-        return;
-    nl = strchr (contents, '\n');
-    if (nl)
-        *nl = '\0';
-    fields = g_strsplit_set (g_strstrip (contents), " \t", -1);
-    if (!fields[0] || !apn_name_usable (fields[0]))
-        return;
-    g_free (*apn);
-    *apn = g_strdup (fields[0]);
-    if (fields[1]) {
-        gchar *p = g_ascii_strup (fields[1], -1);
+static gchar *
+sim_iccid (MMBroadbandModemMtkEccci *self)
+{
+    g_autoptr(MMBaseSim)  sim = NULL;
+    const gchar          *iccid = NULL;
 
-        if (g_str_equal (p, "IP") || g_str_equal (p, "IPV6") || g_str_equal (p, "IPV4V6")) {
-            g_free (*protocol);
-            *protocol = p;
-        } else
-            g_free (p);
+    g_object_get (self, MM_IFACE_MODEM_SIM, &sim, NULL);
+    if (sim)
+        iccid = mm_gdbus_sim_get_sim_identifier (MM_GDBUS_SIM (sim));
+    return (iccid && iccid[0]) ? g_strdup (iccid) : NULL;
+}
+
+/* attach APN of the SIM of this modem object: stored for its ICCID, else none */
+static void
+read_attach_settings (MMBroadbandModemMtkEccci *self,
+                      AttachSettings           *s)
+{
+    g_autoptr(GKeyFile)  store = g_key_file_new ();
+    g_autofree gchar    *iccid = sim_iccid (self);
+    g_autofree gchar    *apn = NULL;
+    g_autofree gchar    *protocol = NULL;
+    memset (s, 0, sizeof (*s));
+    if (iccid && g_key_file_load_from_file (store, APN_STORE_FILE, G_KEY_FILE_NONE, NULL) &&
+        (apn = g_key_file_get_string (store, iccid, "apn", NULL)) && apn_name_usable (apn)) {
+        protocol = g_key_file_get_string (store, iccid, "protocol", NULL);
+        s->apn = g_steal_pointer (&apn);
+        s->protocol = g_strdup (protocol_name (protocol) ? protocol_name (protocol) : APN_DEFAULT_PROT);
+        s->user = g_key_file_get_string (store, iccid, "user", NULL);
+        s->auth = g_key_file_get_integer (store, iccid, "auth", NULL);
+        return;
     }
+    s->apn = g_strdup ("");
+    s->protocol = g_strdup (APN_DEFAULT_PROT);
+}
+
+/* the attach APN of this modem object as it will be set at the next power-up */
+static void
+load_attach_settings (MMBroadbandModemMtkEccci *self)
+{
+    AttachSettings s;
+
+    read_attach_settings (self, &s);
+    g_free (self->priv->ia_apn);
+    g_free (self->priv->ia_protocol);
+    /* the credentials are not given to the modem for the attach */
+    self->priv->ia_apn = g_steal_pointer (&s.apn);
+    self->priv->ia_protocol = g_steal_pointer (&s.protocol);
+    attach_settings_clear (&s);
 }
 
 gboolean
@@ -1147,10 +1284,8 @@ mm_broadband_modem_mtk_eccci_get_attach_apn (MMBroadbandModemMtkEccci  *self,
                                              const gchar              **protocol)
 {
     /* not powered up by this plugin yet: the configured APN */
-    if (!self->priv->ia_apn) {
-        g_clear_pointer (&self->priv->ia_protocol, g_free);
-        read_apn_config (&self->priv->ia_apn, &self->priv->ia_protocol);
-    }
+    if (!self->priv->ia_apn)
+        load_attach_settings (self);
     *apn = self->priv->ia_apn;
     *protocol = self->priv->ia_protocol;
     return self->priv->table_loaded;
@@ -1203,11 +1338,190 @@ mm_broadband_modem_mtk_eccci_apn_table_commands (MMBroadbandModemMtkEccci *self,
     cmds = g_ptr_array_new_with_free_func (g_free);
     g_ptr_array_add (cmds, g_strdup ("+EAPNLOCK=1"));
     g_ptr_array_add (cmds, g_strdup ("+EAPNSET"));
-    add_apn_entry (cmds, ia_apn, ia_protocol, NULL, NULL, 0);
-    if (apn && g_ascii_strcasecmp (apn, ia_apn) != 0)
+    /* the attach APN entry without credentials, see above */
+    if (ia_apn[0])
+        add_apn_entry (cmds, ia_apn, ia_protocol, NULL, NULL, 0);
+    if (apn && apn[0] && g_ascii_strcasecmp (apn, ia_apn) != 0)
         add_apn_entry (cmds, apn, protocol, user, password, authtype);
     g_ptr_array_add (cmds, g_strdup ("+EAPNLOCK=0"));
     return cmds;
+}
+
+/* bearer properties of attach settings */
+static MMBearerProperties *
+attach_properties (const gchar *apn,
+                   const gchar *protocol,
+                   const gchar *user,
+                   guint        auth)
+{
+    MMBearerProperties *props = mm_bearer_properties_new ();
+    MMBearerIpFamily    family = MM_BEARER_IP_FAMILY_IPV4;
+
+    if (g_strcmp0 (protocol, "IPV6") == 0)
+        family = MM_BEARER_IP_FAMILY_IPV6;
+    else if (g_strcmp0 (protocol, "IPV4V6") == 0)
+        family = MM_BEARER_IP_FAMILY_IPV4V6;
+    /* no APN (the default APN of the network) is no APN in the settings, as requested */
+    if (apn && apn[0])
+        mm_bearer_properties_set_apn (props, apn);
+    mm_bearer_properties_set_ip_type (props, family);
+    if (user && user[0]) {
+        mm_bearer_properties_set_user (props, user);
+        mm_bearer_properties_set_allowed_auth (props, auth == 1 ? MM_BEARER_ALLOWED_AUTH_PAP :
+                                                      auth == 2 ? MM_BEARER_ALLOWED_AUTH_CHAP :
+                                                      auth == 3 ? (MM_BEARER_ALLOWED_AUTH_PAP | MM_BEARER_ALLOWED_AUTH_CHAP) :
+                                                                  MM_BEARER_ALLOWED_AUTH_NONE);
+    }
+    return props;
+}
+
+/* Initial EPS bearer settings (3GPP interface): the attach APN of the SIM for the next power-up */
+static MMBearerProperties *
+modem_3gpp_load_initial_eps_bearer_settings_finish (MMIfaceModem3gpp  *self,
+                                                    GAsyncResult      *res,
+                                                    GError           **error)
+{
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
+static void
+modem_3gpp_load_initial_eps_bearer_settings (MMIfaceModem3gpp    *self,
+                                             GAsyncReadyCallback  callback,
+                                             gpointer             user_data)
+{
+    GTask          *task = g_task_new (self, NULL, callback, user_data);
+    AttachSettings  s;
+
+    read_attach_settings (MM_BROADBAND_MODEM_MTK_ECCCI (self), &s);
+    g_task_return_pointer (task, attach_properties (s.apn, s.protocol, s.user, s.auth), g_object_unref);
+    attach_settings_clear (&s);
+    g_object_unref (task);
+}
+
+static gboolean
+modem_3gpp_set_initial_eps_bearer_settings_finish (MMIfaceModem3gpp  *self,
+                                                   GAsyncResult      *res,
+                                                   GError           **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+modem_3gpp_set_initial_eps_bearer_settings (MMIfaceModem3gpp    *_self,
+                                            MMBearerProperties  *config,
+                                            GAsyncReadyCallback  callback,
+                                            gpointer             user_data)
+{
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (_self);
+    GTask                    *task = g_task_new (self, NULL, callback, user_data);
+    g_autoptr(GKeyFile)       store = g_key_file_new ();
+    g_autoptr(GError)         error = NULL;
+    g_autofree gchar         *iccid = sim_iccid (self);
+    g_autofree gchar         *data = NULL;
+    const gchar              *apn = mm_bearer_properties_get_apn (config);
+    const gchar              *user = mm_bearer_properties_get_user (config);
+    const gchar              *protocol;
+    MMBearerAllowedAuth       auth = mm_bearer_properties_get_allowed_auth (config);
+    guint                     authtype;
+    gsize                     len;
+    gboolean                  stored;
+
+    if (!iccid) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                 "no SIM: the attach APN is kept per SIM");
+        g_object_unref (task);
+        return;
+    }
+    if (apn && apn[0] && !apn_name_usable (apn)) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_INVALID_ARGS,
+                                 "APN contains characters the modem cannot take");
+        g_object_unref (task);
+        return;
+    }
+    switch (mm_bearer_properties_get_ip_type (config)) {
+    case MM_BEARER_IP_FAMILY_IPV4:
+        protocol = "IP";
+        break;
+    case MM_BEARER_IP_FAMILY_IPV6:
+        protocol = "IPV6";
+        break;
+    case MM_BEARER_IP_FAMILY_IPV4V6:
+    case MM_BEARER_IP_FAMILY_NONE:
+    case MM_BEARER_IP_FAMILY_ANY:
+    default:
+        protocol = "IPV4V6";
+        break;
+    }
+    /* authtype: 0 none, 1 PAP, 2 CHAP, 3 PAP or CHAP */
+    if (!user || !user[0] || auth == MM_BEARER_ALLOWED_AUTH_NONE)
+        authtype = 0;
+    else if (auth == MM_BEARER_ALLOWED_AUTH_PAP)
+        authtype = 1;
+    else if (auth == MM_BEARER_ALLOWED_AUTH_CHAP)
+        authtype = 2;
+    else
+        authtype = 3;
+
+    if (!g_key_file_load_from_file (store, APN_STORE_FILE, G_KEY_FILE_NONE, &error)) {
+        if (!g_error_matches (error, G_FILE_ERROR, G_FILE_ERROR_NOENT)) {
+            g_task_return_error (task, g_steal_pointer (&error));
+            g_object_unref (task);
+            return;
+        }
+        g_clear_error (&error);
+    }
+    /* Replace only this SIM, leaving other SIMs untouched. */
+    g_key_file_remove_group (store, iccid, NULL);
+    if (apn && apn[0]) {
+        g_key_file_set_string (store, iccid, "apn", apn);
+        g_key_file_set_string (store, iccid, "protocol", protocol);
+        g_key_file_set_string (store, iccid, "user", user ? user : "");
+        g_key_file_set_integer (store, iccid, "auth", (gint) authtype);
+    }
+    data = g_key_file_to_data (store, &len, NULL);
+    /* The group names identify SIMs. Keep the file private. */
+    G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    stored = g_file_set_contents_full (APN_STORE_FILE, data, (gssize) len, G_FILE_SET_CONTENTS_CONSISTENT, 0600, &error);
+    G_GNUC_END_IGNORE_DEPRECATIONS
+    if (!stored) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                 "attach APN not stored: %s", error->message);
+        g_object_unref (task);
+        return;
+    }
+    mm_obj_msg (self, "attach APN of the SIM: '%s' (%s), set at the next power-up",
+                (apn && apn[0]) ? mm_log_str_personal_info (apn) : "network default", protocol);
+    g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+/* Initial EPS bearer (3GPP interface): the attach APN set at the last power-up */
+static MMBearerProperties *
+modem_3gpp_load_initial_eps_bearer_finish (MMIfaceModem3gpp  *self,
+                                           GAsyncResult      *res,
+                                           GError           **error)
+{
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
+static void
+modem_3gpp_load_initial_eps_bearer (MMIfaceModem3gpp    *_self,
+                                    GAsyncReadyCallback  callback,
+                                    gpointer             user_data)
+{
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (_self);
+    GTask                    *task = g_task_new (self, NULL, callback, user_data);
+
+    if (!self->priv->table_loaded) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                 "packet service not set up yet");
+        g_object_unref (task);
+        return;
+    }
+    g_task_return_pointer (task,
+                           attach_properties (self->priv->ia_apn, self->priv->ia_protocol, NULL, 0),
+                           g_object_unref);
+    g_object_unref (task);
 }
 
 /*****************************************************************************/
@@ -1235,12 +1549,14 @@ typedef struct {
     guint   timeout;
     gint64  first;    /* monotonic time of the first attempt */
     guint   attempts;
+    gboolean check_calls;
 } RadioCommand;
 
 static GQueue   radio_queue = G_QUEUE_INIT;
 static gboolean radio_busy;
 
 static void radio_queue_run (void);
+static gboolean call_running (MMBroadbandModemMtkEccci *self);
 
 static gboolean
 is_radio_command (const gchar *cmd)
@@ -1301,6 +1617,35 @@ radio_command_ready (MMBaseModem  *self,
     radio_queue_run ();
 }
 
+/* Only a successful CLCC with no entries permits automatic power-down.
+ * Check at dispatch, including retries, rather than when queueing the command. */
+static void
+radio_check_calls_ready (MMBaseModem  *self,
+                         GAsyncResult *res,
+                         RadioCommand *rc)
+{
+    g_autoptr(GError) error = NULL;
+    const gchar      *response;
+
+    response = mm_base_modem_at_command_finish (self, res, &error);
+    if (!error && response && !response[strspn (response, " \t\r\n")] &&
+        !call_running (MM_BROADBAND_MODEM_MTK_ECCCI (self))) {
+        mm_base_modem_at_command (self, rc->cmd, rc->timeout, FALSE,
+                                  (GAsyncReadyCallback) radio_command_ready, rc);
+        return;
+    }
+
+    radio_busy = FALSE;
+    if (error)
+        g_task_return_new_error (rc->task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                 "call status unknown: %s", error->message);
+    else
+        g_task_return_new_error (rc->task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                 "call list is not empty");
+    radio_command_free (rc);
+    radio_queue_run ();
+}
+
 static void
 radio_queue_run (void)
 {
@@ -1311,6 +1656,11 @@ radio_queue_run (void)
     radio_busy = TRUE;
     if (!rc->attempts++)
         rc->first = g_get_monotonic_time ();
+    if (rc->check_calls) {
+        mm_base_modem_at_command (MM_BASE_MODEM (g_task_get_source_object (rc->task)), "+CLCC", 5, FALSE,
+                                  (GAsyncReadyCallback) radio_check_calls_ready, rc);
+        return;
+    }
     mm_base_modem_at_command (MM_BASE_MODEM (g_task_get_source_object (rc->task)), rc->cmd, rc->timeout, FALSE,
                               (GAsyncReadyCallback) radio_command_ready, rc);
 }
@@ -1319,6 +1669,7 @@ static void
 radio_command (MMBaseModem         *self,
                const gchar         *cmd,
                guint                timeout,
+               gboolean             check_calls,
                GAsyncReadyCallback  callback,
                gpointer             user_data)
 {
@@ -1327,6 +1678,7 @@ radio_command (MMBaseModem         *self,
     rc->task = g_task_new (self, NULL, callback, user_data);
     rc->cmd = g_strdup (cmd);
     rc->timeout = timeout;
+    rc->check_calls = check_calls;
     g_queue_push_tail (&radio_queue, rc);
     radio_queue_run ();
 }
@@ -1343,6 +1695,7 @@ typedef struct {
     guint      two_g_polls;
     /* data SIM with the 2G registration: AT+EDALLOW=1 after it */
     gboolean   edallow_deferred;
+    gboolean   keep_radio_on;
 } PowerUpContext;
 
 static void
@@ -1536,9 +1889,13 @@ emdver_ready (MMBaseModem  *self,
  * (AT+ERAT=0 with the radio off, AT+CFUN=1, registration, AT+ERAT back),
  * both worked until the next modem start, also from LTE. This is done
  * here only for SIMs of the networks listed below and,
- * in dual SIM mode, for the phone SIM with netz_telefonkarte=2g-einmal, and
- * only once per modem object (modem start, ModemManager start, which
- * includes a switch of the data SIM, new SIM).
+ * in dual SIM mode, for the phone SIM when netz_telefonkarte=2g-einmal is
+ * set, and only once per modem object (modem start, ModemManager start,
+ * which includes a switch of the data SIM, new SIM). It is not the default
+ * for every phone SIM: while one SIM registers on 2G and returns to LTE,
+ * the other SIM missed about half of the calls that came within the first
+ * seconds after its own registration (10 of 21 calls missed, none of 12
+ * without the 2G registration of the other SIM).
  * AT+ERAT goes back to the value read before (usually 6,4).
  * All radio commands go through the radio queue (see "Radio commands"): in
  * dual SIM mode the end of this registration often falls on the radio
@@ -1603,7 +1960,12 @@ two_g_finish (GTask *task)
         mm_base_modem_at_command (self, "+EDALLOW=1", 10, FALSE, (GAsyncReadyCallback) two_g_edallow_ready, task);
         return;
     }
-    radio_command (self, "+CFUN=1", 20, (GAsyncReadyCallback) radio_on_ready, task);
+    if (ctx->keep_radio_on) {
+        g_task_return_boolean (task, TRUE);
+        g_object_unref (task);
+        return;
+    }
+    radio_command (self, "+CFUN=1", 20, FALSE, (GAsyncReadyCallback) radio_on_ready, task);
 }
 
 static void
@@ -1633,11 +1995,12 @@ two_g_radio_off_ready (MMBaseModem  *self,
     /* AT+ERAT only with the radio off */
     if (!radio_command_finish (self, res, &error)) {
         mm_obj_warn (self, "2G registration: radio not off (%s), radio access stays at 2G", error->message);
+        ctx->keep_radio_on = g_error_matches (error, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE);
         two_g_finish (task);
         return;
     }
     cmd = g_strdup_printf ("+ERAT=%s", ctx->erat_restore);
-    radio_command (self, cmd, 10, (GAsyncReadyCallback) two_g_erat_restore_ready, task);
+    radio_command (self, cmd, 10, FALSE, (GAsyncReadyCallback) two_g_erat_restore_ready, task);
 }
 
 static void two_g_poll (GTask *task);
@@ -1645,7 +2008,7 @@ static void two_g_poll (GTask *task);
 static void
 two_g_restore (GTask *task)
 {
-    radio_command (MM_BASE_MODEM (g_task_get_source_object (task)), "+CFUN=4", 20,
+    radio_command (MM_BASE_MODEM (g_task_get_source_object (task)), "+CFUN=4", 20, TRUE,
                    (GAsyncReadyCallback) two_g_radio_off_ready, task);
 }
 
@@ -1716,7 +2079,7 @@ two_g_erat0_ready (MMBaseModem  *self,
         two_g_finish (task);
         return;
     }
-    radio_command (self, "+CFUN=1", 20, (GAsyncReadyCallback) two_g_radio_on_2g_ready, task);
+    radio_command (self, "+CFUN=1", 20, FALSE, (GAsyncReadyCallback) two_g_radio_on_2g_ready, task);
 }
 
 static void
@@ -1738,7 +2101,7 @@ two_g_erat_query_ready (MMBaseModem  *self,
         return;
     }
     ctx->erat_restore = g_strdup_printf ("%u,%u", f[2], f[3]);
-    radio_command (self, "+ERAT=0", 10, (GAsyncReadyCallback) two_g_erat0_ready, task);
+    radio_command (self, "+ERAT=0", 10, FALSE, (GAsyncReadyCallback) two_g_erat0_ready, task);
 }
 
 static void
@@ -1764,7 +2127,7 @@ power_up_step (GTask *task)
         const gchar *next = g_ptr_array_index (ctx->cmds, ctx->next++);
 
         if (is_radio_command (next))
-            radio_command (MM_BASE_MODEM (self), next, 10, (GAsyncReadyCallback) setup_command_ready, task);
+            radio_command (MM_BASE_MODEM (self), next, 10, FALSE, (GAsyncReadyCallback) setup_command_ready, task);
         else
             mm_base_modem_at_command (MM_BASE_MODEM (self), next, 10, FALSE,
                                       (GAsyncReadyCallback) setup_command_ready, task);
@@ -1813,10 +2176,8 @@ modem_power_up (MMIfaceModem        *_self,
     ctx = g_new0 (PowerUpContext, 1);
     g_task_set_task_data (task, ctx, (GDestroyNotify) power_up_context_free);
 
-    /* the attach APN is read again at every power-up */
-    g_clear_pointer (&self->priv->ia_apn, g_free);
-    g_clear_pointer (&self->priv->ia_protocol, g_free);
-    read_apn_config (&self->priv->ia_apn, &self->priv->ia_protocol);
+    /* the attach APN of the SIM is read again at every power-up */
+    load_attach_settings (self);
     g_clear_pointer (&self->priv->table_extra, g_free);
     self->priv->table_loaded = FALSE;
 
@@ -1874,7 +2235,8 @@ modem_power_up (MMIfaceModem        *_self,
  *
  * The radio follows the enabled state of the modem in ModemManager (and so
  * the WWAN setting of NetworkManager). Whatever state the modem came up
- * with, it starts in flight mode (AT+CFUN=4) until ModemManager enables it. */
+ * with, it starts in flight mode (AT+CFUN=4) until ModemManager enables it,
+ * unless a call is running or its status is unknown. */
 
 static gpointer
 initialization_started_finish (MMBroadbandModem  *self,
@@ -1891,9 +2253,12 @@ init_flight_mode_ready (MMBaseModem  *self,
 {
     g_autoptr(GError) error = NULL;
 
-    if (!radio_command_finish (self, res, &error))
+    if (!radio_command_finish (self, res, &error)) {
         mm_obj_warn (self, "couldn't switch to flight mode: %s", error->message);
-    else
+        /* The flight mode would have deactivated the PDNs a previous
+         * ModemManager left active. */
+        MM_BROADBAND_MODEM_MTK_ECCCI (self)->priv->pdn_inherited = TRUE;
+    } else
         mm_obj_dbg (self, "flight mode until the modem is enabled");
     g_task_return_pointer (task, g_task_get_task_data (task), NULL);
     g_object_unref (task);
@@ -1905,15 +2270,11 @@ init_cfun_ready (MMBaseModem  *self,
                  GTask        *task)
 {
     const gchar *response;
-    guint        cfun = 1;
+    guint        cfun = G_MAXUINT;
 
     response = mm_base_modem_at_command_finish (self, res, NULL);
-    if (response) {
-        const gchar *p = strstr (response, "+CFUN:");
-
-        if (p)
-            cfun = (guint) atoi (p + 6);
-    }
+    if (response && g_str_has_prefix (response, "+CFUN:"))
+        mm_get_uint_from_str (mm_strip_tag (response, "+CFUN:"), &cfun);
     /* The modem boots with AT+CFUN=0: minimum functionality, SIM powered off
      * (AT+CPIN? answers +CME ERROR: 14). Only flight mode keeps the SIM
      * reachable, so everything but 4 is switched to it. */
@@ -1922,7 +2283,7 @@ init_cfun_ready (MMBaseModem  *self,
         g_object_unref (task);
         return;
     }
-    radio_command (self, "+CFUN=4", 20, (GAsyncReadyCallback) init_flight_mode_ready, task);
+    radio_command (self, "+CFUN=4", 20, cfun != 0, (GAsyncReadyCallback) init_flight_mode_ready, task);
 }
 
 static void
@@ -2120,26 +2481,8 @@ bearer_new_ready (GObject      *source,
 /*****************************************************************************/
 /* Data SIM (dual SIM)
  *
- * Only the modem object of the data SIM has the net ports (and the network
- * channels), so only it can connect. The data SIM is chosen by hand, never
- * automatically. The user interface (Settings, mobile network page of a
- * SIM, "Mobile Data") has no data SIM choice of its own: switching mobile
- * data on for a SIM sets autoconnect on a NetworkManager connection bound to
- * that SIM and connects it on that SIM's modem object. A connection request
- * on the modem object of the other SIM is therefore taken as the user's
- * choice: it is refused here, and the slot is written to
- * DATA_SIM_REQUEST_FILE, which starts lisbon-modem-datensim.service
- * (lisbon-modem datensim-wunsch). That service waits for running calls to
- * end, makes the SIM the data SIM (/etc/lisbon/modem-sim, datenkarte=),
- * leaves exactly the connections of that SIM with autoconnect and restarts
- * ModemManager, which probes both modem objects anew with the net ports on
- * the new data SIM; NetworkManager then connects it by itself. Nothing is
- * requested during a call on this modem object, more than once a minute,
- * or with datensim_oberflaeche=aus. Connections of the other SIM keep no
- * autoconnect, and every connection of a SIM is bound to the modem object of
- * its slot with gsm.device-id (lisbon-modem sees to both at every switch), so
- * NetworkManager does not ask on its own, also not before it has read the
- * SIM of a new modem object (see "Model" below). */
+ * Only the data SIM owns the network ports. An activation on another
+ * modem can be an automatic retry. Never change roles from this path. */
 
 static void
 call_running_cb (MMBaseCall *call,
@@ -2161,33 +2504,6 @@ call_running (MMBroadbandModemMtkEccci *self)
     return busy;
 }
 
-static const gchar *
-data_sim_request (MMBroadbandModemMtkEccci *self)
-{
-    static gint64     last;
-    g_autofree gchar *setting = NULL;
-    g_autofree gchar *contents = NULL;
-    g_autoptr(GError) error = NULL;
-    gint64            now = g_get_monotonic_time ();
-
-    setting = sim_config_get ("datensim_oberflaeche");
-    if (setting && g_ascii_strcasecmp (setting, "aus") == 0)
-        return "switching the data SIM from a connection request is off (datensim_oberflaeche=aus)";
-    if (call_running (self))
-        return "a call is running";
-    if (last && now - last < DATA_SIM_REQUEST_HOLDOFF * G_USEC_PER_SEC)
-        return "a switch was requested less than a minute ago";
-    contents = g_strdup_printf ("%u\n", self->priv->sim);
-    if (!g_file_set_contents (DATA_SIM_REQUEST_FILE, contents, -1, &error)) {
-        mm_obj_warn (self, "data SIM request not written: %s", error->message);
-        return "the request could not be written";
-    }
-    last = now;
-    mm_obj_msg (self, "connection requested on SIM %u, which is not the data SIM (slot %u): "
-                "switching the data SIM", self->priv->sim, data_sim ());
-    return NULL;
-}
-
 static void
 modem_create_bearer (MMIfaceModem        *self,
                      MMBearerProperties  *props,
@@ -2198,14 +2514,10 @@ modem_create_bearer (MMIfaceModem        *self,
 
     /* dual SIM: only the data SIM has the net ports */
     if (modem->priv->sim && modem->priv->sim != data_sim ()) {
-        const gchar *why;
-
-        why = data_sim_request (modem);
         g_task_report_new_error (self, callback, user_data, modem_create_bearer,
                                  MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
-                                 why ? "SIM %u is not the data SIM (slot %u), not switched: %s"
-                                     : "SIM %u is not the data SIM (slot %u): switching, the modem objects come back in about a minute%s",
-                                 modem->priv->sim, data_sim (), why ? why : "");
+                                 "SIM %u is not the data SIM (slot %u)",
+                                 modem->priv->sim, data_sim ());
         return;
     }
     mm_obj_dbg (self, "creating MTK ECCCI bearer...");
@@ -2220,9 +2532,8 @@ modem_create_bearer (MMIfaceModem        *self,
 /* Packet service attach (3GPP interface). Simple.Connect (NetworkManager,
  * "Mobile Daten" in the settings) waits for the packet service and asks for an
  * attach before it creates a bearer. The SIM that is not the data SIM never
- * attaches (AT+EDALLOW=0), so a connection request on it ended there and never
- * reached modem_create_bearer(): take it as the wish to switch the data SIM
- * here as well, without sending AT+CGATT=1. */
+ * attaches (AT+EDALLOW=0). Reject the retry without sending AT+CGATT=1
+ * or requesting a role change. */
 
 static gboolean
 modem_3gpp_set_packet_service_state_finish (MMIfaceModem3gpp  *self,
@@ -2257,12 +2568,9 @@ modem_3gpp_set_packet_service_state (MMIfaceModem3gpp              *self,
 
     if (modem->priv->sim && modem->priv->sim != data_sim () &&
         state == MM_MODEM_3GPP_PACKET_SERVICE_STATE_ATTACHED) {
-        const gchar *why = data_sim_request (modem);
-
         g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
-                                 why ? "SIM %u is not the data SIM (slot %u), not switched: %s"
-                                     : "SIM %u is not the data SIM (slot %u): switching, the modem objects come back in about a minute%s",
-                                 modem->priv->sim, data_sim (), why ? why : "");
+                                 "SIM %u is not the data SIM (slot %u)",
+                                 modem->priv->sim, data_sim ());
         g_object_unref (task);
         return;
     }
@@ -2323,10 +2631,10 @@ modem_load_model (MMIfaceModem        *self,
 
 /*****************************************************************************/
 /* SIM slots (Modem interface): in dual SIM mode each modem object serves
- * exactly one of the two slots. The SIM slot list has both slots, the SIM
- * object of this modem object in its own slot and none in the other one,
- * which belongs to the other modem object; the own slot is the primary
- * slot. Clients can show the slot number this way and list every SIM once.
+ * exactly one of the two slots, also while the slot is empty. The SIM slot
+ * list has both slots, the SIM object of this modem object in its own slot
+ * (none while it is empty) and none in the other one, which belongs to the
+ * other modem object; the own slot is the primary slot. Clients can show the slot number this way and list every SIM once.
  * The primary slot cannot be changed (no set_primary_sim_slot). Single SIM
  * mode has no slot list: which slot holds the card is not known here. */
 
@@ -2373,16 +2681,40 @@ parent_create_sim_ready (GObject      *source,
     GPtrArray                *slots;
     guint                     i;
 
+    /* an empty slot (no SIM object) is still the slot of this modem object */
     sim = iface_modem_parent->create_sim_finish (MM_IFACE_MODEM (self), res, &error);
     if (!sim) {
-        g_task_return_error (task, error);
-        g_object_unref (task);
-        return;
+        mm_obj_dbg (self, "no SIM in slot %u: %s", self->priv->sim, error->message);
+        g_clear_error (&error);
     }
     slots = g_ptr_array_new_full (SIM_SLOT_COUNT, (GDestroyNotify) sim_slot_free);
     for (i = 1; i <= SIM_SLOT_COUNT; i++)
-        g_ptr_array_add (slots, i == self->priv->sim ? g_object_ref (sim) : NULL);
-    g_object_unref (sim);
+        g_ptr_array_add (slots, (sim && i == self->priv->sim) ? g_object_ref (sim) : NULL);
+    g_clear_object (&sim);
+    g_task_return_pointer (task, slots, (GDestroyNotify) g_ptr_array_unref);
+    g_object_unref (task);
+}
+
+/* an empty slot gets no SIM object: AT+CPIN? answers +CME ERROR: 10 (SIM not inserted) */
+static void
+sim_slots_cpin_ready (MMBaseModem  *_self,
+                      GAsyncResult *res,
+                      GTask        *task)
+{
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (_self);
+    g_autoptr(GError)         error = NULL;
+    GPtrArray                *slots;
+    guint                     i;
+
+    if (mm_base_modem_at_command_finish (_self, res, &error) ||
+        !g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_SIM_NOT_INSERTED)) {
+        iface_modem_parent->create_sim (MM_IFACE_MODEM (self), (GAsyncReadyCallback) parent_create_sim_ready, task);
+        return;
+    }
+    mm_obj_info (self, "SIM slot %u is empty", self->priv->sim);
+    slots = g_ptr_array_new_full (SIM_SLOT_COUNT, (GDestroyNotify) sim_slot_free);
+    for (i = 1; i <= SIM_SLOT_COUNT; i++)
+        g_ptr_array_add (slots, NULL);
     g_task_return_pointer (task, slots, (GDestroyNotify) g_ptr_array_unref);
     g_object_unref (task);
 }
@@ -2400,9 +2732,77 @@ modem_load_sim_slots (MMIfaceModem        *_self,
                                  "single SIM mode: SIM slot not known");
         return;
     }
-    iface_modem_parent->create_sim (_self, (GAsyncReadyCallback) parent_create_sim_ready,
-                                    g_task_new (self, NULL, callback, user_data));
+    mm_base_modem_at_command (MM_BASE_MODEM (self), "+CPIN?", 5, FALSE,
+                              (GAsyncReadyCallback) sim_slots_cpin_ready,
+                              g_task_new (self, NULL, callback, user_data));
 }
+
+#if defined WITH_SUSPEND_RESUME
+/* Resume synchronization: ModemManager takes a failed modem without SIM for a
+ * modem with a new SIM (unlock state unknown) and probes it again at every
+ * resume, also while the slot stays empty. The modem object of an empty slot
+ * stays as it is while AT+CPIN? reports no SIM; with a SIM it is synchronized
+ * (and probed again) as usual. */
+
+static gboolean
+modem_sync_finish (MMBaseModem   *self,
+                   GAsyncResult  *res,
+                   GError       **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+parent_sync_ready (MMBaseModem  *self,
+                   GAsyncResult *res,
+                   GTask        *task)
+{
+    GError *error = NULL;
+
+    if (!MM_BASE_MODEM_CLASS (mm_broadband_modem_mtk_eccci_parent_class)->sync_finish (self, res, &error))
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+sync_cpin_ready (MMBaseModem  *self,
+                 GAsyncResult *res,
+                 GTask        *task)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!mm_base_modem_at_command_finish (self, res, &error) &&
+        g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_SIM_NOT_INSERTED)) {
+        mm_obj_dbg (self, "SIM slot still empty, nothing to synchronize");
+        g_task_return_boolean (task, TRUE);
+        g_object_unref (task);
+        return;
+    }
+    MM_BASE_MODEM_CLASS (mm_broadband_modem_mtk_eccci_parent_class)->sync (
+        self, g_task_get_cancellable (task), (GAsyncReadyCallback) parent_sync_ready, task);
+}
+
+static void
+modem_sync (MMBaseModem         *self,
+            GCancellable        *cancellable,
+            GAsyncReadyCallback  callback,
+            gpointer             user_data)
+{
+    g_autoptr(MMBaseSim) sim = NULL;
+    MMModemState         state = MM_MODEM_STATE_UNKNOWN;
+    GTask               *task = g_task_new (self, cancellable, callback, user_data);
+
+    g_object_get (self, MM_IFACE_MODEM_SIM, &sim, MM_IFACE_MODEM_STATE, &state, NULL);
+    if (sim || state != MM_MODEM_STATE_FAILED) {
+        MM_BASE_MODEM_CLASS (mm_broadband_modem_mtk_eccci_parent_class)->sync (
+            self, cancellable, (GAsyncReadyCallback) parent_sync_ready, task);
+        return;
+    }
+    mm_base_modem_at_command (self, "+CPIN?", 5, FALSE, (GAsyncReadyCallback) sync_cpin_ready, task);
+}
+#endif
 
 /*****************************************************************************/
 /* Register in network (3GPP interface): wait for the network
@@ -2570,7 +2970,14 @@ modem_power_down (MMIfaceModem        *self,
                   GAsyncReadyCallback  callback,
                   gpointer             user_data)
 {
-    radio_command (MM_BASE_MODEM (self), "+CFUN=4", 20, callback, user_data);
+    MMModemState state = MM_MODEM_STATE_UNKNOWN;
+
+    /* Updating the initial EPS bearer temporarily powers down an enabled
+     * modem. Explicit disable has its own call teardown in ModemManager. */
+    g_object_get (self, MM_IFACE_MODEM_STATE, &state, NULL);
+    radio_command (MM_BASE_MODEM (self), "+CFUN=4", 20,
+                   state != MM_MODEM_STATE_DISABLING && state != MM_MODEM_STATE_DISABLED,
+                   callback, user_data);
 }
 
 /*****************************************************************************/
@@ -3016,6 +3423,40 @@ voice_load_call_list_finish (MMIfaceModemVoice  *self,
     return TRUE;
 }
 
+/* A call that is active or held but unknown was set up before ModemManager
+ * started (a restart during the call). The generic call list handling only
+ * takes new incoming calls (ringing or waiting); these get a call object too,
+ * so that they can be hung up and their audio is followed. */
+static void
+voice_adopt_running_calls (MMBroadbandModemMtkEccci *self,
+                           GList                    *call_info_list)
+{
+    g_autoptr(MMCallList)  calls = NULL;
+    GList                 *l;
+
+    g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &calls, NULL);
+    if (!calls)
+        return;
+    for (l = call_info_list; l; l = g_list_next (l)) {
+        MMCallInfo *info = l->data;
+        MMBaseCall *call;
+
+        if ((info->state != MM_CALL_STATE_ACTIVE && info->state != MM_CALL_STATE_HELD) ||
+            info->direction == MM_CALL_DIRECTION_UNKNOWN ||
+            mm_call_list_get_call_by_index (calls, info->index))
+            continue;
+        mm_obj_msg (self, "call %u was set up before: %s, %s", info->index,
+                    mm_call_direction_get_string (info->direction),
+                    mm_call_state_get_string (info->state));
+        call = voice_create_call (MM_IFACE_MODEM_VOICE (self), info->direction, info->number);
+        mm_base_call_set_index (call, info->index);
+        mm_base_call_change_state (call, info->state, MM_CALL_STATE_REASON_UNKNOWN);
+        mm_base_call_export (call);
+        mm_call_list_add_call (calls, call);
+        g_object_unref (call);
+    }
+}
+
 static void
 parent_voice_load_call_list_ready (MMIfaceModemVoice *_self,
                                    GAsyncResult      *res,
@@ -3038,6 +3479,20 @@ parent_voice_load_call_list_ready (MMIfaceModemVoice *_self,
             (self->priv->inband_calls & (1u << info->index)))
             info->state = MM_CALL_STATE_RINGING_OUT;
     }
+    /* MM updates Voice.Calls on additions and deletions. Also publish the
+     * first confirmed empty list after restart: the initial bus value is
+     * indistinguishable from an unqueried modem. Never overwrite a list
+     * already published by an intervening call event. */
+    if (!list) {
+        MmGdbusModemVoice *voice = NULL;
+        const gchar *empty[] = { NULL };
+
+        g_object_get (self, MM_IFACE_MODEM_VOICE_DBUS_SKELETON, &voice, NULL);
+        if (voice && !mm_gdbus_modem_voice_get_calls (voice))
+            mm_gdbus_modem_voice_set_calls (voice, empty);
+        g_clear_object (&voice);
+    }
+    voice_adopt_running_calls (self, list);
     g_task_return_pointer (task, list, (GDestroyNotify) mm_3gpp_call_info_list_free);
     g_object_unref (task);
 }
@@ -3050,6 +3505,44 @@ voice_load_call_list (MMIfaceModemVoice   *self,
     iface_modem_voice_parent->load_call_list (self,
                                               (GAsyncReadyCallback) parent_voice_load_call_list_ready,
                                               g_task_new (self, NULL, callback, user_data));
+}
+
+/*****************************************************************************/
+/* Voice: support check
+ *
+ * The generic check probes with ATH, which hangs up a call that is running
+ * when ModemManager starts. Voice works on this modem; only +CLCC is checked,
+ * for the periodic call list. */
+
+static gboolean
+voice_check_support_finish (MMIfaceModemVoice  *self,
+                            GAsyncResult       *res,
+                            GError            **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+voice_clcc_check_ready (MMBaseModem  *self,
+                        GAsyncResult *res,
+                        GTask        *task)
+{
+    gboolean clcc;
+
+    clcc = !!mm_base_modem_at_command_finish (self, res, NULL);
+    g_object_set (self, MM_IFACE_MODEM_VOICE_PERIODIC_CALL_LIST_CHECK_DISABLED, !clcc, NULL);
+    g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+voice_check_support (MMIfaceModemVoice   *self,
+                     GAsyncReadyCallback  callback,
+                     gpointer             user_data)
+{
+    mm_base_modem_at_command (MM_BASE_MODEM (self), "+CLCC=?", 3, FALSE,
+                              (GAsyncReadyCallback) voice_clcc_check_ready,
+                              g_task_new (self, NULL, callback, user_data));
 }
 
 /*****************************************************************************/
@@ -3074,6 +3567,9 @@ ecpi_enable_ready (MMBaseModem  *self,
         mm_obj_warn (self, "couldn't enable call progress reports: %s", error->message);
     g_task_return_boolean (task, TRUE);
     g_object_unref (task);
+    /* a call can be running already (ModemManager started anew during a call):
+     * read the calls of the modem once, they are only reported on changes */
+    mm_iface_modem_voice_reload_all_calls (MM_IFACE_MODEM_VOICE (self), NULL, NULL);
 }
 
 static void
@@ -3170,6 +3666,10 @@ finalize (GObject *object)
 {
     MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (object);
 
+    if (self->priv->esims_port) {
+        mm_port_serial_close (MM_PORT_SERIAL (self->priv->esims_port));
+        g_clear_object (&self->priv->esims_port);
+    }
     g_regex_unref (self->priv->pdn_act_regex);
     g_regex_unref (self->priv->eif_regex);
     g_regex_unref (self->priv->ignored_urc_regex);
@@ -3214,10 +3714,13 @@ iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface)
     iface->register_in_network_finish = modem_3gpp_register_in_network_finish;
     iface->set_packet_service_state = modem_3gpp_set_packet_service_state;
     iface->set_packet_service_state_finish = modem_3gpp_set_packet_service_state_finish;
-    /* the generic implementation writes +CGDCONT; NULL makes the D-Bus
-     * method report "unsupported" */
-    iface->set_initial_eps_bearer_settings = NULL;
-    iface->set_initial_eps_bearer_settings_finish = NULL;
+    /* the attach APN per SIM instead of the generic +CGDCONT profiles (see "Attach APN and APN table") */
+    iface->load_initial_eps_bearer = modem_3gpp_load_initial_eps_bearer;
+    iface->load_initial_eps_bearer_finish = modem_3gpp_load_initial_eps_bearer_finish;
+    iface->load_initial_eps_bearer_settings = modem_3gpp_load_initial_eps_bearer_settings;
+    iface->load_initial_eps_bearer_settings_finish = modem_3gpp_load_initial_eps_bearer_settings_finish;
+    iface->set_initial_eps_bearer_settings = modem_3gpp_set_initial_eps_bearer_settings;
+    iface->set_initial_eps_bearer_settings_finish = modem_3gpp_set_initial_eps_bearer_settings_finish;
 }
 
 static void
@@ -3260,6 +3763,8 @@ iface_modem_voice_init (MMIfaceModemVoiceInterface *iface)
 {
     iface_modem_voice_parent = g_type_interface_peek_parent (iface);
 
+    iface->check_support = voice_check_support;
+    iface->check_support_finish = voice_check_support_finish;
     iface->enable_unsolicited_events = voice_enable_unsolicited_events;
     iface->enable_unsolicited_events_finish = voice_enable_unsolicited_events_finish;
     iface->create_call = voice_create_call;
@@ -3274,6 +3779,10 @@ mm_broadband_modem_mtk_eccci_class_init (MMBroadbandModemMtkEccciClass *klass)
     MMBroadbandModemClass *broadband_modem_class = MM_BROADBAND_MODEM_CLASS (klass);
 
     object_class->finalize = finalize;
+#if defined WITH_SUSPEND_RESUME
+    MM_BASE_MODEM_CLASS (klass)->sync = modem_sync;
+    MM_BASE_MODEM_CLASS (klass)->sync_finish = modem_sync_finish;
+#endif
     broadband_modem_class->setup_ports = setup_ports;
     broadband_modem_class->initialization_started = initialization_started;
     broadband_modem_class->initialization_started_finish = initialization_started_finish;

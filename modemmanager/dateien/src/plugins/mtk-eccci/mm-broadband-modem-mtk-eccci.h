@@ -59,6 +59,14 @@ void mm_broadband_modem_mtk_eccci_pdn_act_watch (MMBroadbandModemMtkEccci *self,
                                                  MMPortSerialAt           *port);
 gint mm_broadband_modem_mtk_eccci_pdn_act_take  (MMBroadbandModemMtkEccci *self);
 
+/* PDNs left active by a previous ModemManager: this object took the modem
+ * with the radio on (a call was running, no flight mode at initialization).
+ * AT+EAPNACT=1 fails with +CME ERROR: 5847 for an APN whose PDN is still
+ * active, until that PDN is deactivated. Reset once they are deactivated. */
+gboolean mm_broadband_modem_mtk_eccci_get_pdn_inherited (MMBroadbandModemMtkEccci *self);
+void     mm_broadband_modem_mtk_eccci_set_pdn_inherited (MMBroadbandModemMtkEccci *self,
+                                                         gboolean                  inherited);
+
 /* Last "+EIF: <id>, ifup, <type>" (and its MTU) not yet taken and not
  * brought down again, also from before the AT+EAPNACT. FALSE: none. */
 gboolean mm_broadband_modem_mtk_eccci_eif_take (MMBroadbandModemMtkEccci *self,
@@ -67,9 +75,10 @@ gboolean mm_broadband_modem_mtk_eccci_eif_take (MMBroadbandModemMtkEccci *self,
                                                 guint                    *mtu);
 
 /* Attach APN ("<apn>", protocol "IP", "IPV6" or "IPV4V6"): the one the modem
- * was set up with at power-up, else the configured one (/etc/lisbon/modem-apn,
- * default "internet" "IP"). Returns TRUE when the modem's APN table holds it
- * as loaded at power-up (no further table write needed). */
+ * was set up with at power-up, else the one for the SIM (stored per SIM, else
+ * /etc/lisbon/modem-apn, default "internet" "IP"). Returns TRUE when the
+ * modem's APN table holds it as loaded at power-up (no further table write
+ * needed). */
 gboolean mm_broadband_modem_mtk_eccci_get_attach_apn (MMBroadbandModemMtkEccci  *self,
                                                       const gchar              **apn,
                                                       const gchar              **protocol);
