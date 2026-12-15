@@ -282,7 +282,7 @@ is_phone_only_sim (MMBroadbandModemMtkEccci *self)
 }
 
 /* AT+ERAT value for the network mode of this SIM: netz_telefonkarte for a phone SIM that is not
- * the data SIM (default 2g-einmal: 4G after one registration on 2G, see two_g_needed(); 2g: 2G only),
+ * the data SIM (default 4G; 2g-einmal: 4G after one registration on 2G, see two_g_needed(); 2g: 2G only),
  * netz_datenkarte for the data SIM and every other SIM (default 4G) */
 static const gchar *
 sim_erat (MMBroadbandModemMtkEccci *self)
@@ -298,7 +298,7 @@ sim_erat (MMBroadbandModemMtkEccci *self)
     return ERAT_4G;
 }
 
-/* netz_telefonkarte=2g-einmal (default): the phone SIM registers on 2G once per modem object */
+/* netz_telefonkarte=2g-einmal: the phone SIM registers on 2G once per modem object */
 static gboolean
 sim_two_g_once (MMBroadbandModemMtkEccci *self)
 {
@@ -307,7 +307,7 @@ sim_two_g_once (MMBroadbandModemMtkEccci *self)
     if (!self->priv->sim || !is_phone_only_sim (self))
         return FALSE;
     v = sim_config_get ("netz_telefonkarte");
-    return !v || g_ascii_strcasecmp (v, "2g-einmal") == 0;
+    return v && g_ascii_strcasecmp (v, "2g-einmal") == 0;
 }
 
 /* unsolicited message handler on the primary and (dual SIM: URC channel) secondary AT port */
@@ -1889,9 +1889,13 @@ emdver_ready (MMBaseModem  *self,
  * (AT+ERAT=0 with the radio off, AT+CFUN=1, registration, AT+ERAT back),
  * both worked until the next modem start, also from LTE. This is done
  * here only for SIMs of the networks listed below and,
- * in dual SIM mode, for the phone SIM with netz_telefonkarte=2g-einmal, and
- * only once per modem object (modem start, ModemManager start, which
- * includes a switch of the data SIM, new SIM).
+ * in dual SIM mode, for the phone SIM when netz_telefonkarte=2g-einmal is
+ * set, and only once per modem object (modem start, ModemManager start,
+ * which includes a switch of the data SIM, new SIM). It is not the default
+ * for every phone SIM: while one SIM registers on 2G and returns to LTE,
+ * the other SIM missed about half of the calls that came within the first
+ * seconds after its own registration (10 of 21 calls missed, none of 12
+ * without the 2G registration of the other SIM).
  * AT+ERAT goes back to the value read before (usually 6,4).
  * All radio commands go through the radio queue (see "Radio commands"): in
  * dual SIM mode the end of this registration often falls on the radio
