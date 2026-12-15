@@ -33,11 +33,7 @@ Description:
  CellularModem: networkType, the radio access technology as named in the
  network-mobile-<strength>-<type> icons.
  .
- While mobile data moves to another SIM, dataModem is the modem chosen
- with setDataModem() until it is connected (at most two minutes,
- dataModemSwitching), also while modems disappear and come back; the
- choice is kept by the SIM identifier. errorOccurred passes on the errors
- of every modem. Enabling mobile data on a modem without a connection that
+ errorOccurred passes on the errors of every modem. Enabling mobile data on a modem without a connection that
  can be used with its SIM adds one with the APN of the provider of the SIM
  (as addDetectedProfileSettings(), which now returns whether settings were
  found) and reports an error when none is known; enabling it on a modem
@@ -552,9 +548,9 @@ Last-Update: 2026-11-25
  #include "cellularmodem.h"
  #include "cellularsim.h"
 +#include "simidentities.h"
- 
+
  #include "plasma_nm_cellular.h"
- 
+
 +#include <NetworkManagerQt/GsmSetting>
 +#include <NetworkManagerQt/ModemDevice>
 +
@@ -563,26 +559,18 @@ Last-Update: 2026-11-25
  CellularModemList::CellularModemList(QObject *parent)
      : QObject{parent}
  {
-@@ -17,6 +23,15 @@ CellularModemList::CellularModemList(QObject *parent)
- 
+@@ -17,6 +23,7 @@ CellularModemList::CellularModemList(QObject *parent)
+
      connect(ModemManager::notifier(), &ModemManager::Notifier::modemAdded, this, &CellularModemList::updateModemList);
      connect(ModemManager::notifier(), &ModemManager::Notifier::modemRemoved, this, &CellularModemList::updateModemList);
 +    connect(SimIdentities::instance(), &SimIdentities::changed, this, &CellularModemList::updateDefaultModem);
-+
-+    // a modem that does not connect within two minutes is no longer shown as the one for mobile data
-+    m_requestedDataSimTimer.setSingleShot(true);
-+    m_requestedDataSimTimer.setInterval(std::chrono::minutes(2));
-+    connect(&m_requestedDataSimTimer, &QTimer::timeout, this, [this]() {
-+        setRequestedDataSim(QString());
-+        updateDataModem();
-+    });
  }
- 
+
  QList<CellularModem *> CellularModemList::modems() const
-@@ -32,6 +47,191 @@ CellularModem *CellularModemList::primaryModem() const
+@@ -32,6 +39,133 @@ CellularModem *CellularModemList::primaryModem() const
      return nullptr;
  }
- 
+
 +CellularModem *CellularModemList::dataModem() const
 +{
 +    return m_dataModem;
@@ -594,127 +582,69 @@ Last-Update: 2026-11-25
 +        return;
 +    }
 +    // enabling mobile data on a modem disables it on the other ones
-+    setRequestedDataSim(modem->simIdentifier());
 +    modem->setMobileDataEnabled(true);
 +    updateDataModem();
 +}
 +
-+bool CellularModemList::dataModemSwitching() const
-+{
-+    return !m_requestedDataSim.isEmpty();
-+}
-+
-+void CellularModemList::setRequestedDataSim(const QString &simIdentifier)
-+{
-+    if (m_requestedDataSim == simIdentifier) {
-+        return;
-+    }
-+    m_requestedDataSim = simIdentifier;
-+    if (simIdentifier.isEmpty()) {
-+        m_requestedDataSimTimer.stop();
-+    } else {
-+        m_requestedDataSimTimer.start();
-+    }
-+    Q_EMIT dataModemSwitchingChanged();
-+}
-+
-+static bool isActivating(CellularModem *modem)
-+{
-+    const auto nmModem = modem->nmModemDevice();
-+    if (!nmModem) {
-+        return false;
-+    }
-+    const auto state = nmModem->state();
-+    return state >= NetworkManager::Device::Preparing && state <= NetworkManager::Device::Activated;
-+}
-+
-+static bool hasConnectionBoundToSim(CellularModem *modem, bool autoconnectOnly)
-+{
-+    const auto nmModem = modem->nmModemDevice();
-+    const QString simId = modem->simIdentifier();
-+    if (!nmModem || simId.isEmpty()) {
-+        return false;
-+    }
-+    for (const auto &con : nmModem->availableConnections()) {
-+        const auto gsmSetting = con->settings()->setting(NetworkManager::Setting::Gsm).dynamicCast<NetworkManager::GsmSetting>();
-+        if (gsmSetting && gsmSetting->simId() == simId && (!autoconnectOnly || con->settings()->autoconnect())) {
-+            return true;
-+        }
-+    }
-+    return false;
-+}
-+
-+static QDateTime lastUsed(CellularModem *modem)
-+{
-+    QDateTime latest;
-+    const auto nmModem = modem->nmModemDevice();
-+    if (!nmModem) {
-+        return latest;
-+    }
-+    for (const auto &con : nmModem->availableConnections()) {
-+        const QDateTime timestamp = con->settings()->timestamp();
-+        if (!timestamp.isNull() && (latest.isNull() || timestamp > latest)) {
-+            latest = timestamp;
-+        }
-+    }
-+    return latest;
-+}
-+
 +void CellularModemList::updateDataModem()
 +{
-+    CellularModem *dataModem = nullptr;
++    CellularModem *connected = nullptr;
++    CellularModem *activating = nullptr;
++    CellularModem *bound = nullptr;
++    CellularModem *automatic = nullptr;
++    CellularModem *recent = nullptr;
++    CellularModem *firstSim = nullptr;
++    QDateTime latest;
 +
-+    // the modem chosen for mobile data, until it is connected
-+    if (!m_requestedDataSim.isEmpty()) {
-+        for (auto modem : std::as_const(m_modemList)) {
-+            if (modem->simIdentifier() == m_requestedDataSim) {
-+                dataModem = modem;
++    for (auto modem : std::as_const(m_modemList)) {
++        const auto device = modem->nmModemDevice();
++        if (device) {
++            const auto state = device->state();
++            if (state == NetworkManager::Device::Activated) {
++                connected = modem;
 +                break;
 +            }
++            if (!activating && state >= NetworkManager::Device::Preparing && state < NetworkManager::Device::Activated) {
++                activating = modem;
++            }
 +        }
-+        if (dataModem && dataModem->nmModemDevice() && dataModem->nmModemDevice()->state() == NetworkManager::Device::Activated) {
-+            setRequestedDataSim(QString());
++        if (activating || bound || !modem->hasSim()) {
++            continue;
 +        }
-+    }
-+    // the modem that is connected or connecting
-+    if (!dataModem) {
-+        for (auto modem : std::as_const(m_modemList)) {
-+            if (isActivating(modem)) {
-+                dataModem = modem;
-+                break;
++        if (!firstSim) {
++            firstSim = modem;
++        }
++        const bool enabled = modem->mobileDataEnabled();
++        if (enabled && !automatic) {
++            automatic = modem;
++        }
++        if (!device) {
++            continue;
++        }
++        const auto simId = modem->simIdentifier();
++        for (const auto &connection : device->availableConnections()) {
++            const auto settings = connection->settings();
++            if (enabled && !simId.isEmpty() && settings->autoconnect()) {
++                const auto gsm = settings->setting(NetworkManager::Setting::Gsm).dynamicCast<NetworkManager::GsmSetting>();
++                if (gsm && gsm->simId() == simId) {
++                    bound = modem;
++                    break;
++                }
++            }
++            if (settings->timestamp() > latest) {
++                latest = settings->timestamp();
++                recent = modem;
 +            }
 +        }
 +    }
-+    // the modem that connects by itself, with a connection bound to its SIM first
-+    if (!dataModem) {
-+        for (auto modem : std::as_const(m_modemList)) {
-+            if (modem->mobileDataEnabled() && hasConnectionBoundToSim(modem, true)) {
-+                dataModem = modem;
-+                break;
-+            }
++
++    // A live connection takes precedence over a requested or remembered SIM.
++    auto dataModem = primaryModem();
++    for (auto candidate : {connected, activating, bound, automatic, recent, firstSim}) {
++        if (candidate) {
++            dataModem = candidate;
++            break;
 +        }
-+    }
-+    if (!dataModem) {
-+        for (auto modem : std::as_const(m_modemList)) {
-+            if (modem->mobileDataEnabled()) {
-+                dataModem = modem;
-+                break;
-+            }
-+        }
-+    }
-+    // mobile data is off: the modem used last, then the first one
-+    if (!dataModem) {
-+        QDateTime latest;
-+        for (auto modem : std::as_const(m_modemList)) {
-+            const QDateTime timestamp = lastUsed(modem);
-+            if (!timestamp.isNull() && (latest.isNull() || timestamp > latest)) {
-+                latest = timestamp;
-+                dataModem = modem;
-+            }
-+        }
-+    }
-+    if (!dataModem) {
-+        dataModem = primaryModem();
 +    }
 +
 +    if (m_dataModem != dataModem) {
@@ -771,7 +701,7 @@ Last-Update: 2026-11-25
  bool CellularModemList::modemAvailable() const
  {
      return !m_modemList.empty();
-@@ -49,6 +249,8 @@ QList<CellularSim *> CellularModemList::sims() const
+@@ -49,6 +183,8 @@ QList<CellularSim *> CellularModemList::sims() const
  void CellularModemList::updateModemList()
  {
      // Clean up old modems
@@ -779,9 +709,9 @@ Last-Update: 2026-11-25
 +    m_defaultModem = nullptr;
      qDeleteAll(m_modemList);
      m_modemList.clear();
- 
-@@ -59,6 +261,14 @@ void CellularModemList::updateModemList()
- 
+
+@@ -59,6 +195,14 @@ void CellularModemList::updateModemList()
+
          auto cellModem = new CellularModem(this, device, modem);
          connect(cellModem, &CellularModem::simsChanged, this, &CellularModemList::simsChanged);
 +        connect(cellModem, &CellularModem::mobileDataEnabledChanged, this, &CellularModemList::updateDataModem);
@@ -794,11 +724,11 @@ Last-Update: 2026-11-25
 +        connect(cellModem, &CellularModem::simsChanged, this, &CellularModemList::updateDataModem);
          m_modemList.push_back(cellModem);
      }
- 
-@@ -66,8 +276,13 @@ void CellularModemList::updateModemList()
+
+@@ -66,8 +210,13 @@ void CellularModemList::updateModemList()
          qCDebug(PLASMA_NM_CELLULAR_LOG) << "No modems found.";
      }
- 
+
 +    updateDataModem();
 +    updateDefaultModem();
 +
@@ -811,66 +741,47 @@ Last-Update: 2026-11-25
  }
 --- a/libs/cellular/cellularmodemlist.h
 +++ b/libs/cellular/cellularmodemlist.h
-@@ -10,6 +10,7 @@
- 
- #include <QList>
- #include <QObject>
-+#include <QTimer>
- #include <QtQmlIntegration>
- 
- #include <ModemManagerQt/Manager>
-@@ -24,6 +25,14 @@ class PLASMANM_CELLULAR_EXPORT CellularModemList : public QObject
+@@ -24,6 +24,9 @@ class PLASMANM_CELLULAR_EXPORT CellularModemList : public QObject
      QML_ELEMENT
      Q_PROPERTY(QList<CellularModem *> modems READ modems NOTIFY modemsChanged)
      Q_PROPERTY(CellularModem *primaryModem READ primaryModem NOTIFY primaryModemChanged)
-+    // the modem used for mobile data: the one chosen with setDataModem() while it connects, else the one connected or
-+    // set to connect by itself, else the one used last
 +    Q_PROPERTY(CellularModem *dataModem READ dataModem NOTIFY dataModemChanged)
-+    // whether the modem chosen with setDataModem() is not connected yet (for at most two minutes): while mobile data
-+    // moves to another SIM, modems may disappear and come back
-+    Q_PROPERTY(bool dataModemSwitching READ dataModemSwitching NOTIFY dataModemSwitchingChanged)
 +    // the modem with the SIM for calls and text messages: the chosen SIM if inserted, else the SIM in the first slot
 +    Q_PROPERTY(CellularModem *defaultModem READ defaultModem NOTIFY defaultModemChanged)
      Q_PROPERTY(bool modemAvailable READ modemAvailable NOTIFY modemAvailableChanged)
      Q_PROPERTY(QList<CellularSim *> sims READ sims NOTIFY simsChanged)
- 
-@@ -32,17 +41,37 @@ public:
- 
+
+@@ -32,17 +35,31 @@ public:
+
      QList<CellularModem *> modems() const;
      CellularModem *primaryModem() const;
 +    CellularModem *dataModem() const;
 +    // makes the modem the one for mobile data and enables mobile data on it
 +    Q_INVOKABLE void setDataModem(CellularModem *modem);
-+    bool dataModemSwitching() const;
 +    CellularModem *defaultModem() const;
 +    // makes the SIM of the modem the one for calls and text messages
 +    Q_INVOKABLE void setDefaultModem(CellularModem *modem);
      bool modemAvailable() const;
      QList<CellularSim *> sims() const;
- 
+
  Q_SIGNALS:
      void modemsChanged();
      void primaryModemChanged();
 +    void dataModemChanged();
-+    void dataModemSwitchingChanged();
 +    void defaultModemChanged();
      void modemAvailableChanged();
      void simsChanged();
 +    // an error of one of the modems or of their SIMs
 +    void errorOccurred(const QString &message);
- 
+
  private:
      void updateModemList();
 +    void updateDataModem();
 +    void updateDefaultModem();
-+    void setRequestedDataSim(const QString &simIdentifier);
- 
+
      QList<CellularModem *> m_modemList;
 +    CellularModem *m_dataModem = nullptr;
 +    CellularModem *m_defaultModem = nullptr;
-+    // SIM (ICCID) of the modem chosen with setDataModem() until it is connected
-+    QString m_requestedDataSim;
-+    QTimer m_requestedDataSimTimer;
  };
 --- a/libs/cellular/cellularsim.cpp
 +++ b/libs/cellular/cellularsim.cpp
