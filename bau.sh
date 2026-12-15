@@ -111,7 +111,7 @@ images() { bild "$BAUIMG" --platform "linux/$ARCH"; bild "$REPOIMG"; }
 lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf; ART=debian oder git
 	local q=$1 e
 	[ -f "$R/$q/paket.conf" ] || fehler "unbekanntes Paket $q ($R/$q/paket.conf fehlt)"
-	QUELLE= DEBIAN= DSC_SHA256= REVISION= OPTIONEN=nocheck PROFILE= BAUART=source,any IMAGE= IMAGE_AN=0 STATUS=aktiv DATEIEN_KOPF= CHANGELOG= PRUEFEN= FEHLT_ERLAUBT=
+	QUELLE= DEBIAN= DSC_SHA256= REVISION= OPTIONEN=nocheck PROFILE= BAUART=source,any IMAGE= IMAGE_AN=0 STATUS=aktiv DATEIEN_KOPF= CHANGELOG= PRUEFEN= FEHLT_ERLAUBT= APT_KOMPONENTEN=
 	GIT= COMMIT= GIT_ZWEIG=master GIT_FASSUNG= GIT_DATUM= NATIV_FASSUNG= DEBIAN_PATCHES_AUS= BAUT_AUF= NATIVE_TO_QUILT=
 	RELEASE_FASSUNG= RELEASE_DATEIEN=
 	UPSTREAM_GIT= UPSTREAM_ZWEIG= UPSTREAM_COMMIT= UPSTREAM_DATUM= UPSTREAM_PFADE= ENTFAELLT_AB=
@@ -452,7 +452,7 @@ bau() {   # bau <quelle> <neu 0|1>
 	[ -z "$UPSTREAM_GIT" ] || upstream_holen "$W/dateien"
 	dateien_kopieren "$W/dateien"
 	schluessel_teile > "$W/EINGABEN"
-	local innen=bau-innen.sh apt="deb $APT_OPT$APT_BASIS $SUITE main" eigen= alle=
+	local innen=bau-innen.sh apt="deb $APT_OPT$APT_BASIS $SUITE main${APT_KOMPONENTEN:+ $APT_KOMPONENTEN}" eigen= alle=
 	if [ "$ART" = git ]; then
 		innen=bau-innen-git.sh
 		[ -z "$GIT" ] || git_holen "$W/orig"
