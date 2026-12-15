@@ -2,23 +2,19 @@ From: masterxq <masterxq@users.noreply.github.com>
 Date: Tue, 15 Dec 2026 09:03:57 +0100
 Subject: [PATCH] cellular: follow the data SIM job through systemd's D-Bus interface
 Description:
- Start the unit with StartUnit and wait for JobRemoved instead of running
- systemctl. A list created while a job is running (settings closed and
- opened again) finds it and shows the switch until it ends.
+ Follow the systemd job even if the settings page was reopened.
+ Keep matching completion signals until the asynchronous start or
+ lookup returns the job path, including a failed immediate start.
 Forwarded: no
 License: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL (as the patched files)
 Last-Update: 2026-12-15
 ---
- libs/cellular/cellularmodemlist.cpp | 113 ++++++++++++++++++++++------
- libs/cellular/cellularmodemlist.h   |  11 ++-
- 2 files changed, 100 insertions(+), 24 deletions(-)
-
 diff --git a/libs/cellular/cellularmodemlist.cpp b/libs/cellular/cellularmodemlist.cpp
 --- a/libs/cellular/cellularmodemlist.cpp
 +++ b/libs/cellular/cellularmodemlist.cpp
 @@ -16,11 +16,19 @@
  #include <NetworkManagerQt/ModemDevice>
- 
+
  #include <KLocalizedString>
 +#include <QDBusArgument>
  #include <QDBusConnectionInterface>
@@ -26,9 +22,9 @@ diff --git a/libs/cellular/cellularmodemlist.cpp b/libs/cellular/cellularmodemli
 +#include <QDBusPendingCallWatcher>
 +#include <QDBusPendingReply>
  #include <limits>
- 
+
  using namespace Qt::Literals::StringLiterals;
- 
+
 +static const QString s_systemd = u"org.freedesktop.systemd1"_s;
 +static const QString s_systemdPath = u"/org/freedesktop/systemd1"_s;
 +static const QString s_systemdManager = u"org.freedesktop.systemd1.Manager"_s;
@@ -36,10 +32,10 @@ diff --git a/libs/cellular/cellularmodemlist.cpp b/libs/cellular/cellularmodemli
  CellularModemList::CellularModemList(QObject *parent)
      : QObject{parent}
  {
-@@ -46,22 +54,12 @@ CellularModemList::CellularModemList(QObject *parent)
+@@ -46,22 +54,12 @@
      });
      connect(SimIdentities::instance(), &SimIdentities::changed, this, &CellularModemList::updateDefaultModem);
- 
+
 -    // The oneshot job outlives both modem objects. systemctl waits for the
 -    // actual result; no shell, separate timeout or guessed target SIM.
 -    connect(&m_dataSwitch, &QProcess::stateChanged, this, &CellularModemList::dataModemSwitchingChanged);
@@ -63,21 +59,28 @@ diff --git a/libs/cellular/cellularmodemlist.cpp b/libs/cellular/cellularmodemli
 +    systemBus.connect(s_systemd, s_systemdPath, s_systemdManager, u"JobRemoved"_s, this, SLOT(systemdJobRemoved(uint, QDBusObjectPath, QString, QString)));
 +    findDataSwitch();
  }
- 
+
  QList<CellularModem *> CellularModemList::modems() const
-@@ -98,7 +96,82 @@ void CellularModemList::setDataModem(CellularModem *modem)
- 
+@@ -98,7 +96,95 @@
+
  bool CellularModemList::dataModemSwitching() const
  {
 -    return m_dataSwitch.state() != QProcess::NotRunning;
 +    return !m_dataSwitchJob.isEmpty();
 +}
 +
-+void CellularModemList::setDataSwitchJob(const QString &job)
++void CellularModemList::setDataSwitchJob(const QString &job, const QString &result)
 +{
-+    if (m_dataSwitchJob != job) {
-+        m_dataSwitchJob = job;
++    // JobRemoved can be dispatched before the pending reply.
++    const auto outcome = result.isEmpty() ? m_earlyResults.value(job) : result;
++    m_earlyResults.clear();
++    const auto pending = outcome.isEmpty() ? job : QString();
++    if (m_dataSwitchJob != pending) {
++        m_dataSwitchJob = pending;
 +        Q_EMIT dataModemSwitchingChanged();
++    }
++    if (!outcome.isEmpty() && outcome != u"done"_s) {
++        Q_EMIT errorOccurred(i18n("Could not switch the SIM for mobile data."));
 +    }
 +}
 +
@@ -86,7 +89,8 @@ diff --git a/libs/cellular/cellularmodemlist.cpp b/libs/cellular/cellularmodemli
 +    if (dataModemSwitching()) {
 +        return;
 +    }
-+    // shown from the request on; the reply names the job
++    // A new local request supersedes the initial lookup.
++    m_findingDataSwitch = false;
 +    setDataSwitchJob(u"/"_s);
 +    QDBusMessage start = QDBusMessage::createMethodCall(s_systemd, s_systemdPath, s_systemdManager, u"StartUnit"_s);
 +    start.setArguments({unit, u"fail"_s});
@@ -96,10 +100,8 @@ diff --git a/libs/cellular/cellularmodemlist.cpp b/libs/cellular/cellularmodemli
 +        watcher->deleteLater();
 +        if (reply.isError()) {
 +            qCWarning(PLASMA_NM_CELLULAR_LOG) << "Could not start the data SIM switch:" << reply.error().message();
-+            setDataSwitchJob(QString());
-+            Q_EMIT errorOccurred(i18n("Could not switch the SIM for mobile data."));
-+        } else if (dataModemSwitching()) {
-+            // unless the job is gone already
++            setDataSwitchJob(QString(), u"failed"_s);
++        } else {
 +            setDataSwitchJob(reply.value().path());
 +        }
 +    });
@@ -113,7 +115,12 @@ diff --git a/libs/cellular/cellularmodemlist.cpp b/libs/cellular/cellularmodemli
 +    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
 +        const QDBusMessage reply = watcher->reply();
 +        watcher->deleteLater();
-+        if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty() || dataModemSwitching()) {
++        if (!m_findingDataSwitch) {
++            return;
++        }
++        m_findingDataSwitch = false;
++        if (reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty()) {
++            m_earlyResults.clear();
 +            return;
 +        }
 +        // a(ssssssouso): name, description, load, active and sub state, followed unit, unit path, job id, job type, job path
@@ -132,24 +139,26 @@ diff --git a/libs/cellular/cellularmodemlist.cpp b/libs/cellular/cellularmodemli
 +            }
 +        }
 +        units.endArray();
++        m_earlyResults.clear();
 +    });
 +}
 +
 +void CellularModemList::systemdJobRemoved(uint id, const QDBusObjectPath &job, const QString &unit, const QString &result)
 +{
 +    Q_UNUSED(id)
-+    Q_UNUSED(unit)
-+    if (m_dataSwitchJob.isEmpty() || job.path() != m_dataSwitchJob) {
++    if (m_findingDataSwitch || m_dataSwitchJob == u"/"_s) {
++        if (unit.startsWith(u"lisbon-modem-datensim@"_s)) {
++            m_earlyResults.insert(job.path(), result);
++        }
 +        return;
 +    }
-+    setDataSwitchJob(QString());
-+    if (result != u"done"_s) {
-+        Q_EMIT errorOccurred(i18n("Could not switch the SIM for mobile data."));
++    if (job.path() == m_dataSwitchJob) {
++        setDataSwitchJob(job.path(), result);
 +    }
  }
- 
+
  void CellularModemList::updateDataModem()
-@@ -304,11 +377,7 @@ CellularModem *CellularModemList::createModem(const ModemManager::ModemDevice::P
+@@ -304,11 +390,7 @@
      connect(cellModem, &CellularModem::profilesChanged, this, &CellularModemList::updateDataModem);
      connect(cellModem, &CellularModem::simsChanged, this, &CellularModemList::updateDefaultModem);
      connect(cellModem, &CellularModem::simSlotChanged, this, &CellularModemList::updateDefaultModem);
@@ -165,35 +174,39 @@ diff --git a/libs/cellular/cellularmodemlist.cpp b/libs/cellular/cellularmodemli
 diff --git a/libs/cellular/cellularmodemlist.h b/libs/cellular/cellularmodemlist.h
 --- a/libs/cellular/cellularmodemlist.h
 +++ b/libs/cellular/cellularmodemlist.h
-@@ -9,8 +9,8 @@
+@@ -8,9 +8,10 @@
+
  #include "plasmanm_cellular_export.h"
- 
+
++#include <QHash>
  #include <QList>
 +#include <QDBusObjectPath>
  #include <QObject>
 -#include <QProcess>
  #include <QtQmlIntegration>
- 
+
  #include <ModemManagerQt/Manager>
-@@ -62,7 +62,13 @@ Q_SIGNALS:
+@@ -62,7 +63,13 @@
      // an error of one of the modems or of their SIMs
      void errorOccurred(const QString &message);
- 
+
 +private Q_SLOTS:
 +    void systemdJobRemoved(uint id, const QDBusObjectPath &job, const QString &unit, const QString &result);
 +
  private:
 +    void startDataSwitch(const QString &unit);
 +    void findDataSwitch();
-+    void setDataSwitchJob(const QString &job);
++    void setDataSwitchJob(const QString &job, const QString &result = {});
      // the modems of ModemManager that have a Modem interface, without the one being removed
      static ModemManager::ModemDevice::List currentModemDevices(const QString &removedUni = QString());
      // takes over the given modems; announcedUni is a modem that ModemManagerQt announced (again)
-@@ -75,5 +81,6 @@ private:
+@@ -75,5 +82,8 @@
      CellularModem *m_dataModem = nullptr;
      CellularModem *m_defaultModem = nullptr;
      bool m_serviceAvailable = false;
 -    QProcess m_dataSwitch;
 +    // the systemd job that moves mobile data to another SIM; empty: none
 +    QString m_dataSwitchJob;
++    bool m_findingDataSwitch = true;
++    QHash<QString, QString> m_earlyResults;
  };

@@ -61,8 +61,9 @@ gint mm_broadband_modem_mtk_eccci_pdn_act_take  (MMBroadbandModemMtkEccci *self)
 
 /* PDNs left active by a previous ModemManager: this object took the modem
  * with the radio on (a call was running, no flight mode at initialization).
- * AT+EAPNACT=1 fails with +CME ERROR: 5847 for an APN whose PDN is still
- * active, until that PDN is deactivated. Reset once they are deactivated. */
+ * AT+EAPNACT=1 fails with +CME ERROR: 5847 for an APN the AT side still
+ * uses, until that PDN is released. Reset by the release or by a successful
+ * activation. */
 gboolean mm_broadband_modem_mtk_eccci_get_pdn_inherited (MMBroadbandModemMtkEccci *self);
 void     mm_broadband_modem_mtk_eccci_set_pdn_inherited (MMBroadbandModemMtkEccci *self,
                                                          gboolean                  inherited);
