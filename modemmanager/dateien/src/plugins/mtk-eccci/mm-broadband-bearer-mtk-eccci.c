@@ -284,6 +284,7 @@ typedef enum {
     CONNECT_STEP_FIRST,
     CONNECT_STEP_APN_TABLE,
     CONNECT_STEP_EDALLOW,
+    CONNECT_STEP_INHERITED,
     CONNECT_STEP_WAIT_ATTACH,
     CONNECT_STEP_ACTIVATE,
     CONNECT_STEP_AID,
@@ -314,9 +315,10 @@ typedef struct {
 
     /* progress */
     gint64                    edallow_deadline;
-    GArray                   *inherited;   /* PDN ids to release */
-    guint                     inherited_released;
-    gint64                    inherited_deadline;
+    GList                    *contexts;
+    GList                    *pending;
+    gint                      candidate;   /* not owned until identification completes */
+    gint64                    recovery_deadline;
     guint                     apn_cmd;
     gboolean                  apn_table_ok;
     gboolean                  short_form;
@@ -326,6 +328,7 @@ typedef struct {
     gint                      aid;
     guint                     step_wait_id;
     guint                     aid_wait_tries;
+    gboolean                  lookup_retried;
     guint                     eif_wait_tries;
     gint                      trans_id;
     gint                      pdn_seq0;
@@ -352,7 +355,7 @@ connect_context_free (ConnectContext *ctx)
     g_clear_object (&ctx->modem);
     g_clear_object (&ctx->primary);
     g_clear_object (&ctx->data);
-    g_clear_pointer (&ctx->inherited, g_array_unref);
+    mm_3gpp_pdp_context_active_list_free (ctx->contexts);
     g_free (ctx->apn);
     g_free (ctx->user);
     g_free (ctx->password);
@@ -454,7 +457,10 @@ connect_deactivate (GTask *task)
     if (!ctx->activated)
         return;
     if (ctx->aid < 0) {
-        mm_obj_warn (self, "PDN was activated but its id is unknown: not deactivated");
+        /* the AT side keeps using the APN: the next activation is refused
+         * as in use (+CME ERROR: 5847), which then releases it */
+        mm_obj_warn (self, "PDN was activated but its id is unknown: released at the next attempt");
+        mm_broadband_modem_mtk_eccci_set_pdn_inherited (ctx->modem, TRUE);
         return;
     }
     cmd = g_strdup_printf ("+EAPNACT=0,%d,1", ctx->aid);
@@ -865,50 +871,17 @@ ifst_ready (MMBaseModem  *modem,
 
 /* --- 3. activation ------------------------------------------------------ */
 
-static void
-cgact_query_ready (MMBaseModem  *modem,
-                   GAsyncResult *res,
-                   GTask        *task)
+static void cgact_query_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task);
+
+/* Unknown numeric CME codes are carried in the message by ModemManager.
+ * A busy PDN alone says nothing about who owns it. */
+static gboolean
+may_recover_pdn (ConnectContext *ctx,
+                 const GError   *error)
 {
-    MMBroadbandBearerMtkEccci *self = g_task_get_source_object (task);
-    ConnectContext            *ctx = g_task_get_task_data (task);
-    g_autoptr(GError)          error = NULL;
-    const gchar               *response;
-    GList                     *list, *l;
-    guint                      active = 0;
-    gint                       lowest = -1;
-
-    response = mm_base_modem_at_command_full_finish (modem, res, &error);
-    if (!response) {
-        /* the device so far always used 0 */
-        mm_obj_warn (self, "no +CGEV: ME PDN ACT and AT+CGACT? failed (%s): assuming PDN id 0", error->message);
-        ctx->aid = 0;
-        connect_next (task);
-        return;
-    }
-    list = mm_3gpp_parse_cgact_read_response (response, &error);
-    for (l = list; l; l = g_list_next (l)) {
-        MM3gppPdpContextActive *pdp = l->data;
-
-        if (!pdp->active)
-            continue;
-        active++;
-        if (lowest < 0 || (gint) pdp->cid < lowest)
-            lowest = (gint) pdp->cid;
-    }
-    mm_3gpp_pdp_context_active_list_free (list);
-
-    if (lowest < 0) {
-        connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
-                                         "AT+EAPNACT answered OK, but no PDN is active"));
-        return;
-    }
-    if (active > 1)
-        mm_obj_warn (self, "no +CGEV: ME PDN ACT, %u contexts active: using the lowest (%d)", active, lowest);
-    else
-        mm_obj_dbg (self, "PDN id %d from AT+CGACT?", lowest);
-    ctx->aid = lowest;
-    connect_next (task);
+    return (mm_broadband_modem_mtk_eccci_get_pdn_inherited (ctx->modem) &&
+            g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN) &&
+            g_str_has_suffix (error->message, ": 5847"));
 }
 
 static gboolean
@@ -984,9 +957,6 @@ parse_eif (const gchar *response,
     }
 }
 
-static gboolean inherited_in_use  (ConnectContext *ctx, const GError *error);
-static void     inherited_release (GTask *task);
-
 static void
 activate_ready (MMBaseModem  *modem,
                 GAsyncResult *res,
@@ -1022,11 +992,10 @@ activate_ready (MMBaseModem  *modem,
             connect_step (task);
             return;
         }
-        if (inherited_in_use (ctx, error)) {
-            mm_obj_info (self, "the APN is still in use from before this ModemManager (%s): releasing it",
-                         error->message);
+        if (may_recover_pdn (ctx, error)) {
+            mm_obj_info (self, "PDN in use after restart, checking the active contexts");
             g_error_free (error);
-            inherited_release (task);
+            connect_at (task, "+CGACT?", 5, (GAsyncReadyCallback) cgact_query_ready);
             return;
         }
         mm_base_modem_at_command_full (modem, MM_IFACE_PORT_AT (ctx->primary), "+CEER", 5,
@@ -1036,7 +1005,6 @@ activate_ready (MMBaseModem  *modem,
         return;
     }
 
-    /* whatever else was left behind no longer concerns this connection */
     mm_broadband_modem_mtk_eccci_set_pdn_inherited (ctx->modem, FALSE);
     ctx->activated = TRUE;
     ctx->aid = mm_broadband_modem_mtk_eccci_pdn_act_take (ctx->modem);
@@ -1147,163 +1115,245 @@ edallow_ready (MMBaseModem  *modem,
     connect_fail (task, g_steal_pointer (&error));
 }
 
-/* --- PDNs of a previous ModemManager ------------------------------------ */
+/* --- Identify a PDN by its APN ------------------------------------------ */
 
 /*
- * This object took the modem with the radio on (a call was running, no
- * flight mode at initialization), so the PDNs of the previous ModemManager
- * are still active. The modem counts them for the AT side of this SIM, not
- * for a process: AT+EAPNACT=1 for an APN the AT side already uses is refused
- * with +CME ERROR: 5847, also on a healthy connection and from another AT
- * channel. Only that refusal starts the release, and only while the modem is
- * marked: no bearer of this ModemManager is connected then.
+ * Two cases need the PDN id of the requested APN from the modem:
  *
- * AT+EAPNACT=0 gives up the use of the AT side only. A PDN the AT side does
- * not use is refused (+CME ERROR: 5842) and stays as it is, a PDN others use
- * as well stays active for them. So every active PDN id is tried and a
- * refusal is not an error. During a call on 2G the modem answers the
- * release only after the call, hence the wait for an empty call list.
+ * The activation was answered with OK, but no +CGEV: ME PDN ACT named the
+ * id. Nothing is assumed then: the active ids are read (AT+CGACT?) and the
+ * one whose APN (AT+CGCONTRDP=<id>) is the requested one is used.
+ *
+ * The activation was refused with +CME ERROR: 5847 while the modem is
+ * marked (this object took it with the radio on, or an activation was left
+ * with an unknown id). The modem counts PDNs for the AT side of the SIM,
+ * not for a process, and refuses an APN the AT side already uses. Only the
+ * PDN of that APN is released (AT+EAPNACT=0 gives up the use of the AT side
+ * only), after a running call, and the activation is tried once more.
+ *
+ * Without exactly one matching PDN the attempt fails and can be repeated.
  */
-#define INHERITED_WAIT_CALLS_S 90
-#define INHERITED_POLL_CALLS_S 3
-
-static gboolean
-inherited_in_use (ConnectContext *ctx,
-                  const GError   *error)
-{
-    /* unknown numeric CME codes arrive as "unknown" with the code in the text */
-    return (mm_broadband_modem_mtk_eccci_get_pdn_inherited (ctx->modem) &&
-            g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN) &&
-            g_str_has_suffix (error->message, ": 5847"));
-}
-
-static void inherited_deactivate (GTask *task);
 
 static void
 inherited_deactivate_ready (MMBaseModem  *modem,
                             GAsyncResult *res,
                             GTask        *task)
 {
-    MMBroadbandBearerMtkEccci *self = g_task_get_source_object (task);
-    ConnectContext            *ctx = g_task_get_task_data (task);
-    g_autoptr(GError)          error = NULL;
+    ConnectContext   *ctx = g_task_get_task_data (task);
+    g_autoptr(GError) error = NULL;
 
-    if (mm_base_modem_at_command_full_finish (modem, res, &error)) {
-        ctx->inherited_released++;
-        mm_obj_dbg (self, "PDN left active by a previous ModemManager released");
-    } else
-        mm_obj_dbg (self, "PDN not released (%s)", error->message);
-    inherited_deactivate (task);
+    if (!mm_base_modem_at_command_full_finish (modem, res, &error)) {
+        connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
+                                         "couldn't release inherited PDN: %s", error->message));
+        return;
+    }
+    /* Retry activation once. A second refusal cannot trigger another release. */
+    mm_broadband_modem_mtk_eccci_set_pdn_inherited (ctx->modem, FALSE);
+    connect_step (task);
 }
 
 static void
-inherited_deactivate (GTask *task)
+release_if_idle_ready (MMBaseModem  *modem,
+                       GAsyncResult *res,
+                       GTask        *task)
 {
     ConnectContext   *ctx = g_task_get_task_data (task);
     g_autofree gchar *cmd = NULL;
-
-    if (!ctx->inherited->len) {
-        if (!ctx->inherited_released) {
-            /* still marked: the next attempt tries again */
-            connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
-                                             "couldn't release the PDN left active"));
-            return;
-        }
-        /* once: a second refusal is an ordinary failure */
-        mm_broadband_modem_mtk_eccci_set_pdn_inherited (ctx->modem, FALSE);
-        ctx->step = CONNECT_STEP_ACTIVATE;
-        connect_step (task);
-        return;
-    }
-    cmd = g_strdup_printf ("+EAPNACT=0,%u,1", g_array_index (ctx->inherited, guint, 0));
-    g_array_remove_index (ctx->inherited, 0);
-    connect_at (task, cmd, DEACT_TIMEOUT, (GAsyncReadyCallback) inherited_deactivate_ready);
-}
-
-static void
-inherited_cgact_ready (MMBaseModem  *modem,
-                       GAsyncResult *res,
-                       GTask        *task)
-{
-    ConnectContext *ctx = g_task_get_task_data (task);
-    GError         *error = NULL;
-    const gchar    *response;
-    GList          *list = NULL, *l;
-
-    response = mm_base_modem_at_command_full_finish (modem, res, &error);
-    if (response)
-        list = mm_3gpp_parse_cgact_read_response (response, &error);
-    if (error) {
-        connect_fail (task, error);
-        return;
-    }
-    g_clear_pointer (&ctx->inherited, g_array_unref);
-    ctx->inherited = g_array_new (FALSE, FALSE, sizeof (guint));
-    ctx->inherited_released = 0;
-    for (l = list; l; l = g_list_next (l)) {
-        MM3gppPdpContextActive *pdp = l->data;
-
-        if (pdp->active)
-            g_array_append_val (ctx->inherited, pdp->cid);
-    }
-    mm_3gpp_pdp_context_active_list_free (list);
-    inherited_deactivate (task);
-}
-
-static gboolean
-inherited_wait_cb (GTask *task)
-{
-    ConnectContext *ctx = g_task_get_task_data (task);
-    GCancellable   *cancellable = g_task_get_cancellable (task);
-
-    ctx->step_wait_id = 0;
-    if (cancellable && g_cancellable_is_cancelled (cancellable))
-        connect_fail (task, g_error_new (G_IO_ERROR, G_IO_ERROR_CANCELLED,
-                                         "connection attempt cancelled"));
-    else
-        inherited_release (task);
-    return G_SOURCE_REMOVE;
-}
-
-static void
-inherited_calls_ready (MMBaseModem  *modem,
-                       GAsyncResult *res,
-                       GTask        *task)
-{
-    MMBroadbandBearerMtkEccci *self = g_task_get_source_object (task);
-    ConnectContext            *ctx = g_task_get_task_data (task);
-    GError                    *error = NULL;
-    const gchar               *response;
+    const gchar      *response;
+    GError           *error = NULL;
 
     response = mm_base_modem_at_command_full_finish (modem, res, &error);
     if (!response) {
         connect_fail (task, error);
         return;
     }
-    if (strstr (response, "+CLCC:")) {
-        if (g_get_monotonic_time () >= ctx->inherited_deadline) {
-            connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
-                                             "a call is still running, the PDN left active is released after it"));
-            return;
-        }
-        mm_obj_dbg (self, "a call is running: releasing the PDN left active after it");
-        ctx->step_wait_id = g_timeout_add_seconds (INHERITED_POLL_CALLS_S, (GSourceFunc) inherited_wait_cb, task);
+    if (response[strspn (response, " \t\r\n")] ||
+        !mm_broadband_modem_mtk_eccci_get_pdn_inherited (ctx->modem)) {
+        connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
+                                         "modem state changed during PDN recovery"));
         return;
     }
-    connect_at (task, "+CGACT?", 5, (GAsyncReadyCallback) inherited_cgact_ready);
+    if (g_cancellable_is_cancelled (g_task_get_cancellable (task))) {
+        connect_step (task);
+        return;
+    }
+    cmd = g_strdup_printf ("+EAPNACT=0,%d,1", ctx->candidate);
+    connect_at (task, cmd, 20, (GAsyncReadyCallback) inherited_deactivate_ready);
 }
 
+/* Both address families may be reported for a CID. Require consistent
+ * replies. Only accept the complete operator suffix for a prefix match. */
+static gboolean
+pdn_apn_matches (const gchar *apn,
+                 const gchar *reported)
+{
+    const gchar *suffix;
+
+    if (!mm_3gpp_cmp_apn_name (apn, reported))
+        return FALSE;
+    suffix = reported + strlen (apn);
+    return !*suffix || g_regex_match_simple ("^[.]mnc[0-9]{3}[.]mcc[0-9]{3}[.]gprs$",
+                                             suffix, G_REGEX_CASELESS, 0);
+}
+
+/* A successful activation may have no CID yet. Retry identification
+ * once, accepting a late +CGEV without issuing another activation. */
 static void
-inherited_release (GTask *task)
+pdn_lookup_failed (GTask  *task,
+                   GError *error)
 {
     ConnectContext *ctx = g_task_get_task_data (task);
 
-    if (!ctx->inherited_deadline)
-        ctx->inherited_deadline = g_get_monotonic_time () + INHERITED_WAIT_CALLS_S * G_USEC_PER_SEC;
-    connect_at (task, "+CLCC", 5, (GAsyncReadyCallback) inherited_calls_ready);
+    if (ctx->activated && !ctx->lookup_retried &&
+        !g_cancellable_is_cancelled (g_task_get_cancellable (task))) {
+        ctx->lookup_retried = TRUE;
+        ctx->pending = NULL;
+        g_clear_pointer (&ctx->contexts, mm_3gpp_pdp_context_active_list_free);
+        g_error_free (error);
+        ctx->step_wait_id = g_timeout_add_seconds (1, (GSourceFunc) aid_wait_cb, task);
+        return;
+    }
+    connect_fail (task, error);
+}
+
+static void inspect_next_pdn (GTask *task);
+
+static void
+pdn_details_ready (MMBaseModem  *modem,
+                   GAsyncResult *res,
+                   GTask        *task)
+{
+    ConnectContext         *ctx = g_task_get_task_data (task);
+    MM3gppPdpContextActive *pdp = ctx->pending->data;
+    const gchar            *response;
+    g_auto(GStrv)           lines = NULL;
+    GError                 *error = NULL;
+    gint                    match = -1;
+    guint                   i;
+
+    response = mm_base_modem_at_command_full_finish (modem, res, &error);
+    if (!response) {
+        pdn_lookup_failed (task, error);
+        return;
+    }
+    lines = g_strsplit_set (response, "\r\n", -1);
+    for (i = 0; lines[i]; i++) {
+        g_auto(GStrv) fields = NULL;
+        guint         id;
+        gboolean      current;
+
+        if (!g_str_has_prefix (lines[i], "+CGCONTRDP:"))
+            continue;
+        fields = split_fields (lines[i], "+CGCONTRDP:");
+        if (g_strv_length (fields) < 3 || !mm_get_uint_from_str (fields[0], &id) ||
+            id != pdp->cid || !fields[2][0])
+            goto invalid;
+        current = pdn_apn_matches (ctx->apn, fields[2]);
+        if (match >= 0 && current != match)
+            goto invalid;
+        match = current;
+    }
+    if (match < 0 || (match && ctx->candidate >= 0))
+        goto invalid;
+    if (match)
+        ctx->candidate = pdp->cid;
+    ctx->pending = ctx->pending->next;
+    inspect_next_pdn (task);
+    return;
+
+invalid:
+    connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
+                                     "ambiguous or missing PDN details for CID %u", pdp->cid));
+}
+
+static void
+inspect_next_pdn (GTask *task)
+{
+    ConnectContext *ctx = g_task_get_task_data (task);
+
+    if (g_cancellable_is_cancelled (g_task_get_cancellable (task))) {
+        connect_step (task);
+        return;
+    }
+    for (; ctx->pending; ctx->pending = ctx->pending->next) {
+        MM3gppPdpContextActive *pdp = ctx->pending->data;
+        g_autofree gchar       *cmd = NULL;
+
+        if (!pdp->active)
+            continue;
+        if (pdp->cid > G_MAXINT) {
+            connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "invalid PDN id"));
+            return;
+        }
+        cmd = g_strdup_printf ("+CGCONTRDP=%u", pdp->cid);
+        connect_at (task, cmd, 5, (GAsyncReadyCallback) pdn_details_ready);
+        return;
+    }
+    g_clear_pointer (&ctx->contexts, mm_3gpp_pdp_context_active_list_free);
+    if (ctx->candidate < 0) {
+        pdn_lookup_failed (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
+                                              "no active PDN matches the requested APN"));
+        return;
+    }
+    if (ctx->activated) {
+        ctx->aid = ctx->candidate;
+        connect_next (task);
+        return;
+    }
+    /* A call may have arrived during activation or the lookup. */
+    connect_at (task, "+CLCC", 5, (GAsyncReadyCallback) release_if_idle_ready);
+}
+
+static void
+cgact_query_ready (MMBaseModem  *modem,
+                   GAsyncResult *res,
+                   GTask        *task)
+{
+    ConnectContext *ctx = g_task_get_task_data (task);
+    GError         *error = NULL;
+    const gchar    *response;
+
+    response = mm_base_modem_at_command_full_finish (modem, res, &error);
+    if (response)
+        ctx->contexts = mm_3gpp_parse_cgact_read_response (response, &error);
+    if (error) {
+        pdn_lookup_failed (task, error);
+        return;
+    }
+    ctx->candidate = -1;
+    ctx->pending = ctx->contexts;
+    inspect_next_pdn (task);
 }
 
 /* --- state machine ------------------------------------------------------ */
+
+/* Voice.Calls may still be empty while MM is rediscovering a live
+ * call. On 2G the modem can report attached but block PDN release. */
+static void
+inherited_calls_ready (MMBaseModem  *modem,
+                       GAsyncResult *res,
+                       GTask        *task)
+{
+    ConnectContext *ctx = g_task_get_task_data (task);
+    const gchar    *response;
+    GError         *error = NULL;
+
+    response = mm_base_modem_at_command_full_finish (modem, res, &error);
+    if (!response) {
+        connect_fail (task, error);
+        return;
+    }
+    if (response[strspn (response, " \t\r\n")]) {
+        if (g_get_monotonic_time () >= ctx->recovery_deadline) {
+            connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
+                                             "call still in progress during PDN recovery"));
+            return;
+        }
+        ctx->step_wait_id = g_timeout_add_seconds (3, (GSourceFunc) retry_step_cb, task);
+        return;
+    }
+    connect_next (task);
+}
 
 static void
 connect_step (GTask *task)
@@ -1352,6 +1402,16 @@ connect_step (GTask *task)
             ctx->edallow_deadline = g_get_monotonic_time () + 30 * G_USEC_PER_SEC;
         connect_at (task, "+EDALLOW=1", 5, (GAsyncReadyCallback) edallow_ready);
         return;
+
+    case CONNECT_STEP_INHERITED:
+        if (mm_broadband_modem_mtk_eccci_get_pdn_inherited (ctx->modem)) {
+            if (!ctx->recovery_deadline)
+                ctx->recovery_deadline = g_get_monotonic_time () + 90 * G_USEC_PER_SEC;
+            connect_at (task, "+CLCC", 5, (GAsyncReadyCallback) inherited_calls_ready);
+            return;
+        }
+        ctx->step++;
+        /* fall through */
 
     case CONNECT_STEP_WAIT_ATTACH:
         /* before the first attempt only when known to be detached, before
