@@ -1,0 +1,572 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:12:06 +0100
+Subject: [PATCH] notificationmanager: keep notifications open after their
+ popup, start the application of a sender that is gone
+Description:
+ A notification was closed with the reason "expired" when its popup timed
+ out, or three minutes after it arrived without a popup (do not disturb,
+ popups switched off for the application). It stayed in the history, but
+ without actions, and the application dropped it: tapping it in the list
+ did nothing and the application could not withdraw it anymore.
+ .
+ With KeepExpired in plasmanotifyrc ([Notifications], off by default) the
+ end of the popup or of the timeout only marks the notification as
+ expired. It stays open until the user dismisses it or the application
+ closes it. A transient notification and one whose application set a
+ timeout itself are closed as before, unless they are resident.
+ .
+ An application that updates a notification kept this way used to send a
+ new one, because it had lost the old one: the update shows as unread and
+ not expired again, so that it gets a popup. The hint x-kde-silent-update
+ on the update leaves it as it is.
+ .
+ When the sender leaves the bus, a notification with a default action
+ and the desktop entry of a visible application keeps that action:
+ invoking it starts the application and closes the notification. This
+ also holds for an action invoked by a watcher.
+ .
+ The test lifetime_test covers these rules; it can be built without the
+ other tests (BUILD_NOTIFICATION_LIFETIME_TEST) and needs a session bus
+ of its own.
+Forwarded: no
+License: LGPL-2.0-or-later, LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL (as the patched files)
+Last-Update: 2026-12-17
+---
+ libnotificationmanager/CMakeLists.txt         |   4 +-
+ .../abstractnotificationsmodel.cpp            |  17 +-
+ .../autotests/CMakeLists.txt                  |  12 +
+ .../autotests/lifetime_test.cpp               | 278 ++++++++++++++++++
+ libnotificationmanager/notification_p.h       |   2 +
+ libnotificationmanager/notificationsmodel.cpp |  47 ++-
+ libnotificationmanager/notificationsmodel.h   |   1 +
+ libnotificationmanager/server_p.cpp           |   6 +
+ libnotificationmanager/utils.cpp              |   8 +
+ libnotificationmanager/utils_p.h              |   7 +
+ 10 files changed, 377 insertions(+), 5 deletions(-)
+ create mode 100644 libnotificationmanager/autotests/lifetime_test.cpp
+
+diff --git a/libnotificationmanager/CMakeLists.txt b/libnotificationmanager/CMakeLists.txt
+index 6ca1f6b80d..1183bea850 100644
+--- a/libnotificationmanager/CMakeLists.txt
++++ b/libnotificationmanager/CMakeLists.txt
+@@ -7,7 +7,9 @@ else()
+ endif()
+ configure_file(libnotificationmanager-config.h.in ${CMAKE_CURRENT_BINARY_DIR}/libnotificationmanager-config.h)
+ 
+-if(BUILD_TESTING)
++# The lifetime test can be built and run on its own, e.g. in a package build that leaves the other tests out
++option(BUILD_NOTIFICATION_LIFETIME_TEST "Build the notification lifetime test without BUILD_TESTING" OFF)
++if(BUILD_TESTING OR BUILD_NOTIFICATION_LIFETIME_TEST)
+    add_subdirectory(autotests)
+ endif()
+ 
+diff --git a/libnotificationmanager/abstractnotificationsmodel.cpp b/libnotificationmanager/abstractnotificationsmodel.cpp
+index 43cfd042bb..0e67f43b0f 100644
+--- a/libnotificationmanager/abstractnotificationsmodel.cpp
++++ b/libnotificationmanager/abstractnotificationsmodel.cpp
+@@ -72,7 +72,14 @@ AbstractNotificationsModel::Private::Private(AbstractNotificationsModel *q)
+                 continue;
+             }
+ 
+-            notification.setActions(QStringList());
++            // configurableService: the desktop entry is an application the user can see, not a background service
++            if (Utils::keepExpiredNotifications() && notification.hasDefaultAction() && notification.d->configurableService) {
++                // The default action stays: it starts the application, see NotificationsModel::invokeDefaultAction()
++                notification.setActions({notification.d->defaultActionId, notification.d->defaultActionLabel});
++                notification.d->senderGone = true;
++            } else {
++                notification.setActions(QStringList());
++            }
+ 
+             const QModelIndex idx = q->index(row);
+             Q_EMIT q->dataChanged(idx,
+@@ -153,9 +160,13 @@ void AbstractNotificationsModel::Private::onNotificationReplaced(uint replacedId
+     // Transfer over properties that might cause this, such as unread showing the bell again,
+     // or created() which should indicate the original date, whereas updated() is when it was last updated
+     newNotification.setCreated(oldNotification.created());
+-    newNotification.setExpired(oldNotification.expired());
++    // A notification that was kept after its popup alerts again when its application updates it: before, the
++    // application had lost it by then and sent a new one. An application marks an update that is not worth a popup.
++    const bool alertAgain = Utils::keepExpiredNotifications() && oldNotification.expired()
++        && !newNotification.hints().value(QStringLiteral("x-kde-silent-update")).toBool();
++    newNotification.setExpired(alertAgain ? false : oldNotification.expired());
+     newNotification.setDismissed(oldNotification.dismissed());
+-    newNotification.setRead(oldNotification.read());
++    newNotification.setRead(alertAgain ? false : oldNotification.read());
+     newNotification.setWasAddedDuringInhibition(Server::self().inhibited());
+ 
+     notifications[row] = newNotification;
+diff --git a/libnotificationmanager/autotests/CMakeLists.txt b/libnotificationmanager/autotests/CMakeLists.txt
+index b9270f8f0c..43a932d565 100644
+--- a/libnotificationmanager/autotests/CMakeLists.txt
++++ b/libnotificationmanager/autotests/CMakeLists.txt
+@@ -1,5 +1,17 @@
+ include(ECMMarkAsTest)
+ 
++# needs a session bus of its own: dbus-run-session -- lifetime_test
++# without BUILD_TESTING nobody has looked for Qt Test yet
++find_package(Qt6 REQUIRED CONFIG COMPONENTS Test)
++add_executable(lifetime_test lifetime_test.cpp)
++target_link_libraries(lifetime_test Qt::Test Qt::Gui Qt::DBus KF6::ConfigCore KF6::Service PW::LibNotificationManager)
++if(NOT BUILD_TESTING)
++    # built on its own: ecm_mark_as_test would leave it out of the default target
++    return()
++endif()
++ecm_mark_as_test(lifetime_test)
++add_test(NAME libnotificationmanager-lifetime-test COMMAND dbus-run-session -- $<TARGET_FILE:lifetime_test>)
++
+ set(notifications_test_SRCS
+     notifications_test.cpp
+ )
+diff --git a/libnotificationmanager/autotests/lifetime_test.cpp b/libnotificationmanager/autotests/lifetime_test.cpp
+new file mode 100644
+index 0000000000..6492b16703
+--- /dev/null
++++ b/libnotificationmanager/autotests/lifetime_test.cpp
+@@ -0,0 +1,278 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++// How long a notification lives with KeepExpired, the setting of shells that keep notifications in a list until
++// they are dismissed. Needs a session bus of its own (dbus-run-session): the test is the notification server.
++
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++#include <QDir>
++#include <QFile>
++#include <QSignalSpy>
++#include <QStandardPaths>
++#include <QTest>
++
++#include <KConfigGroup>
++#include <KSharedConfig>
++#include <KSycoca>
++
++#include "notifications.h"
++#include "notificationsmodel.h"
++#include "server.h"
++
++using namespace Qt::StringLiterals;
++
++namespace NotificationManager
++{
++class LifetimeTest : public QObject
++{
++    Q_OBJECT
++private Q_SLOTS:
++    void initTestCase();
++    void cleanupTestCase();
++
++    void keptAfterPopup();
++    void residentWithTimeoutKept();
++    void transientClosed();
++    void ownTimeoutClosed();
++    void updateAlertsAgain();
++    void silentUpdateStaysQuiet();
++    void senderGoneKeepsDefaultActionOfApplication();
++    void senderGoneDropsActionsOfBackgroundService();
++    void defaultActionOfGoneSenderStartsApplication();
++    void dismissedByUserRemoved();
++
++private:
++    uint notify(QDBusConnection &sender, const QString &summary, const QStringList &actions, const QVariantMap &hints, int timeout, uint replacesId = 0);
++    uint notifyAndLeave(const QString &name, const QStringList &actions, const QVariantMap &hints);
++    int row(uint id) const;
++    QVariant data(uint id, int role) const;
++    void writeDesktopFile(const QString &name, bool noDisplay);
++
++    NotificationsModel::Ptr m_model;
++    QDBusConnection m_client{u"unused"_s};
++    const QStringList m_openAction{u"default"_s, u"Open"_s};
++};
++
++void LifetimeTest::writeDesktopFile(const QString &name, bool noDisplay)
++{
++    const QString dir = QStandardPaths::writableLocation(QStandardPaths::ApplicationsLocation);
++    QVERIFY(QDir().mkpath(dir));
++    QFile file(dir + u'/' + name + u".desktop");
++    QVERIFY(file.open(QIODevice::WriteOnly));
++    file.write("[Desktop Entry]\nType=Application\nName=" + name.toUtf8() + "\nExec=true\n");
++    if (noDisplay) {
++        file.write("NoDisplay=true\n");
++    }
++}
++
++void LifetimeTest::initTestCase()
++{
++    QStandardPaths::setTestModeEnabled(true);
++
++    // read once by the library, so before its first use
++    KSharedConfig::openConfig(u"plasmanotifyrc"_s)->group(u"Notifications"_s).writeEntry("KeepExpired", true);
++    KSharedConfig::openConfig(u"plasmanotifyrc"_s)->sync();
++
++    writeDesktopFile(u"org.kde.lifetimetest.app"_s, false);
++    writeDesktopFile(u"org.kde.lifetimetest.service"_s, true);
++    KSycoca::self()->ensureCacheValid();
++
++    m_model = NotificationsModel::createNotificationsModel();
++    QVERIFY2(Server::self().isValid(), "the test must own org.freedesktop.Notifications, run it with dbus-run-session");
++
++    m_client = QDBusConnection::connectToBus(QDBusConnection::SessionBus, u"lifetimetest-client"_s);
++    QVERIFY(m_client.isConnected());
++}
++
++void LifetimeTest::cleanupTestCase()
++{
++    QDBusConnection::disconnectFromBus(u"lifetimetest-client"_s);
++    const QString dir = QStandardPaths::writableLocation(QStandardPaths::ApplicationsLocation);
++    QFile::remove(dir + u"/org.kde.lifetimetest.app.desktop");
++    QFile::remove(dir + u"/org.kde.lifetimetest.service.desktop");
++    QFile::remove(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + u"/plasmanotifyrc");
++}
++
++uint LifetimeTest::notify(QDBusConnection &sender, const QString &summary, const QStringList &actions, const QVariantMap &hints, int timeout, uint replacesId)
++{
++    QDBusMessage msg = QDBusMessage::createMethodCall(u"org.freedesktop.Notifications"_s,
++                                                      u"/org/freedesktop/Notifications"_s,
++                                                      u"org.freedesktop.Notifications"_s,
++                                                      u"Notify"_s);
++    msg.setArguments({u"lifetimetest"_s, replacesId, QString(), summary, u"body"_s, actions, hints, timeout});
++    // the server is this process: never block on the call
++    QDBusPendingCallWatcher watcher(sender.asyncCall(msg));
++    QSignalSpy finished(&watcher, &QDBusPendingCallWatcher::finished);
++    if (!finished.wait(5000)) {
++        return 0;
++    }
++    const QDBusPendingReply<uint> reply = watcher;
++    return reply.isValid() ? reply.value() : 0;
++}
++
++// Sends from a connection of its own and leaves the bus, like an application that exits
++uint LifetimeTest::notifyAndLeave(const QString &name, const QStringList &actions, const QVariantMap &hints)
++{
++    uint id = 0;
++    {
++        QDBusConnection sender = QDBusConnection::connectToBus(QDBusConnection::SessionBus, name);
++        id = notify(sender, name, actions, hints, -1);
++    }
++    // the connection closes with its last reference
++    QDBusConnection::disconnectFromBus(name);
++    return id;
++}
++
++int LifetimeTest::row(uint id) const
++{
++    for (int i = 0; i < m_model->rowCount(); ++i) {
++        if (m_model->index(i, 0).data(Notifications::IdRole).toUInt() == id) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++QVariant LifetimeTest::data(uint id, int role) const
++{
++    const int r = row(id);
++    return r < 0 ? QVariant() : m_model->index(r, 0).data(role);
++}
++
++// The popup of a notification is over: it stays open, the application still gets its actions
++void LifetimeTest::keptAfterPopup()
++{
++    const uint id = notify(m_client, u"kept"_s, m_openAction, {}, -1);
++    QVERIFY(id > 0);
++    QSignalSpy removed(&Server::self(), &Server::notificationRemoved);
++
++    m_model->expire(id);
++
++    QCOMPARE(removed.count(), 0);
++    QCOMPARE(data(id, Notifications::ExpiredRole).toBool(), true);
++    QCOMPARE(data(id, Notifications::HasDefaultActionRole).toBool(), true);
++}
++
++void LifetimeTest::residentWithTimeoutKept()
++{
++    const uint id = notify(m_client, u"resident"_s, m_openAction, {{u"resident"_s, true}}, 3000);
++    QVERIFY(id > 0);
++    QSignalSpy removed(&Server::self(), &Server::notificationRemoved);
++
++    m_model->expire(id);
++
++    QCOMPARE(removed.count(), 0);
++    QCOMPARE(data(id, Notifications::HasDefaultActionRole).toBool(), true);
++}
++
++// What is only worth a popup is closed for its application when the popup is over
++void LifetimeTest::transientClosed()
++{
++    const uint id = notify(m_client, u"transient"_s, m_openAction, {{u"transient"_s, true}}, -1);
++    QVERIFY(id > 0);
++    QSignalSpy removed(&Server::self(), &Server::notificationRemoved);
++
++    m_model->expire(id);
++
++    QCOMPARE(removed.count(), 1);
++    QCOMPARE(removed.at(0).at(0).toUInt(), id);
++    QCOMPARE(removed.at(0).at(1).value<Server::CloseReason>(), Server::CloseReason::Expired);
++    QCOMPARE(data(id, Notifications::HasDefaultActionRole).toBool(), false);
++}
++
++void LifetimeTest::ownTimeoutClosed()
++{
++    const uint id = notify(m_client, u"own timeout"_s, m_openAction, {}, 3000);
++    QVERIFY(id > 0);
++    QSignalSpy removed(&Server::self(), &Server::notificationRemoved);
++
++    m_model->expire(id);
++
++    QCOMPARE(removed.count(), 1);
++    QCOMPARE(removed.at(0).at(1).value<Server::CloseReason>(), Server::CloseReason::Expired);
++}
++
++// An application updates a notification whose popup is over: it shows up like a new one
++void LifetimeTest::updateAlertsAgain()
++{
++    const uint id = notify(m_client, u"first"_s, m_openAction, {}, -1);
++    QVERIFY(id > 0);
++    m_model->expire(id);
++    m_model->setData(m_model->index(row(id), 0), true, Notifications::ReadRole);
++    QCOMPARE(data(id, Notifications::ExpiredRole).toBool(), true);
++
++    QCOMPARE(notify(m_client, u"second"_s, m_openAction, {}, -1, id), id);
++
++    QCOMPARE(data(id, Notifications::SummaryRole).toString(), u"second"_s);
++    QCOMPARE(data(id, Notifications::ExpiredRole).toBool(), false);
++    QCOMPARE(data(id, Notifications::ReadRole).toBool(), false);
++}
++
++void LifetimeTest::silentUpdateStaysQuiet()
++{
++    const uint id = notify(m_client, u"first"_s, m_openAction, {}, -1);
++    QVERIFY(id > 0);
++    m_model->expire(id);
++
++    QCOMPARE(notify(m_client, u"second"_s, m_openAction, {{u"x-kde-silent-update"_s, true}}, -1, id), id);
++
++    QCOMPARE(data(id, Notifications::SummaryRole).toString(), u"second"_s);
++    QCOMPARE(data(id, Notifications::ExpiredRole).toBool(), true);
++}
++
++// The application exits: tapping its notification can still start it, its other actions are gone
++void LifetimeTest::senderGoneKeepsDefaultActionOfApplication()
++{
++    const uint id = notifyAndLeave(u"lifetimetest-app"_s, {u"default"_s, u"Open"_s, u"other"_s, u"Other"_s}, {{u"desktop-entry"_s, u"org.kde.lifetimetest.app"_s}});
++    QVERIFY(id > 0);
++
++    QTRY_COMPARE(data(id, Notifications::ActionNamesRole).toStringList(), QStringList());
++    QCOMPARE(data(id, Notifications::HasDefaultActionRole).toBool(), true);
++}
++
++void LifetimeTest::senderGoneDropsActionsOfBackgroundService()
++{
++    const uint id = notifyAndLeave(u"lifetimetest-service"_s, m_openAction, {{u"desktop-entry"_s, u"org.kde.lifetimetest.service"_s}});
++    QVERIFY(id > 0);
++
++    QTRY_COMPARE(data(id, Notifications::HasDefaultActionRole).toBool(), false);
++}
++
++void LifetimeTest::defaultActionOfGoneSenderStartsApplication()
++{
++    const uint id = notifyAndLeave(u"lifetimetest-app2"_s, {u"default"_s, u"Open"_s, u"other"_s, u"Other"_s}, {{u"desktop-entry"_s, u"org.kde.lifetimetest.app"_s}});
++    QVERIFY(id > 0);
++    // the sender is known to be gone once its other action is
++    QTRY_COMPARE(data(id, Notifications::ActionNamesRole).toStringList(), QStringList());
++    QSignalSpy removed(&Server::self(), &Server::notificationRemoved);
++
++    m_model->invokeDefaultAction(id, Notifications::None);
++
++    // the application was started in place of the action (Exec=true), the notification is done
++    QCOMPARE(removed.count(), 1);
++    QCOMPARE(removed.at(0).at(1).value<Server::CloseReason>(), Server::CloseReason::DismissedByUser);
++    QTRY_COMPARE(row(id), -1);
++}
++
++void LifetimeTest::dismissedByUserRemoved()
++{
++    const uint id = notify(m_client, u"dismissed"_s, m_openAction, {}, -1);
++    QVERIFY(id > 0);
++    m_model->expire(id);
++
++    m_model->close(id);
++
++    QTRY_COMPARE(row(id), -1);
++}
++
++} // namespace NotificationManager
++
++QTEST_MAIN(NotificationManager::LifetimeTest)
++
++#include "lifetime_test.moc"
+diff --git a/libnotificationmanager/notification_p.h b/libnotificationmanager/notification_p.h
+index 203a1e38c2..f3916285a9 100644
+--- a/libnotificationmanager/notification_p.h
++++ b/libnotificationmanager/notification_p.h
+@@ -108,6 +108,8 @@ public:
+     int timeout = -1;
+ 
+     bool expired = false;
++    // The sender left the bus; what is left of the notification is handled without it
++    bool senderGone = false;
+     bool dismissed = false;
+ 
+     bool resident = false;
+diff --git a/libnotificationmanager/notificationsmodel.cpp b/libnotificationmanager/notificationsmodel.cpp
+index 1cc1fe803a..e23c3e69c6 100644
+--- a/libnotificationmanager/notificationsmodel.cpp
++++ b/libnotificationmanager/notificationsmodel.cpp
+@@ -8,6 +8,11 @@
+ #include "notificationsmodel.h"
+ #include "notification_p.h"
+ #include "server.h"
++#include "utils_p.h"
++
++#include <KIO/ApplicationLauncherJob>
++#include <QDBusConnection>
++#include <QDBusConnectionInterface>
+ 
+ #include "debug.h"
+ 
+@@ -35,6 +40,13 @@ NotificationsModel::NotificationsModel()
+     connect(&Server::self(), &Server::notificationRemoved, this, [this](uint removedId, Server::CloseReason reason) {
+         onNotificationRemoved(removedId, reason);
+     });
++    // An action invoked by a watcher (the lock screen) that the sender cannot get anymore
++    connect(&Server::self(), &Server::watcherInvokedAction, this, [this](uint id, const QString &actionName) {
++        const int row = rowOfNotification(id);
++        if (row > -1 && notifications().at(row).d->senderGone && actionName == notifications().at(row).d->defaultActionId) {
++            launchApplication(id);
++        }
++    });
+     connect(&Server::self(), &Server::watcherRegistered, this, [this](const QString &service) {
+         // A watcher (the lock screen) gets the notifications that are already there
+         const auto notificationList = notifications();
+@@ -60,11 +72,39 @@ NotificationsModel::NotificationsModel()
+ 
+ void NotificationsModel::expire(uint notificationId)
+ {
+-    if (rowOfNotification(notificationId) > -1) {
++    const int row = rowOfNotification(notificationId);
++    // A transient notification and one whose application set a timeout itself are closed as before
++    const auto keeps = [this](int row) {
++        const Notification &notification = notifications().at(row);
++        return notification.resident() || (!notification.transient() && notification.timeout() <= 0);
++    };
++    if (row > -1 && Utils::keepExpiredNotifications() && keeps(row)) {
++        // Only its popup is over: the notification stays open for the application, with its actions
++        stopTimeout(notificationId);
++        setData(index(row, 0), true, Notifications::ExpiredRole);
++        return;
++    }
++    if (row > -1) {
+         Server::self().closeNotification(notificationId, Server::CloseReason::Expired);
+     }
+ }
+ 
++// The application that sent the notification is gone and cannot handle the default action anymore: start it instead.
++void NotificationsModel::launchApplication(uint notificationId)
++{
++    const int row = rowOfNotification(notificationId);
++    if (row == -1) {
++        return;
++    }
++    const KService::Ptr service = Notification::Private::serviceForDesktopEntry(notifications().at(row).desktopEntry());
++    if (!service) {
++        return;
++    }
++    auto *job = new KIO::ApplicationLauncherJob(service);
++    job->start();
++    close(notificationId);
++}
++
+ void NotificationsModel::close(uint notificationId)
+ {
+     if (rowOfNotification(notificationId) > -1) {
+@@ -85,6 +125,11 @@ void NotificationsModel::invokeDefaultAction(uint notificationId, Notifications:
+         return;
+     }
+ 
++    if (notification.d->senderGone) {
++        launchApplication(notificationId);
++        return;
++    }
++
+     Server::self().invokeAction(notificationId, notification.d->defaultActionId, notification.desktopEntry(), behavior, window());
+ }
+ 
+diff --git a/libnotificationmanager/notificationsmodel.h b/libnotificationmanager/notificationsmodel.h
+index d012b006d2..2e4d09d608 100644
+--- a/libnotificationmanager/notificationsmodel.h
++++ b/libnotificationmanager/notificationsmodel.h
+@@ -31,6 +31,7 @@ public:
+     void configure(uint notificationId);
+ 
+ private:
++    void launchApplication(uint notificationId);
+     NotificationsModel();
+ };
+ 
+diff --git a/libnotificationmanager/server_p.cpp b/libnotificationmanager/server_p.cpp
+index 85a94984f9..40ef36c136 100644
+--- a/libnotificationmanager/server_p.cpp
++++ b/libnotificationmanager/server_p.cpp
+@@ -559,6 +559,12 @@ void ServerPrivate::InvokeAction(uint id, const QString &actionKey)
+         Q_EMIT static_cast<Server *>(parent())->watcherInvokedAction(id, actionKey);
+         return;
+     }
++    const QString service = m_notificationServices.value(id);
++    if (!service.isEmpty() && !QDBusConnection::sessionBus().interface()->isServiceRegistered(service)) {
++        // nobody is left to act on it, the model decides what a tap still does
++        Q_EMIT static_cast<Server *>(parent())->watcherInvokedAction(id, actionKey);
++        return;
++    }
+     Q_EMIT ActionInvoked(id, actionKey);
+ }
+ 
+diff --git a/libnotificationmanager/utils.cpp b/libnotificationmanager/utils.cpp
+index bd40e4abf0..9cc27f48f1 100644
+--- a/libnotificationmanager/utils.cpp
++++ b/libnotificationmanager/utils.cpp
+@@ -22,7 +22,9 @@
+ #include <QSettings>
+ #include <QTextStream>
+ 
++#include <KConfigGroup>
+ #include <KProcessList>
++#include <KSharedConfig>
+ 
+ using namespace NotificationManager;
+ 
+@@ -66,6 +68,12 @@ QString Utils::processNameFromPid(uint pid)
+     return processInfo.name();
+ }
+ 
++bool Utils::keepExpiredNotifications()
++{
++    static const bool keep = KSharedConfig::openConfig(QStringLiteral("plasmanotifyrc"))->group(QStringLiteral("Notifications")).readEntry("KeepExpired", false);
++    return keep;
++}
++
+ QString Utils::desktopEntryFromPid(uint pid)
+ {
+     const QString flatpakInfoPath = QStringLiteral("/proc/%1/root/.flatpak-info").arg(QString::number(pid));
+diff --git a/libnotificationmanager/utils_p.h b/libnotificationmanager/utils_p.h
+index 0b0f847b9b..2163fbee52 100644
+--- a/libnotificationmanager/utils_p.h
++++ b/libnotificationmanager/utils_p.h
+@@ -29,4 +29,11 @@ QModelIndex mapToModel(const QModelIndex &idx, const QAbstractItemModel *sourceM
+ 
+ bool isDBusMaster();
+ 
++/**
++ * Whether a notification stays open when its popup or its timeout is over (plasmanotifyrc, [Notifications]
++ * KeepExpired, read once). Shells that keep notifications in a list until they are dismissed set it; the
++ * application then still gets the actions of a notification that is only left in that list.
++ */
++bool keepExpiredNotifications();
++
+ } // namespace NotificationManager::Utils
