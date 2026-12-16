@@ -92,6 +92,8 @@
 #define EIF_WAIT_TRIES    8   /* dual SIM: 2 s for a +EIF on the network channel after the OK */
 #define DEFAULT_MTU       1500
 /* waits for the packet service attach, 10 s each */
+#define IN_PROGRESS_WAIT_MS 500
+#define IN_PROGRESS_TRIES   10 /* 5 s for the modem to finish its own PDN procedure */
 #define ATTACH_WAITS_BEFORE 3
 #define ATTACH_WAITS_RETRY  6
 
@@ -329,6 +331,7 @@ typedef struct {
     guint                     step_wait_id;
     guint                     aid_wait_tries;
     gboolean                  lookup_retried;
+    guint                     in_progress_tries;
     guint                     eif_wait_tries;
     gint                      trans_id;
     gint                      pdn_seq0;
@@ -975,6 +978,19 @@ activate_ready (MMBaseModem  *modem,
             g_error_free (error);
             ctx->short_form = TRUE;
             connect_step (task); /* same step again */
+            return;
+        }
+        /* the modem is still busy with this PDN (+CME ERROR: 5843, for
+         * about a second after a release right after a call): same command
+         * again shortly */
+        if (g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN) &&
+            g_str_has_suffix (error->message, ": 5843") &&
+            ctx->in_progress_tries < IN_PROGRESS_TRIES &&
+            !g_cancellable_is_cancelled (g_task_get_cancellable (task))) {
+            ctx->in_progress_tries++;
+            mm_obj_dbg (self, "PDN procedure still in progress (%s): activating again", error->message);
+            g_error_free (error);
+            ctx->step_wait_id = g_timeout_add (IN_PROGRESS_WAIT_MS, (GSourceFunc) retry_step_cb, task);
             return;
         }
         /* refused while not attached for packet service (seen as +CME
