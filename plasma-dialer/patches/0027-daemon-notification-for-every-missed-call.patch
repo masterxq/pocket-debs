@@ -1,0 +1,342 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:15:00 +0100
+Subject: [PATCH] daemon: notification for every missed call, withdrawn when
+ the call history is shown
+Description:
+ A missed call was only notified when the call ended with an unknown
+ reason; a modem that reports the normal call clearing of a caller who
+ gave up never led to a notification. A call that rang is now missed when
+ it ends without having been answered or hung up here (blocked calls do
+ not count).
+ .
+ The notification names the caller, opens the call history when tapped,
+ offers to call back, carries the category call.unanswered and a
+ conversation id (one entry per caller), and stays in the list of the
+ shell after its popup. It is withdrawn when the call history shows its
+ newest entries; new D-Bus method markMissedCallsSeen of
+ CallHistoryDatabase and option --history of plasma-dialer.
+Forwarded: no
+License: LGPL-2.0-or-later, LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL, LGPL-2.1-or-later, LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-16
+---
+ .../src/call-history-database.cpp             |  5 ++
+ .../src/call-history-database.h               |  3 +
+ .../src/notification-manager.cpp              | 67 +++++++++++++++++--
+ .../src/notification-manager.h                |  6 ++
+ .../org.kde.telephony.CallHistoryDatabase.xml |  2 +
+ .../src/call-history-model.cpp                |  5 ++
+ .../src/call-history-model.h                  |  1 +
+ plasma-dialer/src/main.cpp                    |  9 +++
+ plasma-dialer/src/qml/HistoryPage.qml         | 13 ++++
+ plasma-dialer/src/qml/Main.qml                |  4 ++
+ po/de/plasma-dialer.po                        |  8 +++
+ 11 files changed, 117 insertions(+), 6 deletions(-)
+
+diff --git a/kde-telephony-daemon/src/call-history-database.cpp b/kde-telephony-daemon/src/call-history-database.cpp
+index 37f2da3..03ffc27 100644
+--- a/kde-telephony-daemon/src/call-history-database.cpp
++++ b/kde-telephony-daemon/src/call-history-database.cpp
+@@ -115,6 +115,11 @@ void CallHistoryDatabase::addCall(const DialerTypes::CallData &callData)
+     Q_EMIT callsChanged();
+ }
+ 
++void CallHistoryDatabase::markMissedCallsSeen()
++{
++    Q_EMIT missedCallsSeen();
++}
++
+ void CallHistoryDatabase::clear()
+ {
+     QSqlQuery clearCalls(m_database);
+diff --git a/kde-telephony-daemon/src/call-history-database.h b/kde-telephony-daemon/src/call-history-database.h
+index ceccb44..870834a 100644
+--- a/kde-telephony-daemon/src/call-history-database.h
++++ b/kde-telephony-daemon/src/call-history-database.h
+@@ -23,11 +23,14 @@ public:
+ 
+ Q_SIGNALS:
+     void callsChanged();
++    void missedCallsSeen();
+ 
+ public Q_SLOTS:
+     DialerTypes::CallDataVector fetchCalls();
+     void addCall(const DialerTypes::CallData &callData);
+     void clear();
++    // the history is on screen: the missed calls in it are known to the user
++    void markMissedCallsSeen();
+     void remove(const QString &id);
+     int lastId() const;
+     QString lastCall(const QString &number, int direction) const;
+diff --git a/kde-telephony-daemon/src/notification-manager.cpp b/kde-telephony-daemon/src/notification-manager.cpp
+index 47e8d74..4b13205 100644
+--- a/kde-telephony-daemon/src/notification-manager.cpp
++++ b/kde-telephony-daemon/src/notification-manager.cpp
+@@ -8,6 +8,7 @@
+ #include "config.h"
+ 
+ #include <KIO/ApplicationLauncherJob>
++#include <KIO/CommandLauncherJob>
+ #include <KLocalizedString>
+ #include <QDBusConnection>
+ #include <QTimer>
+@@ -39,6 +40,15 @@ static void launchPlasmaDialerDesktopFile()
+     job.start();
+ }
+ 
++// Starts the dialer, or activates the running one, with an argument it handles (--history, tel:<number>).
++static void launchPlasmaDialer(const QString &argument, const QString &activationToken)
++{
++    auto *job = new KIO::CommandLauncherJob(QStringLiteral("plasma-dialer"), {argument});
++    job->setDesktopName(QStringLiteral("org.kde.plasma.dialer"));
++    job->setStartupId(activationToken.toUtf8());
++    job->start();
++}
++
+ NotificationManager::NotificationManager(QObject *parent)
+     : QObject(parent)
+     , m_ringingNotification(std::make_unique<KNotification>(QStringLiteral("ringing"), KNotification::Persistent | KNotification::LoopSound, this))
+@@ -69,6 +79,10 @@ void NotificationManager::setCallUtils(org::kde::telephony::CallUtils *callUtils
+     connect(m_callUtils, &org::kde::telephony::CallUtils::callAdded, this, &NotificationManager::onCallAdded);
+     connect(m_callUtils, &org::kde::telephony::CallUtils::callStateChanged, this, &NotificationManager::onCallStateChanged);
+     connect(m_callUtils, &org::kde::telephony::CallUtils::callDeleted, this, &NotificationManager::onCallDeleted);
++    // hung up here, on the call screen or in the notification: not a missed call
++    connect(m_callUtils, &org::kde::telephony::CallUtils::hungUp, this, [this](const QString &, const QString &callUni) {
++        m_unansweredCalls.remove(callUni);
++    });
+ }
+ 
+ void NotificationManager::setContactUtils(ContactUtils *contactUtils)
+@@ -79,6 +93,7 @@ void NotificationManager::setContactUtils(ContactUtils *contactUtils)
+ void NotificationManager::setCallHistoryDatabase(CallHistoryDatabase *callHistoryDatabase)
+ {
+     m_callHistoryDatabase = callHistoryDatabase;
++    connect(m_callHistoryDatabase, &CallHistoryDatabase::missedCallsSeen, this, &NotificationManager::closeMissedCallNotifications);
+ }
+ 
+ void NotificationManager::onCallAdded(const QString &deviceUni,
+@@ -119,21 +134,60 @@ void NotificationManager::onCallStateChanged(const DialerTypes::CallData &callDa
+         if (callData.state == DialerTypes::CallState::Terminated) {
+             handleCallInteraction();
+ 
+-            if (callData.stateReason == DialerTypes::CallStateReason::Unknown && !m_callStarted) {
+-                auto missedCallNotification = new KNotification(QStringLiteral("callMissed"), KNotification::Persistent, this);
+-                missedCallNotification->setComponentName(QStringLiteral("plasma-dialer"));
+-                missedCallNotification->setTitle(i18n("Missed call"));
+-                missedCallNotification->setText(i18n("Missed call from %1", callerDisplay));
+-                missedCallNotification->sendEvent();
++            // It rang here and ended without being answered or hung up here. The reason tells nothing: a caller
++            // who gives up ends the call like any other.
++            if (m_unansweredCalls.remove(callData.id)) {
++                openMissedCallNotification(callData.communicationWith, callerDisplay);
+             }
+         }
+         if (callData.state == DialerTypes::CallState::Active) {
+             handleCallInteraction();
+             m_callStarted = true;
++            m_unansweredCalls.remove(callData.id);
+         }
+     }
+ }
+ 
++void NotificationManager::openMissedCallNotification(const QString &number, const QString &callerDisplay)
++{
++    // The popup times out, the notification stays in the list of the shell
++    auto notification = new KNotification(QStringLiteral("callMissed"), KNotification::CloseOnTimeout, this);
++    notification->setComponentName(QStringLiteral("plasma-dialer"));
++    notification->setTitle(i18n("Missed call"));
++    notification->setText(callerDisplay);
++    notification->setHint(QStringLiteral("category"), QStringLiteral("call.unanswered"));
++    notification->setHint(QStringLiteral("resident"), true);
++    // several calls of one caller are one entry
++    notification->setHint(QStringLiteral("x-kde-conversation-id"), number.isEmpty() ? QStringLiteral("unknown") : number);
++
++    auto showAction = notification->addDefaultAction(i18nc("@action show the call history", "Show"));
++    connect(showAction, &KNotificationAction::activated, this, [this, notification] {
++        launchPlasmaDialer(QStringLiteral("--history"), notification->xdgActivationToken());
++        closeMissedCallNotifications();
++    });
++    if (!number.isEmpty()) {
++        auto callBackAction = notification->addAction(i18nc("@action call the person who called", "Call Back"));
++        connect(callBackAction, &KNotificationAction::activated, this, [notification, number] {
++            launchPlasmaDialer(QStringLiteral("tel:") + number, notification->xdgActivationToken());
++            notification->close();
++        });
++    }
++    connect(notification, &KNotification::closed, this, [this, notification] {
++        m_missedCallNotifications.removeAll(notification);
++    });
++    m_missedCallNotifications.append(notification);
++    notification->sendEvent();
++}
++
++// The call history was looked at: the missed calls are known.
++void NotificationManager::closeMissedCallNotifications()
++{
++    const auto notifications = m_missedCallNotifications;
++    for (KNotification *notification : notifications) {
++        notification->close();
++    }
++}
++
+ void NotificationManager::openRingingNotification(const QString &deviceUni,
+                                                   const QString &callUni,
+                                                   const QString callerDisplay,
+@@ -268,6 +322,7 @@ void NotificationManager::handleIncomingCall(const QString &deviceUni, const QSt
+     // notification (vibration, LED) and shows it on the lock screen; the call
+     // screen opens over the lock screen in addition.
+     openRingingNotification(deviceUni, callUni, callerDisplay, notificationEvent);
++    m_unansweredCalls.insert(callUni);
+ 
+     if (screenLocked) {
+         launchPlasmaDialerDesktopFile();
+diff --git a/kde-telephony-daemon/src/notification-manager.h b/kde-telephony-daemon/src/notification-manager.h
+index d6cc742..8b9974a 100644
+--- a/kde-telephony-daemon/src/notification-manager.h
++++ b/kde-telephony-daemon/src/notification-manager.h
+@@ -39,6 +39,12 @@ private:
+     void openRingingNotification(const QString &deviceUni, const QString &callUni, const QString callerDisplay, const QString notificationEvent);
+     void closeRingingNotification();
+ 
++    void openMissedCallNotification(const QString &number, const QString &callerDisplay);
++    void closeMissedCallNotifications();
++    // incoming calls that rang and were neither answered nor hung up here yet, by call path
++    QSet<QString> m_unansweredCalls;
++    QList<KNotification *> m_missedCallNotifications;
++
+     void accept(const QString &deviceUni, const QString &callUni);
+     void hangUp(const QString &deviceUni, const QString &callUni);
+ 
+diff --git a/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallHistoryDatabase.xml b/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallHistoryDatabase.xml
+index f4458eb..e413eaf 100644
+--- a/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallHistoryDatabase.xml
++++ b/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallHistoryDatabase.xml
+@@ -11,6 +11,8 @@
+       <annotation name="org.qtproject.QtDBus.QtTypeName.In0" value="DialerTypes::CallData"/>
+       <arg name="callData" type="(sssss(i)(i)(i)ixi)" direction="in"/>
+     </method>
++    <method name="markMissedCallsSeen">
++    </method>
+     <method name="clear">
+     </method>
+     <method name="remove">
+diff --git a/kde-telephony-plugin-declarative/src/call-history-model.cpp b/kde-telephony-plugin-declarative/src/call-history-model.cpp
+index b247cfe..64f5023 100644
+--- a/kde-telephony-plugin-declarative/src/call-history-model.cpp
++++ b/kde-telephony-plugin-declarative/src/call-history-model.cpp
+@@ -64,6 +64,11 @@ void CallHistoryModel::addCall(const DialerTypes::CallData &callData)
+     endInsertRows();
+ }
+ 
++void CallHistoryModel::markMissedCallsSeen()
++{
++    m_databaseInterface->markMissedCallsSeen();
++}
++
+ void CallHistoryModel::clear()
+ {
+     auto reply = m_databaseInterface->clear();
+diff --git a/kde-telephony-plugin-declarative/src/call-history-model.h b/kde-telephony-plugin-declarative/src/call-history-model.h
+index 896c112..d4bb650 100644
+--- a/kde-telephony-plugin-declarative/src/call-history-model.h
++++ b/kde-telephony-plugin-declarative/src/call-history-model.h
+@@ -16,6 +16,7 @@ public:
+ 
+     Q_INVOKABLE void addCall(const DialerTypes::CallData &callData);
+     Q_INVOKABLE void clear();
++    Q_INVOKABLE void markMissedCallsSeen();
+     Q_INVOKABLE void remove(int index);
+ 
+     QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
+diff --git a/plasma-dialer/src/main.cpp b/plasma-dialer/src/main.cpp
+index 7c68119..84dd77b 100644
+--- a/plasma-dialer/src/main.cpp
++++ b/plasma-dialer/src/main.cpp
+@@ -74,6 +74,8 @@ int main(int argc, char **argv)
+                                        QCoreApplication::translate("main", "Input a phone number"),
+                                        QCoreApplication::translate("main", "phone number"));
+     parser.addOption(telSchemeOption);
++    QCommandLineOption historyOption(QStringLiteral("history"), QCoreApplication::translate("main", "Show the call history"));
++    parser.addOption(historyOption);
+     parser.process(app);
+ 
+     QString telNumber = parser.value(telSchemeOption);
+@@ -103,6 +105,10 @@ int main(int argc, char **argv)
+         qDebug() << "Window activation requested over DBus";
+ 
+         for (const auto &arg : arguments) {
++            if (arg == QLatin1String("--history")) {
++                QMetaObject::invokeMethod(window, "showHistory");
++                break;
++            }
+             QString numberArg = parseTelArgument(arg);
+             if (!numberArg.isEmpty()) {
+                 inputCallNumber(window, numberArg);
+@@ -123,6 +129,9 @@ int main(int argc, char **argv)
+     if (!telNumber.isEmpty()) {
+         inputCallNumber(window, telNumber);
+     }
++    if (parser.isSet(historyOption)) {
++        QMetaObject::invokeMethod(window, "showHistory");
++    }
+ 
+     return app.exec();
+ }
+diff --git a/plasma-dialer/src/qml/HistoryPage.qml b/plasma-dialer/src/qml/HistoryPage.qml
+index b52a563..c7a7b41 100644
+--- a/plasma-dialer/src/qml/HistoryPage.qml
++++ b/plasma-dialer/src/qml/HistoryPage.qml
+@@ -49,10 +49,23 @@ Kirigami.ScrollablePage {
+         }
+     ]
+ 
++    // The newest calls are on screen: notifications of missed calls are withdrawn.
++    readonly property bool newestShown: visible && applicationWindow().active && view.atYBeginning
++    onNewestShownChanged: {
++        if (newestShown) {
++            CallHistoryModel.markMissedCallsSeen();
++        }
++    }
++
+     ListView {
+         id: view
+ 
+         model: CallHistoryModel
++        onCountChanged: {
++            if (historyPage.newestShown) {
++                CallHistoryModel.markMissedCallsSeen();
++            }
++        }
+ 
+         section {
+             property: "date"
+diff --git a/plasma-dialer/src/qml/Main.qml b/plasma-dialer/src/qml/Main.qml
+index 783fc44..d97bc1d 100644
+--- a/plasma-dialer/src/qml/Main.qml
++++ b/plasma-dialer/src/qml/Main.qml
+@@ -113,6 +113,10 @@ Kirigami.ApplicationWindow {
+             ContactsApp.addContact(number || "");
+     }
+ 
++    function showHistory() {
++        switchToPage(getPage("History"));
++    }
++
+     function call(number) {
+         getPage("Dialer").pad.number = number;
+         switchToPage(getPage("Dialer"));
+diff --git a/po/de/plasma-dialer.po b/po/de/plasma-dialer.po
+index 08d70d1..73cdf33 100644
+--- a/po/de/plasma-dialer.po
++++ b/po/de/plasma-dialer.po
+@@ -509,3 +509,11 @@ msgstr "Der Kontakt konnte nicht gespeichert werden."
+ 
+ #~ msgid "In call with %1."
+ #~ msgstr "Beim Telefonat mit %1."
++
++msgctxt "@action show the call history"
++msgid "Show"
++msgstr "Anzeigen"
++
++msgctxt "@action call the person who called"
++msgid "Call Back"
++msgstr "Zurückrufen"

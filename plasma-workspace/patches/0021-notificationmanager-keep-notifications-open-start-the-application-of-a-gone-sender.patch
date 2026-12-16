@@ -1,0 +1,215 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 23:12:06 +0100
+Subject: [PATCH] notificationmanager: keep notifications open after their
+ popup, start the application of a sender that is gone
+Description:
+ A notification was closed with the reason "expired" when its popup timed
+ out, or three minutes after it arrived without a popup (do not disturb,
+ popups switched off for the application). It stayed in the history, but
+ without actions, and the application dropped it: tapping it in the list
+ did nothing and the application could not withdraw it anymore.
+ .
+ With KeepExpired in plasmanotifyrc ([Notifications], off by default) the
+ end of the popup or of the timeout only marks the notification as
+ expired. It stays open until the user dismisses it or the application
+ closes it.
+ .
+ When the sender leaves the bus, a notification with a default action and
+ a desktop entry keeps that action: invoking it starts the application and
+ closes the notification. This also holds for an action invoked by a
+ watcher.
+Forwarded: no
+License: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL (as the patched files)
+Last-Update: 2026-12-16
+---
+ .../abstractnotificationsmodel.cpp            |  8 +++-
+ libnotificationmanager/notification_p.h       |  2 +
+ libnotificationmanager/notificationsmodel.cpp | 42 ++++++++++++++++++-
+ libnotificationmanager/notificationsmodel.h   |  1 +
+ libnotificationmanager/server_p.cpp           |  6 +++
+ libnotificationmanager/utils.cpp              |  8 ++++
+ libnotificationmanager/utils_p.h              |  7 ++++
+ 7 files changed, 72 insertions(+), 2 deletions(-)
+
+diff --git a/libnotificationmanager/abstractnotificationsmodel.cpp b/libnotificationmanager/abstractnotificationsmodel.cpp
+index 43cfd042bb..ca8a87507e 100644
+--- a/libnotificationmanager/abstractnotificationsmodel.cpp
++++ b/libnotificationmanager/abstractnotificationsmodel.cpp
+@@ -72,7 +72,13 @@ AbstractNotificationsModel::Private::Private(AbstractNotificationsModel *q)
+                 continue;
+             }
+ 
+-            notification.setActions(QStringList());
++            if (Utils::keepExpiredNotifications() && notification.hasDefaultAction() && !notification.desktopEntry().isEmpty()) {
++                // The default action stays: it starts the application, see NotificationsModel::invokeDefaultAction()
++                notification.setActions({notification.d->defaultActionId, notification.d->defaultActionLabel});
++                notification.d->senderGone = true;
++            } else {
++                notification.setActions(QStringList());
++            }
+ 
+             const QModelIndex idx = q->index(row);
+             Q_EMIT q->dataChanged(idx,
+diff --git a/libnotificationmanager/notification_p.h b/libnotificationmanager/notification_p.h
+index 203a1e38c2..f3916285a9 100644
+--- a/libnotificationmanager/notification_p.h
++++ b/libnotificationmanager/notification_p.h
+@@ -108,6 +108,8 @@ public:
+     int timeout = -1;
+ 
+     bool expired = false;
++    // The sender left the bus; what is left of the notification is handled without it
++    bool senderGone = false;
+     bool dismissed = false;
+ 
+     bool resident = false;
+diff --git a/libnotificationmanager/notificationsmodel.cpp b/libnotificationmanager/notificationsmodel.cpp
+index 1cc1fe803a..aa1f7f8188 100644
+--- a/libnotificationmanager/notificationsmodel.cpp
++++ b/libnotificationmanager/notificationsmodel.cpp
+@@ -8,6 +8,11 @@
+ #include "notificationsmodel.h"
+ #include "notification_p.h"
+ #include "server.h"
++#include "utils_p.h"
++
++#include <KIO/ApplicationLauncherJob>
++#include <QDBusConnection>
++#include <QDBusConnectionInterface>
+ 
+ #include "debug.h"
+ 
+@@ -35,6 +40,13 @@ NotificationsModel::NotificationsModel()
+     connect(&Server::self(), &Server::notificationRemoved, this, [this](uint removedId, Server::CloseReason reason) {
+         onNotificationRemoved(removedId, reason);
+     });
++    // An action invoked by a watcher (the lock screen) that the sender cannot get anymore
++    connect(&Server::self(), &Server::watcherInvokedAction, this, [this](uint id, const QString &actionName) {
++        const int row = rowOfNotification(id);
++        if (row > -1 && notifications().at(row).d->senderGone && actionName == notifications().at(row).d->defaultActionId) {
++            launchApplication(id);
++        }
++    });
+     connect(&Server::self(), &Server::watcherRegistered, this, [this](const QString &service) {
+         // A watcher (the lock screen) gets the notifications that are already there
+         const auto notificationList = notifications();
+@@ -60,11 +72,34 @@ NotificationsModel::NotificationsModel()
+ 
+ void NotificationsModel::expire(uint notificationId)
+ {
+-    if (rowOfNotification(notificationId) > -1) {
++    const int row = rowOfNotification(notificationId);
++    if (row > -1 && Utils::keepExpiredNotifications()) {
++        // Only its popup is over: the notification stays open for the application, with its actions
++        stopTimeout(notificationId);
++        setData(index(row, 0), true, Notifications::ExpiredRole);
++        return;
++    }
++    if (row > -1) {
+         Server::self().closeNotification(notificationId, Server::CloseReason::Expired);
+     }
+ }
+ 
++// The application that sent the notification is gone and cannot handle the default action anymore: start it instead.
++void NotificationsModel::launchApplication(uint notificationId)
++{
++    const int row = rowOfNotification(notificationId);
++    if (row == -1) {
++        return;
++    }
++    const KService::Ptr service = Notification::Private::serviceForDesktopEntry(notifications().at(row).desktopEntry());
++    if (!service) {
++        return;
++    }
++    auto *job = new KIO::ApplicationLauncherJob(service);
++    job->start();
++    close(notificationId);
++}
++
+ void NotificationsModel::close(uint notificationId)
+ {
+     if (rowOfNotification(notificationId) > -1) {
+@@ -85,6 +120,11 @@ void NotificationsModel::invokeDefaultAction(uint notificationId, Notifications:
+         return;
+     }
+ 
++    if (notification.d->senderGone) {
++        launchApplication(notificationId);
++        return;
++    }
++
+     Server::self().invokeAction(notificationId, notification.d->defaultActionId, notification.desktopEntry(), behavior, window());
+ }
+ 
+diff --git a/libnotificationmanager/notificationsmodel.h b/libnotificationmanager/notificationsmodel.h
+index d012b006d2..2e4d09d608 100644
+--- a/libnotificationmanager/notificationsmodel.h
++++ b/libnotificationmanager/notificationsmodel.h
+@@ -31,6 +31,7 @@ public:
+     void configure(uint notificationId);
+ 
+ private:
++    void launchApplication(uint notificationId);
+     NotificationsModel();
+ };
+ 
+diff --git a/libnotificationmanager/server_p.cpp b/libnotificationmanager/server_p.cpp
+index 85a94984f9..40ef36c136 100644
+--- a/libnotificationmanager/server_p.cpp
++++ b/libnotificationmanager/server_p.cpp
+@@ -559,6 +559,12 @@ void ServerPrivate::InvokeAction(uint id, const QString &actionKey)
+         Q_EMIT static_cast<Server *>(parent())->watcherInvokedAction(id, actionKey);
+         return;
+     }
++    const QString service = m_notificationServices.value(id);
++    if (!service.isEmpty() && !QDBusConnection::sessionBus().interface()->isServiceRegistered(service)) {
++        // nobody is left to act on it, the model decides what a tap still does
++        Q_EMIT static_cast<Server *>(parent())->watcherInvokedAction(id, actionKey);
++        return;
++    }
+     Q_EMIT ActionInvoked(id, actionKey);
+ }
+ 
+diff --git a/libnotificationmanager/utils.cpp b/libnotificationmanager/utils.cpp
+index bd40e4abf0..9cc27f48f1 100644
+--- a/libnotificationmanager/utils.cpp
++++ b/libnotificationmanager/utils.cpp
+@@ -22,7 +22,9 @@
+ #include <QSettings>
+ #include <QTextStream>
+ 
++#include <KConfigGroup>
+ #include <KProcessList>
++#include <KSharedConfig>
+ 
+ using namespace NotificationManager;
+ 
+@@ -66,6 +68,12 @@ QString Utils::processNameFromPid(uint pid)
+     return processInfo.name();
+ }
+ 
++bool Utils::keepExpiredNotifications()
++{
++    static const bool keep = KSharedConfig::openConfig(QStringLiteral("plasmanotifyrc"))->group(QStringLiteral("Notifications")).readEntry("KeepExpired", false);
++    return keep;
++}
++
+ QString Utils::desktopEntryFromPid(uint pid)
+ {
+     const QString flatpakInfoPath = QStringLiteral("/proc/%1/root/.flatpak-info").arg(QString::number(pid));
+diff --git a/libnotificationmanager/utils_p.h b/libnotificationmanager/utils_p.h
+index 0b0f847b9b..2163fbee52 100644
+--- a/libnotificationmanager/utils_p.h
++++ b/libnotificationmanager/utils_p.h
+@@ -29,4 +29,11 @@ QModelIndex mapToModel(const QModelIndex &idx, const QAbstractItemModel *sourceM
+ 
+ bool isDBusMaster();
+ 
++/**
++ * Whether a notification stays open when its popup or its timeout is over (plasmanotifyrc, [Notifications]
++ * KeepExpired, read once). Shells that keep notifications in a list until they are dismissed set it; the
++ * application then still gets the actions of a notification that is only left in that list.
++ */
++bool keepExpiredNotifications();
++
+ } // namespace NotificationManager::Utils
