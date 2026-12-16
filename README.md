@@ -281,7 +281,8 @@ The packages are built against Debian `forky` and are test builds for developmen
 
 `apps.list` is the choice of apps that tuxling-installer offers on a new installation: one app per line with
 package name, display name, description, models (codenames, comma separated) and whether it is preselected
-(`yes`/`no`), separated by tabs. The installer reads it from the `main` branch of this repository when it starts,
+(`yes`/`no`), separated by tabs. An optional sixth field names the Debian components (`contrib`, `non-free`)
+that the app needs; the installer shows it and the phone enables them before installing. The installer reads it from the `main` branch of this repository when it starts,
 so a new app is a new line here. The packages come from the APT repository below or from Debian; apps that every
 image already contains are not listed.
 
