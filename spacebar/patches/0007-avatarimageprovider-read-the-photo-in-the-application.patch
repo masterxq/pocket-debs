@@ -1,0 +1,164 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Wed, 16 Dec 2026 22:22:30 +0100
+Subject: [PATCH] AvatarImageProvider: read the photo in the application thread
+Description:
+ Qt Quick asks image providers for asynchronous images (Kirigami's
+ Avatar uses one) from its loader thread. The provider created a
+ PersonData there, so KPeople and its database connection, which live in
+ the application thread, were used from two threads at once; opening the
+ contact list of a new conversation crashed in SQLite. Make it an
+ asynchronous provider whose response reads the photo in the thread of
+ the application object.
+Forwarded: no
+License: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-16
+---
+ lib/telephonySupport/avatarimageprovider.cpp | 76 ++++++++++++--------
+ lib/telephonySupport/avatarimageprovider.h   | 32 ++++++++-
+ 2 files changed, 77 insertions(+), 31 deletions(-)
+
+diff --git a/lib/telephonySupport/avatarimageprovider.cpp b/lib/telephonySupport/avatarimageprovider.cpp
+index d5dc5c6..ed64a8d 100644
+--- a/lib/telephonySupport/avatarimageprovider.cpp
++++ b/lib/telephonySupport/avatarimageprovider.cpp
+@@ -7,46 +7,66 @@
+ #include <KPeople/PersonData>
+ #include <KPeopleBackend/AbstractContact>
+ 
++#include <QCoreApplication>
++#include <QUrl>
++
+ #include <phonenumber.h>
+ 
+ #include "contactphonenumbermapper.h"
+ 
+ AvatarImageProvider::AvatarImageProvider()
+-    : QQuickImageProvider(QQuickImageProvider::ImageType::Image)
++    : QQuickAsyncImageProvider()
+ {
+ }
+ 
+-QImage AvatarImageProvider::requestImage(const QString &number, QSize *size, const QSize &requestedSize)
++QQuickImageResponse *AvatarImageProvider::requestImageResponse(const QString &number, const QSize &requestedSize)
+ {
+-    const auto personData = KPeople::PersonData(ContactPhoneNumberMapper::instance().uriForNumber(PhoneNumber(number)));
+-
+-    auto avatar = [&]() -> QImage {
+-        QVariant pic = personData.contactCustomProperty(KPeople::AbstractContact::PictureProperty);
+-
+-        if (pic.canConvert<QImage>()) {
+-            return pic.value<QImage>();
+-        } else if (pic.canConvert<QUrl>()) {
+-            QImage image;
+-            image.load(pic.toUrl().toLocalFile());
+-            return image;
+-        } else {
+-            return {};
+-        }
+-    }();
+-    if (avatar.isNull()) {
+-        return {};
+-    }
++    return new AvatarImageResponse(number, requestedSize);
++}
++
++AvatarImageResponse::AvatarImageResponse(const QString &number, const QSize &requestedSize)
++    : m_number(number)
++    , m_requestedSize(requestedSize)
++{
++    // Qt Quick creates the response in its loader thread. The photo is read
++    // in the application thread; the engine deletes the response with
++    // deleteLater(), which also drops the pending call.
++    moveToThread(QCoreApplication::instance()->thread());
++    QMetaObject::invokeMethod(this, &AvatarImageResponse::load, Qt::QueuedConnection);
++}
++
++void AvatarImageResponse::load()
++{
++    const auto personData = KPeople::PersonData(ContactPhoneNumberMapper::instance().uriForNumber(PhoneNumber(m_number)));
+ 
+-    if (avatar.size().height() > requestedSize.height()) {
+-        avatar = avatar.scaledToHeight(requestedSize.height());
+-    } else if (avatar.size().width() > requestedSize.width()) {
+-        avatar = avatar.scaledToWidth(requestedSize.width());
++    const QVariant pic = personData.contactCustomProperty(KPeople::AbstractContact::PictureProperty);
++    QImage avatar;
++    if (pic.canConvert<QImage>()) {
++        avatar = pic.value<QImage>();
++    } else if (pic.canConvert<QUrl>()) {
++        avatar.load(pic.toUrl().toLocalFile());
+     }
+ 
+-    if (!avatar.isNull()) {
+-        size->setHeight(avatar.size().height());
+-        size->setWidth(avatar.size().width());
++    if (avatar.isNull()) {
++        m_error = QStringLiteral("no photo for %1").arg(m_number);
++    } else if (m_requestedSize.height() > 0 && avatar.height() > m_requestedSize.height()) {
++        m_image = avatar.scaledToHeight(m_requestedSize.height(), Qt::SmoothTransformation);
++    } else if (m_requestedSize.width() > 0 && avatar.width() > m_requestedSize.width()) {
++        m_image = avatar.scaledToWidth(m_requestedSize.width(), Qt::SmoothTransformation);
++    } else {
++        m_image = avatar;
+     }
++    Q_EMIT finished();
++}
++
++QQuickTextureFactory *AvatarImageResponse::textureFactory() const
++{
++    return QQuickTextureFactory::textureFactoryForImage(m_image);
++}
+ 
+-    return avatar;
++QString AvatarImageResponse::errorString() const
++{
++    return m_error;
+ }
++
++#include "moc_avatarimageprovider.cpp"
+diff --git a/lib/telephonySupport/avatarimageprovider.h b/lib/telephonySupport/avatarimageprovider.h
+index bec806e..79b3634 100644
+--- a/lib/telephonySupport/avatarimageprovider.h
++++ b/lib/telephonySupport/avatarimageprovider.h
+@@ -4,12 +4,38 @@
+ 
+ #pragma once
+ 
+-#include <QQuickImageProvider>
++#include <QImage>
++#include <QQuickAsyncImageProvider>
++#include <QQuickImageResponse>
+ 
+-class AvatarImageProvider : public QQuickImageProvider
++/*
++ * The photo is read in the thread of the application object: KPeople and the
++ * number mapper may only be used there, while Qt Quick asks image providers
++ * from its loader thread for asynchronous images.
++ */
++class AvatarImageProvider : public QQuickAsyncImageProvider
+ {
+ public:
+     explicit AvatarImageProvider();
+ 
+-    QImage requestImage(const QString &number, QSize *size, const QSize &requestedSize) override;
++    QQuickImageResponse *requestImageResponse(const QString &number, const QSize &requestedSize) override;
++};
++
++class AvatarImageResponse : public QQuickImageResponse
++{
++    Q_OBJECT
++
++public:
++    AvatarImageResponse(const QString &number, const QSize &requestedSize);
++
++    QQuickTextureFactory *textureFactory() const override;
++    QString errorString() const override;
++
++private:
++    void load();
++
++    QString m_number;
++    QSize m_requestedSize;
++    QImage m_image;
++    QString m_error;
+ };
