@@ -1,0 +1,184 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 09:00:00 +0100
+Subject: [PATCH] client: a start while the agent allows no location waits
+Description:
+ With MaxAccuracyLevel 0 of the agent (location off for the user) Start()
+ failed with "Geolocation disabled". Most applications take that as final: an
+ application started with location off got no location after it was switched
+ on, until the application was restarted. A client that ran when the agent
+ lowered the level was treated differently: stopped, and started again when
+ the level was raised.
+ .
+ Start() now succeeds in that case and the client waits like a stopped one.
+ When the agent raises the level the client starts, after the authorization
+ that its start skipped (AuthorizeApp, unless the configuration allows the
+ application or it is a system one). Stop() ends the waiting, so that a client
+ the application has stopped is not started by the agent later.
+Forwarded: no
+License: GPL-2.0-or-later (as the patched file)
+Last-Update: 2026-12-17
+---
+--- a/src/gclue-service-client.c
++++ b/src/gclue-service-client.c
+@@ -58,6 +58,7 @@
+         guint locations_updated;
+ 
+         gboolean agent_stopped; /* Agent stopped client, not the app */
++        gboolean authorized; /* Has been started with the consent of the agent */
+ };
+ 
+ G_DEFINE_TYPE_WITH_CODE (GClueServiceClient,
+@@ -308,6 +309,80 @@
+ }
+ 
+ static void
++on_resume_authorize_app_ready (GObject      *source_object,
++                               GAsyncResult *res,
++                               gpointer      user_data)
++{
++        g_autoptr(GClueServiceClient) client = GCLUE_SERVICE_CLIENT (user_data);
++        GClueServiceClientPrivate *priv = client->priv;
++        g_autoptr(GError) error = NULL;
++        gboolean authorized = FALSE;
++        GClueAccuracyLevel accuracy;
++        GClueAccuracyLevel max_accuracy;
++
++        if (!gclue_agent_call_authorize_app_finish (GCLUE_AGENT (source_object),
++                                                    &authorized,
++                                                    &accuracy,
++                                                    res,
++                                                    &error)) {
++                g_warning ("Failed to authorize a waiting client: %s",
++                           error->message);
++                return;
++        }
++
++        /* Stopped by the app or by the agent again in the meantime? */
++        max_accuracy = gclue_agent_get_max_accuracy_level (priv->agent_proxy);
++        if (!authorized ||
++            !priv->agent_stopped ||
++            priv->locator != NULL ||
++            max_accuracy == 0)
++                return;
++
++        priv->agent_stopped = FALSE;
++        priv->authorized = TRUE;
++        start_client (client, ensure_valid_accuracy_level (accuracy, max_accuracy));
++        g_debug ("Started '%s' that was waiting for the agent.",
++                 gclue_dbus_client_get_desktop_id (GCLUE_DBUS_CLIENT (client)));
++}
++
++/* Start a client whose Start() came while the agent allowed no location: it
++ * has not been through the authorization of a start yet.
++ */
++static void
++start_waiting_client (GClueServiceClient *client,
++                      GClueAccuracyLevel  accuracy)
++{
++        GClueServiceClientPrivate *priv = client->priv;
++        GClueDBusClient *gdbus_client = GCLUE_DBUS_CLIENT (client);
++        GClueConfig *config = gclue_config_get_singleton ();
++        const char *desktop_id;
++        gboolean system_app;
++
++        desktop_id = gclue_client_info_get_xdg_id (priv->client_info);
++        system_app = (desktop_id == NULL);
++        if (desktop_id == NULL)
++                desktop_id = gclue_dbus_client_get_desktop_id (gdbus_client);
++
++        if (system_app ||
++            gclue_config_get_app_perm (config,
++                                       desktop_id,
++                                       priv->client_info) == GCLUE_APP_PERM_ALLOWED) {
++                priv->agent_stopped = FALSE;
++                priv->authorized = TRUE;
++                start_client (client, accuracy);
++                g_debug ("Started '%s' that was waiting for the agent.", desktop_id);
++                return;
++        }
++
++        gclue_agent_call_authorize_app (priv->agent_proxy,
++                                        desktop_id,
++                                        accuracy,
++                                        NULL,
++                                        on_resume_authorize_app_ready,
++                                        g_object_ref (client));
++}
++
++static void
+ on_agent_props_changed (GDBusProxy *agent_proxy,
+                         GVariant   *changed_properties,
+                         GStrv       invalidated_properties,
+@@ -336,16 +411,22 @@
+                 /* FIXME: We should be handling all values of max accuracy
+                  *        level here, not just 0 and non-0.
+                  */
+-                if (max_accuracy != 0 && client->priv->agent_stopped) {
++                if (max_accuracy != 0 &&
++                    client->priv->agent_stopped &&
++                    client->priv->locator == NULL) {
+                         GClueAccuracyLevel accuracy;
+ 
+-                        client->priv->agent_stopped = FALSE;
+                         accuracy = gclue_dbus_client_get_requested_accuracy_level
+                                 (gdbus_client);
+                         accuracy = ensure_valid_accuracy_level (accuracy, max_accuracy);
+ 
+-                        start_client (client, accuracy);
+-                        g_debug ("Re-started '%s'.", id);
++                        if (client->priv->authorized) {
++                                client->priv->agent_stopped = FALSE;
++                                start_client (client, accuracy);
++                                g_debug ("Re-started '%s'.", id);
++                        } else {
++                                start_waiting_client (client, accuracy);
++                        }
+                 } else if (max_accuracy == 0 &&
+                            gclue_dbus_client_get_active (gdbus_client)) {
+                         stop_client (client);
+@@ -380,6 +461,8 @@
+ complete_start (StartData *data)
+ {
+         GClueDBusClient *gdbus_client = GCLUE_DBUS_CLIENT (data->client);
++        data->client->priv->agent_stopped = FALSE;
++        data->client->priv->authorized = TRUE;
+         start_client (data->client, data->accuracy_level);
+ 
+         gclue_dbus_client_complete_start (gdbus_client,
+@@ -446,13 +529,20 @@
+         max_accuracy = gclue_agent_get_max_accuracy_level (priv->agent_proxy);
+ 
+         if (max_accuracy == 0) {
+-                // Agent disabled geolocation for the user
+-                g_dbus_method_invocation_return_error (data->invocation,
+-                                                       G_DBUS_ERROR,
+-                                                       G_DBUS_ERROR_ACCESS_DENIED,
+-                                                       "Geolocation disabled for"
+-                                                       " UID %u",
+-                                                       uid);
++                /* Agent disabled geolocation for the user: that is a state
++                 * and not an answer to this app. Accept the start and keep
++                 * the client stopped, like one that the agent stopped while
++                 * it ran: it starts when the agent allows a location again.
++                 * An error here would be final for most apps, they do not
++                 * ask again.
++                 */
++                priv->agent_stopped = TRUE;
++                gclue_dbus_client_complete_start (GCLUE_DBUS_CLIENT (data->client),
++                                                  data->invocation);
++                g_debug ("'%s' waits for the agent: geolocation disabled for"
++                         " UID %u",
++                         data->desktop_id,
++                         uid);
+                 start_data_free (data);
+                 return;
+         }
+@@ -626,6 +716,8 @@
+                                   GDBusMethodInvocation *invocation)
+ {
+         stop_client (GCLUE_SERVICE_CLIENT (client));
++        /* The app does not want a location any more, also not later */
++        GCLUE_SERVICE_CLIENT (client)->priv->agent_stopped = FALSE;
+         gclue_dbus_client_complete_stop (client, invocation);
+         g_debug ("'%s' stopped.", gclue_dbus_client_get_desktop_id (client));
+ 
