@@ -1,0 +1,1784 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 01:39:37 +0100
+Subject: [PATCH] notificationmanager: plasma-notificationd keeps the
+ notifications over a restart of the shell
+Description:
+ The notification service lived in plasmashell. When the shell crashed or
+ was restarted, every application lost its notifications: KNotifications
+ gives them up when the owner of the service changes, others kept ids that
+ nobody knew anymore. What was in the list was gone, and with it missed
+ calls and unread messages.
+ .
+ plasma-notificationd owns org.freedesktop.Notifications in a process of
+ its own (offscreen, no window, D-Bus activated, unit
+ plasma-notificationd.service). It keeps the notifications that are open,
+ with the time they came, and shows nothing. The shell registers as a
+ watcher, as the lock screen does, and gets what is open. The rules stay
+ in the shell and are the same code with and without the daemon: Server
+ turns what the daemon tells into its signals and sends back what the
+ shell does (action with activation token, reply, close with reason, do
+ not disturb), the daemon is the one that talks to the applications.
+ .
+ The shell tells the daemon which notifications are past their popup and
+ which are read; a shell that starts later gets them back like that, so
+ they do not pop up again. The sender of such a notification may have left
+ meanwhile: then its default action starts the application, as for a
+ sender that leaves while the shell runs.
+ .
+ When the daemon is gone the notifications that were open are removed,
+ the applications have lost them as well; it is restarted and the shell
+ registers again. Portal notifications stay in the shell and reach the
+ other watchers through the daemon. A watcher gets the time a notification
+ came instead of the time it registered.
+ .
+ The shell uses the daemon with UseDaemon=true in [Notifications] of
+ plasmanotifyrc (off by default); without it, or when the daemon cannot be
+ started, the shell provides the service as before. org.kde.NotificationManager
+ has new methods and signals for this, methods only for registered watchers.
+ .
+ The test daemon_test runs a shell against the daemon; like lifetime_test
+ it can be built without the other tests and needs a session bus of its own.
+Forwarded: no
+License: LGPL-2.0-or-later, LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL (as the patched files)
+Last-Update: 2026-12-17
+---
+ libnotificationmanager/CMakeLists.txt         |   3 +
+ .../abstractnotificationsmodel.cpp            |  22 +-
+ .../abstractnotificationsmodel_p.h            |   2 +
+ .../autotests/CMakeLists.txt                  |   6 +
+ .../autotests/daemon_test.cpp                 | 415 ++++++++++++++++++
+ libnotificationmanager/daemon/CMakeLists.txt  |   6 +
+ libnotificationmanager/daemon/main.cpp        |  37 ++
+ .../org.kde.plasma.notificationd.service.in   |   4 +
+ .../daemon/plasma-notificationd.service.in    |  10 +
+ .../dbus/org.kde.notificationmanager.xml      |  54 +++
+ libnotificationmanager/notification_p.h       |   2 +
+ libnotificationmanager/notificationsmodel.cpp |  10 +
+ libnotificationmanager/server.cpp             |  49 +++
+ libnotificationmanager/server.h               |   6 +
+ libnotificationmanager/server_p.cpp           | 254 ++++++++++-
+ libnotificationmanager/server_p.h             |  52 +++
+ libnotificationmanager/server_remote.cpp      | 277 ++++++++++++
+ libnotificationmanager/server_remote_p.h      |  77 ++++
+ libnotificationmanager/utils.cpp              |  16 +
+ libnotificationmanager/utils_p.h              |   5 +
+ .../watchednotificationsmodel.cpp             |   6 +
+ 21 files changed, 1309 insertions(+), 4 deletions(-)
+ create mode 100644 libnotificationmanager/autotests/daemon_test.cpp
+ create mode 100644 libnotificationmanager/daemon/CMakeLists.txt
+ create mode 100644 libnotificationmanager/daemon/main.cpp
+ create mode 100644 libnotificationmanager/daemon/org.kde.plasma.notificationd.service.in
+ create mode 100644 libnotificationmanager/daemon/plasma-notificationd.service.in
+ create mode 100644 libnotificationmanager/server_remote.cpp
+ create mode 100644 libnotificationmanager/server_remote_p.h
+
+diff --git a/libnotificationmanager/CMakeLists.txt b/libnotificationmanager/CMakeLists.txt
+index 1183bea850..fd6917bf34 100644
+--- a/libnotificationmanager/CMakeLists.txt
++++ b/libnotificationmanager/CMakeLists.txt
+@@ -8,6 +8,8 @@ endif()
+ configure_file(libnotificationmanager-config.h.in ${CMAKE_CURRENT_BINARY_DIR}/libnotificationmanager-config.h)
+ 
+ # The lifetime test can be built and run on its own, e.g. in a package build that leaves the other tests out
++add_subdirectory(daemon)
++
+ option(BUILD_NOTIFICATION_LIFETIME_TEST "Build the notification lifetime test without BUILD_TESTING" OFF)
+ if(BUILD_TESTING OR BUILD_NOTIFICATION_LIFETIME_TEST)
+    add_subdirectory(autotests)
+@@ -16,6 +18,7 @@ endif()
+ set(notificationmanager_LIB_SRCS
+     server.cpp
+     server_p.cpp
++    server_remote.cpp
+     serverinfo.cpp
+     portal_p.cpp
+     settings.cpp
+diff --git a/libnotificationmanager/abstractnotificationsmodel.cpp b/libnotificationmanager/abstractnotificationsmodel.cpp
+index 0e67f43b0f..ec93d9d35e 100644
+--- a/libnotificationmanager/abstractnotificationsmodel.cpp
++++ b/libnotificationmanager/abstractnotificationsmodel.cpp
+@@ -13,6 +13,7 @@
+ #include "notification_p.h"
+ 
+ #include <QDBusConnection>
++#include <QDBusConnectionInterface>
+ #include <QDebug>
+ #include <QProcess>
+ #include <QTextDocumentFragment>
+@@ -59,7 +60,14 @@ AbstractNotificationsModel::Private::Private(AbstractNotificationsModel *q)
+ 
+     // When the owning application exits, the actions won't work anymore because the app
+     // isn't listening anymore. Remove the actions in this case.
+-    connect(&notificationWatcher, &QDBusServiceWatcher::serviceUnregistered, q, [this, q](const QString &serviceName) {
++    connect(&notificationWatcher, &QDBusServiceWatcher::serviceUnregistered, q, [this](const QString &serviceName) {
++        onSenderGone(serviceName);
++    });
++}
++
++void AbstractNotificationsModel::Private::onSenderGone(const QString &serviceName)
++{
++    {
+         for (int row = 0; row < notifications.size(); ++row) {
+             Notification &notification = notifications[row];
+ 
+@@ -94,7 +102,7 @@ AbstractNotificationsModel::Private::Private(AbstractNotificationsModel *q)
+         }
+ 
+         notificationWatcher.removeWatchedService(serviceName);
+-    });
++    }
+ }
+ 
+ AbstractNotificationsModel::Private::~Private()
+@@ -135,9 +143,19 @@ void AbstractNotificationsModel::Private::onNotificationAdded(const Notification
+         }
+     }
+ 
++    // One that plasma-notificationd kept while there was no shell: nobody watched its sender meanwhile
++    const QString goneSender = notification.d->replayed && notificationWatcher.watchedServices().contains(notification.dBusService())
++            && !QDBusConnection::sessionBus().interface()->isServiceRegistered(notification.dBusService())
++        ? notification.dBusService()
++        : QString();
++
+     q->beginInsertRows(QModelIndex(), notifications.count(), notifications.count());
+     notifications.append(std::move(notification));
+     q->endInsertRows();
++
++    if (!goneSender.isEmpty()) {
++        onSenderGone(goneSender);
++    }
+ }
+ 
+ void AbstractNotificationsModel::Private::onNotificationReplaced(uint replacedId, const Notification &notification)
+diff --git a/libnotificationmanager/abstractnotificationsmodel_p.h b/libnotificationmanager/abstractnotificationsmodel_p.h
+index fc8e1f0e4c..b44baf979c 100644
+--- a/libnotificationmanager/abstractnotificationsmodel_p.h
++++ b/libnotificationmanager/abstractnotificationsmodel_p.h
+@@ -26,6 +26,8 @@ public:
+     void onNotificationRemoved(uint notificationId, Server::CloseReason reason);
+ 
+     void setupNotificationTimeout(const Notification &notification);
++    // The application that sent notifications left the bus
++    void onSenderGone(const QString &serviceName);
+ 
+     void removeRows(const QList<int> &rows);
+ 
+diff --git a/libnotificationmanager/autotests/CMakeLists.txt b/libnotificationmanager/autotests/CMakeLists.txt
+index 43a932d565..92aedb8db0 100644
+--- a/libnotificationmanager/autotests/CMakeLists.txt
++++ b/libnotificationmanager/autotests/CMakeLists.txt
+@@ -5,12 +5,18 @@ include(ECMMarkAsTest)
+ find_package(Qt6 REQUIRED CONFIG COMPONENTS Test)
+ add_executable(lifetime_test lifetime_test.cpp)
+ target_link_libraries(lifetime_test Qt::Test Qt::Gui Qt::DBus KF6::ConfigCore KF6::Service PW::LibNotificationManager)
++# the shell's side of plasma-notificationd, with the daemon from the build
++add_executable(daemon_test daemon_test.cpp)
++target_link_libraries(daemon_test Qt::Test Qt::Gui Qt::DBus KF6::ConfigCore KF6::Service PW::LibNotificationManager)
++add_dependencies(daemon_test plasma-notificationd)
+ if(NOT BUILD_TESTING)
+     # built on its own: ecm_mark_as_test would leave it out of the default target
+     return()
+ endif()
+ ecm_mark_as_test(lifetime_test)
+ add_test(NAME libnotificationmanager-lifetime-test COMMAND dbus-run-session -- $<TARGET_FILE:lifetime_test>)
++ecm_mark_as_test(daemon_test)
++add_test(NAME libnotificationmanager-daemon-test COMMAND dbus-run-session -- $<TARGET_FILE:daemon_test>)
+ 
+ set(notifications_test_SRCS
+     notifications_test.cpp
+diff --git a/libnotificationmanager/autotests/daemon_test.cpp b/libnotificationmanager/autotests/daemon_test.cpp
+new file mode 100644
+index 0000000000..361d9e8e1d
+--- /dev/null
++++ b/libnotificationmanager/autotests/daemon_test.cpp
+@@ -0,0 +1,415 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++// plasma-notificationd and a shell that uses it (UseDaemon): the notifications are kept by the daemon, a shell
++// that starts later gets them back as the shell before left them, and what the shell does reaches the
++// applications. The test is the shell. Needs a session bus of its own (dbus-run-session) and
++// plasma-notificationd next to the test.
++
++#include <QDBusConnection>
++#include <QDBusConnectionInterface>
++#include <QDBusMessage>
++#include <QDBusReply>
++#include <QDir>
++#include <QFile>
++#include <QProcess>
++#include <QSignalSpy>
++#include <QStandardPaths>
++#include <QTest>
++
++#include <KConfigGroup>
++#include <KSharedConfig>
++#include <KSycoca>
++
++#include "notifications.h"
++#include "notificationsmodel.h"
++#include "server.h"
++
++using namespace Qt::StringLiterals;
++
++static const QString s_service = u"org.freedesktop.Notifications"_s;
++static const QString s_path = u"/org/freedesktop/Notifications"_s;
++static const QString s_manager = u"org.kde.NotificationManager"_s;
++static const QString s_daemon = u"org.kde.plasma.notificationd"_s;
++static const QString s_app = u"org.kde.daemontest.app"_s;
++
++// What a watcher is told
++class Watcher : public QObject
++{
++    Q_OBJECT
++public:
++    struct Told {
++        uint id;
++        QString summary;
++        QVariantMap extra; // the hint x-kde-notificationd
++    };
++    QList<Told> told;
++
++    const Told *find(uint id) const
++    {
++        for (const Told &t : told) {
++            if (t.id == id) {
++                return &t;
++            }
++        }
++        return nullptr;
++    }
++
++public Q_SLOTS:
++    Q_SCRIPTABLE void Notify(uint id,
++                             const QString &,
++                             uint,
++                             const QString &,
++                             const QString &summary,
++                             const QString &,
++                             const QStringList &,
++                             const QVariantMap &hints,
++                             int)
++    {
++        told.append({id, summary, qdbus_cast<QVariantMap>(hints.value(u"x-kde-notificationd"_s))});
++    }
++    Q_SCRIPTABLE void CloseNotification(uint)
++    {
++    }
++};
++
++// The signals an application gets from the service
++class Application : public QObject
++{
++    Q_OBJECT
++public:
++    explicit Application(QDBusConnection &bus)
++    {
++        bus.connect(s_service, s_path, s_service, u"ActionInvoked"_s, this, SIGNAL(actionInvoked(uint, QString)));
++        bus.connect(s_service, s_path, s_service, u"NotificationClosed"_s, this, SIGNAL(closed(uint, uint)));
++        bus.connect(s_service, s_path, s_service, u"NotificationReplied"_s, this, SIGNAL(replied(uint, QString)));
++    }
++Q_SIGNALS:
++    void actionInvoked(uint id, const QString &action);
++    void closed(uint id, uint reason);
++    void replied(uint id, const QString &text);
++};
++
++namespace NotificationManager
++{
++class DaemonTest : public QObject
++{
++    Q_OBJECT
++private Q_SLOTS:
++    void initTestCase();
++    void cleanupTestCase();
++
++    void shellGetsWhatWasOpenBeforeIt();
++    void senderThatLeftBeforeTheShell();
++    void newNotification();
++    void actionReachesTheApplication();
++    void replyReachesTheApplication();
++    void keptAfterPopupAndToldToTheDaemon();
++    void closedByTheUser();
++    void closedByTheApplication();
++    void onlyAWatcherMayAct();
++    void daemonRestarted();
++
++private:
++    bool startDaemon();
++    uint notify(QDBusConnection &sender, const QString &summary, const QStringList &actions, const QVariantMap &hints = {}, int timeout = -1);
++    QList<Watcher::Told> watch(const QString &connectionName, const std::function<void(QDBusConnection &)> &then = {});
++    int row(uint id) const;
++    QVariant data(uint id, int role) const;
++
++    QProcess m_daemon;
++    NotificationsModel::Ptr m_model;
++    QDBusConnection m_client{u"unused"_s};
++    std::unique_ptr<Application> m_application;
++    const QStringList m_openAction{u"default"_s, u"Open"_s};
++    const QVariantMap m_appHints{{u"desktop-entry"_s, s_app}};
++    uint m_kept = 0;
++    uint m_left = 0;
++    QDateTime m_keptSent;
++};
++
++bool DaemonTest::startDaemon()
++{
++    m_daemon.setProgram(QCoreApplication::applicationDirPath() + u"/plasma-notificationd");
++    m_daemon.setProcessChannelMode(QProcess::ForwardedChannels);
++    m_daemon.start();
++    if (!m_daemon.waitForStarted(5000)) {
++        return false;
++    }
++    return QTest::qWaitFor(
++        [] {
++            return QDBusConnection::sessionBus().interface()->isServiceRegistered(s_daemon);
++        },
++        10000);
++}
++
++uint DaemonTest::notify(QDBusConnection &sender, const QString &summary, const QStringList &actions, const QVariantMap &hints, int timeout)
++{
++    QDBusMessage msg = QDBusMessage::createMethodCall(s_service, s_path, s_service, u"Notify"_s);
++    msg.setArguments({u"daemontest"_s, 0u, u"dialog-information"_s, summary, u"body"_s, actions, hints, timeout});
++    const QDBusReply<uint> reply = sender.call(msg, QDBus::Block, 5000);
++    return reply.isValid() ? reply.value() : 0;
++}
++
++// Registers a watcher on a connection of its own, as a shell does, and returns what it was told
++QList<Watcher::Told> DaemonTest::watch(const QString &connectionName, const std::function<void(QDBusConnection &)> &then)
++{
++    Watcher watcher;
++    {
++        QDBusConnection bus = QDBusConnection::connectToBus(QDBusConnection::SessionBus, connectionName);
++        bus.registerObject(u"/NotificationWatcher"_s, u"org.kde.NotificationWatcher"_s, &watcher, QDBusConnection::ExportScriptableSlots);
++        bus.call(QDBusMessage::createMethodCall(s_service, s_path, s_manager, u"RegisterWatcher"_s), QDBus::Block, 5000);
++        // what is open has been sent before the answer; let it arrive
++        QTest::qWait(300);
++        if (then) {
++            then(bus);
++        }
++        bus.call(QDBusMessage::createMethodCall(s_service, s_path, s_manager, u"UnRegisterWatcher"_s), QDBus::Block, 5000);
++    }
++    QDBusConnection::disconnectFromBus(connectionName);
++    return watcher.told;
++}
++
++int DaemonTest::row(uint id) const
++{
++    for (int i = 0; i < m_model->rowCount(); ++i) {
++        if (m_model->index(i, 0).data(Notifications::IdRole).toUInt() == id) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++QVariant DaemonTest::data(uint id, int role) const
++{
++    const int r = row(id);
++    return r < 0 ? QVariant() : m_model->index(r, 0).data(role);
++}
++
++void DaemonTest::initTestCase()
++{
++    QStandardPaths::setTestModeEnabled(true);
++    qApp->setProperty("_plasma_dbus_master", true); // as plasmashell
++
++    // read once by the library, so before its first use
++    KConfigGroup config = KSharedConfig::openConfig(u"plasmanotifyrc"_s)->group(u"Notifications"_s);
++    config.writeEntry("KeepExpired", true);
++    config.writeEntry("UseDaemon", true);
++    config.sync();
++
++    const QString dir = QStandardPaths::writableLocation(QStandardPaths::ApplicationsLocation);
++    QVERIFY(QDir().mkpath(dir));
++    QFile file(dir + u'/' + s_app + u".desktop");
++    QVERIFY(file.open(QIODevice::WriteOnly));
++    file.write("[Desktop Entry]\nType=Application\nName=daemontest\nExec=true\n");
++    file.close();
++    KSycoca::self()->ensureCacheValid();
++
++    QVERIFY2(startDaemon(), "plasma-notificationd did not start; the test needs dbus-run-session and the daemon next to it");
++
++    m_client = QDBusConnection::connectToBus(QDBusConnection::SessionBus, u"daemontest-client"_s);
++    QVERIFY(m_client.isConnected());
++    m_application = std::make_unique<Application>(m_client);
++
++    // Before there is a shell: one notification of an application that stays, one of an application that exits
++    m_keptSent = QDateTime::currentDateTimeUtc();
++    m_kept = notify(m_client, u"kept"_s, m_openAction, m_appHints);
++    QVERIFY(m_kept > 0);
++    {
++        QDBusConnection sender = QDBusConnection::connectToBus(QDBusConnection::SessionBus, u"daemontest-left"_s);
++        m_left = notify(sender, u"left"_s, {u"default"_s, u"Open"_s, u"other"_s, u"Other"_s}, m_appHints);
++    }
++    QDBusConnection::disconnectFromBus(u"daemontest-left"_s);
++    QVERIFY(m_left > 0);
++
++    // A shell that showed them, marked the first as read and past its popup, and went away
++    const auto told = watch(u"daemontest-firstshell"_s, [this](QDBusConnection &bus) {
++        QDBusMessage msg = QDBusMessage::createMethodCall(s_service, s_path, s_manager, u"SetNotificationState"_s);
++        msg.setArguments({m_kept, QVariantMap{{u"expired"_s, true}, {u"read"_s, true}}});
++        QVERIFY(bus.call(msg, QDBus::Block, 5000).type() != QDBusMessage::ErrorMessage);
++    });
++    QCOMPARE(told.count(), 2);
++
++    QTest::qWait(1100); // the time it came must not be the time the next shell starts
++
++    // The shell that starts now
++    m_model = NotificationsModel::createNotificationsModel();
++    QVERIFY2(Server::self().isValid(), "the shell did not register at plasma-notificationd");
++    QVERIFY2(!QDBusConnection::sessionBus().interface()->registeredServiceNames().value().isEmpty(), "no session bus");
++    QCOMPARE(QDBusConnection::sessionBus().interface()->serviceOwner(s_service).value(),
++             QDBusConnection::sessionBus().interface()->serviceOwner(s_daemon).value());
++    QTRY_COMPARE(m_model->rowCount(), 2);
++}
++
++void DaemonTest::cleanupTestCase()
++{
++    m_model.reset();
++    QDBusConnection::disconnectFromBus(u"daemontest-client"_s);
++    m_daemon.kill();
++    m_daemon.waitForFinished(5000);
++    QFile::remove(QStandardPaths::writableLocation(QStandardPaths::ApplicationsLocation) + u'/' + s_app + u".desktop");
++    QFile::remove(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + u"/plasmanotifyrc");
++}
++
++// A notification from before the shell started is there as the shell before left it
++void DaemonTest::shellGetsWhatWasOpenBeforeIt()
++{
++    QCOMPARE(data(m_kept, Notifications::SummaryRole).toString(), u"kept"_s);
++    QCOMPARE(data(m_kept, Notifications::ExpiredRole).toBool(), true);
++    QCOMPARE(data(m_kept, Notifications::ReadRole).toBool(), true);
++    QCOMPARE(data(m_kept, Notifications::HasDefaultActionRole).toBool(), true);
++    QCOMPARE(data(m_kept, Notifications::DesktopEntryRole).toString(), s_app);
++    QCOMPARE(data(m_kept, Notifications::IconNameRole).toString(), u"dialog-information"_s);
++    // the time it came, not the time this shell started
++    const QDateTime created = data(m_kept, Notifications::CreatedRole).toDateTime();
++    QVERIFY(created.isValid());
++    QVERIFY2(qAbs(m_keptSent.msecsTo(created)) < 900, qPrintable(created.toString(Qt::ISODateWithMs)));
++}
++
++// Its application exited while there was no shell: what is left is the tap that starts it again
++void DaemonTest::senderThatLeftBeforeTheShell()
++{
++    QCOMPARE(data(m_left, Notifications::ExpiredRole).toBool(), false);
++    QTRY_COMPARE(data(m_left, Notifications::ActionNamesRole).toStringList(), QStringList());
++    QCOMPARE(data(m_left, Notifications::HasDefaultActionRole).toBool(), true);
++
++    // Exec=true: the application "starts", the notification is done
++    m_model->invokeDefaultAction(m_left, Notifications::None);
++    QTRY_COMPARE(row(m_left), -1);
++}
++
++void DaemonTest::newNotification()
++{
++    const uint id = notify(m_client, u"new"_s, m_openAction, m_appHints);
++    QVERIFY(id > 0);
++    QTRY_VERIFY(row(id) > -1);
++    QCOMPARE(data(id, Notifications::SummaryRole).toString(), u"new"_s);
++    QCOMPARE(data(id, Notifications::ExpiredRole).toBool(), false);
++    QCOMPARE(data(id, Notifications::DesktopEntryRole).toString(), s_app);
++    m_model->close(id);
++    QTRY_COMPARE(row(id), -1);
++}
++
++void DaemonTest::actionReachesTheApplication()
++{
++    QSignalSpy invoked(m_application.get(), &Application::actionInvoked);
++    m_model->invokeDefaultAction(m_kept, Notifications::None);
++    QVERIFY(invoked.wait(5000));
++    QCOMPARE(invoked.first().at(0).toUInt(), m_kept);
++    QCOMPARE(invoked.first().at(1).toString(), u"default"_s);
++    QVERIFY(row(m_kept) > -1);
++}
++
++void DaemonTest::replyReachesTheApplication()
++{
++    const uint id = notify(m_client, u"chat"_s, {u"inline-reply"_s, u"Reply"_s}, m_appHints);
++    QTRY_VERIFY(row(id) > -1);
++    QCOMPARE(data(id, Notifications::HasReplyActionRole).toBool(), true);
++
++    QSignalSpy replied(m_application.get(), &Application::replied);
++    m_model->reply(id, u"answer"_s, Notifications::None);
++    QVERIFY(replied.wait(5000));
++    QCOMPARE(replied.first().at(0).toUInt(), id);
++    QCOMPARE(replied.first().at(1).toString(), u"answer"_s);
++    m_model->close(id);
++    QTRY_COMPARE(row(id), -1);
++}
++
++// The popup is over: the notification stays open for the application, and a shell that starts later hears of it
++void DaemonTest::keptAfterPopupAndToldToTheDaemon()
++{
++    const uint id = notify(m_client, u"popup over"_s, m_openAction, m_appHints);
++    QTRY_VERIFY(row(id) > -1);
++
++    QSignalSpy closed(m_application.get(), &Application::closed);
++    m_model->expire(id);
++    QCOMPARE(data(id, Notifications::ExpiredRole).toBool(), true);
++    QVERIFY(!closed.wait(500));
++
++    const auto told = watch(u"daemontest-latershell"_s);
++    const auto it = std::find_if(told.cbegin(), told.cend(), [id](const Watcher::Told &t) {
++        return t.id == id;
++    });
++    QVERIFY(it != told.cend());
++    QCOMPARE(it->extra.value(u"replay"_s).toBool(), true);
++    QCOMPARE(it->extra.value(u"expired"_s).toBool(), true);
++    QCOMPARE(it->extra.value(u"read"_s).toBool(), false);
++    QCOMPARE(it->extra.value(u"sender"_s).toString(), m_client.baseService());
++
++    m_model->close(id);
++    QTRY_COMPARE(row(id), -1);
++}
++
++void DaemonTest::closedByTheUser()
++{
++    const uint id = notify(m_client, u"dismiss"_s, m_openAction, m_appHints);
++    QTRY_VERIFY(row(id) > -1);
++
++    QSignalSpy closed(m_application.get(), &Application::closed);
++    m_model->close(id);
++    QVERIFY(closed.wait(5000));
++    QCOMPARE(closed.first().at(0).toUInt(), id);
++    QCOMPARE(closed.first().at(1).toUInt(), static_cast<uint>(Server::CloseReason::DismissedByUser));
++    QTRY_COMPARE(row(id), -1);
++
++    // forgotten by the daemon
++    const auto told = watch(u"daemontest-aftershell"_s);
++    QVERIFY(std::none_of(told.cbegin(), told.cend(), [id](const Watcher::Told &t) {
++        return t.id == id;
++    }));
++}
++
++void DaemonTest::closedByTheApplication()
++{
++    const uint id = notify(m_client, u"revoke"_s, m_openAction, m_appHints);
++    QTRY_VERIFY(row(id) > -1);
++
++    QDBusMessage msg = QDBusMessage::createMethodCall(s_service, s_path, s_service, u"CloseNotification"_s);
++    msg.setArguments({id});
++    m_client.call(msg, QDBus::Block, 5000);
++    QTRY_COMPARE(row(id), -1);
++}
++
++// An application cannot close or answer the notifications of another one through the daemon
++void DaemonTest::onlyAWatcherMayAct()
++{
++    QDBusMessage msg = QDBusMessage::createMethodCall(s_service, s_path, s_manager, u"CloseWithReason"_s);
++    msg.setArguments({m_kept, 2u});
++    QCOMPARE(m_client.call(msg, QDBus::Block, 5000).type(), QDBusMessage::ErrorMessage);
++
++    msg = QDBusMessage::createMethodCall(s_service, s_path, s_manager, u"InvokeActionWithToken"_s);
++    msg.setArguments({m_kept, u"default"_s, QString(), true});
++    QCOMPARE(m_client.call(msg, QDBus::Block, 5000).type(), QDBusMessage::ErrorMessage);
++
++    QTest::qWait(200);
++    QVERIFY(row(m_kept) > -1);
++}
++
++// The daemon is gone, and what was open with it; when it is back the shell works with it again
++void DaemonTest::daemonRestarted()
++{
++    QVERIFY(m_model->rowCount() > 0);
++    m_daemon.kill();
++    QVERIFY(m_daemon.waitForFinished(5000));
++    QTRY_COMPARE(m_model->rowCount(), 0);
++    QVERIFY(!Server::self().isValid());
++
++    QVERIFY(startDaemon());
++    QTRY_VERIFY(Server::self().isValid());
++
++    const uint id = notify(m_client, u"again"_s, m_openAction, m_appHints);
++    QVERIFY(id > 0);
++    QTRY_VERIFY(row(id) > -1);
++    QSignalSpy invoked(m_application.get(), &Application::actionInvoked);
++    m_model->invokeDefaultAction(id, Notifications::None);
++    QVERIFY(invoked.wait(5000));
++}
++
++} // namespace NotificationManager
++
++QTEST_MAIN(NotificationManager::DaemonTest)
++
++#include "daemon_test.moc"
+diff --git a/libnotificationmanager/daemon/CMakeLists.txt b/libnotificationmanager/daemon/CMakeLists.txt
+new file mode 100644
+index 0000000000..7a309f9cb0
+--- /dev/null
++++ b/libnotificationmanager/daemon/CMakeLists.txt
+@@ -0,0 +1,6 @@
++add_executable(plasma-notificationd main.cpp)
++target_link_libraries(plasma-notificationd Qt::Gui PW::LibNotificationManager)
++install(TARGETS plasma-notificationd ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
++
++ecm_install_configured_files(INPUT plasma-notificationd.service.in @ONLY DESTINATION ${KDE_INSTALL_SYSTEMDUSERUNITDIR})
++ecm_install_configured_files(INPUT org.kde.plasma.notificationd.service.in @ONLY DESTINATION ${KDE_INSTALL_DBUSSERVICEDIR})
+diff --git a/libnotificationmanager/daemon/main.cpp b/libnotificationmanager/daemon/main.cpp
+new file mode 100644
+index 0000000000..178e570143
+--- /dev/null
++++ b/libnotificationmanager/daemon/main.cpp
+@@ -0,0 +1,37 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++// plasma-notificationd: the notification service in a process of its own.
++//
++// It owns org.freedesktop.Notifications and keeps the notifications that are open, so that an application does
++// not lose them when the shell is restarted, and their actions still work afterwards. It shows nothing: the
++// shell registers as a watcher (org.kde.NotificationManager), gets what is open and decides what to do with it.
++// The shell uses the daemon when plasmanotifyrc has UseDaemon=true in [Notifications].
++
++#include <QGuiApplication>
++
++#include "server.h"
++
++int main(int argc, char **argv)
++{
++    // No window is ever shown, and the daemon must not end with the compositor
++    qputenv("QT_QPA_PLATFORM", "offscreen");
++
++    QGuiApplication app(argc, argv);
++    app.setApplicationName(QStringLiteral("plasma-notificationd"));
++    app.setOrganizationDomain(QStringLiteral("kde.org"));
++    app.setQuitOnLastWindowClosed(false);
++    app.setProperty("_plasma_dbus_master", true);
++    app.setProperty("_plasma_notification_daemon", true);
++
++    if (!NotificationManager::Server::self().init()) {
++        // Somebody else provides the service, e.g. a shell that does not use the daemon. Not a failure to retry.
++        qWarning("org.freedesktop.Notifications is taken, plasma-notificationd is not needed");
++        return 0;
++    }
++
++    return app.exec();
++}
+diff --git a/libnotificationmanager/daemon/org.kde.plasma.notificationd.service.in b/libnotificationmanager/daemon/org.kde.plasma.notificationd.service.in
+new file mode 100644
+index 0000000000..4f1ea1fed9
+--- /dev/null
++++ b/libnotificationmanager/daemon/org.kde.plasma.notificationd.service.in
+@@ -0,0 +1,4 @@
++[D-BUS Service]
++Name=org.kde.plasma.notificationd
++Exec=@CMAKE_INSTALL_FULL_BINDIR@/plasma-notificationd
++SystemdService=plasma-notificationd.service
+diff --git a/libnotificationmanager/daemon/plasma-notificationd.service.in b/libnotificationmanager/daemon/plasma-notificationd.service.in
+new file mode 100644
+index 0000000000..43a8c91707
+--- /dev/null
++++ b/libnotificationmanager/daemon/plasma-notificationd.service.in
+@@ -0,0 +1,10 @@
++[Unit]
++Description=Plasma notification service
++PartOf=graphical-session.target
++
++[Service]
++Type=dbus
++BusName=org.kde.plasma.notificationd
++ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/plasma-notificationd
++Restart=on-failure
++Slice=session.slice
+diff --git a/libnotificationmanager/dbus/org.kde.notificationmanager.xml b/libnotificationmanager/dbus/org.kde.notificationmanager.xml
+index 3da3bd036c..5520e6e569 100644
+--- a/libnotificationmanager/dbus/org.kde.notificationmanager.xml
++++ b/libnotificationmanager/dbus/org.kde.notificationmanager.xml
+@@ -11,5 +11,59 @@
+       <arg name="id" type="u" direction="in"/>
+       <arg name="text" type="s" direction="in"/>
+     </method>
++    <!--
++      The rest is spoken between plasma-notificationd, which owns org.freedesktop.Notifications when it is used,
++      and the shell that shows the notifications. Only a registered watcher may call the methods.
++    -->
++    <method name="InvokeActionWithToken">
++      <arg name="id" type="u" direction="in"/>
++      <arg name="action_key" type="s" direction="in"/>
++      <arg name="activation_token" type="s" direction="in"/>
++      <arg name="close" type="b" direction="in"/>
++    </method>
++    <method name="CloseWithReason">
++      <arg name="id" type="u" direction="in"/>
++      <arg name="reason" type="u" direction="in"/>
++    </method>
++    <!-- What the shell knows about a notification ("expired", "read"); a watcher gets it back when it registers -->
++    <method name="SetNotificationState">
++      <arg name="id" type="u" direction="in"/>
++      <arg name="state" type="a{sv}" direction="in"/>
++      <annotation name="org.qtproject.QtDBus.QtTypeName.In1" value="QVariantMap"/>
++    </method>
++    <method name="SetInhibited">
++      <arg name="inhibited" type="b" direction="in"/>
++    </method>
++    <method name="GetInhibitions">
++      <arg name="applications" type="as" direction="out"/>
++      <arg name="reasons" type="as" direction="out"/>
++    </method>
++    <method name="ClearInhibitions"/>
++    <!-- A notification that did not come over org.freedesktop.Notifications (portal), for the other watchers -->
++    <method name="NotifyWatchers">
++      <arg name="id" type="u" direction="in"/>
++      <arg name="app_name" type="s" direction="in"/>
++      <arg name="replaces_id" type="u" direction="in"/>
++      <arg name="app_icon" type="s" direction="in"/>
++      <arg name="summary" type="s" direction="in"/>
++      <arg name="body" type="s" direction="in"/>
++      <arg name="actions" type="as" direction="in"/>
++      <arg name="hints" type="a{sv}" direction="in"/>
++      <annotation name="org.qtproject.QtDBus.QtTypeName.In7" value="QVariantMap"/>
++      <arg name="timeout" type="i" direction="in"/>
++      <arg name="watcher" type="s" direction="in"/>
++    </method>
++    <method name="CloseOnWatchers">
++      <arg name="id" type="u" direction="in"/>
++    </method>
++    <signal name="WatcherRegistered">
++      <arg name="service" type="s"/>
++    </signal>
++    <!-- An action invoked by a watcher that the daemon cannot deliver: sender gone, or a portal notification -->
++    <signal name="WatcherInvokedAction">
++      <arg name="id" type="u"/>
++      <arg name="action_key" type="s"/>
++    </signal>
++    <signal name="InhibitionsChanged"/>
+   </interface>
+ </node>
+diff --git a/libnotificationmanager/notification_p.h b/libnotificationmanager/notification_p.h
+index f3916285a9..f86d098932 100644
+--- a/libnotificationmanager/notification_p.h
++++ b/libnotificationmanager/notification_p.h
+@@ -110,6 +110,8 @@ public:
+     bool expired = false;
+     // The sender left the bus; what is left of the notification is handled without it
+     bool senderGone = false;
++    // Told by plasma-notificationd when the shell started: its sender may be gone by now
++    bool replayed = false;
+     bool dismissed = false;
+ 
+     bool resident = false;
+diff --git a/libnotificationmanager/notificationsmodel.cpp b/libnotificationmanager/notificationsmodel.cpp
+index e23c3e69c6..543f7e7bfe 100644
+--- a/libnotificationmanager/notificationsmodel.cpp
++++ b/libnotificationmanager/notificationsmodel.cpp
+@@ -67,6 +67,16 @@ NotificationsModel::NotificationsModel()
+             }
+         }
+     });
++    // What a shell that starts after us has to know, see Server::setNotificationState()
++    connect(this, &QAbstractItemModel::dataChanged, this, [this](const QModelIndex &topLeft, const QModelIndex &bottomRight, const QList<int> &roles) {
++        if (!roles.isEmpty() && !roles.contains(Notifications::ExpiredRole) && !roles.contains(Notifications::ReadRole)) {
++            return;
++        }
++        for (int row = topLeft.row(); row <= bottomRight.row(); ++row) {
++            const Notification &notification = notifications().at(row);
++            Server::self().setNotificationState(notification.id(), notification.expired(), notification.read());
++        }
++    });
+     Server::self().init();
+ }
+ 
+diff --git a/libnotificationmanager/server.cpp b/libnotificationmanager/server.cpp
+index ae2e38ecd8..0d8b7a4c1e 100644
+--- a/libnotificationmanager/server.cpp
++++ b/libnotificationmanager/server.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include "server.h"
+ #include "server_p.h"
++#include "server_remote_p.h"
+ #include "serverinfo.h"
+ 
+ #include "notification.h"
+@@ -69,6 +70,11 @@ ServerInfo *Server::currentOwner() const
+ 
+ void Server::notifyWatchers(const QVariantList &notifyArguments, const QString &service)
+ {
++    if (d->m_remote) {
++        // the watchers are registered at the daemon
++        d->m_remote->call(QStringLiteral("NotifyWatchers"), QVariantList(notifyArguments) << service);
++        return;
++    }
+     const QStringList services = service.isEmpty() ? d->m_notificationWatchers->watchedServices() : QStringList{service};
+     for (const QString &watcher : services) {
+         QDBusMessage msg = QDBusMessage::createMethodCall(watcher,
+@@ -82,6 +88,10 @@ void Server::notifyWatchers(const QVariantList &notifyArguments, const QString &
+ 
+ void Server::closeOnWatchers(uint id)
+ {
++    if (d->m_remote) {
++        d->m_remote->call(QStringLiteral("CloseOnWatchers"), {id});
++        return;
++    }
+     for (const QString &watcher : d->m_notificationWatchers->watchedServices()) {
+         QDBusMessage msg = QDBusMessage::createMethodCall(watcher,
+                                                           QStringLiteral("/NotificationWatcher"),
+@@ -94,6 +104,13 @@ void Server::closeOnWatchers(uint id)
+ 
+ void Server::closeNotification(uint notificationId, CloseReason reason)
+ {
++    if (d->m_remote) {
++        // the daemon tells the application
++        d->m_remote->close(notificationId, static_cast<uint>(reason));
++        Q_EMIT notificationRemoved(notificationId, reason);
++        return;
++    }
++    d->m_stored.remove(notificationId);
+     d->m_notificationServices.remove(notificationId);
+     Q_EMIT notificationRemoved(notificationId, reason);
+     Q_EMIT d->NotificationClosed(notificationId, static_cast<uint>(reason)); // tell on DBus
+@@ -108,6 +125,11 @@ void Server::invokeAction(uint notificationId,
+     if (KWindowSystem::isPlatformWayland()) {
+         auto tokenFuture = KWaylandExtras::xdgActivationToken(window, xdgActivationAppId);
+         tokenFuture.then(this, [this, actionName, notificationId, behavior](const QString &token) {
++            if (d->m_remote) {
++                // the signals to the application are the daemon's
++                d->m_remote->call(QStringLiteral("InvokeActionWithToken"), {notificationId, actionName, token, bool(behavior & Notifications::Close)});
++                return;
++            }
+             Q_EMIT d->ActivationToken(notificationId, token);
+             Q_EMIT d->ActionInvoked(notificationId, actionName);
+             if (behavior & Notifications::Close) {
+@@ -118,6 +140,12 @@ void Server::invokeAction(uint notificationId,
+         KStartupInfoId startupId;
+         startupId.initId();
+ 
++        if (d->m_remote) {
++            d->m_remote->call(QStringLiteral("InvokeActionWithToken"),
++                              {notificationId, actionName, QString::fromUtf8(startupId.id()), bool(behavior & Notifications::Close)});
++            return;
++        }
++
+         Q_EMIT d->ActivationToken(notificationId, QString::fromUtf8(startupId.id()));
+ 
+         Q_EMIT d->ActionInvoked(notificationId, actionName);
+@@ -129,9 +157,23 @@ void Server::invokeAction(uint notificationId,
+ 
+ void Server::reply(const QString &dbusService, uint notificationId, const QString &text, Notifications::InvokeBehavior behavior)
+ {
++    if (d->m_remote) {
++        d->m_remote->call(QStringLiteral("InvokeReply"), {notificationId, text});
++        if (behavior & Notifications::Close) {
++            closeNotification(notificationId, CloseReason::Revoked);
++        }
++        return;
++    }
+     d->sendReplyText(dbusService, notificationId, text, behavior);
+ }
+ 
++void Server::setNotificationState(uint notificationId, bool expired, bool read)
++{
++    if (d->m_remote) {
++        d->m_remote->setState(notificationId, expired, read);
++    }
++}
++
+ uint Server::add(const Notification &notification)
+ {
+     return d->add(notification);
+@@ -144,6 +186,9 @@ bool Server::inhibited() const
+ 
+ void Server::setInhibited(bool inhibited)
+ {
++    if (d->m_remote && inhibited != d->inhibited()) {
++        d->m_remote->call(QStringLiteral("SetInhibited"), {inhibited});
++    }
+     d->setInhibited(inhibited);
+ }
+ 
+@@ -176,6 +221,10 @@ QStringList Server::inhibitionReasons() const
+ 
+ void Server::clearInhibitions()
+ {
++    if (d->m_remote) {
++        d->m_remote->call(QStringLiteral("ClearInhibitions"));
++        return;
++    }
+     d->clearExternalInhibitions();
+ }
+ 
+diff --git a/libnotificationmanager/server.h b/libnotificationmanager/server.h
+index cc5336d628..4df00cca2c 100644
+--- a/libnotificationmanager/server.h
++++ b/libnotificationmanager/server.h
+@@ -163,6 +163,12 @@ public:
+      */
+     void reply(const QString &dbusService, uint id, const QString &text, Notifications::InvokeBehavior behavior);
+ 
++    /**
++     * Tells plasma-notificationd, when it owns the service, what the shell did with a notification:
++     * a shell that starts later gets it back with the notification. Does nothing otherwise.
++     */
++    void setNotificationState(uint id, bool expired, bool read);
++
+     /**
+      * Adds a notification
+      *
+diff --git a/libnotificationmanager/server_p.cpp b/libnotificationmanager/server_p.cpp
+index 40ef36c136..f6486890c0 100644
+--- a/libnotificationmanager/server_p.cpp
++++ b/libnotificationmanager/server_p.cpp
+@@ -15,11 +15,13 @@
+ 
+ #include "portal_p.h"
+ #include "server.h"
++#include "server_remote_p.h"
+ #include "serverinfo.h"
+ 
+ #include "utils_p.h"
+ 
+ #include <QDBusConnection>
++#include <QDBusConnectionInterface>
+ #include <QDBusServiceWatcher>
+ 
+ #include <KConfigGroup>
+@@ -43,6 +45,8 @@ ServerPrivate::ServerPrivate(QObject *parent)
+     connect(m_notificationWatchers, &QDBusServiceWatcher::serviceUnregistered, [this](const QString &service) {
+         m_notificationWatchers->removeWatchedService(service);
+     });
++
++    connect(this, &ServerPrivate::externalInhibitionsChanged, this, &ServerPrivate::InhibitionsChanged);
+ }
+ 
+ ServerPrivate::~ServerPrivate() = default;
+@@ -77,6 +81,23 @@ bool ServerPrivate::init()
+         return true;
+     }
+ 
++    m_daemon = Utils::isNotificationDaemon();
++
++    if (Utils::isDBusMaster() && !m_daemon && Utils::useNotificationDaemon()) {
++        // plasma-notificationd owns the service and keeps the notifications, we show them
++        if (!m_remote) {
++            m_remote = new ServerRemote(static_cast<Server *>(parent()), this);
++        }
++        if (m_remote->attach()) {
++            m_valid = true;
++            Q_EMIT validChanged();
++            return true;
++        }
++        qCWarning(NOTIFICATIONMANAGER) << "plasma-notificationd is not available, providing the notification service here";
++        m_remote->deleteLater();
++        m_remote = nullptr;
++    }
++
+     new NotificationsAdaptor(this);
+     new NotificationManagerAdaptor(this);
+ 
+@@ -126,12 +147,68 @@ bool ServerPrivate::init()
+                                              SLOT(onBroadcastNotification(QMap<QString, QVariant>)));
+     }
+ 
++    if (m_daemon) {
++        // tells the shell that the owner of the service is the daemon, taken last: then everything is in place
++        dbusIface->registerService(Utils::notificationDaemonServiceName());
++    }
++
+     m_valid = true;
+     Q_EMIT validChanged();
+ 
+     return true;
+ }
+ 
++QString ServerPrivate::daemonHint()
++{
++    return QStringLiteral("x-kde-notificationd");
++}
++
++bool ServerPrivate::isWatcher(const QString &service) const
++{
++    return m_notificationWatchers->watchedServices().contains(service);
++}
++
++bool ServerPrivate::denyNonWatcher()
++{
++    if (!calledFromDBus() || isWatcher(message().service())) {
++        return false;
++    }
++    sendErrorReply(QDBusError::AccessDenied, QStringLiteral("Only a registered notification watcher can call this"));
++    return true;
++}
++
++void ServerPrivate::store(uint id, const QVariantList &watcherArguments, bool replaced)
++{
++    static constexpr int s_limit = 1000; // as the model: beyond that the oldest are forgotten
++
++    StoredNotification &stored = m_stored[id];
++    stored.arguments = watcherArguments;
++    if (!replaced || stored.state.isEmpty()) {
++        stored.state = {
++            {QStringLiteral("created"), QDateTime::currentMSecsSinceEpoch()},
++            {QStringLiteral("inhibited"), m_inhibited},
++        };
++    }
++    while (m_stored.size() > s_limit) {
++        m_stored.erase(m_stored.begin());
++    }
++}
++
++void ServerPrivate::replayTo(const QString &service)
++{
++    for (auto it = m_stored.cbegin(); it != m_stored.cend(); ++it) {
++        QVariantList arguments = it->arguments;
++        arguments[2] = 0u; // replaces_id
++        QVariantMap hints = arguments.at(7).toMap();
++        QVariantMap extra = hints.value(daemonHint()).toMap();
++        extra.insert(it->state);
++        extra.insert(QStringLiteral("replay"), true);
++        hints.insert(daemonHint(), extra);
++        arguments[7] = hints;
++        static_cast<Server *>(parent())->notifyWatchers(arguments, service);
++    }
++}
++
+ uint ServerPrivate::Notify(const QString &app_name,
+                            uint replaces_id,
+                            const QString &app_icon,
+@@ -239,6 +316,14 @@ uint ServerPrivate::Notify(const QString &app_name,
+     if (!notification.desktopEntry().isEmpty()) {
+         watcherHints.insert(QStringLiteral("desktop-entry"), notification.desktopEntry());
+     }
++    if (m_daemon) {
++        // what the shell needs to make the same notification of it as we did
++        watcherHints.insert(daemonHint(),
++                            QVariantMap{
++                                {QStringLiteral("sender"), message().service()},
++                                {QStringLiteral("app-icon"), app_icon},
++                            });
++    }
+     const QVariantList watcherArguments{notificationId,
+                                         notification.applicationName(),
+                                         replaces_id,
+@@ -252,6 +337,12 @@ uint ServerPrivate::Notify(const QString &app_name,
+                                         notification.timeout()};
+     notification.d->watcherArguments = watcherArguments;
+ 
++    if (m_daemon) {
++        store(notificationId, watcherArguments, wasReplaced);
++        // nobody shows it in this process
++        Notification::Private::s_imageCache.remove(notificationId);
++    }
++
+     if (wasReplaced) {
+         notification.resetUpdated();
+         Q_EMIT static_cast<Server *>(parent())->notificationReplaced(replaces_id, notification);
+@@ -544,8 +635,11 @@ void ServerPrivate::clearExternalInhibitions()
+ 
+ void ServerPrivate::RegisterWatcher()
+ {
+-    m_notificationWatchers->addWatchedService(message().service());
+-    Q_EMIT static_cast<Server *>(parent())->watcherRegistered(message().service());
++    const QString service = message().service();
++    m_notificationWatchers->addWatchedService(service);
++    replayTo(service);
++    Q_EMIT static_cast<Server *>(parent())->watcherRegistered(service);
++    Q_EMIT WatcherRegistered(service);
+ }
+ 
+ void ServerPrivate::UnRegisterWatcher()
+@@ -557,12 +651,14 @@ void ServerPrivate::InvokeAction(uint id, const QString &actionKey)
+ {
+     if (Portal::isPortalNotificationId(id)) {
+         Q_EMIT static_cast<Server *>(parent())->watcherInvokedAction(id, actionKey);
++        Q_EMIT WatcherInvokedAction(id, actionKey);
+         return;
+     }
+     const QString service = m_notificationServices.value(id);
+     if (!service.isEmpty() && !QDBusConnection::sessionBus().interface()->isServiceRegistered(service)) {
+         // nobody is left to act on it, the model decides what a tap still does
+         Q_EMIT static_cast<Server *>(parent())->watcherInvokedAction(id, actionKey);
++        Q_EMIT WatcherInvokedAction(id, actionKey);
+         return;
+     }
+     Q_EMIT ActionInvoked(id, actionKey);
+@@ -585,4 +681,158 @@ void ServerPrivate::InvokeReply(uint id, const QString &text)
+     sendReplyText(dbusService, id, text, Notifications::None);
+ }
+ 
++void ServerPrivate::InvokeActionWithToken(uint id, const QString &actionKey, const QString &activationToken, bool close)
++{
++    if (denyNonWatcher()) {
++        return;
++    }
++    Q_EMIT ActivationToken(id, activationToken);
++    Q_EMIT ActionInvoked(id, actionKey);
++    if (close) {
++        CloseNotification(id);
++    }
++}
++
++void ServerPrivate::CloseWithReason(uint id, uint reason)
++{
++    if (denyNonWatcher()) {
++        return;
++    }
++    if (reason < static_cast<uint>(Server::CloseReason::Expired) || reason > static_cast<uint>(Server::CloseReason::Revoked)) {
++        sendErrorReply(QDBusError::InvalidArgs, QStringLiteral("Unknown reason"));
++        return;
++    }
++    static_cast<Server *>(parent())->closeNotification(id, static_cast<Server::CloseReason>(reason));
++}
++
++void ServerPrivate::SetNotificationState(uint id, const QVariantMap &state)
++{
++    if (denyNonWatcher()) {
++        return;
++    }
++    auto it = m_stored.find(id);
++    if (it == m_stored.end()) {
++        return;
++    }
++    for (const QString &key : {QStringLiteral("expired"), QStringLiteral("read")}) {
++        if (state.contains(key)) {
++            it->state.insert(key, state.value(key).toBool());
++        }
++    }
++}
++
++void ServerPrivate::SetInhibited(bool inhibited)
++{
++    if (denyNonWatcher()) {
++        return;
++    }
++    setInhibited(inhibited);
++}
++
++QStringList ServerPrivate::GetInhibitions(QStringList &reasons) const
++{
++    QStringList applications;
++    for (const Inhibition &inhibition : std::as_const(m_externalInhibitions)) {
++        applications.append(!inhibition.applicationName.isEmpty() ? inhibition.applicationName : inhibition.desktopEntry);
++        reasons.append(inhibition.reason);
++    }
++    return applications;
++}
++
++void ServerPrivate::ClearInhibitions()
++{
++    if (denyNonWatcher()) {
++        return;
++    }
++    clearExternalInhibitions();
++}
++
++void ServerPrivate::NotifyWatchers(uint id,
++                                   const QString &app_name,
++                                   uint replaces_id,
++                                   const QString &app_icon,
++                                   const QString &summary,
++                                   const QString &body,
++                                   const QStringList &actions,
++                                   const QVariantMap &hints,
++                                   int timeout,
++                                   const QString &watcher)
++{
++    if (denyNonWatcher()) {
++        return;
++    }
++    const QString caller = message().service();
++    const QVariantList arguments{id, app_name, replaces_id, app_icon, summary, body, actions, hints, timeout};
++    const QStringList services = watcher.isEmpty() ? m_notificationWatchers->watchedServices() : QStringList{watcher};
++    for (const QString &service : services) {
++        if (service != caller && isWatcher(service)) {
++            static_cast<Server *>(parent())->notifyWatchers(arguments, service);
++        }
++    }
++}
++
++void ServerPrivate::CloseOnWatchers(uint id)
++{
++    if (denyNonWatcher()) {
++        return;
++    }
++    const QString caller = message().service();
++    for (const QString &service : m_notificationWatchers->watchedServices()) {
++        if (service == caller) {
++            continue;
++        }
++        QDBusMessage msg = QDBusMessage::createMethodCall(service,
++                                                          QStringLiteral("/NotificationWatcher"),
++                                                          QStringLiteral("org.kde.NotificationWatcher"),
++                                                          QStringLiteral("CloseNotification"));
++        msg.setArguments({id});
++        QDBusConnection::sessionBus().call(msg, QDBus::NoBlock);
++    }
++}
++
++Notification ServerPrivate::notificationFromDaemon(uint id,
++                                                   const QString &app_name,
++                                                   const QString &app_icon,
++                                                   const QString &summary,
++                                                   const QString &body,
++                                                   const QStringList &actions,
++                                                   QVariantMap hints,
++                                                   int timeout)
++{
++    const QVariantMap extra = qdbus_cast<QVariantMap>(hints.take(daemonHint()));
++
++    Notification notification(id);
++    notification.setDBusService(extra.value(QStringLiteral("sender")).toString());
++    notification.setSummary(summary);
++    notification.setBody(body);
++    notification.setApplicationName(app_name);
++    notification.setActions(actions);
++    notification.setTimeout(timeout);
++    notification.setWasAddedDuringInhibition(extra.value(QStringLiteral("inhibited"), m_inhibited).toBool());
++
++    notification.d->processFdoHints(hints);
++
++    // as in Notify(), with the icon the application gave
++    const QString icon = extra.value(QStringLiteral("app-icon"), app_icon).toString();
++    if (!icon.isEmpty()) {
++        if (notification.d->s_imageCache.contains(id)) {
++            notification.setApplicationIconName(icon);
++        } else {
++            notification.setIcon(icon);
++        }
++    }
++
++    if (extra.value(QStringLiteral("replay")).toBool()) {
++        // It was there before we were: with the time it came and what the shell before us did with it
++        notification.d->replayed = true;
++        if (const qint64 created = extra.value(QStringLiteral("created")).toLongLong(); created > 0) {
++            notification.setCreated(QDateTime::fromMSecsSinceEpoch(created));
++        }
++        notification.setExpired(extra.value(QStringLiteral("expired")).toBool());
++        notification.setRead(extra.value(QStringLiteral("read")).toBool());
++    }
++
++    return notification;
++}
++
+ #include "moc_server_p.cpp"
+diff --git a/libnotificationmanager/server_p.h b/libnotificationmanager/server_p.h
+index 825f55d7ea..dc344c121a 100644
+--- a/libnotificationmanager/server_p.h
++++ b/libnotificationmanager/server_p.h
+@@ -7,6 +7,7 @@
+ #pragma once
+ 
+ #include <QDBusContext>
++#include <QMap>
+ #include <QObject>
+ #include <QSet>
+ #include <QStringList>
+@@ -27,6 +28,7 @@ struct Inhibition {
+ namespace NotificationManager
+ {
+ class ServerInfo;
++class ServerRemote;
+ 
+ class Q_DECL_HIDDEN ServerPrivate : public QObject, protected QDBusContext
+ {
+@@ -64,6 +66,24 @@ public:
+ 
+     void InvokeAction(uint id, const QString &actionKey);
+     void InvokeReply(uint id, const QString &text);
++    // Between plasma-notificationd and the shell
++    void InvokeActionWithToken(uint id, const QString &actionKey, const QString &activationToken, bool close);
++    void CloseWithReason(uint id, uint reason);
++    void SetNotificationState(uint id, const QVariantMap &state);
++    void SetInhibited(bool inhibited);
++    QStringList GetInhibitions(QStringList &reasons) const;
++    void ClearInhibitions();
++    void NotifyWatchers(uint id,
++                        const QString &app_name,
++                        uint replaces_id,
++                        const QString &app_icon,
++                        const QString &summary,
++                        const QString &body,
++                        const QStringList &actions,
++                        const QVariantMap &hints,
++                        int timeout,
++                        const QString &watcher);
++    void CloseOnWatchers(uint id);
+ 
+ Q_SIGNALS:
+     // DBus
+@@ -73,6 +93,9 @@ Q_SIGNALS:
+     // non-standard
+     // This is manually emitted as targeted signal in sendReplyText()
+     void NotificationReplied(uint id, const QString &text);
++    void WatcherRegistered(const QString &service);
++    void WatcherInvokedAction(uint id, const QString &actionKey);
++    void InhibitionsChanged();
+ 
+     void validChanged();
+ 
+@@ -111,6 +134,7 @@ private Q_SLOTS:
+ 
+ private:
+     friend class Server;
++    friend class ServerRemote;
+     void onServiceOwnershipLost(const QString &serviceName);
+     void onInhibitionServiceUnregistered(const QString &serviceName);
+     void onInhibitedChanged(); // Q_EMIT DBus change signal
+@@ -130,6 +154,34 @@ private:
+ 
+     bool m_inhibited = false;
+ 
++    // The key of the hint that carries what only the daemon and the shell tell each other
++    static QString daemonHint();
++    bool isWatcher(const QString &service) const;
++    bool denyNonWatcher();
++
++    // plasma-notificationd: there is no model in this process, the notifications that are not closed are kept
++    // here, as the arguments for a watcher and what the shell said about them
++    struct StoredNotification {
++        QVariantList arguments;
++        QVariantMap state;
++    };
++    bool m_daemon = false;
++    QMap<uint /*notification id*/, StoredNotification> m_stored;
++    void store(uint id, const QVariantList &watcherArguments, bool replaced);
++    // The shell: the notification the daemon tells of
++    Notification notificationFromDaemon(uint id,
++                                        const QString &app_name,
++                                        const QString &app_icon,
++                                        const QString &summary,
++                                        const QString &body,
++                                        const QStringList &actions,
++                                        QVariantMap hints,
++                                        int timeout);
++    void replayTo(const QString &service);
++
++    // The shell when plasma-notificationd owns the service
++    ServerRemote *m_remote = nullptr;
++
+     Notification m_lastNotification;
+ };
+ 
+diff --git a/libnotificationmanager/server_remote.cpp b/libnotificationmanager/server_remote.cpp
+new file mode 100644
+index 0000000000..f217f04947
+--- /dev/null
++++ b/libnotificationmanager/server_remote.cpp
+@@ -0,0 +1,277 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#include "server_remote_p.h"
++
++#include "debug.h"
++#include "notification.h"
++#include "server.h"
++#include "server_p.h"
++#include "utils_p.h"
++
++#include <QDBusConnection>
++#include <QDBusConnectionInterface>
++#include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++#include <QDBusServiceWatcher>
++#include <QTimer>
++
++#include <chrono>
++
++using namespace std::chrono_literals;
++using namespace NotificationManager;
++
++static constexpr int s_daemonCallTimeout = 5000; // ms
++
++static QString watcherPath()
++{
++    return QStringLiteral("/NotificationWatcher");
++}
++
++static QString watcherInterface()
++{
++    return QStringLiteral("org.kde.NotificationWatcher");
++}
++
++static QString managerInterface()
++{
++    return QStringLiteral("org.kde.NotificationManager");
++}
++
++ServerRemote::ServerRemote(Server *server, ServerPrivate *d)
++    : QObject(d)
++    , q(server)
++    , d(d)
++    , m_daemonWatcher(new QDBusServiceWatcher(Utils::notificationDaemonServiceName(),
++                                              QDBusConnection::sessionBus(),
++                                              QDBusServiceWatcher::WatchForRegistration | QDBusServiceWatcher::WatchForUnregistration,
++                                              this))
++{
++    connect(m_daemonWatcher, &QDBusServiceWatcher::serviceUnregistered, this, &ServerRemote::onDaemonGone);
++    connect(m_daemonWatcher, &QDBusServiceWatcher::serviceRegistered, this, [this] {
++        // back by itself (restarted by the service manager)
++        if (this->d->m_remote == this && !this->d->m_valid && registerWatcher()) {
++            this->d->m_valid = true;
++            Q_EMIT this->d->validChanged();
++        }
++    });
++}
++
++ServerRemote::~ServerRemote()
++{
++    if (m_objectRegistered) {
++        QDBusConnection::sessionBus().unregisterObject(watcherPath());
++    }
++}
++
++bool ServerRemote::attach()
++{
++    QDBusConnection bus = QDBusConnection::sessionBus();
++    const QString daemon = Utils::notificationDaemonServiceName();
++
++    if (!bus.interface()->isServiceRegistered(daemon)) {
++        QDBusMessage start = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.DBus"),
++                                                            QStringLiteral("/org/freedesktop/DBus"),
++                                                            QStringLiteral("org.freedesktop.DBus"),
++                                                            QStringLiteral("StartServiceByName"));
++        start.setArguments({daemon, 0u});
++        const QDBusMessage reply = bus.call(start, QDBus::Block, s_daemonCallTimeout);
++        if (reply.type() == QDBusMessage::ErrorMessage) {
++            qCWarning(NOTIFICATIONMANAGER) << "Cannot start plasma-notificationd:" << reply.errorMessage();
++            return false;
++        }
++    }
++
++    if (!m_objectRegistered) {
++        m_objectRegistered = bus.registerObject(watcherPath(), watcherInterface(), this, QDBusConnection::ExportScriptableSlots);
++        if (!m_objectRegistered) {
++            qCWarning(NOTIFICATIONMANAGER) << "Failed to register the notification watcher object";
++            return false;
++        }
++    }
++
++    if (!m_signalsConnected) {
++        const QString path = ServerPrivate::notificationServicePath();
++        bus.connect(daemon, path, ServerPrivate::notificationServiceInterface(), QStringLiteral("NotificationClosed"), this, SLOT(onNotificationClosed(uint, uint)));
++        bus.connect(daemon, path, managerInterface(), QStringLiteral("WatcherRegistered"), this, SLOT(onWatcherRegistered(QString)));
++        bus.connect(daemon, path, managerInterface(), QStringLiteral("WatcherInvokedAction"), this, SLOT(onWatcherInvokedAction(uint, QString)));
++        bus.connect(daemon, path, managerInterface(), QStringLiteral("InhibitionsChanged"), this, SLOT(updateInhibitions()));
++        m_signalsConnected = true;
++    }
++
++    return registerWatcher();
++}
++
++bool ServerRemote::registerWatcher()
++{
++    QDBusMessage msg = QDBusMessage::createMethodCall(Utils::notificationDaemonServiceName(),
++                                                      ServerPrivate::notificationServicePath(),
++                                                      managerInterface(),
++                                                      QStringLiteral("RegisterWatcher"));
++    // Waited for: what we send next is only taken from a watcher. The notifications that are open come as calls
++    // of Notify() once we are back in the event loop.
++    const QDBusMessage reply = QDBusConnection::sessionBus().call(msg, QDBus::Block, s_daemonCallTimeout);
++    if (reply.type() == QDBusMessage::ErrorMessage) {
++        qCWarning(NOTIFICATIONMANAGER) << "Cannot register at plasma-notificationd:" << reply.errorMessage();
++        return false;
++    }
++
++    if (d->m_inhibited) {
++        call(QStringLiteral("SetInhibited"), {true});
++    }
++    updateInhibitions();
++    return true;
++}
++
++void ServerRemote::onDaemonGone()
++{
++    if (d->m_remote != this) {
++        return;
++    }
++    qCWarning(NOTIFICATIONMANAGER) << "plasma-notificationd is gone, and with it the notifications that were open";
++
++    // The applications have lost them as well
++    const QSet<uint> open = m_open;
++    m_open.clear();
++    m_closedHere.clear();
++    m_sentState.clear();
++    for (uint id : open) {
++        Q_EMIT q->notificationRemoved(id, Server::CloseReason::Revoked);
++    }
++
++    d->m_valid = false;
++    Q_EMIT d->validChanged();
++
++    // Usually it is restarted at once and we hear of it. Otherwise start it, or provide the service here.
++    QTimer::singleShot(2s, this, [this] {
++        if (d->m_remote == this && !d->m_valid) {
++            d->init();
++        }
++    });
++}
++
++void ServerRemote::call(const QString &method, const QVariantList &arguments)
++{
++    QDBusMessage msg = QDBusMessage::createMethodCall(Utils::notificationDaemonServiceName(), ServerPrivate::notificationServicePath(), managerInterface(), method);
++    msg.setArguments(arguments);
++    // sent in order, nothing to wait for
++    QDBusConnection::sessionBus().send(msg);
++}
++
++void ServerRemote::close(uint id, uint reason)
++{
++    if (!m_open.remove(id)) {
++        // closed at the daemon already and only history here; the id may belong to another notification by now
++        return;
++    }
++    m_closedHere.insert(id);
++    m_sentState.remove(id);
++    call(QStringLiteral("CloseWithReason"), {id, reason});
++}
++
++void ServerRemote::setState(uint id, bool expired, bool read)
++{
++    if (!m_open.contains(id)) {
++        return;
++    }
++    const int state = (expired ? 1 : 0) | (read ? 2 : 0);
++    if (m_sentState.value(id, -1) == state) {
++        return;
++    }
++    m_sentState.insert(id, state);
++    call(QStringLiteral("SetNotificationState"),
++         {id,
++          QVariantMap{
++              {QStringLiteral("expired"), expired},
++              {QStringLiteral("read"), read},
++          }});
++}
++
++void ServerRemote::Notify(uint id,
++                          const QString &app_name,
++                          uint replaces_id,
++                          const QString &app_icon,
++                          const QString &summary,
++                          const QString &body,
++                          const QStringList &actions,
++                          const QVariantMap &hints,
++                          int timeout)
++{
++    if (d->m_remote != this) {
++        return;
++    }
++
++    Notification notification = d->notificationFromDaemon(id, app_name, app_icon, summary, body, actions, hints, timeout);
++    m_closedHere.remove(id);
++
++    // told again what we have (the daemon started anew does not know what we know): an update
++    if (replaces_id > 0 || m_open.contains(id)) {
++        m_open.insert(id);
++        notification.resetUpdated();
++        Q_EMIT q->notificationReplaced(id, notification);
++    } else {
++        m_open.insert(id);
++        Q_EMIT q->notificationAdded(notification);
++    }
++}
++
++void ServerRemote::CloseNotification(uint id)
++{
++    // The application closed it; NotificationClosed follows, with the reason
++    Q_UNUSED(id)
++}
++
++void ServerRemote::onNotificationClosed(uint id, uint reason)
++{
++    if (m_closedHere.remove(id)) {
++        return;
++    }
++    m_open.remove(id);
++    m_sentState.remove(id);
++    Q_EMIT q->notificationRemoved(id, static_cast<Server::CloseReason>(reason));
++}
++
++void ServerRemote::onWatcherRegistered(const QString &service)
++{
++    if (service != QDBusConnection::sessionBus().baseService()) {
++        Q_EMIT q->watcherRegistered(service);
++    }
++}
++
++void ServerRemote::onWatcherInvokedAction(uint id, const QString &actionKey)
++{
++    Q_EMIT q->watcherInvokedAction(id, actionKey);
++}
++
++void ServerRemote::updateInhibitions()
++{
++    QDBusMessage msg = QDBusMessage::createMethodCall(Utils::notificationDaemonServiceName(),
++                                                      ServerPrivate::notificationServicePath(),
++                                                      managerInterface(),
++                                                      QStringLiteral("GetInhibitions"));
++    auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(msg), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        const QDBusPendingReply<QStringList, QStringList> reply = *watcher;
++        if (reply.isError() || d->m_remote != this) {
++            return;
++        }
++        const QStringList applications = reply.argumentAt<0>();
++        const QStringList reasons = reply.argumentAt<1>();
++        const bool wasInhibited = d->externalInhibited();
++        d->m_externalInhibitions.clear();
++        for (int i = 0; i < applications.count(); ++i) {
++            d->m_externalInhibitions.insert(i + 1, {QString(), applications.at(i), reasons.value(i), {}});
++        }
++        if (d->externalInhibited() != wasInhibited) {
++            Q_EMIT d->externalInhibitedChanged();
++        }
++        Q_EMIT d->externalInhibitionsChanged();
++    });
++}
++
++#include "moc_server_remote_p.cpp"
+diff --git a/libnotificationmanager/server_remote_p.h b/libnotificationmanager/server_remote_p.h
+new file mode 100644
+index 0000000000..c5afcde589
+--- /dev/null
++++ b/libnotificationmanager/server_remote_p.h
+@@ -0,0 +1,77 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#pragma once
++
++#include <QHash>
++#include <QObject>
++#include <QSet>
++#include <QVariantMap>
++
++class QDBusServiceWatcher;
++
++namespace NotificationManager
++{
++class Server;
++class ServerPrivate;
++
++/**
++ * The shell's side of plasma-notificationd.
++ *
++ * The daemon owns org.freedesktop.Notifications and keeps the notifications that are open, so they outlive
++ * the shell. The shell registers as a watcher: what the daemon tells becomes the signals of Server, what the
++ * shell does with a notification goes back to the daemon, which is the one that talks to the applications.
++ */
++class ServerRemote : public QObject
++{
++    Q_OBJECT
++public:
++    ServerRemote(Server *server, ServerPrivate *d);
++    ~ServerRemote() override;
++
++    // false: there is no daemon and none can be started
++    bool attach();
++
++    void call(const QString &method, const QVariantList &arguments = {});
++    void close(uint id, uint reason);
++    void setState(uint id, bool expired, bool read);
++
++public Q_SLOTS:
++    // org.kde.NotificationWatcher
++    Q_SCRIPTABLE void Notify(uint id,
++                             const QString &app_name,
++                             uint replaces_id,
++                             const QString &app_icon,
++                             const QString &summary,
++                             const QString &body,
++                             const QStringList &actions,
++                             const QVariantMap &hints,
++                             int timeout);
++    Q_SCRIPTABLE void CloseNotification(uint id);
++
++private Q_SLOTS:
++    void onNotificationClosed(uint id, uint reason);
++    void onWatcherRegistered(const QString &service);
++    void onWatcherInvokedAction(uint id, const QString &actionKey);
++    void updateInhibitions();
++
++private:
++    bool registerWatcher();
++    void onDaemonGone();
++
++    Server *const q;
++    ServerPrivate *const d;
++    QDBusServiceWatcher *const m_daemonWatcher;
++    bool m_objectRegistered = false;
++    bool m_signalsConnected = false;
++    // open at the daemon
++    QSet<uint> m_open;
++    // closed from here: the signal of the daemon about it is not news
++    QSet<uint> m_closedHere;
++    QHash<uint, int> m_sentState;
++};
++
++} // namespace NotificationManager
+diff --git a/libnotificationmanager/utils.cpp b/libnotificationmanager/utils.cpp
+index 9cc27f48f1..7e14f713f4 100644
+--- a/libnotificationmanager/utils.cpp
++++ b/libnotificationmanager/utils.cpp
+@@ -74,6 +74,22 @@ bool Utils::keepExpiredNotifications()
+     return keep;
+ }
+ 
++bool Utils::isNotificationDaemon()
++{
++    return qApp->property("_plasma_notification_daemon").toBool();
++}
++
++bool Utils::useNotificationDaemon()
++{
++    static const bool use = KSharedConfig::openConfig(QStringLiteral("plasmanotifyrc"))->group(QStringLiteral("Notifications")).readEntry("UseDaemon", false);
++    return use;
++}
++
++QString Utils::notificationDaemonServiceName()
++{
++    return QStringLiteral("org.kde.plasma.notificationd");
++}
++
+ QString Utils::desktopEntryFromPid(uint pid)
+ {
+     const QString flatpakInfoPath = QStringLiteral("/proc/%1/root/.flatpak-info").arg(QString::number(pid));
+diff --git a/libnotificationmanager/utils_p.h b/libnotificationmanager/utils_p.h
+index 2163fbee52..aeef718a72 100644
+--- a/libnotificationmanager/utils_p.h
++++ b/libnotificationmanager/utils_p.h
+@@ -28,6 +28,11 @@ QString desktopEntryFromPid(uint pid);
+ QModelIndex mapToModel(const QModelIndex &idx, const QAbstractItemModel *sourceModel);
+ 
+ bool isDBusMaster();
++// This process is plasma-notificationd
++bool isNotificationDaemon();
++// The shell leaves org.freedesktop.Notifications to plasma-notificationd
++bool useNotificationDaemon();
++QString notificationDaemonServiceName();
+ 
+ /**
+  * Whether a notification stays open when its popup or its timeout is over (plasmanotifyrc, [Notifications]
+diff --git a/libnotificationmanager/watchednotificationsmodel.cpp b/libnotificationmanager/watchednotificationsmodel.cpp
+index d716c5e374..5070b932c3 100644
+--- a/libnotificationmanager/watchednotificationsmodel.cpp
++++ b/libnotificationmanager/watchednotificationsmodel.cpp
+@@ -100,6 +100,12 @@ void WatchedNotificationsModel::Private::Notify(uint id,
+     notification.setIcon(app_icon);
+     notification.processHints(hints);
+ 
++    // plasma-notificationd tells when a notification came that was there before this watcher
++    const QVariantMap daemon = qdbus_cast<QVariantMap>(hints.value(QStringLiteral("x-kde-notificationd")));
++    if (const qint64 created = daemon.value(QStringLiteral("created")).toLongLong(); created > 0) {
++        notification.setCreated(QDateTime::fromMSecsSinceEpoch(created));
++    }
++
+     if (wasReplaced) {
+         q->onNotificationReplaced(replaces_id, notification);
+     } else {
