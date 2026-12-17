@@ -1,0 +1,134 @@
+Description: core: clear the scheduled wakeups of a client that left the bus
+ A wakeup scheduled with scheduleWakeup() stayed when its client left the
+ session bus (a crash, a restart). It still woke the system, the callback went
+ nowhere, and the wake state controller kept the system up for the whole time
+ a scheduled wakeup may take (30 s), since nobody was left to call
+ wakeupHandled().
+ .
+ The clients with scheduled wakeups are watched. When one leaves the bus its
+ wakeups are cleared, and the time of one that fired already ends.
+Author: pocket-debs
+Forwarded: no
+License: GPL-2.0-or-later
+---
+diff --git a/daemon/controllers/wakestatecontroller.cpp b/daemon/controllers/wakestatecontroller.cpp
+index 98d0636..8970a99 100644
+--- a/daemon/controllers/wakestatecontroller.cpp
++++ b/daemon/controllers/wakestatecontroller.cpp
+@@ -356,6 +356,27 @@ void WakeStateController::wakeupCleared(int cookie)
+     m_wakeupOwners.remove(cookie);
+ }
+ 
++void WakeStateController::wakeupOwnerGone(const QString &owner)
++{
++    // its scheduled wakeups are cleared; one that fired already has nobody left to say that it is handled
++    bool removed = false;
++    for (auto it = m_wakeupOwners.begin(); it != m_wakeupOwners.end();) {
++        if (it.value() != owner) {
++            ++it;
++            continue;
++        }
++        if (m_state == State::Suspending && m_firedWhileSuspending.contains(it.key())) {
++            m_handledWhileSuspending.insert(it.key());
++        }
++        removed = m_consumers.remove(u"timer:%1"_s.arg(it.key())) > 0 || removed;
++        it = m_wakeupOwners.erase(it);
++    }
++    if (removed) {
++        qCInfo(WAKESTATE).noquote() << "wakestate:" << owner << "left the bus, its scheduled wakeups are over," << describe();
++        evaluate();
++    }
++}
++
+ void WakeStateController::deferDisplayRequest(const QString &reason, std::chrono::milliseconds timeout)
+ {
+     qCInfo(WAKESTATE) << "wakestate: display requested by" << reason << "while suspending, done after the resume";
+diff --git a/daemon/controllers/wakestatecontroller.h b/daemon/controllers/wakestatecontroller.h
+index 2c9cda9..6a45420 100644
+--- a/daemon/controllers/wakestatecontroller.h
++++ b/daemon/controllers/wakestatecontroller.h
+@@ -92,6 +92,8 @@ public:
+     void wakeupHandled(const QString &caller, int cookie);
+     void setWakeupOwner(int cookie, const QString &owner);
+     void wakeupCleared(int cookie);
++    // the client left the bus: its wakeups, also those that fired, are over
++    void wakeupOwnerGone(const QString &owner);
+     // the DPMS action turns the display off on its idle timeout
+     void displayIdleOff();
+ 
+diff --git a/daemon/powerdevilcore.cpp b/daemon/powerdevilcore.cpp
+index 4229ad8..62aa548 100644
+--- a/daemon/powerdevilcore.cpp
++++ b/daemon/powerdevilcore.cpp
+@@ -1238,6 +1238,7 @@ uint Core::scheduleWakeup(const QString &service, const QDBusObjectPath &path, q
+ #else
+         WakeupInfo wakeup{service, path, cookie, timeout, dbusCaller()};
+         m_scheduledWakeups << wakeup;
++        watchWakeupOwner(wakeup.owner);
+         m_wakeStateController->setWakeupOwner(cookie, wakeup.owner);
+         qCDebug(POWERDEVIL) << "Received request to wakeup at " << QDateTime::fromSecsSinceEpoch(timeout);
+         resetAndScheduleNextWakeup();
+@@ -1276,6 +1277,41 @@ void Core::wakeupHandled()
+     m_wakeStateController->wakeupHandled(dbusCaller());
+ }
+ 
++void Core::watchWakeupOwner(const QString &owner)
++{
++    if (owner.isEmpty()) {
++        return;
++    }
++    if (!m_wakeupOwnersWatcher) {
++        m_wakeupOwnersWatcher = new QDBusServiceWatcher(this);
++        m_wakeupOwnersWatcher->setConnection(QDBusConnection::sessionBus());
++        m_wakeupOwnersWatcher->setWatchMode(QDBusServiceWatcher::WatchForUnregistration);
++        connect(m_wakeupOwnersWatcher, &QDBusServiceWatcher::serviceUnregistered, this, &Core::onWakeupOwnerGone);
++    }
++    if (!m_wakeupOwnersWatcher->watchedServices().contains(owner)) {
++        m_wakeupOwnersWatcher->addWatchedService(owner);
++    }
++}
++
++void Core::onWakeupOwnerGone(const QString &owner)
++{
++    // Nobody is left to answer the wakeups of a client that left the bus (it crashed or was restarted): firing
++    // them would wake the system and keep it up for the whole time a scheduled wakeup may take.
++    m_wakeupOwnersWatcher->removeWatchedService(owner);
++    const int oldListSize = m_scheduledWakeups.size();
++    m_scheduledWakeups.erase(std::remove_if(m_scheduledWakeups.begin(),
++                                            m_scheduledWakeups.end(),
++                                            [owner](const WakeupInfo &wakeup) {
++                                                return wakeup.owner == owner;
++                                            }),
++                             m_scheduledWakeups.end());
++    if (oldListSize != m_scheduledWakeups.size()) {
++        qCInfo(POWERDEVIL) << "Cleared" << oldListSize - m_scheduledWakeups.size() << "scheduled wakeups of" << owner << "which left the bus";
++        resetAndScheduleNextWakeup();
++    }
++    m_wakeStateController->wakeupOwnerGone(owner);
++}
++
+ void Core::clearWakeup(int cookie)
+ {
+     // if we do not have any timeouts return from here
+diff --git a/daemon/powerdevilcore.h b/daemon/powerdevilcore.h
+index 0bfd8f6..de9d5be 100644
+--- a/daemon/powerdevilcore.h
++++ b/daemon/powerdevilcore.h
+@@ -219,6 +219,8 @@ private:
+ 
+     // Scheduled wakeups and alarms
+     QList<WakeupInfo> m_scheduledWakeups;
++    // clients with scheduled wakeups, watched for leaving the bus
++    QDBusServiceWatcher *m_wakeupOwnersWatcher = nullptr;
+     int m_lastWakeupCookie = 0;
+     int m_timerFd = -1;
+     QSocketNotifier *m_timerFdSocketNotifier = nullptr;
+@@ -247,6 +249,8 @@ private Q_SLOTS:
+     void onAboutToSuspend();
+     // handlers for handling wakeup dbus call
+     void resetAndScheduleNextWakeup();
++    void watchWakeupOwner(const QString &owner);
++    void onWakeupOwnerGone(const QString &owner);
+     void timerfdEventHandler();
+     void onScreenLockerActiveChanged(bool active);
+     void onResumeFromSuspend();
