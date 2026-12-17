@@ -1,0 +1,215 @@
+Description: suspendcontroller: read the wakeup sources of declared devices first
+ On every suspend and every resume the controller read name, wakeup_count and
+ event_count of every entry of /sys/class/wakeup. A phone has more than a
+ hundred entries; reading them is some 360 system calls and took about 30 ms
+ on the Moto G60s, at every resume before the wake state was known and
+ anybody else learned that the system is awake. On the suspend side a scan
+ that is not done before the tasks are frozen finishes after the resume and
+ takes counts of the wakeup for the counts before it.
+ .
+ The entries whose device declares its wakeup type (POWERDEVIL_WAKEUP_TYPE)
+ are few. They are read first before a suspend. After a resume only they are
+ read when one of them explains the wakeup and the kernel does not count
+ wakeup_count (it does with the wakeup count protocol, which is written for
+ s2idle only); otherwise all entries are read as before. Names and the udev
+ lookup are kept from the suspend.
+Author: pocket-debs
+Forwarded: no
+License: GPL-2.0-or-later
+---
+diff --git a/daemon/controllers/suspendcontroller.cpp b/daemon/controllers/suspendcontroller.cpp
+index bb8add0..e406d57 100644
+--- a/daemon/controllers/suspendcontroller.cpp
++++ b/daemon/controllers/suspendcontroller.cpp
+@@ -131,6 +131,13 @@ static qint64 readSuspendStat(const QString &name)
+     return ok ? value : -1;
+ }
+ 
++// true if the kernel uses s2idle for "mem": only then the wakeup count helper writes /sys/power/wakeup_count
++static bool wakeupCountInUse()
++{
++    QFile memSleep(u"/sys/power/mem_sleep"_s);
++    return !memSleep.open(QIODevice::ReadOnly) || memSleep.readAll().contains("[s2idle]");
++}
++
+ void SuspendController::snapshotWakeupCounts(bool active)
+ {
+     if (active) {
+@@ -146,78 +153,101 @@ void SuspendController::snapshotWakeupCounts(bool active)
+         }
+     }
+ 
+-    // clear out previously recorded values
+-    if (active) {
+-        m_wakeupCounts.clear();
+-        m_eventCounts.clear();
+-    } else {
+-        m_lastWakeupSources.clear();
+-        m_lastWakeupNames.clear();
+-    }
++    // The wakeup class has more than a hundred entries on a phone, and every attribute read is a system call
++    // that takes some ten microseconds. Reading all of them took tens of milliseconds of every suspend and,
++    // worse, of every resume, before anybody learned that the system is awake. The entries of devices that
++    // declare their wakeup type are few: they are read first on both sides, and on resume the others are read
++    // only if they can matter.
++    const QString base = s_wakeupSysFsPath + u'/';
++    auto readCount = [](const QString &path) {
++        QFile file(path);
++        return file.open(QIODevice::ReadOnly) ? file.readAll().trimmed().toInt() : 0;
++    };
+     // wakeup sources with events during the sleep cycle, reported for a wakeup of unknown type
+     QStringList eventSources;
+-
+-    // read all wakeups, if we are waking up, diff against previous values
+-    const QStringList wakeups = QDir(s_wakeupSysFsPath).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+-    for (const QString &wakeup : wakeups) {
+-        QDir wakeupDir(QString(s_wakeupSysFsPath + u'/' + wakeup));
+-
+-        // read wakeup source name
+-        QFile file(wakeupDir.absoluteFilePath(u"name"_s));
+-        if (!file.open(QIODevice::ReadOnly)) {
+-            continue;
++    // one entry on resume: a wakeup source is responsible for the wakeup if its count is higher than before
++    auto compare = [&](const QString &wakeup, const WakeupEntry &entry) {
++        const int count = readCount(base + wakeup + u"/wakeup_count"_s);
++        const int eventCount = readCount(base + wakeup + u"/event_count"_s);
++        const bool events = m_eventCounts.contains(wakeup) && m_eventCounts.value(wakeup) < eventCount;
++        if (events) {
++            eventSources << u"%1 (+%2)"_s.arg(entry.name).arg(eventCount - m_eventCounts.value(wakeup));
+         }
+-        // several wakeup sources may share a name (a driver's own source and that of its device, or names that
+-        // differ only after a space), the counts are kept per entry of the wakeup class
+-        const QString name = QString::fromUtf8(file.readAll().trimmed());
+-
+-        // read wakeup count
+-        QFile countFile(wakeupDir.absoluteFilePath(u"wakeup_count"_s));
+-        int count = 0;
+-        if (countFile.open(QIODevice::ReadOnly)) {
+-            count = countFile.readAll().trimmed().toInt();
++        // wakeup_count only counts while user space uses /sys/power/wakeup_count, which systemd does not do. A
++        // device that declares its wakeup type in udev (POWERDEVIL_WAKEUP_TYPE) reports wakeup events only for
++        // wakeups, so any event of it during the sleep cycle counts.
++        if (m_wakeupCounts.value(wakeup, 0) < count || (events && entry.declared)) {
++            m_lastWakeupSources << base + wakeup + u"/device"_s;
++            m_lastWakeupNames << entry.name;
+         }
++    };
+ 
+-        // read event count: wakeup_count only counts while user space uses /sys/power/wakeup_count, which
+-        // systemd does not do. A device that declares its wakeup type in udev (POWERDEVIL_WAKEUP_TYPE) reports
+-        // wakeup events only for wakeups, so any event of it during the sleep cycle counts.
+-        QFile eventCountFile(wakeupDir.absoluteFilePath(u"event_count"_s));
+-        int eventCount = 0;
+-        if (eventCountFile.open(QIODevice::ReadOnly)) {
+-            eventCount = eventCountFile.readAll().trimmed().toInt();
++    if (active) {
++        m_wakeupCounts.clear();
++        m_eventCounts.clear();
++        // entries come and go with their devices, and numbers are used again: names are read anew, the udev
++        // lookup is kept for an entry that still has its name
++        QHash<QString, WakeupEntry> entries;
++        const QStringList wakeups = QDir(s_wakeupSysFsPath).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
++        for (const QString &wakeup : wakeups) {
++            const auto known = m_wakeupEntries.constFind(wakeup);
++            if (known != m_wakeupEntries.constEnd() && known->declared) {
++                m_wakeupCounts.insert(wakeup, readCount(base + wakeup + u"/wakeup_count"_s));
++                m_eventCounts.insert(wakeup, readCount(base + wakeup + u"/event_count"_s));
++            }
+         }
+-
+-        // if the count after waking up is higher than before waking up,
+-        // then this wakeup source is responsible for the wakeup
+-        if (active) {
+-            m_wakeupCounts.insert(wakeup, count);
+-            m_eventCounts.insert(wakeup, eventCount);
+-        } else {
+-            if (m_eventCounts.contains(wakeup) && m_eventCounts.value(wakeup) < eventCount) {
+-                eventSources << u"%1 (+%2)"_s.arg(name).arg(eventCount - m_eventCounts.value(wakeup));
++        for (const QString &wakeup : wakeups) {
++            QFile file(base + wakeup + u"/name"_s);
++            if (!file.open(QIODevice::ReadOnly)) {
++                continue;
++            }
++            // several wakeup sources may share a name (a driver's own source and that of its device, or names
++            // that differ only after a space), the counts are kept per entry of the wakeup class
++            WakeupEntry entry;
++            entry.name = QString::fromUtf8(file.readAll().trimmed());
++            const auto known = m_wakeupEntries.constFind(wakeup);
++            if (known != m_wakeupEntries.constEnd() && known->name == entry.name) {
++                entry.declared = known->declared;
++            } else {
++                entry.declared =
++                    !m_udevClient->deviceBySysfsPath(base + wakeup + u"/device"_s).deviceProperty(u"POWERDEVIL_WAKEUP_TYPE"_s).toString().isEmpty();
+             }
+-            const QString devicePath = wakeupDir.absoluteFilePath(u"device"_s);
+-            if (m_wakeupCounts.value(wakeup, 0) < count) {
+-                m_lastWakeupSources << devicePath;
+-                m_lastWakeupNames << name;
+-            } else if (m_eventCounts.contains(wakeup) && m_eventCounts.value(wakeup) < eventCount
+-                       && !m_udevClient->deviceBySysfsPath(devicePath).deviceProperty(u"POWERDEVIL_WAKEUP_TYPE"_s).toString().isEmpty()) {
+-                m_lastWakeupSources << devicePath;
+-                m_lastWakeupNames << name;
++            if (!m_wakeupCounts.contains(wakeup) || known == m_wakeupEntries.constEnd() || known->name != entry.name) {
++                m_wakeupCounts.insert(wakeup, readCount(base + wakeup + u"/wakeup_count"_s));
++                m_eventCounts.insert(wakeup, readCount(base + wakeup + u"/event_count"_s));
+             }
++            entries.insert(wakeup, entry);
+         }
++        m_wakeupEntries = entries;
++        return;
+     }
+ 
+-    if (!active) {
+-        qCDebug(POWERDEVIL) << "Wakeup source of type" << lastWakeupType() << "resumed from sleep, devices:" << m_lastWakeupSources;
+-        if (lastWakeupType() == WakeupSource::UnknownSource) {
+-            // the kernel names the interrupt that woke the system (CONFIG_PM_SLEEP_DEBUG)
+-            QFile wakeupIrqFile(u"/sys/power/pm_wakeup_irq"_s);
+-            const QByteArray wakeupIrq = wakeupIrqFile.open(QIODevice::ReadOnly) ? wakeupIrqFile.readAll().trimmed() : QByteArray();
+-            qCInfo(POWERDEVIL) << "Resumed from sleep by a wakeup of unknown type, wakeup sources with events:" << eventSources
+-                               << "wakeup interrupt:" << (wakeupIrq.isEmpty() ? "unknown" : wakeupIrq.constData());
++    m_lastWakeupSources.clear();
++    m_lastWakeupNames.clear();
++    for (auto it = m_wakeupEntries.constBegin(); it != m_wakeupEntries.constEnd(); ++it) {
++        if (it->declared) {
++            compare(it.key(), *it);
+         }
+     }
++    // The other entries name the wakeup only through wakeup_count, which the kernel counts with the
++    // wakeup_count protocol (written for s2idle, see SuspendSession). Without it they are read for the
++    // report of a wakeup that no declared device explains.
++    if (m_lastWakeupSources.isEmpty() || wakeupCountInUse()) {
++        for (auto it = m_wakeupEntries.constBegin(); it != m_wakeupEntries.constEnd(); ++it) {
++            if (!it->declared) {
++                compare(it.key(), *it);
++            }
++        }
++    }
++
++    qCDebug(POWERDEVIL) << "Wakeup source of type" << lastWakeupType() << "resumed from sleep, devices:" << m_lastWakeupSources;
++    if (lastWakeupType() == WakeupSource::UnknownSource) {
++        // the kernel names the interrupt that woke the system (CONFIG_PM_SLEEP_DEBUG)
++        QFile wakeupIrqFile(u"/sys/power/pm_wakeup_irq"_s);
++        const QByteArray wakeupIrq = wakeupIrqFile.open(QIODevice::ReadOnly) ? wakeupIrqFile.readAll().trimmed() : QByteArray();
++        qCInfo(POWERDEVIL) << "Resumed from sleep by a wakeup of unknown type, wakeup sources with events:" << eventSources
++                           << "wakeup interrupt:" << (wakeupIrq.isEmpty() ? "unknown" : wakeupIrq.constData());
++    }
+ }
+ #endif
+ 
+diff --git a/daemon/controllers/suspendcontroller.h b/daemon/controllers/suspendcontroller.h
+index bf623e1..e681250 100644
+--- a/daemon/controllers/suspendcontroller.h
++++ b/daemon/controllers/suspendcontroller.h
+@@ -92,6 +92,12 @@ private:
+ #ifdef Q_OS_LINUX
+     void snapshotWakeupCounts(bool active);
+ #endif
++    // entries of the wakeup class as of the last suspend: name, and whether the device declares its wakeup type
++    struct WakeupEntry {
++        QString name;
++        bool declared = false;
++    };
++    QHash<QString, WakeupEntry> m_wakeupEntries;
+     QHash<QString, int> m_wakeupCounts;
+     QHash<QString, int> m_eventCounts;
+     QStringList m_lastWakeupSources;
