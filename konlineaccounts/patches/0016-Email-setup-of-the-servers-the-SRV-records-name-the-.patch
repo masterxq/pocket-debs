@@ -1,0 +1,228 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 12:00:00 +0100
+Subject: [PATCH] Email setup: of the servers the SRV records name, the first that answers
+Description:
+ The records of a domain can be out of date. The candidates are tried in
+ the order the domain prefers; one that does not accept a connection is
+ skipped. Without a server that answers the result counts as not found.
+Forwarded: no
+License: GPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-18
+---
+ plugins/pimautoconfig/setup/mailsetup.cpp | 108 ++++++++++++++++------
+ plugins/pimautoconfig/setup/mailsetup.h   |  16 ++++
+ 2 files changed, 97 insertions(+), 27 deletions(-)
+
+diff --git a/plugins/pimautoconfig/setup/mailsetup.cpp b/plugins/pimautoconfig/setup/mailsetup.cpp
+index 05eddb1..f50c324 100644
+--- a/plugins/pimautoconfig/setup/mailsetup.cpp
++++ b/plugins/pimautoconfig/setup/mailsetup.cpp
+@@ -14,6 +14,7 @@
+ #include <QDBusPendingCallWatcher>
+ #include <QDBusPendingReply>
+ #include <QDnsLookup>
++#include <QTcpSocket>
+ #include <QTimer>
+ 
+ #include <qt6keychain/keychain.h>
+@@ -25,6 +26,7 @@ using namespace Qt::StringLiterals;
+ using namespace std::chrono_literals;
+ 
+ static constexpr auto dnsTimeLimit = 10s;
++static constexpr auto probeTimeLimit = 4s;
+ 
+ static QString securityToString(int security)
+ {
+@@ -314,17 +316,11 @@ void MailSetup::srvFinished()
+     const auto lookups = m_srvLookups;
+     m_srvLookups.clear();
+ 
+-    struct Server {
+-        QString host;
+-        int port = 0;
+-        int security = LoginTest::Tls;
+-    };
+-    // Of all records of both services of a kind the one the domain prefers
+-    // (lowest priority value), the service with TLS from the start first.
+-    // "." as target says that the service is not offered.
+-    const auto best = [&lookups](int tlsIndex, int startTlsIndex, int tlsPort) -> std::optional<Server> {
+-        std::optional<Server> result;
+-        int resultPriority = 0;
++    // All records of both services of a kind, the ones the domain prefers
++    // first (lowest priority value), at equal priority the service with TLS
++    // from the start. "." as target says that the service is not offered.
++    const auto candidates = [&lookups](int tlsIndex, int startTlsIndex, int tlsPort) {
++        QList<Candidate> result;
+         for (const int index : {tlsIndex, startTlsIndex}) {
+             const auto lookup = lookups.at(index);
+             if (lookup->error() != QDnsLookup::NoError) {
+@@ -336,25 +332,25 @@ void MailSetup::srvFinished()
+                 while (target.endsWith(u'.')) {
+                     target.chop(1);
+                 }
+-                if (target.isEmpty() || (result && record.priority() >= resultPriority)) {
++                if (target.isEmpty()) {
+                     continue;
+                 }
+                 // The port tells more than the name of the service: some domains list 465 under _submission.
+                 const bool tls = index == tlsIndex || record.port() == tlsPort;
+-                result = Server{target.toLower(), record.port(), tls ? LoginTest::Tls : LoginTest::StartTls};
+-                resultPriority = record.priority();
++                result << Candidate{target.toLower(), record.port(), tls ? LoginTest::Tls : LoginTest::StartTls, record.priority()};
+             }
+         }
++        std::ranges::stable_sort(result, {}, &Candidate::priority);
+         return result;
+     };
+-    const auto imap = best(0, 1, 993);
+-    const auto smtp = best(2, 3, 465);
++    m_candidates[0] = candidates(0, 1, 993);
++    m_candidates[1] = candidates(2, 3, 465);
+     for (auto lookup : lookups) {
+         lookup->deleteLater();
+     }
+ 
+-    setWorking(Idle);
+-    if (!imap || !smtp) {
++    if (m_candidates[0].isEmpty() || m_candidates[1].isEmpty()) {
++        setWorking(Idle);
+         if (m_accountId.isEmpty()) {
+             guessSettings();
+         }
+@@ -362,23 +358,74 @@ void MailSetup::srvFinished()
+         showDetails();
+         return;
+     }
++    m_reachable[0] = m_reachable[1] = false;
++    probe(0);
++}
++
++// Connects to the first candidate of the kind; one that does not answer is dropped and the next one tried.
++void MailSetup::probe(int kind)
++{
++    if (kind > 1) {
++        applySrv();
++        return;
++    }
++    const Candidate candidate = m_candidates[kind].first();
++    auto socket = new QTcpSocket(this);
++    m_probe = socket;
++    const auto done = [this, kind, socket](bool reachable) {
++        if (socket != m_probe) {
++            return;
++        }
++        m_probe = nullptr;
++        socket->disconnect(this);
++        socket->abort();
++        socket->deleteLater();
++        if (reachable || m_candidates[kind].size() == 1) {
++            m_reachable[kind] = reachable;
++            probe(kind + 1);
++            return;
++        }
++        m_candidates[kind].removeFirst();
++        probe(kind);
++    };
++    connect(socket, &QTcpSocket::connected, this, [done] {
++        done(true);
++    });
++    connect(socket, &QTcpSocket::errorOccurred, this, [done] {
++        done(false);
++    });
++    QTimer::singleShot(probeTimeLimit, socket, [done] {
++        done(false);
++    });
++    socket->connectToHost(candidate.host, candidate.port);
++}
+ 
+-    m_imapHost = imap->host;
+-    m_imapPort = imap->port;
+-    m_imapSecurity = imap->security;
+-    m_smtpHost = smtp->host;
+-    m_smtpPort = smtp->port;
+-    m_smtpSecurity = smtp->security;
++void MailSetup::applySrv()
++{
++    const Candidate imap = m_candidates[0].first();
++    const Candidate smtp = m_candidates[1].first();
++    m_imapHost = imap.host;
++    m_imapPort = imap.port;
++    m_imapSecurity = imap.security;
++    m_smtpHost = smtp.host;
++    m_smtpPort = smtp.port;
++    m_smtpSecurity = smtp.security;
+     m_username = m_email;
++    Q_EMIT settingsChanged();
++    setWorking(Idle);
+ 
+     // DNS answers are not authenticated. Servers inside the domain of the
+-    // address are taken as found; anything else the user has to look at.
++    // address that answer are taken as found; anything else the user has to
++    // look at.
+     const auto inDomain = [this](const QString &host) {
+         const QString own = domain().toLower();
+         return host == own || host.endsWith(u'.' + own);
+     };
+-    Q_EMIT settingsChanged();
+-    setResult(inDomain(m_imapHost) && inDomain(m_smtpHost) ? Found : FoundElsewhere);
++    if (!m_reachable[0] || !m_reachable[1]) {
++        setResult(NotFound);
++    } else {
++        setResult(inDomain(m_imapHost) && inDomain(m_smtpHost) ? Found : FoundElsewhere);
++    }
+     showDetails();
+ }
+ 
+@@ -417,6 +464,13 @@ void MailSetup::cancel()
+         lookup->abort();
+         lookup->deleteLater();
+     }
++    if (m_probe) {
++        auto socket = m_probe.data();
++        m_probe = nullptr;
++        socket->disconnect(this);
++        socket->abort();
++        socket->deleteLater();
++    }
+     if (m_test) {
+         m_test->disconnect(this);
+         m_test->deleteLater();
+diff --git a/plugins/pimautoconfig/setup/mailsetup.h b/plugins/pimautoconfig/setup/mailsetup.h
+index 04e8e3f..ab1dba4 100644
+--- a/plugins/pimautoconfig/setup/mailsetup.h
++++ b/plugins/pimautoconfig/setup/mailsetup.h
+@@ -16,6 +16,7 @@
+ class AccountBuilder;
+ class KAccountAutoconfigJob;
+ class QDnsLookup;
++class QTcpSocket;
+ 
+ /**
+  * The server settings of one email account while they are edited: for a new
+@@ -145,6 +146,8 @@ private:
+     void guessSettings();
+     void lookupSrv();
+     void srvFinished();
++    void probe(int kind);
++    void applySrv();
+     void showDetails();
+     void loadSettings();
+     void start(const QString &password, bool checkOnly);
+@@ -178,4 +181,17 @@ private:
+     QPointer<KAccountAutoconfigJob> m_searchJob;
+     QPointer<LoginTest> m_test;
+     QList<QDnsLookup *> m_srvLookups;
++
++    // A server an SRV record names. The records of a domain can be out of
++    // date, so the candidates of a kind (0 incoming, 1 outgoing) are tried
++    // in the order the domain prefers and the first that answers is taken.
++    struct Candidate {
++        QString host;
++        int port = 0;
++        int security = LoginTest::Tls;
++        int priority = 0;
++    };
++    QList<Candidate> m_candidates[2];
++    bool m_reachable[2] = {false, false};
++    QPointer<QTcpSocket> m_probe;
+ };
