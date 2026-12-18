@@ -1,0 +1,576 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 12:00:00 +0100
+Subject: [PATCH] Time limits, kill, no plain http, user name and source of the configuration
+Description:
+ Requests end after 10 s and refuse answers above 256 KiB, the job can be
+ killed. No fallback to plain http. The address is checked, sent only to
+ the domain of the address itself and kept out of the log. The servers
+ carry the user name of the configuration; the job names its source. A
+ configuration without a usable server counts as not found.
+Forwarded: no
+License: LGPL-2.0-or-later, GPL-2.0-or-later, BSD-3-Clause (as the patched files)
+Last-Update: 2026-12-18
+---
+ src/lib/autoconfigserverhelper.cpp   | 23 ++++++++++++++--
+ src/lib/autoconfigserverhelper_p.h   |  3 +-
+ src/lib/emailproviderlookupjob.cpp   | 12 ++++----
+ src/lib/ispdbproviderlookupjob.cpp   | 11 ++++----
+ src/lib/kaccountautoconfigjob.cpp    | 41 ++++++++++++++++++++++++++--
+ src/lib/kaccountautoconfigjob.h      |  8 ++++++
+ src/lib/kaccountautoconfigserver.cpp | 13 ++++++++-
+ src/lib/kaccountautoconfigserver.h   |  7 +++++
+ src/lib/lookupproviderjobbase.cpp    | 40 ++++++++++++++++++++++++++-
+ src/lib/lookupproviderjobbase_p.h    | 12 ++++++++
+ src/lib/mxproviderlookupjob.cpp      | 37 ++++++++++++++++++-------
+ src/lib/mxproviderlookupjob_p.h      |  1 +
+ 12 files changed, 177 insertions(+), 31 deletions(-)
+
+diff --git a/src/lib/autoconfigserverhelper.cpp b/src/lib/autoconfigserverhelper.cpp
+index 3b3cb63..e9db1df 100644
+--- a/src/lib/autoconfigserverhelper.cpp
++++ b/src/lib/autoconfigserverhelper.cpp
+@@ -37,6 +37,19 @@ KAccountAutoconfigServer::SocketType socketTypeFromString(const QString &socketT
+     return socketTypeMap.value(socketTypeStr.toUpper(), KAccountAutoconfigServer::SocketType::UnknownSocketType);
+ }
+ 
++// The placeholders of the autoconfig format: %EMAILADDRESS%, %EMAILLOCALPART%, %EMAILDOMAIN%.
++static QString expandEmailPlaceholders(QString text, const QString &email)
++{
++    if (email.isEmpty() || !text.contains(u'%')) {
++        return text;
++    }
++    const auto at = email.lastIndexOf(u'@');
++    text.replace(QLatin1StringView("%EMAILADDRESS%"), email);
++    text.replace(QLatin1StringView("%EMAILLOCALPART%"), email.left(at));
++    text.replace(QLatin1StringView("%EMAILDOMAIN%"), email.mid(at + 1));
++    return text;
++}
++
+ QUrl createUrlFromParserEntry(KAccountAutoconfigServer::Protocol protocol, const AutoConfigParser::Server &server)
+ {
+     static const QList hostnameBasedProtocol{KAccountAutoconfigServer::IMAP, KAccountAutoconfigServer::POP3, KAccountAutoconfigServer::SMTP};
+@@ -59,10 +72,16 @@ QUrl createUrlFromParserEntry(KAccountAutoconfigServer::Protocol protocol, const
+ }
+ 
+ KAccountAutoconfigServer
+-createServerFromParserEntry(const AutoConfigParser::Server &server, KAccountAutoconfigServer::Protocol protocol, const QString &authenticationType)
++createServerFromParserEntry(const AutoConfigParser::Server &server,
++                            KAccountAutoconfigServer::Protocol protocol,
++                            const QString &authenticationType,
++                            const QString &email)
+ {
+     KAccountAutoconfigServer publicServer(protocol);
+-    publicServer.setUrl(createUrlFromParserEntry(protocol, server));
++    AutoConfigParser::Server expanded = server;
++    expanded.hostname = expandEmailPlaceholders(server.hostname, email);
++    publicServer.setUrl(createUrlFromParserEntry(protocol, expanded));
++    publicServer.setUsername(expandEmailPlaceholders(server.username, email));
+     publicServer.setSocketType(socketTypeFromString(server.socketType));
+     publicServer.setAuthenticationType(authenticationFromString(authenticationType));
+     return publicServer;
+diff --git a/src/lib/autoconfigserverhelper_p.h b/src/lib/autoconfigserverhelper_p.h
+index b488a74..5572bb3 100644
+--- a/src/lib/autoconfigserverhelper_p.h
++++ b/src/lib/autoconfigserverhelper_p.h
+@@ -11,6 +11,7 @@
+ namespace AutoconfigServerHelper
+ {
+ KAccountAutoconfigServer
+-createServerFromParserEntry(const AutoConfigParser::Server &server, KAccountAutoconfigServer::Protocol protocol, const QString &authenticationType);
++createServerFromParserEntry(const AutoConfigParser::Server &server, KAccountAutoconfigServer::Protocol protocol, const QString &authenticationType,
++                            const QString &email = {});
+ std::optional<KAccountAutoconfigServer::Protocol> protocolFromString(const QString &protocolStr);
+ }
+diff --git a/src/lib/emailproviderlookupjob.cpp b/src/lib/emailproviderlookupjob.cpp
+index c6a6a60..a90ff2d 100644
+--- a/src/lib/emailproviderlookupjob.cpp
++++ b/src/lib/emailproviderlookupjob.cpp
+@@ -30,7 +30,6 @@ void LookupEmailProviderJob::tryNextEmailProvider()
+     constexpr auto emailProvidersUrls = std::to_array({
+         QLatin1StringView("https://autoconfig.%{EMAILDOMAIN}/mail/config-v1.1.xml?emailaddress=%{EMAILADDRESS}"),
+         QLatin1StringView("https://%{EMAILDOMAIN}/.well-known/autoconfig/mail/config-v1.1.xml"),
+-        QLatin1StringView("http://autoconfig.%{EMAILDOMAIN}/mail/config-v1.1.xml"),
+     });
+ 
+     if (m_currentEmailProvider >= emailProvidersUrls.size()) {
+@@ -43,14 +42,13 @@ void LookupEmailProviderJob::tryNextEmailProvider()
+ 
+     const auto currentEmailProvider = emailProvidersUrls[m_currentEmailProvider++];
+     const QUrl urlToCall(substitutePlaceholders(QString(currentEmailProvider)));
+-    qCDebug(KACCOUNTAUTOCONFIG_LOG) << "Looking Configuration into MailProvider with url" << urlToCall;
++    qCDebug(KACCOUNTAUTOCONFIG_LOG) << "Looking Configuration into MailProvider with url" << forLog(urlToCall);
+     handleServerRequest(urlToCall);
+ }
+ 
+ void LookupEmailProviderJob::handleServerRequest(const QUrl &url)
+ {
+-    const QNetworkRequest request(url);
+-    auto reply = m_networkAccessManager->get(request);
++    auto reply = get(url);
+ 
+     connect(reply, &QNetworkReply::finished, this, [reply, url, this] {
+         // error will be handled by errorOccurred signal
+@@ -59,7 +57,7 @@ void LookupEmailProviderJob::handleServerRequest(const QUrl &url)
+         }
+         const auto data = parse(reply);
+         if (!data) {
+-            qCWarning(KACCOUNTAUTOCONFIG_LOG) << "Configuration invalid for url" << url;
++            qCWarning(KACCOUNTAUTOCONFIG_LOG) << "Configuration invalid for url" << forLog(url);
+             reply->deleteLater();
+             tryNextEmailProvider();
+             return;
+@@ -67,12 +65,12 @@ void LookupEmailProviderJob::handleServerRequest(const QUrl &url)
+         m_configurationData = data.value();
+         m_configurationSource = url.toString();
+         emitResult();
+-        qCInfo(KACCOUNTAUTOCONFIG_LOG) << "Configuration found for url" << url;
++        qCInfo(KACCOUNTAUTOCONFIG_LOG) << "Configuration found for url" << forLog(url);
+         reply->deleteLater();
+     });
+ 
+     connect(reply, &QNetworkReply::errorOccurred, this, [reply, url, this] {
+-        qCWarning(KACCOUNTAUTOCONFIG_LOG) << "Configuration not found for url" << url << "with error code" << reply->errorString();
++        qCWarning(KACCOUNTAUTOCONFIG_LOG) << "Configuration not found for url" << forLog(url) << "with error code" << reply->errorString();
+         reply->deleteLater();
+         tryNextEmailProvider();
+     });
+diff --git a/src/lib/ispdbproviderlookupjob.cpp b/src/lib/ispdbproviderlookupjob.cpp
+index d8c911c..73b0c90 100644
+--- a/src/lib/ispdbproviderlookupjob.cpp
++++ b/src/lib/ispdbproviderlookupjob.cpp
+@@ -22,10 +22,9 @@ IspdbProviderLookupJob::~IspdbProviderLookupJob() = default;
+ void IspdbProviderLookupJob::lookup()
+ {
+     QUrl url(substitutePlaceholders(QString(ispdbProviderUrl)));
+-    qCDebug(KACCOUNTAUTOCONFIG_LOG) << "Looking Configuration into ispdb with url" << url;
++    qCDebug(KACCOUNTAUTOCONFIG_LOG) << "Looking Configuration into ispdb with url" << forLog(url);
+ 
+-    const QNetworkRequest request(url);
+-    auto reply = m_networkAccessManager->get(request);
++    auto reply = get(url);
+ 
+     connect(reply, &QNetworkReply::finished, this, [reply, url, this] {
+         // error will be handled by errorOccurred signal
+@@ -34,7 +33,7 @@ void IspdbProviderLookupJob::lookup()
+         }
+         const auto data = parse(reply);
+         if (!data) {
+-            qCWarning(KACCOUNTAUTOCONFIG_LOG) << "Configuration invalid for url" << url;
++            qCWarning(KACCOUNTAUTOCONFIG_LOG) << "Configuration invalid for url" << forLog(url);
+             reply->deleteLater();
+             setErrorText(tr("ISPDB provider lookup configuration is invalid"));
+             setError(InvalidConfiguration);
+@@ -44,12 +43,12 @@ void IspdbProviderLookupJob::lookup()
+         m_configurationData = data.value();
+         m_configurationSource = url.toString();
+         emitResult();
+-        qCInfo(KACCOUNTAUTOCONFIG_LOG) << "Configuration found for url" << url;
++        qCInfo(KACCOUNTAUTOCONFIG_LOG) << "Configuration found for url" << forLog(url);
+         reply->deleteLater();
+     });
+ 
+     connect(reply, &QNetworkReply::errorOccurred, this, [reply, url, this] {
+-        qCWarning(KACCOUNTAUTOCONFIG_LOG) << "Configuration not found for url" << url << "with error" << reply->errorString();
++        qCWarning(KACCOUNTAUTOCONFIG_LOG) << "Configuration not found for url" << forLog(url) << "with error" << reply->errorString();
+         reply->deleteLater();
+         setError(InvalidConfiguration);
+         setErrorText(tr("ISPDB provider lookup couldn't find configuration"));
+diff --git a/src/lib/kaccountautoconfigjob.cpp b/src/lib/kaccountautoconfigjob.cpp
+index e0d13c6..d13d2ed 100644
+--- a/src/lib/kaccountautoconfigjob.cpp
++++ b/src/lib/kaccountautoconfigjob.cpp
+@@ -14,6 +14,7 @@
+ #include "ispdbproviderlookupjob_p.h"
+ #include "localfileproviderlookupjob_p.h"
+ #include <QNetworkAccessManager>
++#include <QRegularExpression>
+ 
+ #include "mxproviderlookupjob_p.h"
+ 
+@@ -37,6 +38,7 @@ public:
+ 
+     QString m_email;
+     QList<KAccountAutoconfigServer> m_servers;
++    QString m_source;
+     LookupProviderJobBase *m_providerJob = nullptr;
+     QNetworkAccessManager *m_networkAccessManager;
+ 
+@@ -56,12 +58,14 @@ KAccountAutoconfigJob::KAccountAutoconfigJob(QObject *parent)
+     : KCompositeJob(parent)
+     , d(new KAccountAutoconfigJobPrivate(this, new QNetworkAccessManager(this)))
+ {
++    setCapabilities(Killable);
+ }
+ 
+ KAccountAutoconfigJob::KAccountAutoconfigJob(QNetworkAccessManager *networkAccessManager, QObject *parent)
+     : KCompositeJob(parent)
+     , d(new KAccountAutoconfigJobPrivate(this, networkAccessManager))
+ {
++    setCapabilities(Killable);
+ }
+ 
+ LookupProviderJobBase *KAccountAutoconfigJobPrivate::createProviderJob(int index)
+@@ -85,6 +89,7 @@ void KAccountAutoconfigJobPrivate::tryNextProvider()
+ {
+     if (m_currentProviderIndex >= ProviderCount) {
+         q->setError(LookupProviderJobBase::InvalidConfiguration);
++        q->setErrorText(KAccountAutoconfigJob::tr("No server settings found for this address"));
+         q->emitResult();
+         return;
+     }
+@@ -106,7 +111,7 @@ void KAccountAutoconfigJobPrivate::parseServers()
+         }
+         // multiple auth is present in the configuration, create one server per auth. This keeps the orders
+         for (const auto &[system, method] : server.authentications) {
+-            m_servers.append(createServerFromParserEntry(server, protocolHandled.value(), method));
++            m_servers.append(createServerFromParserEntry(server, protocolHandled.value(), method, m_email));
+         }
+     }
+ }
+@@ -116,6 +121,16 @@ KAccountAutoconfigJob::~KAccountAutoconfigJob() = default;
+ void KAccountAutoconfigJob::start()
+ {
+     d->m_currentProviderIndex = 0;
++    d->m_servers.clear();
++    d->m_source.clear();
++    // One @, and a domain that can only be a host name: the domain goes into URLs and a file path.
++    static const QRegularExpression valid(QStringLiteral("\\A[^@\\s]+@(?!-)[\\p{L}\\p{N}-]+(\\.[\\p{L}\\p{N}-]+)+\\z"));
++    if (!valid.match(d->m_email).hasMatch()) {
++        setError(ConfigurationNotFound);
++        setErrorText(tr("Not an email address"));
++        QMetaObject::invokeMethod(this, &KAccountAutoconfigJob::emitResult, Qt::QueuedConnection);
++        return;
++    }
+     d->tryNextProvider();
+ }
+ 
+@@ -134,14 +149,34 @@ QList<KAccountAutoconfigServer> KAccountAutoconfigJob::servers() const
+     return d->m_servers;
+ }
+ 
++QString KAccountAutoconfigJob::source() const
++{
++    return d->m_source;
++}
++
++bool KAccountAutoconfigJob::doKill()
++{
++    const auto jobs = subjobs();
++    for (auto job : jobs) {
++        job->kill(KJob::Quietly);
++    }
++    clearSubjobs();
++    return true;
++}
++
+ void KAccountAutoconfigJob::slotResult(KJob *job)
+ {
+     if (job && job->error() == NoError) {
+         qCDebug(KACCOUNTAUTOCONFIG_LOG) << "Got configuration from provider" << d->m_currentProviderIndex;
+         d->m_providerJob = qobject_cast<LookupProviderJobBase *>(job);
+         d->parseServers();
+-        emitResult();
+-        return;
++        if (!d->m_servers.isEmpty()) {
++            d->m_source = d->m_providerJob->source();
++            emitResult();
++            return;
++        }
++        // A configuration without a server we can use: go on as if there was none.
++        d->m_providerJob = nullptr;
+     }
+ 
+     removeSubjob(job);
+diff --git a/src/lib/kaccountautoconfigjob.h b/src/lib/kaccountautoconfigjob.h
+index b46d84b..3664f70 100644
+--- a/src/lib/kaccountautoconfigjob.h
++++ b/src/lib/kaccountautoconfigjob.h
+@@ -85,6 +85,14 @@ public:
+      */
+     [[nodiscard]] QList<KAccountAutoconfigServer> servers() const;
+ 
++    /*!
++     * Where the configuration came from: the URL or the path of the file. Empty until the job succeeded.
++     */
++    [[nodiscard]] QString source() const;
++
++protected:
++    bool doKill() override;
++
+ private:
+     void slotResult(KJob *job) override;
+ 
+diff --git a/src/lib/kaccountautoconfigserver.cpp b/src/lib/kaccountautoconfigserver.cpp
+index 40e80a2..4c92fed 100644
+--- a/src/lib/kaccountautoconfigserver.cpp
++++ b/src/lib/kaccountautoconfigserver.cpp
+@@ -16,6 +16,7 @@ public:
+     {
+     }
+     QUrl m_url;
++    QString m_username;
+     KAccountAutoconfigServer::Protocol m_protocol;
+     KAccountAutoconfigServer::AuthenticationType m_authenticationType = KAccountAutoconfigServer::UnknownAuthentication;
+     KAccountAutoconfigServer::SocketType m_socketType = KAccountAutoconfigServer::UnknownSocketType;
+@@ -34,7 +35,7 @@ KAccountAutoconfigServer &KAccountAutoconfigServer::operator=(KAccountAutoconfig
+ 
+ bool KAccountAutoconfigServer::operator==(const KAccountAutoconfigServer &other) const
+ {
+-    return d->m_url == other.d->m_url && d->m_protocol == other.d->m_protocol && d->m_socketType == other.d->m_socketType
++    return d->m_url == other.d->m_url && d->m_username == other.d->m_username && d->m_protocol == other.d->m_protocol && d->m_socketType == other.d->m_socketType
+         && d->m_authenticationType == other.d->m_authenticationType;
+ };
+ 
+@@ -73,6 +74,16 @@ void KAccountAutoconfigServer::setSocketType(SocketType newSocketType)
+     d->m_socketType = newSocketType;
+ }
+ 
++QString KAccountAutoconfigServer::username() const
++{
++    return d->m_username;
++}
++
++void KAccountAutoconfigServer::setUsername(const QString &newUsername)
++{
++    d->m_username = newUsername;
++}
++
+ bool KAccountAutoconfigServer::isValid() const
+ {
+     return d->m_url.isValid() && d->m_authenticationType != UnknownAuthentication;
+diff --git a/src/lib/kaccountautoconfigserver.h b/src/lib/kaccountautoconfigserver.h
+index 59f5029..4fbb804 100644
+--- a/src/lib/kaccountautoconfigserver.h
++++ b/src/lib/kaccountautoconfigserver.h
+@@ -125,6 +125,13 @@ public:
+     /*!
+      * Returns whether the data can be used to connect to the server
+      */
++    /*!
++     * The user name to log in with, as the provider's configuration asks for it
++     * (the full address, or only the part before the @). Empty if unknown.
++     */
++    [[nodiscard]] QString username() const;
++    void setUsername(const QString &newUsername);
++
+     [[nodiscard]] bool isValid() const;
+ 
+ private:
+diff --git a/src/lib/lookupproviderjobbase.cpp b/src/lib/lookupproviderjobbase.cpp
+index de2b882..c6b7af4 100644
+--- a/src/lib/lookupproviderjobbase.cpp
++++ b/src/lib/lookupproviderjobbase.cpp
+@@ -7,6 +7,14 @@
+ #include "lookupproviderjobbase_p.h"
+ 
+ #include <QNetworkAccessManager>
++#include <QNetworkReply>
++#include <QNetworkRequest>
++#include <QUrl>
++
++using namespace std::chrono_literals;
++
++static constexpr auto requestTimeout = 10s;
++static constexpr qint64 maximumAnswerSize = 256 * 1024;
+ #include <kmacroexpander.h>
+ 
+ LookupProviderJobBase::LookupProviderJobBase(const QString &email, QObject *parent)
+@@ -48,7 +56,37 @@ LookupProviderJobBase::LookupProviderJobBase(const QString &email, QNetworkAcces
+     , m_networkAccessManager(networkAccessManager)
+ {
+     addPlaceHolderSubstitution(QStringLiteral("EMAILDOMAIN"), m_emailDomain);
+-    addPlaceHolderSubstitution(QStringLiteral("EMAILADDRESS"), m_email);
++    addPlaceHolderSubstitution(QStringLiteral("EMAILADDRESS"), QString::fromLatin1(QUrl::toPercentEncoding(m_email)));
++    setCapabilities(Killable);
++}
++
++QNetworkReply *LookupProviderJobBase::get(const QUrl &url)
++{
++    QNetworkRequest request(url);
++    request.setTransferTimeout(requestTimeout);
++    auto reply = m_networkAccessManager->get(request);
++    m_reply = reply;
++    connect(reply, &QNetworkReply::downloadProgress, reply, [reply](qint64 received) {
++        if (received > maximumAnswerSize) {
++            reply->abort();
++        }
++    });
++    return reply;
++}
++
++bool LookupProviderJobBase::doKill()
++{
++    if (m_reply) {
++        m_reply->disconnect(this);
++        m_reply->abort();
++        m_reply->deleteLater();
++    }
++    return true;
++}
++
++QString LookupProviderJobBase::forLog(const QUrl &url)
++{
++    return url.toString(QUrl::RemoveQuery | QUrl::RemoveUserInfo);
+ }
+ 
+ void LookupProviderJobBase::start()
+diff --git a/src/lib/lookupproviderjobbase_p.h b/src/lib/lookupproviderjobbase_p.h
+index 5c0a8a7..139c425 100644
+--- a/src/lib/lookupproviderjobbase_p.h
++++ b/src/lib/lookupproviderjobbase_p.h
+@@ -6,12 +6,14 @@
+ 
+ #pragma once
+ #include <KJob>
++#include <QPointer>
+ 
+ #include <optional>
+ 
+ #include "autoconfigparser_p.h"
+ 
+ class QNetworkAccessManager;
++class QNetworkReply;
+ class QIODevice;
+ 
+ /*!
+@@ -62,8 +64,18 @@ protected:
+ 
+     virtual void lookup() = 0;
+ 
++    /*!
++     * Starts a GET request that gives up after a time limit and refuses oversized answers.
++     * The reply is aborted when the job is killed.
++     */
++    [[nodiscard]] QNetworkReply *get(const QUrl &url);
++    bool doKill() override;
++    /*! The URL without its query, for log output (the query carries the email address). */
++    [[nodiscard]] static QString forLog(const QUrl &url);
++
+ private:
+     LookupProviderJobBase(const QString &email, QNetworkAccessManager *networkAccessManager, QObject *parent);
+ 
+     QHash<QString, QString> m_placeHolderSubstitutions;
++    QPointer<QNetworkReply> m_reply;
+ };
+diff --git a/src/lib/mxproviderlookupjob.cpp b/src/lib/mxproviderlookupjob.cpp
+index 6a09952..3092919 100644
+--- a/src/lib/mxproviderlookupjob.cpp
++++ b/src/lib/mxproviderlookupjob.cpp
+@@ -7,12 +7,17 @@
+ #include "mxproviderlookupjob_p.h"
+ #include <QDnsLookup>
+ #include <QNetworkReply>
++#include <QTimer>
+ #include <QUrl>
+ #include <libpsl.h>
+ 
+ #include "kaccountautoconfig_debug.h"
+ #include "kaccountautoconfigjob.h"
+ 
++using namespace std::chrono_literals;
++
++static constexpr auto dnsTimeout = 10s;
++
+ MXProviderLookupJob::MXProviderLookupJob(const QString &email, QNetworkAccessManager *networkAccessManager)
+     : LookupProviderJobBase(email, networkAccessManager)
+     , m_dnsLookup(new QDnsLookup(this))
+@@ -63,6 +68,19 @@ void MXProviderLookupJob::lookup()
+         handleDnsReply();
+     });
+     m_dnsLookup->lookup();
++    // The resolver has no time limit of its own that we could rely on.
++    QTimer::singleShot(dnsTimeout, m_dnsLookup, [this] {
++        if (!m_dnsLookup->isFinished()) {
++            m_dnsLookup->abort();
++        }
++    });
++}
++
++bool MXProviderLookupJob::doKill()
++{
++    m_dnsLookup->disconnect(this);
++    m_dnsLookup->abort();
++    return LookupProviderJobBase::doKill();
+ }
+ 
+ void MXProviderLookupJob::handleDnsReply()
+@@ -93,13 +111,13 @@ void MXProviderLookupJob::handleDomainAndTryProviders(const QString &fullDomain)
+ {
+     // Get TopLevelDomain
+     const psl_ctx_t *psl = psl_builtin();
+-    const QByteArray fullDomainUt8 = fullDomain.toUtf8();
++    const QByteArray fullDomainUt8 = fullDomain.toLower().toUtf8();
+     const char *registrable = psl_registrable_domain(psl, fullDomainUt8.constData());
+     const auto topLevelDomain = registrable ? QString::fromUtf8(registrable) : fullDomain;
+ 
+     qCInfo(KACCOUNTAUTOCONFIG_LOG) << "MX found with top level domain" << topLevelDomain << "and full domain" << fullDomain;
+     // update placeholder before looking up to MXProvider
+-    populatePlaceHolderSubstitutions(fullDomain, topLevelDomain);
++    populatePlaceHolderSubstitutions(fullDomain.toLower(), topLevelDomain);
+     tryNextMXProvider();
+ }
+ 
+@@ -111,8 +129,8 @@ void MXProviderLookupJob::populatePlaceHolderSubstitutions(const QString &mxFull
+ 
+ void MXProviderLookupJob::tryNextMXProvider()
+ {
+-    constexpr auto mxProvidersUrls = std::to_array({QLatin1StringView("https://autoconfig.%{MXFULLDOMAIN}/mail/config-v1.1.xml?emailaddress=%{EMAILADDRESS}"),
+-                                                    QLatin1StringView("https://autoconfig.%{MXBASEDOMAIN}/mail/config-v1.1.xml?emailaddress=%{EMAILADDRESS}"),
++    constexpr auto mxProvidersUrls = std::to_array({QLatin1StringView("https://autoconfig.%{MXFULLDOMAIN}/mail/config-v1.1.xml"),
++                                                    QLatin1StringView("https://autoconfig.%{MXBASEDOMAIN}/mail/config-v1.1.xml"),
+                                                     QLatin1StringView("https://v1.ispdb.net/%{MXFULLDOMAIN}"),
+                                                     QLatin1StringView("https://v1.ispdb.net/%{MXBASEDOMAIN}")});
+ 
+@@ -125,14 +143,13 @@ void MXProviderLookupJob::tryNextMXProvider()
+ 
+     const auto currentEmailProvider = mxProvidersUrls[m_currentProvider++];
+     const QUrl urlToCall(substitutePlaceholders(QString(currentEmailProvider)));
+-    qCDebug(KACCOUNTAUTOCONFIG_LOG) << "Looking Configuration into mx provider with url" << urlToCall;
++    qCDebug(KACCOUNTAUTOCONFIG_LOG) << "Looking Configuration into mx provider with url" << forLog(urlToCall);
+     handleServerRequest(urlToCall);
+ }
+ 
+ void MXProviderLookupJob::handleServerRequest(const QUrl &url)
+ {
+-    const QNetworkRequest request(url);
+-    auto reply = m_networkAccessManager->get(request);
++    auto reply = get(url);
+ 
+     connect(reply, &QNetworkReply::finished, this, [reply, url, this] {
+         // error will be handled by errorOccurred signal
+@@ -141,7 +158,7 @@ void MXProviderLookupJob::handleServerRequest(const QUrl &url)
+         }
+         const auto data = parse(reply);
+         if (!data) {
+-            qCWarning(KACCOUNTAUTOCONFIG_LOG) << "Configuration invalid for url" << url;
++            qCWarning(KACCOUNTAUTOCONFIG_LOG) << "Configuration invalid for url" << forLog(url);
+             reply->deleteLater();
+             tryNextMXProvider();
+             return;
+@@ -149,12 +166,12 @@ void MXProviderLookupJob::handleServerRequest(const QUrl &url)
+         m_configurationData = data.value();
+         m_configurationSource = url.toString();
+         emitResult();
+-        qCInfo(KACCOUNTAUTOCONFIG_LOG) << "Configuration found for url" << url;
++        qCInfo(KACCOUNTAUTOCONFIG_LOG) << "Configuration found for url" << forLog(url);
+         reply->deleteLater();
+     });
+ 
+     connect(reply, &QNetworkReply::errorOccurred, this, [reply, url, this] {
+-        qCWarning(KACCOUNTAUTOCONFIG_LOG) << "Configuration not found for url" << url << "with error code" << reply->errorString();
++        qCWarning(KACCOUNTAUTOCONFIG_LOG) << "Configuration not found for url" << forLog(url) << "with error code" << reply->errorString();
+         reply->deleteLater();
+         tryNextMXProvider();
+     });
+diff --git a/src/lib/mxproviderlookupjob_p.h b/src/lib/mxproviderlookupjob_p.h
+index 62e2c2f..11e067b 100644
+--- a/src/lib/mxproviderlookupjob_p.h
++++ b/src/lib/mxproviderlookupjob_p.h
+@@ -34,6 +34,7 @@ private:
+     QDnsLookup *const m_dnsLookup;
+ 
+     void lookup() override;
++    bool doKill() override;
+     void handleDummyNameServer();
+     void handleDnsReply();
+     void handleDomainAndTryProviders(const QString &fullDomain);
