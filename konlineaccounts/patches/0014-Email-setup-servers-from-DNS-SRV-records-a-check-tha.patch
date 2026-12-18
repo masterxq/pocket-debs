@@ -1,0 +1,680 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 12:00:00 +0100
+Subject: [PATCH] Email setup: servers from DNS SRV records, a check that reports each server
+Description:
+ Without a configuration file the SRV records of the domain (RFC 6186,
+ RFC 8314) name the servers; servers outside the domain of the address
+ are shown for the user to check. The server fields have a button that
+ logs in to both servers, stores nothing and says for each server whether
+ the login works, with the error at its server.
+Forwarded: no
+License: GPL-2.0-or-later, CC0-1.0 (as the patched files)
+Last-Update: 2026-12-18
+---
+ plugins/pimautoconfig/setup/Main.qml         |  13 +-
+ plugins/pimautoconfig/setup/ServerFields.qml |  33 ++-
+ plugins/pimautoconfig/setup/ServerForm.qml   |  16 ++
+ plugins/pimautoconfig/setup/Settings.qml     |   8 +-
+ plugins/pimautoconfig/setup/mailsetup.cpp    | 222 ++++++++++++++++---
+ plugins/pimautoconfig/setup/mailsetup.h      |  36 +++
+ po/de/konlineaccounts_pimautoconfig.po       |  38 +++-
+ 7 files changed, 327 insertions(+), 39 deletions(-)
+
+diff --git a/plugins/pimautoconfig/setup/Main.qml b/plugins/pimautoconfig/setup/Main.qml
+index b0e65f1..d06c667 100644
+--- a/plugins/pimautoconfig/setup/Main.qml
++++ b/plugins/pimautoconfig/setup/Main.qml
+@@ -29,7 +29,7 @@ SetupItem {
+         id: setup
+         builder: root.builder
+         onResultChanged: {
+-            if (result === MailSetup.NotFound) {
++            if (result === MailSetup.NotFound || result === MailSetup.FoundElsewhere) {
+                 advanced.checked = true;
+             }
+         }
+@@ -133,6 +133,12 @@ SetupItem {
+                     color: Kirigami.Theme.disabledTextColor
+                     wrapMode: Text.Wrap
+                 }
++                Kirigami.InlineMessage {
++                    Layout.fillWidth: true
++                    visible: setup.result === MailSetup.FoundElsewhere
++                    type: Kirigami.MessageType.Information
++                    text: _tr.i18nc("@info %1 is the domain of an email address", "The servers found for %1 belong to another domain. Please check them.", setup.domain)
++                }
+                 Kirigami.InlineMessage {
+                     Layout.fillWidth: true
+                     visible: setup.result === MailSetup.NotFound
+@@ -141,7 +147,8 @@ SetupItem {
+                 }
+                 Kirigami.InlineMessage {
+                     Layout.fillWidth: true
+-                    visible: setup.result >= MailSetup.IncomingFailed
++                    // With the server fields open the message stands at its server.
++                    visible: setup.result === MailSetup.SavingFailed || (setup.result >= MailSetup.IncomingFailed && !advanced.checked)
+                     type: Kirigami.MessageType.Error
+                     text: setup.message
+                 }
+@@ -188,6 +195,7 @@ SetupItem {
+                     Layout.topMargin: Kirigami.Units.smallSpacing
+                     placeholderText: _tr.i18nc("@info:placeholder", "Password")
+                     enabled: setup.working === MailSetup.Idle
++                    onTextEdited: setup.invalidate()
+                     onAccepted: {
+                         if (signInButton.enabled) {
+                             signInButton.clicked();
+@@ -209,6 +217,7 @@ SetupItem {
+                     visible: advanced.checked
+                     enabled: setup.working === MailSetup.Idle
+                     setup: setup
++                    password: passwordField.text
+                 }
+ 
+                 Controls.Button {
+diff --git a/plugins/pimautoconfig/setup/ServerFields.qml b/plugins/pimautoconfig/setup/ServerFields.qml
+index 6473456..634c42f 100644
+--- a/plugins/pimautoconfig/setup/ServerFields.qml
++++ b/plugins/pimautoconfig/setup/ServerFields.qml
+@@ -26,6 +26,9 @@ ColumnLayout {
+     property string host
+     property int port
+     property int security
++    // MailSetup.ServerState: what the last check found
++    property int state
++    property string failure
+ 
+     signal hostEdited(string host)
+     signal portEdited(int port)
+@@ -39,11 +42,35 @@ ColumnLayout {
+         translationDomain: "konlineaccounts_pimautoconfig"
+     }
+ 
+-    Kirigami.Heading {
++    RowLayout {
+         Layout.fillWidth: true
+         Layout.topMargin: Kirigami.Units.smallSpacing
+-        level: 5
+-        text: fields.title
++        spacing: Kirigami.Units.smallSpacing
++
++        Kirigami.Heading {
++            Layout.fillWidth: true
++            level: 5
++            text: fields.title
++        }
++        Kirigami.Icon {
++            visible: fields.state !== MailSetup.Untested
++            source: fields.state === MailSetup.Works ? "emblem-ok-symbolic" : "emblem-error"
++            color: fields.state === MailSetup.Works ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.negativeTextColor
++            implicitWidth: Kirigami.Units.iconSizes.small
++            implicitHeight: Kirigami.Units.iconSizes.small
++        }
++        Controls.Label {
++            visible: fields.state !== MailSetup.Untested
++            text: fields.state === MailSetup.Works ? _tr.i18nc("@info the check of a mail server", "Login works") : _tr.i18nc("@info the check of a mail server", "Login failed")
++            color: fields.state === MailSetup.Works ? Kirigami.Theme.positiveTextColor : Kirigami.Theme.negativeTextColor
++        }
++    }
++    Controls.Label {
++        Layout.fillWidth: true
++        visible: fields.state === MailSetup.Failed && fields.failure.length > 0
++        text: fields.failure
++        color: Kirigami.Theme.negativeTextColor
++        wrapMode: Text.Wrap
+     }
+     Controls.Label {
+         text: _tr.i18nc("@label:textbox", "Server")
+diff --git a/plugins/pimautoconfig/setup/ServerForm.qml b/plugins/pimautoconfig/setup/ServerForm.qml
+index 9f19453..54fab1e 100644
+--- a/plugins/pimautoconfig/setup/ServerForm.qml
++++ b/plugins/pimautoconfig/setup/ServerForm.qml
+@@ -19,6 +19,8 @@ ColumnLayout {
+     id: root
+ 
+     required property MailSetup setup
++    // What "Check" logs in with; empty for an existing account means the stored password.
++    property string password
+ 
+     spacing: Kirigami.Units.smallSpacing
+ 
+@@ -31,6 +33,8 @@ ColumnLayout {
+         title: _tr.i18nc("@title:group", "Incoming Mail (IMAP)")
+         server: 0
+         setup: root.setup
++        state: root.setup.incomingState
++        failure: root.setup.incomingFailure
+         host: root.setup.imapHost
+         port: root.setup.imapPort
+         security: root.setup.imapSecurity
+@@ -43,6 +47,8 @@ ColumnLayout {
+         title: _tr.i18nc("@title:group", "Outgoing Mail (SMTP)")
+         server: 1
+         setup: root.setup
++        state: root.setup.outgoingState
++        failure: root.setup.outgoingFailure
+         host: root.setup.smtpHost
+         port: root.setup.smtpPort
+         security: root.setup.smtpSecurity
+@@ -65,4 +71,14 @@ ColumnLayout {
+         inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
+         onTextEdited: root.setup.username = text
+     }
++
++    // Only checks: says for each server whether the login works, stores nothing.
++    Controls.Button {
++        Layout.alignment: Qt.AlignLeft
++        Layout.topMargin: Kirigami.Units.smallSpacing
++        text: _tr.i18nc("@action:button logs in to both servers to see whether the settings work", "Check Settings")
++        icon.name: "dialog-ok-apply-symbolic"
++        enabled: root.setup.working === MailSetup.Idle && (root.password.length > 0 || root.setup.accountId.length > 0) && root.setup.imapHost.length > 0 && root.setup.smtpHost.length > 0 && root.setup.username.length > 0
++        onClicked: root.setup.test(root.password)
++    }
+ }
+diff --git a/plugins/pimautoconfig/setup/Settings.qml b/plugins/pimautoconfig/setup/Settings.qml
+index 5a2762e..3252b49 100644
+--- a/plugins/pimautoconfig/setup/Settings.qml
++++ b/plugins/pimautoconfig/setup/Settings.qml
+@@ -53,13 +53,13 @@ ColumnLayout {
+ 
+     Kirigami.InlineMessage {
+         Layout.fillWidth: true
+-        visible: setup.result === MailSetup.Found || setup.result === MailSetup.NotFound
++        visible: setup.result === MailSetup.Found || setup.result === MailSetup.FoundElsewhere || setup.result === MailSetup.NotFound
+         type: Kirigami.MessageType.Information
+-        text: setup.result === MailSetup.Found ? _tr.i18nc("@info %1 is the domain of an email address", "Settings for %1 found.", setup.domain) : _tr.i18nc("@info %1 is the domain of an email address", "No settings found for %1.", setup.domain)
++        text: setup.result === MailSetup.FoundElsewhere ? _tr.i18nc("@info %1 is the domain of an email address", "The servers found for %1 belong to another domain. Please check them.", setup.domain) : setup.result === MailSetup.Found ? _tr.i18nc("@info %1 is the domain of an email address", "Settings for %1 found.", setup.domain) : _tr.i18nc("@info %1 is the domain of an email address", "No settings found for %1.", setup.domain)
+     }
+     Kirigami.InlineMessage {
+         Layout.fillWidth: true
+-        visible: setup.result >= MailSetup.IncomingFailed
++        visible: setup.result === MailSetup.SavingFailed
+         type: Kirigami.MessageType.Error
+         text: setup.message
+     }
+@@ -68,6 +68,7 @@ ColumnLayout {
+         Layout.fillWidth: true
+         enabled: setup.working === MailSetup.Idle
+         setup: setup
++        password: passwordField.text
+     }
+ 
+     Controls.Label {
+@@ -80,6 +81,7 @@ ColumnLayout {
+         Layout.fillWidth: true
+         placeholderText: _tr.i18nc("@info:placeholder the password field is empty: the stored password stays", "Unchanged")
+         enabled: setup.working === MailSetup.Idle
++        onTextEdited: setup.invalidate()
+     }
+ 
+     RowLayout {
+diff --git a/plugins/pimautoconfig/setup/mailsetup.cpp b/plugins/pimautoconfig/setup/mailsetup.cpp
+index 9f6f98b..05eddb1 100644
+--- a/plugins/pimautoconfig/setup/mailsetup.cpp
++++ b/plugins/pimautoconfig/setup/mailsetup.cpp
+@@ -13,6 +13,8 @@
+ #include <QDBusMessage>
+ #include <QDBusPendingCallWatcher>
+ #include <QDBusPendingReply>
++#include <QDnsLookup>
++#include <QTimer>
+ 
+ #include <qt6keychain/keychain.h>
+ 
+@@ -20,6 +22,9 @@
+ #include "setup_debug.h"
+ 
+ using namespace Qt::StringLiterals;
++using namespace std::chrono_literals;
++
++static constexpr auto dnsTimeLimit = 10s;
+ 
+ static QString securityToString(int security)
+ {
+@@ -60,6 +65,31 @@ static QDBusMessage privateCall(const QString &method)
+ MailSetup::MailSetup(QObject *parent)
+     : QObject(parent)
+ {
++    // A check counts only for the settings it was made with.
++    connect(this, &MailSetup::settingsChanged, this, &MailSetup::invalidate);
++}
++
++MailSetup::ServerState MailSetup::incomingState() const
++{
++    return m_incomingState;
++}
++
++MailSetup::ServerState MailSetup::outgoingState() const
++{
++    return m_outgoingState;
++}
++
++void MailSetup::setStates(ServerState incoming, ServerState outgoing)
++{
++    if (incoming != Failed) {
++        m_incomingFailure.clear();
++    }
++    if (outgoing != Failed) {
++        m_outgoingFailure.clear();
++    }
++    m_incomingState = incoming;
++    m_outgoingState = outgoing;
++    Q_EMIT statesChanged();
+ }
+ 
+ MailSetup::~MailSetup()
+@@ -198,7 +228,6 @@ void MailSetup::searchAgain()
+             return;
+         }
+         m_searchJob = nullptr;
+-        setWorking(Idle);
+ 
+         // Of the servers of a protocol the first one with encryption and a
+         // password login; the configuration lists them by preference.
+@@ -225,32 +254,134 @@ void MailSetup::searchAgain()
+         const auto smtp = job->error() ? std::nullopt : pick(KAccountAutoconfigServer::SMTP);
+ 
+         if (!imap || !smtp) {
+-            if (m_accountId.isEmpty()) {
+-                guessSettings();
+-            }
+-            setResult(NotFound);
+-        } else {
+-            const auto security = [](const KAccountAutoconfigServer &server) {
+-                return server.socketType() == KAccountAutoconfigServer::SSL ? LoginTest::Tls : LoginTest::StartTls;
+-            };
+-            m_imapHost = imap->url().host();
+-            m_imapSecurity = security(*imap);
+-            m_imapPort = imap->url().port(defaultPort(0, m_imapSecurity));
+-            m_smtpHost = smtp->url().host();
+-            m_smtpSecurity = security(*smtp);
+-            m_smtpPort = smtp->url().port(defaultPort(1, m_smtpSecurity));
+-            m_username = imap->username().isEmpty() ? m_email : imap->username();
+-            Q_EMIT settingsChanged();
+-            setResult(Found);
+-        }
+-        if (m_step != Details) {
+-            m_step = Details;
+-            Q_EMIT stepChanged();
++            // No configuration file anywhere: the domain may name its servers in DNS.
++            lookupSrv();
++            return;
+         }
++        setWorking(Idle);
++        const auto security = [](const KAccountAutoconfigServer &server) {
++            return server.socketType() == KAccountAutoconfigServer::SSL ? LoginTest::Tls : LoginTest::StartTls;
++        };
++        m_imapHost = imap->url().host();
++        m_imapSecurity = security(*imap);
++        m_imapPort = imap->url().port(defaultPort(0, m_imapSecurity));
++        m_smtpHost = smtp->url().host();
++        m_smtpSecurity = security(*smtp);
++        m_smtpPort = smtp->url().port(defaultPort(1, m_smtpSecurity));
++        m_username = imap->username().isEmpty() ? m_email : imap->username();
++        Q_EMIT settingsChanged();
++        setResult(Found);
++        showDetails();
+     });
+     job->start();
+ }
+ 
++void MailSetup::showDetails()
++{
++    if (m_step != Details) {
++        m_step = Details;
++        Q_EMIT stepChanged();
++    }
++}
++
++// RFC 6186 and RFC 8314: SRV records name the servers of a domain.
++void MailSetup::lookupSrv()
++{
++    for (const char *service : {"_imaps._tcp.", "_imap._tcp.", "_submissions._tcp.", "_submission._tcp."}) {
++        auto lookup = new QDnsLookup(QDnsLookup::SRV, QLatin1StringView(service) + domain(), this);
++        m_srvLookups << lookup;
++        connect(lookup, &QDnsLookup::finished, this, &MailSetup::srvFinished);
++        lookup->lookup();
++    }
++    // The resolver has no time limit we could rely on.
++    QTimer::singleShot(dnsTimeLimit, m_srvLookups.first(), [this] {
++        const auto lookups = m_srvLookups;
++        for (auto lookup : lookups) {
++            if (!lookup->isFinished()) {
++                lookup->abort();
++            }
++        }
++    });
++}
++
++void MailSetup::srvFinished()
++{
++    if (m_srvLookups.isEmpty() || std::ranges::any_of(m_srvLookups, [](QDnsLookup *lookup) {
++            return !lookup->isFinished();
++        })) {
++        return;
++    }
++    const auto lookups = m_srvLookups;
++    m_srvLookups.clear();
++
++    struct Server {
++        QString host;
++        int port = 0;
++        int security = LoginTest::Tls;
++    };
++    // Of all records of both services of a kind the one the domain prefers
++    // (lowest priority value), the service with TLS from the start first.
++    // "." as target says that the service is not offered.
++    const auto best = [&lookups](int tlsIndex, int startTlsIndex, int tlsPort) -> std::optional<Server> {
++        std::optional<Server> result;
++        int resultPriority = 0;
++        for (const int index : {tlsIndex, startTlsIndex}) {
++            const auto lookup = lookups.at(index);
++            if (lookup->error() != QDnsLookup::NoError) {
++                continue;
++            }
++            const auto records = lookup->serviceRecords();
++            for (const auto &record : records) {
++                QString target = record.target();
++                while (target.endsWith(u'.')) {
++                    target.chop(1);
++                }
++                if (target.isEmpty() || (result && record.priority() >= resultPriority)) {
++                    continue;
++                }
++                // The port tells more than the name of the service: some domains list 465 under _submission.
++                const bool tls = index == tlsIndex || record.port() == tlsPort;
++                result = Server{target.toLower(), record.port(), tls ? LoginTest::Tls : LoginTest::StartTls};
++                resultPriority = record.priority();
++            }
++        }
++        return result;
++    };
++    const auto imap = best(0, 1, 993);
++    const auto smtp = best(2, 3, 465);
++    for (auto lookup : lookups) {
++        lookup->deleteLater();
++    }
++
++    setWorking(Idle);
++    if (!imap || !smtp) {
++        if (m_accountId.isEmpty()) {
++            guessSettings();
++        }
++        setResult(NotFound);
++        showDetails();
++        return;
++    }
++
++    m_imapHost = imap->host;
++    m_imapPort = imap->port;
++    m_imapSecurity = imap->security;
++    m_smtpHost = smtp->host;
++    m_smtpPort = smtp->port;
++    m_smtpSecurity = smtp->security;
++    m_username = m_email;
++
++    // DNS answers are not authenticated. Servers inside the domain of the
++    // address are taken as found; anything else the user has to look at.
++    const auto inDomain = [this](const QString &host) {
++        const QString own = domain().toLower();
++        return host == own || host.endsWith(u'.' + own);
++    };
++    Q_EMIT settingsChanged();
++    setResult(inDomain(m_imapHost) && inDomain(m_smtpHost) ? Found : FoundElsewhere);
++    showDetails();
++}
++
+ void MailSetup::guessSettings()
+ {
+     // Nothing found: the most common names, for the user to correct.
+@@ -279,6 +410,13 @@ void MailSetup::cancel()
+         m_searchJob = nullptr;
+         job->kill(KJob::Quietly);
+     }
++    const auto lookups = m_srvLookups;
++    m_srvLookups.clear();
++    for (auto lookup : lookups) {
++        lookup->disconnect(this);
++        lookup->abort();
++        lookup->deleteLater();
++    }
+     if (m_test) {
+         m_test->disconnect(this);
+         m_test->deleteLater();
+@@ -288,11 +426,23 @@ void MailSetup::cancel()
+ }
+ 
+ void MailSetup::login(const QString &password)
++{
++    start(password, false);
++}
++
++void MailSetup::test(const QString &password)
++{
++    start(password, true);
++}
++
++void MailSetup::start(const QString &password, bool checkOnly)
+ {
+     if (m_working != Idle) {
+         return;
+     }
++    m_checkOnly = checkOnly;
+     setResult(NoResult);
++    setStates(Untested, Untested);
+ 
+     if (!password.isEmpty() || m_accountId.isEmpty()) {
+         check(password);
+@@ -318,6 +468,11 @@ void MailSetup::login(const QString &password)
+     job->start();
+ }
+ 
++void MailSetup::invalidate()
++{
++    setStates(Untested, Untested);
++}
++
+ QString MailSetup::failureText(LoginTest::Failure failure, const QString &detail, const QString &host) const
+ {
+     switch (failure) {
+@@ -337,9 +492,15 @@ void MailSetup::check(const QString &password)
+     connect(m_test, &LoginTest::finished, this, [this, password, test = m_test.data()](LoginTest::Failure failure, const QString &detail) {
+         test->deleteLater();
+         if (failure != LoginTest::NoFailure) {
+-            setWorking(Idle);
+-            setResult(IncomingFailed, failureText(failure, detail, m_imapHost.trimmed()));
+-            return;
++            m_incomingFailure = failureText(failure, detail, m_imapHost.trimmed());
++        }
++        setStates(failure == LoginTest::NoFailure ? Works : Failed, Untested);
++        if (failure != LoginTest::NoFailure) {
++            if (!m_checkOnly) {
++                setWorking(Idle);
++                setResult(IncomingFailed, m_incomingFailure);
++                return;
++            }
+         }
+         checkOutgoing(password);
+     });
+@@ -353,8 +514,17 @@ void MailSetup::checkOutgoing(const QString &password)
+     connect(m_test, &LoginTest::finished, this, [this, password, test = m_test.data()](LoginTest::Failure failure, const QString &detail) {
+         test->deleteLater();
+         if (failure != LoginTest::NoFailure) {
++            m_outgoingFailure = failureText(failure, detail, m_smtpHost.trimmed());
++        }
++        setStates(m_incomingState, failure == LoginTest::NoFailure ? Works : Failed);
++        if (m_incomingState == Failed || m_outgoingState == Failed) {
++            setWorking(Idle);
++            const QString separator = m_incomingFailure.isEmpty() || m_outgoingFailure.isEmpty() ? QString() : u"\n"_s;
++            setResult(m_incomingState == Failed ? IncomingFailed : OutgoingFailed, m_incomingFailure + separator + m_outgoingFailure);
++            return;
++        }
++        if (m_checkOnly) {
+             setWorking(Idle);
+-            setResult(OutgoingFailed, failureText(failure, detail, m_smtpHost.trimmed()));
+             return;
+         }
+         store(password);
+diff --git a/plugins/pimautoconfig/setup/mailsetup.h b/plugins/pimautoconfig/setup/mailsetup.h
+index c6fe35f..04e8e3f 100644
+--- a/plugins/pimautoconfig/setup/mailsetup.h
++++ b/plugins/pimautoconfig/setup/mailsetup.h
+@@ -6,6 +6,7 @@
+ 
+ #pragma once
+ 
++#include <QList>
+ #include <QObject>
+ #include <QPointer>
+ #include <QQmlEngine>
+@@ -14,6 +15,7 @@
+ 
+ class AccountBuilder;
+ class KAccountAutoconfigJob;
++class QDnsLookup;
+ 
+ /**
+  * The server settings of one email account while they are edited: for a new
+@@ -42,6 +44,10 @@ class MailSetup : public QObject
+     Q_PROPERTY(int smtpPort MEMBER m_smtpPort NOTIFY settingsChanged)
+     Q_PROPERTY(int smtpSecurity MEMBER m_smtpSecurity NOTIFY settingsChanged)
+     Q_PROPERTY(QString username MEMBER m_username NOTIFY settingsChanged)
++    Q_PROPERTY(ServerState incomingState READ incomingState NOTIFY statesChanged)
++    Q_PROPERTY(ServerState outgoingState READ outgoingState NOTIFY statesChanged)
++    Q_PROPERTY(QString incomingFailure MEMBER m_incomingFailure NOTIFY statesChanged)
++    Q_PROPERTY(QString outgoingFailure MEMBER m_outgoingFailure NOTIFY statesChanged)
+ 
+ public:
+     enum Step {
+@@ -59,10 +65,19 @@ public:
+     };
+     Q_ENUM(Working)
+ 
++    /** What a check found out about one server. */
++    enum ServerState {
++        Untested,
++        Works,
++        Failed,
++    };
++    Q_ENUM(ServerState)
++
+     /** What the page tells the user above the fields. */
+     enum Result {
+         NoResult,
+         Found,
++        FoundElsewhere, // found, but on servers outside the domain of the address
+         NotFound,
+         IncomingFailed,
+         OutgoingFailed,
+@@ -84,6 +99,8 @@ public:
+     QString message() const;
+     QString email() const;
+     QString domain() const;
++    ServerState incomingState() const;
++    ServerState outgoingState() const;
+ 
+     /** Looks up the servers of @p email, then shows the details. */
+     Q_INVOKABLE void search(const QString &email);
+@@ -96,6 +113,13 @@ public:
+      * password. Existing account: an empty @p password means the stored one.
+      */
+     Q_INVOKABLE void login(const QString &password);
++    /**
++     * Only checks the settings: logs in to both servers, also when the first
++     * one fails, and reports each in incomingState and outgoingState.
++     */
++    Q_INVOKABLE void test(const QString &password);
++    /** Password or servers were edited: what a check found no longer counts. */
++    Q_INVOKABLE void invalidate();
+     Q_INVOKABLE void cancel();
+ 
+     /** The usual port of the kind of server (0 incoming, 1 outgoing) with @p security. */
+@@ -109,15 +133,21 @@ Q_SIGNALS:
+     void resultChanged();
+     void emailChanged();
+     void settingsChanged();
++    void statesChanged();
+     /** Existing account: the settings were checked and handed to the daemon. */
+     void saved();
+ 
+ private:
+     void setWorking(Working working);
+     void setResult(Result result, const QString &message = {});
++    void setStates(ServerState incoming, ServerState outgoing);
+     void applyFound();
+     void guessSettings();
++    void lookupSrv();
++    void srvFinished();
++    void showDetails();
+     void loadSettings();
++    void start(const QString &password, bool checkOnly);
+     void check(const QString &password);
+     void checkOutgoing(const QString &password);
+     void store(const QString &password);
+@@ -139,7 +169,13 @@ private:
+     int m_smtpPort = 465;
+     int m_smtpSecurity = LoginTest::Tls;
+     QString m_username;
++    ServerState m_incomingState = Untested;
++    ServerState m_outgoingState = Untested;
++    bool m_checkOnly = false;
++    QString m_incomingFailure;
++    QString m_outgoingFailure;
+ 
+     QPointer<KAccountAutoconfigJob> m_searchJob;
+     QPointer<LoginTest> m_test;
++    QList<QDnsLookup *> m_srvLookups;
+ };
+diff --git a/po/de/konlineaccounts_pimautoconfig.po b/po/de/konlineaccounts_pimautoconfig.po
+index a4533fa..928c3b2 100644
+--- a/po/de/konlineaccounts_pimautoconfig.po
++++ b/po/de/konlineaccounts_pimautoconfig.po
+@@ -117,11 +117,6 @@ msgctxt "@action:button shows the fields for the servers"
+ msgid "Advanced Settings"
+ msgstr "Erweiterte Einstellungen"
+ 
+-#: Main.qml
+-#, kde-format
+-msgctxt "@action:button"
+-msgid "Sign In"
+-msgstr "Anmelden"
+ 
+ #: ServerFields.qml
+ #, kde-format
+@@ -224,3 +219,36 @@ msgstr "%1 bietet keine Anmeldung mit Passwort an."
+ msgctxt "@info %1 is a server name, %2 an error message"
+ msgid "No connection to %1: %2"
+ msgstr "Keine Verbindung zu %1: %2"
++
++#: Main.qml
++#, kde-format
++msgctxt "@info %1 is the domain of an email address"
++msgid "The servers found for %1 belong to another domain. Please check them."
++msgstr "Die für %1 gefundenen Server gehören zu einer anderen Domain. Bitte prüfe sie."
++
++
++
++
++#: Main.qml
++#, kde-format
++msgctxt "@action:button"
++msgid "Sign In"
++msgstr "Anmelden"
++
++#: ServerForm.qml
++#, kde-format
++msgctxt "@action:button logs in to both servers to see whether the settings work"
++msgid "Check Settings"
++msgstr "Einstellungen prüfen"
++
++#: ServerFields.qml
++#, kde-format
++msgctxt "@info the check of a mail server"
++msgid "Login works"
++msgstr "Anmeldung klappt"
++
++#: ServerFields.qml
++#, kde-format
++msgctxt "@info the check of a mail server"
++msgid "Login failed"
++msgstr "Anmeldung fehlgeschlagen"
