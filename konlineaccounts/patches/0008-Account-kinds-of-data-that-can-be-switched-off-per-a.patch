@@ -1,0 +1,305 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 09:30:00 +0100
+Subject: [PATCH] Account: kinds of data that can be switched off per account
+Description:
+ A provider names the kinds of data it can offer (contacts, calendar,
+ mail, ...) in X-KOnlineAccounts-Kinds, each with the types that carry it.
+ The user enables and disables them per account. A disabled kind is not
+ offered to anyone: its types are missing from the types of the account,
+ whatever protocol they are. The manager announces the change with
+ accountChanged.
+ .
+ Accounts also give the name of their provider and details that identify
+ them (server, user) for the settings module.
+Forwarded: no
+License: GPL-2.0-or-later, LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-18
+---
+ daemon/accountsmanager.cpp        | 16 +++++++
+ daemon/accountsmanager.h          |  6 +++
+ daemon/accountsmanagerprivate.cpp |  5 +++
+ daemon/accountsmanagerprivate.h   |  3 ++
+ lib/account.cpp                   | 74 ++++++++++++++++++++++++++++++-
+ lib/account.h                     | 38 ++++++++++++++++
+ plugins/google/metadata.json      |  6 +++
+ plugins/nextcloud/metadata.json   |  8 ++++
+ 8 files changed, 155 insertions(+), 1 deletion(-)
+
+diff --git a/daemon/accountsmanager.cpp b/daemon/accountsmanager.cpp
+index ff84554..fd0fa32 100644
+--- a/daemon/accountsmanager.cpp
++++ b/daemon/accountsmanager.cpp
+@@ -84,6 +84,7 @@ AccountsManager::AccountsManager()
+ 
+     connect(m_private.get(), &AccountsManagerPrivate::accountCreationFinished, this, &AccountsManager::slotAccountCreationFinished);
+     connect(m_private.get(), &AccountsManagerPrivate::accountRemovalRequested, this, &AccountsManager::slotRemoveAccount);
++    connect(m_private.get(), &AccountsManagerPrivate::accountKindChangeRequested, this, &AccountsManager::slotSetAccountKindEnabled);
+ }
+ 
+ void AccountsManager::slotAccountCreationFinished(const QString &id, const QString &xdgActivationToken)
+@@ -287,3 +288,18 @@ void AccountsManager::slotRemoveAccount(const QString &id)
+     Q_EMIT accountRemoved(QDBusObjectPath(u"/org/kde/KOnlineAccounts/Accounts/" + id));
+     Q_EMIT m_private->accountRemoved(id);
+ }
++
++void AccountsManager::slotSetAccountKindEnabled(const QString &id, const QString &kind, bool enabled)
++{
++    const auto it = m_accounts.find(id);
++    if (it == m_accounts.end()) {
++        qCWarning(LOG_KONLINEACCOUNTS_DAEMON) << "No account" << id;
++        return;
++    }
++    if (!it->second->setKindEnabled(kind, enabled)) {
++        return;
++    }
++
++    Q_EMIT accountChanged(QDBusObjectPath(u"/org/kde/KOnlineAccounts/Accounts/" + id));
++    Q_EMIT m_private->accountChanged(id);
++}
+diff --git a/daemon/accountsmanager.h b/daemon/accountsmanager.h
+index a7b2c57..488161f 100644
+--- a/daemon/accountsmanager.h
++++ b/daemon/accountsmanager.h
+@@ -49,10 +49,16 @@ public:
+ Q_SIGNALS:
+     Q_SCRIPTABLE void accountRemoved(const QDBusObjectPath &account);
+     Q_SCRIPTABLE void accountAccessGranted(const QDBusObjectPath &account, const QString &xdgActivationToken);
++    /**
++     * The kinds or types of @p account changed. Applications that use the
++     * account read them again.
++     */
++    Q_SCRIPTABLE void accountChanged(const QDBusObjectPath &account);
+ 
+ private:
+     void slotAccountCreationFinished(const QString &id, const QString &xdgActivationToken);
+     void slotRemoveAccount(const QString &id);
++    void slotSetAccountKindEnabled(const QString &id, const QString &kind, bool enabled);
+     void configChanged(const KConfigGroup &group, const QByteArrayList &names);
+     std::optional<QString> callerId() const;
+ 
+diff --git a/daemon/accountsmanagerprivate.cpp b/daemon/accountsmanagerprivate.cpp
+index d8ec16a..4924fa5 100644
+--- a/daemon/accountsmanagerprivate.cpp
++++ b/daemon/accountsmanagerprivate.cpp
+@@ -19,3 +19,8 @@ void AccountsManagerPrivate::removeAccount(const QString &id)
+ {
+     Q_EMIT accountRemovalRequested(id);
+ }
++
++void AccountsManagerPrivate::setAccountKindEnabled(const QString &id, const QString &kind, bool enabled)
++{
++    Q_EMIT accountKindChangeRequested(id, kind, enabled);
++}
+diff --git a/daemon/accountsmanagerprivate.h b/daemon/accountsmanagerprivate.h
+index 0bc373a..2594826 100644
+--- a/daemon/accountsmanagerprivate.h
++++ b/daemon/accountsmanagerprivate.h
+@@ -16,11 +16,14 @@ class AccountsManagerPrivate : public QObject
+ public:
+     Q_SCRIPTABLE void sendAccountCreationFinished(const QString &id, const QString &xdgActivationToken);
+     Q_SCRIPTABLE void removeAccount(const QString &id);
++    Q_SCRIPTABLE void setAccountKindEnabled(const QString &id, const QString &kind, bool enabled);
+ 
+ Q_SIGNALS:
+     void accountCreationFinished(const QString &id, const QString &xdgActivationToken);
+     void accountRemovalRequested(const QString &id);
++    void accountKindChangeRequested(const QString &id, const QString &kind, bool enabled);
+ 
+     Q_SCRIPTABLE void accountAdded(const QString &id);
+     Q_SCRIPTABLE void accountRemoved(const QString &id);
++    Q_SCRIPTABLE void accountChanged(const QString &id);
+ };
+diff --git a/lib/account.cpp b/lib/account.cpp
+index 2e3885c..fdddb81 100644
+--- a/lib/account.cpp
++++ b/lib/account.cpp
+@@ -8,6 +8,8 @@
+ 
+ #include <QDBusMessage>
+ 
++#include <QJsonArray>
++#include <QJsonObject>
+ #include <QUrl>
+ 
+ #include <KIO/OpenUrlJob>
+@@ -69,7 +71,77 @@ QString Account::displayName() const
+ 
+ QStringList Account::types() const
+ {
+-    return m_metaData.value(u"X-KOnlineAccounts-Provides"_s, QStringList());
++    QStringList types = m_metaData.value(u"X-KOnlineAccounts-Provides"_s, QStringList());
++    const QStringList disabled = m_config.readEntry("disabledKinds", QStringList());
++    for (const QString &kind : disabled) {
++        const QStringList carried = typesOfKind(kind);
++        for (const QString &type : carried) {
++            types.removeAll(type);
++        }
++    }
++    return types;
++}
++
++QString Account::providerName() const
++{
++    return m_metaData.name();
++}
++
++QStringList Account::availableKinds() const
++{
++    return m_metaData.rawData().value(u"X-KOnlineAccounts-Kinds"_s).toObject().keys();
++}
++
++QStringList Account::typesOfKind(const QString &kind) const
++{
++    QStringList types;
++    const QJsonArray carried = m_metaData.rawData().value(u"X-KOnlineAccounts-Kinds"_s).toObject().value(kind).toArray();
++    for (const QJsonValue &type : carried) {
++        types << type.toString();
++    }
++    return types;
++}
++
++QStringList Account::kinds() const
++{
++    QStringList kinds = availableKinds();
++    const QStringList disabled = m_config.readEntry("disabledKinds", QStringList());
++    for (const QString &kind : disabled) {
++        kinds.removeAll(kind);
++    }
++    return kinds;
++}
++
++bool Account::setKindEnabled(const QString &kind, bool enabled)
++{
++    if (!availableKinds().contains(kind)) {
++        return false;
++    }
++    QStringList disabled = m_config.readEntry("disabledKinds", QStringList());
++    if (disabled.contains(kind) != enabled) {
++        return false;
++    }
++    if (enabled) {
++        disabled.removeAll(kind);
++    } else {
++        disabled << kind;
++    }
++    if (disabled.isEmpty()) {
++        m_config.deleteEntry("disabledKinds");
++    } else {
++        m_config.writeEntry("disabledKinds", disabled);
++    }
++    m_config.sync();
++    Q_EMIT kindsChanged();
++    if (!typesOfKind(kind).isEmpty()) {
++        Q_EMIT typesChanged();
++    }
++    return true;
++}
++
++QStringList Account::details() const
++{
++    return {};
+ }
+ 
+ QString Account::icon() const
+diff --git a/lib/account.h b/lib/account.h
+index 122a131..4fc9076 100644
+--- a/lib/account.h
++++ b/lib/account.h
+@@ -22,6 +22,10 @@ class ACCOUNTS_EXPORT Account : public QObject, public QDBusContext
+     Q_PROPERTY(QString displayName READ displayName NOTIFY displayNameChanged)
+     Q_PROPERTY(QStringList types READ types NOTIFY typesChanged)
+     Q_PROPERTY(QString icon READ icon NOTIFY iconChanged)
++    Q_PROPERTY(QString providerName READ providerName CONSTANT)
++    Q_PROPERTY(QStringList availableKinds READ availableKinds CONSTANT)
++    Q_PROPERTY(QStringList kinds READ kinds NOTIFY kindsChanged)
++    Q_PROPERTY(QStringList details READ details CONSTANT)
+ public:
+     Account(QObject *parent, const KPluginMetaData &md, const QVariantList &args);
+ 
+@@ -37,6 +41,38 @@ public:
+     virtual QString icon() const;
+     Q_SIGNAL void iconChanged();
+ 
++    /**
++     * Name of the provider of the account, e.g. "Nextcloud".
++     */
++    QString providerName() const;
++
++    /**
++     * The kinds of data the provider can offer for this account ("contacts",
++     * "calendar", "mail", ...), from X-KOnlineAccounts-Kinds of the provider.
++     * That entry maps each kind to the types that carry it; a kind may have no
++     * type of its own.
++     */
++    virtual QStringList availableKinds() const;
++
++    /**
++     * The kinds the user has enabled for this account. A disabled kind is not
++     * offered to anyone: its types are missing from types().
++     */
++    QStringList kinds() const;
++    Q_SIGNAL void kindsChanged();
++
++    /**
++     * Enables or disables @p kind for this account.
++     * @return whether anything changed
++     */
++    bool setKindEnabled(const QString &kind, bool enabled);
++
++    /**
++     * What identifies the account to the user, as alternating key and value.
++     * Known keys are "server" and "user"; the settings module shows them.
++     */
++    virtual QStringList details() const;
++
+     Q_SCRIPTABLE void configure(const QString &xdgActivationToken);
+ 
+     /**
+@@ -56,6 +92,8 @@ public:
+     QString id() const;
+ 
+ private:
++    QStringList typesOfKind(const QString &kind) const;
++
+     KConfigGroup m_config;
+     QString m_id;
+     KPluginMetaData m_metaData;
+diff --git a/plugins/google/metadata.json b/plugins/google/metadata.json
+index bda11bf..cb62723 100644
+--- a/plugins/google/metadata.json
++++ b/plugins/google/metadata.json
+@@ -60,6 +60,12 @@
+         "Name[zh_CN]": "Google",
+         "Name[zh_TW]": "Google"
+     },
++    "X-KOnlineAccounts-Kinds": {
++        "calendar": [
++        ],
++        "contacts": [
++        ]
++    },
+     "X-KOnlineAccounts-Provides": [
+         "google"
+     ],
+diff --git a/plugins/nextcloud/metadata.json b/plugins/nextcloud/metadata.json
+index f01022c..bac3b55 100644
+--- a/plugins/nextcloud/metadata.json
++++ b/plugins/nextcloud/metadata.json
+@@ -60,6 +60,14 @@
+         "Name[zh_CN]": "Nextcloud",
+         "Name[zh_TW]": "Nextcloud"
+     },
++    "X-KOnlineAccounts-Kinds": {
++        "calendar": [
++            "caldav"
++        ],
++        "contacts": [
++            "carddav"
++        ]
++    },
+     "X-KOnlineAccounts-Provides": [
+         "nextcloud",
+         "caldav",
+-- 
+2.53.0
+
