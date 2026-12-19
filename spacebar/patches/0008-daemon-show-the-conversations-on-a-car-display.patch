@@ -1,0 +1,439 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 12:44:04 +0100
+Subject: [PATCH] daemon: show the conversations on a car display through linauto
+Description:
+ The daemon answers org.linauto.CarApp1 (liblinauto-car) under the bus
+ name org.kde.spacebar.Car: the list of chats and a conversation with
+ reply (through the SIM of the conversation), mark as read and call. The
+ car user interface draws them and applies the visibility settings. The
+ desktop entry announces it (X-Linauto-*), and the notification of a
+ message names its conversation, so that it leads into it. Build option
+ LINAUTO, on by default.
+Forwarded: no
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 483b015..87ae3b6 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -21,6 +21,9 @@ include(FeatureSummary)
+ option(TUXLING "Look contacts up through KPeople data sources with address books (needs a KPeople with BasePersonsDataSourceV3)" OFF)
+ add_feature_info(TUXLING TUXLING "Contact lookup by phone number without loading all contacts")
+ 
++option(LINAUTO "Show the conversations on a car display through linauto (org.linauto.CarApp1, needs liblinauto-car)" ON)
++add_feature_info(LINAUTO LINAUTO "Conversations on a car display")
++
+ ################# set KDE specific information #################
+ find_package(ECM ${KF6_MIN_VERSION} REQUIRED NO_MODULE)
+ find_package(PkgConfig REQUIRED)
+@@ -51,6 +54,9 @@ find_package(CURL REQUIRED)
+ pkg_search_module(c-ares libcares REQUIRED IMPORTED_TARGET)
+ find_package(FutureSQL6 REQUIRED)
+ find_package(QCoro6 COMPONENTS Core DBus REQUIRED)
++if(LINAUTO)
++    find_package(LinautoCar 1 REQUIRED)
++endif()
+ 
+ if(TUXLING)
+     include(CheckCXXSourceCompiles)
+@@ -77,7 +83,15 @@ add_subdirectory(test)
+ 
+ ki18n_install(po)
+ 
+-install(PROGRAMS org.kde.spacebar.desktop DESTINATION ${KDE_INSTALL_APPDIR})
++if(LINAUTO)
++    # The desktop entry announces the conversations to the car: its only
++    # group gets the keys of linauto.
++    file(READ org.kde.spacebar.desktop SPACEBAR_DESKTOP)
++    file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/org.kde.spacebar.desktop "${SPACEBAR_DESKTOP}X-Linauto-Car=template\nX-Linauto-BusName=org.kde.spacebar.Car\nX-Linauto-Api=1\nX-Linauto-Categories=messaging;\n")
++    install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/org.kde.spacebar.desktop DESTINATION ${KDE_INSTALL_APPDIR})
++else()
++    install(PROGRAMS org.kde.spacebar.desktop DESTINATION ${KDE_INSTALL_APPDIR})
++endif()
+ install(FILES org.kde.spacebar.appdata.xml DESTINATION ${KDE_INSTALL_METAINFODIR})
+ install(FILES org.kde.spacebar.svg DESTINATION ${KDE_INSTALL_FULL_ICONDIR}/hicolor/scalable/apps)
+ install(FILES spacebar.notifyrc DESTINATION ${KDE_INSTALL_KNOTIFYRCDIR})
+diff --git a/daemon/CMakeLists.txt b/daemon/CMakeLists.txt
+index 6e4950b..862aca8 100644
+--- a/daemon/CMakeLists.txt
++++ b/daemon/CMakeLists.txt
+@@ -18,7 +18,17 @@ qt_add_dbus_adaptor(spacebar_daemon_SRCS
+     ${CMAKE_CURRENT_SOURCE_DIR}/channellogger.h ChannelLogger
+ )
+ 
++if(LINAUTO)
++    list(APPEND spacebar_daemon_SRCS carapp.cpp)
++endif()
++
+ add_executable(spacebar-daemon ${spacebar_daemon_SRCS})
++target_compile_definitions(spacebar-daemon PRIVATE HAVE_LINAUTO=$<BOOL:${LINAUTO}>)
++if(LINAUTO)
++    target_link_libraries(spacebar-daemon PRIVATE Linauto::Car KF6::People)
++    configure_file(org.kde.spacebar.Car.service.in ${CMAKE_CURRENT_BINARY_DIR}/org.kde.spacebar.Car.service)
++    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/org.kde.spacebar.Car.service DESTINATION ${KDE_INSTALL_DBUSSERVICEDIR})
++endif()
+ 
+ target_compile_definitions(spacebar-daemon PRIVATE -DQT_NO_CAST_FROM_ASCII)
+ target_link_libraries(spacebar-daemon PRIVATE
+diff --git a/daemon/carapp.cpp b/daemon/carapp.cpp
+new file mode 100644
+index 0000000..74f8aa5
+--- /dev/null
++++ b/daemon/carapp.cpp
+@@ -0,0 +1,209 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++//
++// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++
++#include "carapp.h"
++
++#include "channellogger.h"
++
++#include <KLocalizedString>
++#include <KPeople/PersonData>
++
++#include <contactphonenumbermapper.h>
++#include <global.h>
++
++using namespace Linauto;
++
++// Messages of a conversation shown in the car, the newest ones.
++constexpr int CarMessages = 30;
++
++static const QString ChatPrefix = SL("/chat/");
++
++CarApp::CarApp(ChannelLogger *logger, QObject *parent)
++    : CarAppService(parent)
++    , m_logger(logger)
++{
++    setFeatures({SL("conversations")});
++
++    const auto changed = [this](const QString &numbers, const QString &) {
++        invalidate({SL("/"), ChatPrefix + numbers});
++    };
++    connect(m_logger, &ChannelLogger::messageAdded, this, changed);
++    connect(m_logger, &ChannelLogger::messageUpdated, this, changed);
++    connect(m_logger, &ChannelLogger::chatRead, this, [this](const QString &numbers) {
++        invalidate({SL("/"), ChatPrefix + numbers});
++    });
++    connect(&ContactPhoneNumberMapper::instance(), &ContactPhoneNumberMapper::contactsChanged, this, [this] {
++        m_names.clear();
++        invalidate();
++    });
++}
++
++QString CarApp::chatPath(const PhoneNumberList &numbers)
++{
++    return ChatPrefix + numbers.toString();
++}
++
++PhoneNumberList CarApp::numbersOf(const QString &path)
++{
++    if (!path.startsWith(ChatPrefix) || path.size() == ChatPrefix.size()) {
++        return {};
++    }
++    return PhoneNumberList(path.mid(ChatPrefix.size()));
++}
++
++QString CarApp::name(const PhoneNumber &number)
++{
++    const QString key = number.toInternational();
++    auto it = m_names.constFind(key);
++    if (it == m_names.constEnd()) {
++        QString name = KPeople::PersonData(ContactPhoneNumberMapper::instance().uriForNumber(number)).name();
++        if (name.isEmpty()) {
++            name = number.toNational();
++        }
++        it = m_names.insert(key, name);
++    }
++    return *it;
++}
++
++QString CarApp::title(const PhoneNumberList &numbers)
++{
++    QStringList names;
++    for (const PhoneNumber &number : numbers) {
++        names << name(number);
++    }
++    return names.join(SL(", "));
++}
++
++QVariantMap CarApp::screen(const QString &path, const QVariantMap &)
++{
++    if (path == SL("/")) {
++        return chatList();
++    }
++    const PhoneNumberList numbers = numbersOf(path);
++    if (!numbers.isEmpty()) {
++        return conversation(numbers);
++    }
++    fail(Error::NotFound, i18n("Not available"));
++    return {};
++}
++
++QVariantMap CarApp::chatList()
++{
++    ListTemplate list(i18nc("@title list of conversations in the car", "Messages"));
++    list.empty(i18nc("@info", "No messages"));
++    const StringMapList chats = m_logger->chats({});
++    for (const StringMap &map : chats) {
++        const Chat chat(map);
++        if (chat.phoneNumberList.isEmpty()) {
++            continue;
++        }
++        const QString name = title(chat.phoneNumberList);
++        QString preview = chat.lastMessage;
++        if (preview.isEmpty() && !chat.lastAttachment.isEmpty()) {
++            preview = i18nc("@info a message that is a picture or another file", "Attachment");
++        }
++        if (chat.lastSentByMe) {
++            preview = i18nc("@info a message the user sent, %1 is its text", "You: %1", preview);
++        }
++        const QString path = chatPath(chat.phoneNumberList);
++        Row row(chat.phoneNumberList.toString(), name);
++        row.text(preview)
++            .push(path)
++            .preview(path)
++            .time(chat.lastDateTime)
++            .privacy({name, chat.unreadMessages > 0 ? i18np("%1 new message", "%1 new messages", chat.unreadMessages) : QString(), false});
++        if (chat.unreadMessages > 0) {
++            row.count(chat.unreadMessages);
++        }
++        list.add(row);
++    }
++    return list;
++}
++
++QVariantMap CarApp::conversation(const PhoneNumberList &numbers)
++{
++    const QString name = title(numbers);
++    ConversationTemplate conversation(numbers.toString(), name);
++    conversation.group(numbers.size() > 1).privacy({name, QString(), false});
++
++    // The newest first.
++    StringMapList messages = m_logger->messagesForNumber(numbers.toStringList(), QString(), CarMessages);
++    std::reverse(messages.begin(), messages.end());
++    int unread = 0;
++    for (const StringMap &map : std::as_const(messages)) {
++        const ::Message message(map);
++        QString sender;
++        if (!message.sentByMe) {
++            sender = this->name(message.fromNumber.isEmpty() ? numbers.first() : PhoneNumber(message.fromNumber));
++            if (!message.read) {
++                ++unread;
++            }
++        }
++        Linauto::Message entry(message.id, sender, message.text, message.datetime, message.sentByMe);
++        if (!message.attachments.isEmpty() || message.pendingDownload) {
++            entry.attachment(i18nc("@info a message that is a picture or another file", "Attachment"));
++        }
++        if (message.deliveryStatus == MessageState::Failed) {
++            entry.failed();
++        }
++        conversation.add(entry);
++    }
++    if (const StringMapList chats = m_logger->chats(numbers.toStringList()); !chats.isEmpty()) {
++        unread = Chat(chats.first()).unreadMessages;
++    }
++    conversation.unread(unread);
++
++    conversation.addAction(
++        Action(SL("reply"), i18nc("@action:button", "Reply")).kind(SL("reply")).icon(SL("mail-reply-sender")).style(SL("primary")).input(SL("reply"), i18nc("@info prompt for the text of a reply, %1 is a name", "Message to %1", name)));
++    if (unread > 0) {
++        conversation.addAction(Action(SL("mark-read"), i18nc("@action:button", "Mark read")).kind(SL("mark-read")).icon(SL("dialog-ok")));
++    }
++    if (numbers.size() == 1) {
++        conversation.addAction(Action(SL("call"), i18nc("@action:button", "Call")).kind(SL("call")).icon(SL("call-start")));
++    }
++    return conversation;
++}
++
++QVariantMap CarApp::activate(const QString &path, const QString &action, const QVariantMap &)
++{
++    const PhoneNumberList numbers = numbersOf(path);
++    if (numbers.isEmpty()) {
++        fail(Error::NotFound, i18n("Not available"));
++        return {};
++    }
++    if (action == SL("mark-read")) {
++        m_logger->markChatAsRead(numbers.toStringList());
++        return Result::invalidate({path, SL("/")});
++    }
++    if (action == SL("call") && numbers.size() == 1) {
++        return Result::call(numbers.first().toInternational());
++    }
++    fail(Error::NotFound, i18n("Not available"));
++    return {};
++}
++
++QVariantMap CarApp::submitText(const QString &path, const QString &field, const QString &text)
++{
++    const PhoneNumberList numbers = numbersOf(path);
++    if (numbers.isEmpty() || field != SL("reply")) {
++        fail(Error::NotFound, i18n("Not available"));
++        return {};
++    }
++    if (text.trimmed().isEmpty()) {
++        fail(Error::InvalidArgs, i18n("No text"));
++        return {};
++    }
++    // The SIM is the one of the conversation, as for a reply on the phone.
++    m_logger->sendReply(numbers, text);
++    return Result::combine({Result::toast(i18nc("@info a message was handed over for sending", "Sent")), Result::invalidate({path, SL("/")})});
++}
++
++QString CarApp::resolveConversation(const QString &conversationId)
++{
++    const PhoneNumberList numbers(conversationId);
++    if (numbers.isEmpty() || m_logger->chats(numbers.toStringList()).isEmpty()) {
++        return {};
++    }
++    return chatPath(numbers);
++}
+diff --git a/daemon/carapp.h b/daemon/carapp.h
+new file mode 100644
+index 0000000..77f58ce
+--- /dev/null
++++ b/daemon/carapp.h
+@@ -0,0 +1,46 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++//
++// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++
++#pragma once
++
++#include <linauto-car/linauto-car.h>
++
++#include <QHash>
++
++#include <phonenumberlist.h>
++
++class ChannelLogger;
++
++/// The conversations on a car display (org.linauto.CarApp1): the list of
++/// chats and a conversation with reply, mark as read and call. The car
++/// user interface draws them and applies the visibility settings.
++class CarApp : public Linauto::CarAppService
++{
++    Q_OBJECT
++
++public:
++    explicit CarApp(ChannelLogger *logger, QObject *parent = nullptr);
++
++    /// Path of the screen of a conversation.
++    static QString chatPath(const PhoneNumberList &numbers);
++
++protected:
++    QVariantMap screen(const QString &path, const QVariantMap &context) override;
++    QVariantMap activate(const QString &path, const QString &action, const QVariantMap &args) override;
++    QVariantMap submitText(const QString &path, const QString &field, const QString &text) override;
++    QString resolveConversation(const QString &conversationId) override;
++
++private:
++    QVariantMap chatList();
++    QVariantMap conversation(const PhoneNumberList &numbers);
++    /// Name of the contact with the number, else the number as dialled
++    /// in the country.
++    QString name(const PhoneNumber &number);
++    QString title(const PhoneNumberList &numbers);
++    /// The numbers of a conversation path; empty if it is none.
++    static PhoneNumberList numbersOf(const QString &path);
++
++    ChannelLogger *m_logger;
++    QHash<QString, QString> m_names;
++};
+diff --git a/daemon/channellogger.cpp b/daemon/channellogger.cpp
+index f475683..3a86c65 100644
+--- a/daemon/channellogger.cpp
++++ b/daemon/channellogger.cpp
+@@ -121,6 +121,21 @@ void ChannelLogger::markChatAsRead(const QStringList &phoneNumberList)
+ {
+     PhoneNumberList phoneList{phoneNumberList};
+     QCoro::waitFor(m_database.markChatAsRead(phoneList));
++    Q_EMIT chatRead(phoneList.toString());
++}
++
++void ChannelLogger::sendReply(const PhoneNumberList &phoneNumberList, const QString &text)
++{
++    QString sim;
++    const auto messages = QCoro::waitFor(m_database.messagesForNumber(phoneNumberList, QString(), 30));
++    QDateTime latest;
++    for (const Message &message : messages) {
++        if (!message.sentByMe && !message.sim.isEmpty() && (latest.isNull() || message.datetime > latest)) {
++            latest = message.datetime;
++            sim = message.sim;
++        }
++    }
++    sendMessage(phoneNumberList.toString(), Database::generateRandomId(), text, {}, 0, sim);
+ }
+ 
+ void ChannelLogger::deleteChat(const QStringList &phoneNumberList)
+@@ -658,6 +673,11 @@ void ChannelLogger::createNotification(Message &message)
+         job->start();
+     };
+ 
++    // For displays that lead from the notification into the conversation
++    // (a car): which conversation it belongs to.
++    notification->setHint(SL("category"), SL("im.received"));
++    notification->setHint(SL("x-kde-conversation-id"), message.phoneNumberList.toString());
++
+     auto defaultAction = notification->addDefaultAction(i18nc("@action open message in application", "Open"));
+     connect(defaultAction, &KNotificationAction::activated, this, openApp);
+ 
+diff --git a/daemon/channellogger.h b/daemon/channellogger.h
+index 1ab4328..8f79f07 100644
+--- a/daemon/channellogger.h
++++ b/daemon/channellogger.h
+@@ -65,6 +65,10 @@ public:
+     Q_SCRIPTABLE void markMessageRead(int id);
+     Q_SCRIPTABLE void deleteMessage(const QString &id);
+ 
++    /// Sends a text to a conversation as a reply on the phone would:
++    /// through the SIM its latest message came in on, else the default SIM.
++    void sendReply(const PhoneNumberList &phoneNumberList, const QString &text);
++
+ private:
+     void checkMessages();
+     QCoro::Task<void> handleIncomingMessage(ModemManager::Sms::Ptr msg);
+@@ -122,4 +126,6 @@ Q_SIGNALS:
+     Q_SCRIPTABLE void messageUpdated(const QString &phoneNumber, const QString &id);
+     Q_SCRIPTABLE void manualDownloadFinished(const QString &id, const bool isEmpty);
+     Q_SCRIPTABLE void simsChanged();
++    /// The messages of a conversation were marked as read.
++    void chatRead(const QString &phoneNumber);
+ };
+diff --git a/daemon/main.cpp b/daemon/main.cpp
+index 6ebd6b3..2da3d0a 100644
+--- a/daemon/main.cpp
++++ b/daemon/main.cpp
+@@ -13,6 +13,9 @@
+ 
+ #include "../version.h"
+ #include "channellogger.h"
++#if HAVE_LINAUTO
++#include "carapp.h"
++#endif
+ #include "global.h"
+ #include <database.h>
+ 
+@@ -52,5 +55,12 @@ int main(int argc, char *argv[])
+ 
+     ChannelLogger logger(modemPath);
+ 
++#if HAVE_LINAUTO
++    // The conversations for a car display; called only while a car is
++    // connected.
++    CarApp car(&logger);
++    car.registerService(SL("org.kde.spacebar.Car"));
++#endif
++
+     QCoreApplication::exec();
+ }
+diff --git a/daemon/org.kde.spacebar.Car.service.in b/daemon/org.kde.spacebar.Car.service.in
+new file mode 100644
+index 0000000..8383bb8
+--- /dev/null
++++ b/daemon/org.kde.spacebar.Car.service.in
+@@ -0,0 +1,3 @@
++[D-BUS Service]
++Name=org.kde.spacebar.Car
++Exec=@KDE_INSTALL_FULL_LIBEXECDIR@/spacebar-daemon
