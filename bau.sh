@@ -56,6 +56,7 @@
 # Ausgaben unter $PAKETE_OUT (Standard: out/ in diesem Repo): dl/ (Debian-Quellen), release/ (Release-Dateien),
 # bau/<quelle>/<fassung>/,
 # repo/ (reprepro, Suite wie in pakete.conf, arm64 + source; repo/stand/<quelle> = Fassung und Schluessel), nachziehen/.
+# PAKETE_REGISTRY_LOKAL=<ordner mit .deb>: ersetzt bei einem Probebau die Registry fuer BAUT_AUF_REGISTRY (amd64).
 # Umgebung: PAKETE_OUT, PAKETE_ERGEBNIS (Ordner: Ergebnis jedes Baus zusaetzlich nach <ordner>/<quelle>/, fuer einlegen),
 #   PAKETE_STRENG=1 (gleiche Fassung mit anderem Inhalt ist ein Fehler statt einer Warnung),
 #   PAKETE_GPG_KEY (Schluessel zum Signieren des Repos) mit PAKETE_GNUPGHOME (Standard $GNUPGHOME bzw. ~/.gnupg),
@@ -112,7 +113,7 @@ lade_conf() {   # lade_conf <quelle>: Variablen aus <quelle>/paket.conf; ART=deb
 	local q=$1 e
 	[ -f "$R/$q/paket.conf" ] || fehler "unbekanntes Paket $q ($R/$q/paket.conf fehlt)"
 	QUELLE= DEBIAN= DSC_SHA256= REVISION= OPTIONEN=nocheck PROFILE= BAUART=source,any IMAGE= IMAGE_AN=0 STATUS=aktiv DATEIEN_KOPF= CHANGELOG= PRUEFEN= FEHLT_ERLAUBT= APT_KOMPONENTEN=
-	GIT= COMMIT= GIT_ZWEIG=master GIT_FASSUNG= GIT_DATUM= NATIV_FASSUNG= DEBIAN_PATCHES_AUS= BAUT_AUF= NATIVE_TO_QUILT=
+	GIT= COMMIT= GIT_ZWEIG=master GIT_FASSUNG= GIT_DATUM= NATIV_FASSUNG= DEBIAN_PATCHES_AUS= BAUT_AUF= NATIVE_TO_QUILT= BAUT_AUF_REGISTRY=
 	RELEASE_FASSUNG= RELEASE_DATEIEN=
 	UPSTREAM_GIT= UPSTREAM_ZWEIG= UPSTREAM_COMMIT= UPSTREAM_DATUM= UPSTREAM_PFADE= ENTFAELLT_AB=
 	. "$R/$q/paket.conf"
@@ -470,6 +471,27 @@ bau() {   # bau <quelle> <neu 0|1>
 		apt="$apt
 deb [trusted=yes] file:/eigen $SUITE $REPO_COMPONENT"
 	fi
+	# Pakete eigener Projekte mit eigener Pipeline als Bauabhaengigkeit (BAUT_AUF_REGISTRY: Quellpakete, z. B. linauto
+	# fuer liblinauto-car-dev): aus der signierten Registry, alles andere von dort ist gesperrt. Die Einrichtung
+	# geschieht hier und nicht im Innenskript, damit sie nicht in den Schluessel aller Rezepte eingeht.
+	local regpin= reglokal=
+	if [ -n "$BAUT_AUF_REGISTRY" ] && [ -n "${PAKETE_REGISTRY_LOKAL:-}" ]; then
+		# Probebau auf einer Architektur, fuer die die Registry nichts hat (amd64): Ordner mit den .deb statt der
+		# Registry, Index hier erzeugt.
+		reglokal=$(cd "$PAKETE_REGISTRY_LOKAL" && pwd)
+		(cd "$reglokal" && dpkg-scanpackages -m . > Packages 2> /dev/null) || fehler "PAKETE_REGISTRY_LOKAL: kein Index aus $reglokal"
+		apt="$apt
+deb [trusted=yes] file:/registry-lokal ./"
+	elif [ -n "$BAUT_AUF_REGISTRY" ]; then
+		local reg=${REGISTRY:-https://codeberg.org/api/packages/tuxling/debian} rh
+		rh=${reg#*://}; rh=${rh%%/*}
+		apt="$apt
+deb [signed-by=/pakete/tuxling-registry.asc] $reg ${REG_SUITE:-testing} main"
+		regpin=$W/registry.pref
+		{ printf 'Package: *\nPin: origin %s\nPin-Priority: -1\n' "$rh"
+		  for q in $BAUT_AUF_REGISTRY; do printf '\nPackage: src:%s\nPin: origin %s\nPin-Priority: 500\n' "$q" "$rh"; done
+		} > "$regpin"
+	fi
 	local t0=$SECONDS cc=
 	if [ "${PAKETE_CCACHE:-1}" != 0 ]; then mkdir -p "$O/ccache/$QUELLE"; cc="$O/ccache/$QUELLE"; fi
 	rc=0
@@ -479,7 +501,8 @@ deb [trusted=yes] file:/eigen $SUITE $REPO_COMPONENT"
 		-e PATCH_ORDNER="$REPO_LABEL" -e REPO_COMPONENT="$REPO_COMPONENT" -e REPO_ORIGIN="$REPO_ORIGIN" \
 		-e DATUM="$(datum)" -e APT_QUELLE="$apt" -e HUID="$(id -u)" -e HGID="$(id -g)" \
 		-v "$M:/pakete:ro" -v "$R/$QUELLE:/rezept:ro" -v "$D:/dl:ro" -v "$W/dateien:/dateien:ro" -v "$W/out:/out" \
-		-v "$W/orig:/orig:ro" ${eigen:+-v "$eigen:/eigen:ro"} \
+		-v "$W/orig:/orig:ro" ${eigen:+-v "$eigen:/eigen:ro"} ${regpin:+-v "$regpin:/etc/apt/preferences.d/registry:ro"} \
+		${reglokal:+-v "$reglokal:/registry-lokal:ro"} \
 		${cc:+-v "$cc:/ccache" -e CCACHE_MAXSIZE="${PAKETE_CCACHE_MAX:-2G}"} \
 		"$BAUIMG" $NI sh "/pakete/$innen" || rc=$?
 	[ $rc = 0 ] || fehler "$QUELLE: Bau fehlgeschlagen (rc $rc, Logs in $W/out/log)"
