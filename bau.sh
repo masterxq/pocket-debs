@@ -728,8 +728,8 @@ folgen() {
 
 # ---------------- Veraltete Abhaengigkeiten der veroeffentlichten Pakete ----------------
 # veraltet [--ergebnis <ordner>] [<quelle...>]: Binaerpakete unserer Rezepte in der Registry gegen den aktuellen Stand
-# der Suite (Spiegel bzw. SNAPSHOT) und der Registry pruefen (veraltet.py: nicht erfuellbare Abhaengigkeit, Uebergang
-# einer Bibliothek in Debians Neubau derselben Grundfassung). Mit --ergebnis die .deb eines Baus (Ordner mit .deb,
+# der Suite (Spiegel bzw. SNAPSHOT, alle Komponenten) und der Registry pruefen (veraltet.py: nicht erfuellbare
+# Abhaengigkeit, Uebergang einer Bibliothek in Debians Neubau derselben Grundfassung). Mit --ergebnis die .deb eines Baus (Ordner mit .deb,
 # auch in Unterordnern) statt der Registry-Pakete gleichen Namens. Rueckgabe 3: ein Rezept braucht einen Neubau.
 veraltet() {
 	local e= qs= a t d
@@ -742,8 +742,13 @@ veraltet() {
 	local V=$O/veraltet
 	rm -rf "$V"; mkdir -p "$V"
 	for t in "$ARCH" all; do
-		hole "$APT_BASIS/dists/$SUITE/main/binary-$t/Packages.xz" "$V/debian-$t.xz" && xz -d "$V/debian-$t.xz" \
-			|| fehler "Paketindex $SUITE/$t nicht ladbar"
+		# alle Komponenten, die ein Telefon eingetragen hat: Pakete duerfen von non-free abhaengen (libfdk-aac2t64)
+		for k in main contrib non-free non-free-firmware; do
+			hole "$APT_BASIS/dists/$SUITE/$k/binary-$t/Packages.xz" "$V/debian-$k-$t.xz" \
+				|| fehler "Paketindex $SUITE/$k/$t nicht ladbar"
+			{ xz -dc "$V/debian-$k-$t.xz"; echo; } >> "$V/debian-$t"
+			rm -f "$V/debian-$k-$t.xz"
+		done
 		timeout 300 curl -fsSL -o "$V/registry-$t" "$reg/dists/$suite/main/binary-$t/Packages" \
 			|| fehler "Paketindex der Registry ($suite/$t) nicht ladbar"
 	done
