@@ -1,0 +1,710 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 18:50:51 +0100
+Subject: [PATCH] daemon: the notification of the ongoing call is owned by the
+ telephony daemon
+Description:
+ The dialer sent it itself and lost it when it quit at the end of the call
+ (the close was not sent before the process ended) or crashed: the shell kept
+ a notification of a call that was over. The daemon follows the calls of the
+ modems and the call screen state the dialer reports (and that ends when the
+ dialer leaves the bus), shows the notification while a call goes on and the
+ call screen is not in front, and withdraws it when the call ends. Return to
+ Call starts the dialer with --call when it is gone.
+ .
+ po/de: the strings of the notification and of the missed call actions in the
+ domain of the daemon.
+Forwarded: no
+License: LGPL-2.0-or-later, LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL, LGPL-2.1-or-later, LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-19
+---
+ kde-telephony-daemon/src/dialer-utils.cpp     |  24 +++
+ kde-telephony-daemon/src/dialer-utils.h       |  10 ++
+ kde-telephony-daemon/src/main.cpp             |   1 +
+ .../src/notification-manager.cpp              | 140 ++++++++++++++++++
+ .../src/notification-manager.h                |  26 ++++
+ .../manual/org.kde.telephony.DialerUtils.xml  |   3 +
+ plasma-dialer/src/CMakeLists.txt              |   1 -
+ plasma-dialer/src/main.cpp                    |   9 ++
+ plasma-dialer/src/ongoingcallnotification.cpp | 104 -------------
+ plasma-dialer/src/ongoingcallnotification.h   |  48 ------
+ plasma-dialer/src/qml/Main.qml                |  30 +---
+ po/de/kde-telephony-daemon.po                 |  19 +++
+ po/de/plasma-dialer.po                        |  19 ---
+ 13 files changed, 240 insertions(+), 194 deletions(-)
+ delete mode 100644 plasma-dialer/src/ongoingcallnotification.cpp
+ delete mode 100644 plasma-dialer/src/ongoingcallnotification.h
+
+diff --git a/kde-telephony-daemon/src/dialer-utils.cpp b/kde-telephony-daemon/src/dialer-utils.cpp
+index 3bc5add..5111ecd 100644
+--- a/kde-telephony-daemon/src/dialer-utils.cpp
++++ b/kde-telephony-daemon/src/dialer-utils.cpp
+@@ -5,6 +5,8 @@
+ 
+ #include "dialer-utils.h"
+ 
++#include <QDBusConnection>
++#include <QDBusServiceWatcher>
+ #include <QDebug>
+ #include <QFile>
+ #include <QStandardPaths>
+@@ -17,7 +19,29 @@
+ 
+ DialerUtils::DialerUtils(QObject *parent)
+     : QObject(parent)
++    // the unique service of the dialer (KDBusService)
++    , m_dialerWatcher(new QDBusServiceWatcher(QStringLiteral("org.kde.dialer"),
++                                              QDBusConnection::sessionBus(),
++                                              QDBusServiceWatcher::WatchForUnregistration,
++                                              this))
+ {
++    // quit or crashed: no call screen any more
++    connect(m_dialerWatcher, &QDBusServiceWatcher::serviceUnregistered, this, [this] {
++        setCallScreenShown(false);
++    });
++}
++
++bool DialerUtils::callScreenShown() const
++{
++    return m_callScreenShown;
++}
++
++void DialerUtils::setCallScreenShown(bool shown)
++{
++    if (m_callScreenShown != shown) {
++        m_callScreenShown = shown;
++        Q_EMIT callScreenShownChanged();
++    }
+ }
+ 
+ bool DialerUtils::mute()
+diff --git a/kde-telephony-daemon/src/dialer-utils.h b/kde-telephony-daemon/src/dialer-utils.h
+index b806679..4665b27 100644
+--- a/kde-telephony-daemon/src/dialer-utils.h
++++ b/kde-telephony-daemon/src/dialer-utils.h
+@@ -7,6 +7,8 @@
+ 
+ #include <QObject>
+ 
++class QDBusServiceWatcher;
++
+ class DialerUtils : public QObject
+ {
+     Q_OBJECT
+@@ -23,16 +25,24 @@ public Q_SLOTS:
+     void fetchMute();
+     void fetchSpeakerMode();
+     void syncSettings();
++    // The dialer reports whether its call screen is in front. It counts as gone when the dialer leaves the bus.
++    void setCallScreenShown(bool shown);
++
++public:
++    bool callScreenShown() const;
+ 
+ Q_SIGNALS:
+     void muteChanged(bool muted);
+     void speakerModeChanged(bool enabled);
+     void muteRequested();
+     void speakerModeRequested();
++    void callScreenShownChanged();
+ 
+ private:
+     void updateRingtoneConfig();
+ 
+     bool m_mute = false;
+     bool m_speakerMode = false;
++    bool m_callScreenShown = false;
++    QDBusServiceWatcher *m_dialerWatcher;
+ };
+diff --git a/kde-telephony-daemon/src/main.cpp b/kde-telephony-daemon/src/main.cpp
+index 18bdc15..72c76ef 100644
+--- a/kde-telephony-daemon/src/main.cpp
++++ b/kde-telephony-daemon/src/main.cpp
+@@ -70,6 +70,7 @@ int main(int argc, char **argv)
+     notificator.setCallUtils(callUtils);
+     notificator.setContactUtils(contactUtils);
+     notificator.setCallHistoryDatabase(callHistoryDatabase);
++    notificator.setDialerUtils(dialerUtils);
+ 
+     new CallHistoryDatabaseAdaptor(callHistoryDatabase);
+     dbus.registerObject(QStringLiteral("/org/kde/telephony/CallHistoryDatabase/tel/mm"), callHistoryDatabase);
+diff --git a/kde-telephony-daemon/src/notification-manager.cpp b/kde-telephony-daemon/src/notification-manager.cpp
+index d1ea1ee..c2bbad4 100644
+--- a/kde-telephony-daemon/src/notification-manager.cpp
++++ b/kde-telephony-daemon/src/notification-manager.cpp
+@@ -14,6 +14,8 @@
+ #include <QTimer>
+ #include <qdbusmessage.h>
+ 
++#include <algorithm>
++
+ static void launchPlasmaDialerDesktopFile()
+ {
+     const auto desktopName = QStringLiteral("org.kde.plasma.dialer");
+@@ -55,6 +57,10 @@ NotificationManager::NotificationManager(QObject *parent)
+ #endif // HAVE_K_TACTILE_FEEDBACK
+ 
+     m_ringingNotification->setAutoDelete(false);
++
++    m_ongoingCallTimer.setSingleShot(true);
++    m_ongoingCallTimer.setInterval(500);
++    connect(&m_ongoingCallTimer, &QTimer::timeout, this, &NotificationManager::sendOngoingCallNotification);
+ }
+ 
+ void NotificationManager::setCallUtils(org::kde::telephony::CallUtils *callUtils)
+@@ -76,6 +82,12 @@ void NotificationManager::setContactUtils(ContactUtils *contactUtils)
+     m_contactUtils = contactUtils;
+ }
+ 
++void NotificationManager::setDialerUtils(DialerUtils *dialerUtils)
++{
++    m_dialerUtils = dialerUtils;
++    connect(m_dialerUtils, &DialerUtils::callScreenShownChanged, this, &NotificationManager::updateOngoingCallNotification);
++}
++
+ void NotificationManager::setCallHistoryDatabase(CallHistoryDatabase *callHistoryDatabase)
+ {
+     m_callHistoryDatabase = callHistoryDatabase;
+@@ -90,6 +102,11 @@ void NotificationManager::onCallAdded(const QString &deviceUni,
+                                       const QString communicationWith)
+ {
+     qDebug() << Q_FUNC_INFO << "call added" << deviceUni << callUni << callDirection << callState << callStateReason;
++    m_calls.removeIf([&callUni](const Call &call) {
++        return call.callUni == callUni;
++    });
++    m_calls.append({callUni, deviceUni, callDirection, callState, communicationWith});
++    updateOngoingCallNotification();
+     if (callDirection == DialerTypes::CallDirection::Incoming) {
+         if (callState == DialerTypes::CallState::RingingIn) {
+             handleIncomingCall(deviceUni, callUni, communicationWith);
+@@ -102,12 +119,32 @@ void NotificationManager::onCallDeleted(const QString &deviceUni, const QString
+ {
+     qDebug() << Q_FUNC_INFO << "call deleted" << deviceUni << callUni;
+     handleCallInteraction();
++    m_calls.removeIf([&callUni](const Call &call) {
++        return call.callUni == callUni;
++    });
++    updateOngoingCallNotification();
+ }
+ 
+ void NotificationManager::onCallStateChanged(const DialerTypes::CallData &callData)
+ {
+     qDebug() << Q_FUNC_INFO << "call state changed:" << callData.state << callData.stateReason;
+ 
++    auto call = std::find_if(m_calls.begin(), m_calls.end(), [&callData](const Call &call) {
++        return call.callUni == callData.id;
++    });
++    if (callData.state == DialerTypes::CallState::Terminated) {
++        if (call != m_calls.end()) {
++            m_calls.erase(call);
++        }
++    } else if (call != m_calls.end()) {
++        call->direction = callData.direction;
++        call->state = callData.state;
++        call->communicationWith = callData.communicationWith;
++    } else {
++        m_calls.append({callData.id, QString(), callData.direction, callData.state, callData.communicationWith});
++    }
++    updateOngoingCallNotification();
++
+     const QString contactName = m_contactUtils->displayString(callData.communicationWith);
+     QString callerDisplay = (contactName == callData.communicationWith)
+         ? callData.communicationWith
+@@ -176,6 +213,109 @@ void NotificationManager::closeMissedCallNotifications()
+     }
+ }
+ 
++// The call the notification is about: the active one, else the last one placed or held. A call that rings here is
++// shown by the ringing notification.
++const NotificationManager::Call *NotificationManager::callInProgress() const
++{
++    const Call *found = nullptr;
++    for (const Call &call : m_calls) {
++        if (call.state == DialerTypes::CallState::Active) {
++            return &call;
++        }
++        const bool placed = call.direction == DialerTypes::CallDirection::Outgoing
++            && (call.state == DialerTypes::CallState::Dialing || call.state == DialerTypes::CallState::RingingOut);
++        if (placed || call.state == DialerTypes::CallState::Held) {
++            found = &call;
++        }
++    }
++    return found;
++}
++
++QString NotificationManager::ongoingCallText() const
++{
++    const Call *call = callInProgress();
++    if (!call) {
++        return QString();
++    }
++    const QString display = m_contactUtils->displayString(call->communicationWith);
++    return display.isEmpty() ? i18n("No Caller ID") : display;
++}
++
++// Shown while a call goes on and the call screen of the dialer is not in front, withdrawn when the call ends.
++void NotificationManager::updateOngoingCallNotification()
++{
++    const bool callScreenShown = m_dialerUtils && m_dialerUtils->callScreenShown();
++    const bool callGoesOn = callInProgress() != nullptr;
++    if (!callGoesOn || callScreenShown) {
++        m_ongoingCallDismissed = false;
++    }
++    if (!callGoesOn || callScreenShown || m_ongoingCallDismissed) {
++        m_ongoingCallTimer.stop();
++        closeOngoingCallNotification();
++        return;
++    }
++    if (m_ongoingCallNotification) {
++        const QString text = ongoingCallText();
++        if (m_ongoingCallNotification->text() != text) {
++            m_ongoingCallNotification->setHint(QStringLiteral("x-kde-silent-update"), true);
++            m_ongoingCallNotification->setText(text);
++        }
++        return;
++    }
++    if (!m_ongoingCallTimer.isActive()) {
++        m_ongoingCallTimer.start();
++    }
++}
++
++void NotificationManager::sendOngoingCallNotification()
++{
++    if (m_ongoingCallNotification || !callInProgress()) {
++        return;
++    }
++
++    auto *notification = new KNotification(QStringLiteral("callOngoing"), KNotification::Persistent, this);
++    notification->setComponentName(QStringLiteral("plasma-dialer"));
++    notification->setTitle(i18n("Ongoing call"));
++    notification->setText(ongoingCallText());
++    notification->setIconName(QStringLiteral("call-start"));
++    notification->setHint(QStringLiteral("category"), QStringLiteral("call"));
++    // The user left the call screen: the notification confirms that the call
++    // goes on and leads back to it, it needs no sound, vibration or reminder.
++    notification->setHint(QStringLiteral("x-kde-user-action-feedback"), true);
++
++    // starts the dialer when it is gone
++    auto *returnAction = notification->addDefaultAction(i18nc("@action:button", "Return to Call"));
++    connect(returnAction, &KNotificationAction::activated, this, [notification] {
++        launchPlasmaDialer(QStringLiteral("--call"), notification->xdgActivationToken());
++    });
++    auto *hangUpAction = notification->addAction(i18nc("@action:button end the call", "Hang Up"));
++    connect(hangUpAction, &KNotificationAction::activated, this, [this] {
++        if (const Call *call = callInProgress()) {
++            m_callUtils->hangUp(call->deviceUni, call->callUni);
++        }
++    });
++
++    connect(notification, &KNotification::closed, this, [this, notification] {
++        if (m_ongoingCallNotification == notification) {
++            m_ongoingCallNotification = nullptr;
++            m_ongoingCallDismissed = true;
++        }
++    });
++
++    m_ongoingCallNotification = notification;
++    notification->sendEvent();
++}
++
++void NotificationManager::closeOngoingCallNotification()
++{
++    if (!m_ongoingCallNotification) {
++        return;
++    }
++    KNotification *notification = m_ongoingCallNotification;
++    m_ongoingCallNotification = nullptr;
++    notification->close();
++}
++
+ void NotificationManager::openRingingNotification(const QString &deviceUni,
+                                                   const QString &callUni,
+                                                   const QString callerDisplay,
+diff --git a/kde-telephony-daemon/src/notification-manager.h b/kde-telephony-daemon/src/notification-manager.h
+index 8b9974a..ed1af00 100644
+--- a/kde-telephony-daemon/src/notification-manager.h
++++ b/kde-telephony-daemon/src/notification-manager.h
+@@ -12,6 +12,9 @@
+ #include "call-history-database.h"
+ #include "callutilsinterface.h"
+ #include "contact-utils.h"
++#include "dialer-utils.h"
++
++#include <QTimer>
+ 
+ class NotificationManager : public QObject
+ {
+@@ -22,6 +25,7 @@ public:
+     void setCallUtils(org::kde::telephony::CallUtils *callUtils);
+     void setContactUtils(ContactUtils *contactUtils);
+     void setCallHistoryDatabase(CallHistoryDatabase *callHistoryDatabase);
++    void setDialerUtils(DialerUtils *dialerUtils);
+ 
+ private Q_SLOTS:
+     void onCallAdded(const QString &deviceUni,
+@@ -45,6 +49,28 @@ private:
+     QSet<QString> m_unansweredCalls;
+     QList<KNotification *> m_missedCallNotifications;
+ 
++    // The calls the modems report, for the notification of the ongoing call. Owned here and not by the dialer, so it
++    // ends with the call also when the dialer quits or crashes.
++    struct Call {
++        QString callUni;
++        QString deviceUni; // empty when the call was added before the daemon started
++        DialerTypes::CallDirection direction;
++        DialerTypes::CallState state;
++        QString communicationWith;
++    };
++    QList<Call> m_calls;
++    const Call *callInProgress() const;
++    void updateOngoingCallNotification();
++    void sendOngoingCallNotification();
++    void closeOngoingCallNotification();
++    QString ongoingCallText() const;
++    KNotification *m_ongoingCallNotification = nullptr;
++    // closed by the user: shown again when the call screen is left the next time
++    bool m_ongoingCallDismissed = false;
++    // not for short moments, e.g. while a call ends or the call screen is activated
++    QTimer m_ongoingCallTimer;
++    DialerUtils *m_dialerUtils = nullptr;
++
+     void accept(const QString &deviceUni, const QString &callUni);
+     void hangUp(const QString &deviceUni, const QString &callUni);
+ 
+diff --git a/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.DialerUtils.xml b/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.DialerUtils.xml
+index 316f5eb..16cafeb 100644
+--- a/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.DialerUtils.xml
++++ b/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.DialerUtils.xml
+@@ -16,6 +16,9 @@
+     <method name="fetchMute"></method>
+     <method name="fetchSpeakerMode"></method>
+     <method name="syncSettings"></method>
++    <method name="setCallScreenShown">
++      <arg name="shown" type="b" direction="in"/>
++    </method>
+     <signal name="muteChanged">
+       <arg name="muted" type="b" direction="out"/>
+     </signal>
+diff --git a/plasma-dialer/src/CMakeLists.txt b/plasma-dialer/src/CMakeLists.txt
+index 986c609..8e302a6 100644
+--- a/plasma-dialer/src/CMakeLists.txt
++++ b/plasma-dialer/src/CMakeLists.txt
+@@ -6,7 +6,6 @@ set(dialer_SRCS
+     callwindow.cpp
+     contactsapp.cpp
+     lockscreenutils.cpp
+-    ongoingcallnotification.cpp
+     proximityscreen.cpp
+     ringtoneutils.cpp
+     simidentities.cpp
+diff --git a/plasma-dialer/src/main.cpp b/plasma-dialer/src/main.cpp
+index 84dd77b..4f0ec1d 100644
+--- a/plasma-dialer/src/main.cpp
++++ b/plasma-dialer/src/main.cpp
+@@ -76,6 +76,8 @@ int main(int argc, char **argv)
+     parser.addOption(telSchemeOption);
+     QCommandLineOption historyOption(QStringLiteral("history"), QCoreApplication::translate("main", "Show the call history"));
+     parser.addOption(historyOption);
++    QCommandLineOption callOption(QStringLiteral("call"), QCoreApplication::translate("main", "Show the call screen of the ongoing call"));
++    parser.addOption(callOption);
+     parser.process(app);
+ 
+     QString telNumber = parser.value(telSchemeOption);
+@@ -109,6 +111,10 @@ int main(int argc, char **argv)
+                 QMetaObject::invokeMethod(window, "showHistory");
+                 break;
+             }
++            if (arg == QLatin1String("--call")) {
++                QMetaObject::invokeMethod(window, "showCallScreen");
++                break;
++            }
+             QString numberArg = parseTelArgument(arg);
+             if (!numberArg.isEmpty()) {
+                 inputCallNumber(window, numberArg);
+@@ -132,6 +138,9 @@ int main(int argc, char **argv)
+     if (parser.isSet(historyOption)) {
+         QMetaObject::invokeMethod(window, "showHistory");
+     }
++    if (parser.isSet(callOption)) {
++        QMetaObject::invokeMethod(window, "showCallScreen");
++    }
+ 
+     return app.exec();
+ }
+diff --git a/plasma-dialer/src/ongoingcallnotification.cpp b/plasma-dialer/src/ongoingcallnotification.cpp
+deleted file mode 100644
+index e41d0d8..0000000
+--- a/plasma-dialer/src/ongoingcallnotification.cpp
++++ /dev/null
+@@ -1,104 +0,0 @@
+-// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
+-// SPDX-License-Identifier: LGPL-2.0-or-later
+-
+-#include "ongoingcallnotification.h"
+-
+-#include <KLocalizedString>
+-#include <KNotification>
+-
+-#ifdef DIALER_BUILD_SHELL_OVERLAY
+-#include <KWindowSystem>
+-#endif // DIALER_BUILD_SHELL_OVERLAY
+-
+-OngoingCallNotification::OngoingCallNotification(QObject *parent)
+-    : QObject{parent}
+-{
+-}
+-
+-OngoingCallNotification::~OngoingCallNotification()
+-{
+-    close();
+-}
+-
+-bool OngoingCallNotification::shown() const
+-{
+-    return m_shown;
+-}
+-
+-void OngoingCallNotification::setShown(bool shown)
+-{
+-    if (m_shown == shown) {
+-        return;
+-    }
+-    m_shown = shown;
+-    shown ? send() : close();
+-    Q_EMIT shownChanged();
+-}
+-
+-QString OngoingCallNotification::text() const
+-{
+-    return m_text;
+-}
+-
+-void OngoingCallNotification::setText(const QString &text)
+-{
+-    if (m_text == text) {
+-        return;
+-    }
+-    m_text = text;
+-    if (m_notification) {
+-        m_notification->setText(text);
+-    }
+-    Q_EMIT textChanged();
+-}
+-
+-void OngoingCallNotification::send()
+-{
+-    close();
+-
+-    auto *notification = new KNotification(QStringLiteral("callOngoing"), KNotification::Persistent, this);
+-    notification->setComponentName(QStringLiteral("plasma-dialer"));
+-    notification->setTitle(i18n("Ongoing call"));
+-    notification->setText(m_text);
+-    notification->setIconName(QStringLiteral("call-start"));
+-    notification->setHint(QStringLiteral("category"), QStringLiteral("call"));
+-    // The user left the call screen: the notification confirms that the call
+-    // goes on and leads back to it, it needs no sound, vibration or reminder.
+-    notification->setHint(QStringLiteral("x-kde-user-action-feedback"), true);
+-
+-    auto *returnAction = notification->addDefaultAction(i18nc("@action:button", "Return to Call"));
+-    connect(returnAction, &KNotificationAction::activated, this, [this, notification] {
+-#ifdef DIALER_BUILD_SHELL_OVERLAY
+-        if (!notification->xdgActivationToken().isEmpty()) {
+-            KWindowSystem::setCurrentXdgActivationToken(notification->xdgActivationToken());
+-        }
+-#endif // DIALER_BUILD_SHELL_OVERLAY
+-        Q_EMIT returnRequested();
+-    });
+-    auto *hangUpAction = notification->addAction(i18nc("@action:button end the call", "Hang Up"));
+-    connect(hangUpAction, &KNotificationAction::activated, this, &OngoingCallNotification::hangUpRequested);
+-
+-    // closed by the user: shown again when the call screen is left the next time
+-    connect(notification, &KNotification::closed, this, [this, notification] {
+-        if (m_notification == notification) {
+-            m_notification = nullptr;
+-            m_shown = false;
+-            Q_EMIT shownChanged();
+-        }
+-    });
+-
+-    m_notification = notification;
+-    notification->sendEvent();
+-}
+-
+-void OngoingCallNotification::close()
+-{
+-    if (!m_notification) {
+-        return;
+-    }
+-    KNotification *notification = m_notification;
+-    m_notification = nullptr;
+-    notification->close();
+-}
+-
+-#include "moc_ongoingcallnotification.cpp"
+diff --git a/plasma-dialer/src/ongoingcallnotification.h b/plasma-dialer/src/ongoingcallnotification.h
+deleted file mode 100644
+index 3cb76eb..0000000
+--- a/plasma-dialer/src/ongoingcallnotification.h
++++ /dev/null
+@@ -1,48 +0,0 @@
+-// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
+-// SPDX-License-Identifier: LGPL-2.0-or-later
+-
+-#pragma once
+-
+-#include <QObject>
+-#include <QPointer>
+-#include <qqmlregistration.h>
+-
+-class KNotification;
+-
+-// A notification about the call that goes on while the call screen is not
+-// shown: it leads back to the call and can end it.
+-class OngoingCallNotification : public QObject
+-{
+-    Q_OBJECT
+-    QML_ELEMENT
+-
+-    // the notification is shown
+-    Q_PROPERTY(bool shown READ shown WRITE setShown NOTIFY shownChanged)
+-    // who the call is with
+-    Q_PROPERTY(QString text READ text WRITE setText NOTIFY textChanged)
+-
+-public:
+-    explicit OngoingCallNotification(QObject *parent = nullptr);
+-    ~OngoingCallNotification() override;
+-
+-    bool shown() const;
+-    void setShown(bool shown);
+-
+-    QString text() const;
+-    void setText(const QString &text);
+-
+-Q_SIGNALS:
+-    void shownChanged();
+-    void textChanged();
+-    // the user wants to see the call screen; the activation token, if any, is already set
+-    void returnRequested();
+-    void hangUpRequested();
+-
+-private:
+-    void send();
+-    void close();
+-
+-    bool m_shown = false;
+-    QString m_text;
+-    QPointer<KNotification> m_notification;
+-};
+diff --git a/plasma-dialer/src/qml/Main.qml b/plasma-dialer/src/qml/Main.qml
+index d97bc1d..7da259b 100644
+--- a/plasma-dialer/src/qml/Main.qml
++++ b/plasma-dialer/src/qml/Main.qml
+@@ -143,6 +143,7 @@ Kirigami.ApplicationWindow {
+         changeNav(isWidescreen);
+ 
+         applyCallScreenState();
++        DialerUtils.setCallScreenShown(callScreenShown);
+     }
+ 
+     // Closing the window while a call goes on only hides it: the call goes on
+@@ -184,30 +185,15 @@ Kirigami.ApplicationWindow {
+         return deviceUni !== "" ? deviceUni : selectModem();
+     }
+ 
+-    // the call goes on while the call screen is not shown
+-    readonly property bool callInBackground: ActiveCallModel.active && (ActiveCallModel.inCall || !ActiveCallModel.incoming) && !root.active
++    // The telephony daemon shows the notification of the ongoing call while
++    // the call screen is not in front, and withdraws it when the call ends.
++    readonly property bool callScreenShown: root.active
+ 
+-    onCallInBackgroundChanged: {
+-        if (!callInBackground)
+-            ongoingCallNotification.shown = false;
+-    }
+-
+-    // not for short moments, e.g. while a call ends or a window is activated
+-    Timer {
+-        interval: 500
+-        running: root.callInBackground
+-        onTriggered: ongoingCallNotification.shown = true
+-    }
+-
+-    OngoingCallNotification {
+-        id: ongoingCallNotification
++    onCallScreenShownChanged: DialerUtils.setCallScreenShown(callScreenShown)
+ 
+-        text: ContactUtils.displayString(ActiveCallModel.communicationWith)
+-        onReturnRequested: {
+-            root.applyCallScreenState();
+-            CallWindow.raise();
+-        }
+-        onHangUpRequested: CallUtils.hangUp(root.activeCallDeviceUni(), ActiveCallModel.activeCallUni())
++    // from the notification of the ongoing call
++    function showCallScreen() {
++        applyCallScreenState();
+     }
+ 
+     // page switch animation
+diff --git a/po/de/kde-telephony-daemon.po b/po/de/kde-telephony-daemon.po
+index 00bd6a5..5777a23 100644
+--- a/po/de/kde-telephony-daemon.po
++++ b/po/de/kde-telephony-daemon.po
+@@ -47,3 +47,22 @@ msgstr "Annehmen"
+ #, kde-format
+ msgid "Reject"
+ msgstr "Ablehnen"
++
++msgctxt "@action show the call history"
++msgid "Show"
++msgstr "Anzeigen"
++
++msgctxt "@action call the person who called"
++msgid "Call Back"
++msgstr "Zurückrufen"
++
++msgid "Ongoing call"
++msgstr "Laufendes Gespräch"
++
++msgctxt "@action:button"
++msgid "Return to Call"
++msgstr "Zurück zum Gespräch"
++
++msgctxt "@action:button end the call"
++msgid "Hang Up"
++msgstr "Auflegen"
+diff --git a/po/de/plasma-dialer.po b/po/de/plasma-dialer.po
+index 73cdf33..e3d2032 100644
+--- a/po/de/plasma-dialer.po
++++ b/po/de/plasma-dialer.po
+@@ -378,17 +378,6 @@ msgctxt "@action:button"
+ msgid "Add to Contacts"
+ msgstr "Zu Kontakten hinzufügen"
+ 
+-msgid "Ongoing call"
+-msgstr "Laufendes Gespräch"
+-
+-msgctxt "@action:button"
+-msgid "Return to Call"
+-msgstr "Zurück zum Gespräch"
+-
+-msgctxt "@action:button end the call"
+-msgid "Hang Up"
+-msgstr "Auflegen"
+-
+ msgctxt "@action:button"
+ msgid "Show contact"
+ msgstr "Kontakt anzeigen"
+@@ -509,11 +498,3 @@ msgstr "Der Kontakt konnte nicht gespeichert werden."
+ 
+ #~ msgid "In call with %1."
+ #~ msgstr "Beim Telefonat mit %1."
+-
+-msgctxt "@action show the call history"
+-msgid "Show"
+-msgstr "Anzeigen"
+-
+-msgctxt "@action call the person who called"
+-msgid "Call Back"
+-msgstr "Zurückrufen"
+-- 
+2.53.0
+
