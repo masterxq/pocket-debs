@@ -26,7 +26,8 @@ Description:
    by step.
  - Agc: mean target with digital gain, metering range, faster exposure steps,
    zone metering on a 5x5 grid; frame rate kept while the focus searches.
- - Awb: search along a colour temperature curve, grey zones.
+ - Awb: the libipa algorithm of libcamera 0.8 is used unchanged (grey world
+   or the search along a colour temperature curve, AwbEnable, ColourGains).
  - Adjust: default saturation from the tuning file, per light level and
    colour temperature.
  - Af: contrast detect autofocus on a focus grid from the CPU statistics,
@@ -34,7 +35,8 @@ Description:
    AfMode, AfTrigger, LensPosition, AfMetering and AfWindows (a list or a
    single rectangle, in pixel array active area coordinates, mapped through
    the analogue crop onto the sensor output frame).
- - CPU statistics: handed to the IPA by frame number, zone statistics, line
+ - CPU statistics: handed to the IPA by frame number, zone statistics (the
+   sums of the frame skip saturated pixels as upstream, the zones do not), line
    pairs read through a cached copy, sparser sampling with a longer interval
    when the scene is settled, focus grid on demand.
  - Robustness: DelayedControls returns the latest queued values for frames
@@ -48,10 +50,10 @@ Forwarded: no
 License: LGPL-2.1-or-later (as the patched files); GPL-2.0-or-later for the
  tests and cam; the UAPI header copy is (GPL-2.0+ WITH Linux-syscall-note) OR
  MIT
-Last-Update: 2026-11-21
+Last-Update: 2026-12-19
 ---
 diff --git a/Documentation/runtime_configuration.rst b/Documentation/runtime_configuration.rst
-index 2cdffb3..82f1055 100644
+index a71b715..d43b7a1 100644
 --- a/Documentation/runtime_configuration.rst
 +++ b/Documentation/runtime_configuration.rst
 @@ -148,6 +148,12 @@ LIBCAMERA_SOFTISP_MODE, software_isp.mode
@@ -80,21 +82,13 @@ index 5c14bb5..3374f51 100644
  
  	constexpr BayerFormat()
 diff --git a/include/libcamera/internal/software_isp/debayer_params.h b/include/libcamera/internal/software_isp/debayer_params.h
-index 6772b43..1853986 100644
+index 300c3f2..8561f8b 100644
 --- a/include/libcamera/internal/software_isp/debayer_params.h
 +++ b/include/libcamera/internal/software_isp/debayer_params.h
-@@ -10,6 +10,7 @@
- 
- #pragma once
- 
-+#include <array>
- #include <stdint.h>
- 
- #include "libcamera/internal/matrix.h"
-@@ -25,6 +26,27 @@ struct DebayerParams {
- 	float gamma = 1.0;
- 	float contrastExp = 1.0;
- 	RGB<float> gains = RGB<float>({ 1.0, 1.0, 1.0 });
+@@ -50,6 +50,27 @@ struct DebayerParams {
+ 	}();
+ 	alignas(4) LscLookupTable lscLut = identityLscLut;
+ 	uint64_t lscLutVersion = 0;
 +	/* Analogue times digital gain of the frame, for gain dependent tuning */
 +	float totalGain = 1.0;
 +	/*
@@ -210,7 +204,7 @@ index 0000000..9e50160
 +} /* namespace libcamera */
 diff --git a/include/libcamera/internal/software_isp/mtk_dip_params.h b/include/libcamera/internal/software_isp/mtk_dip_params.h
 new file mode 100644
-index 0000000..9534f7a
+index 0000000..9f76f93
 --- /dev/null
 +++ b/include/libcamera/internal/software_isp/mtk_dip_params.h
 @@ -0,0 +1,192 @@
@@ -230,7 +224,7 @@ index 0000000..9534f7a
 +
 +#include <linux/media/mediatek/mtk-dip-mt6785.h>
 +
-+#include <libcamera/base/span.h>
++#include <span>
 +
 +#include "libcamera/internal/bayer_format.h"
 +#include "libcamera/internal/software_isp/debayer_params.h"
@@ -280,7 +274,7 @@ index 0000000..9534f7a
 +class ToneCurve
 +{
 +public:
-+	static std::optional<ToneCurve> fromPoints(Span<const float> xy);
++	static std::optional<ToneCurve> fromPoints(std::span<const float> xy);
 +
 +	float operator()(float x) const;
 +	std::size_t size() const { return points_.size(); }
@@ -365,7 +359,7 @@ index 0000000..9534f7a
 +public:
 +	void reset();
 +	size_t encode(const DebayerParams &params, BayerFormat::Order order,
-+		      Span<uint8_t> buffer);
++		      std::span<uint8_t> buffer);
 +	void commit();
 +
 +	void setToneCurve(std::optional<ToneCurve> curve);
@@ -407,7 +401,7 @@ index 0000000..9534f7a
 +
 +} /* namespace libcamera */
 diff --git a/include/libcamera/internal/software_isp/software_isp.h b/include/libcamera/internal/software_isp/software_isp.h
-index 4f72dce..dc68def 100644
+index b649106..734d256 100644
 --- a/include/libcamera/internal/software_isp/software_isp.h
 +++ b/include/libcamera/internal/software_isp/software_isp.h
 @@ -36,6 +36,7 @@
@@ -435,20 +429,20 @@ index 4f72dce..dc68def 100644
  
  	SizeRange sizes(PixelFormat inputFormat, const Size &inputSize);
  
-@@ -87,6 +89,7 @@ public:
+@@ -88,6 +90,7 @@ public:
  	Signal<uint32_t, uint32_t> ispStatsReady;
  	Signal<uint32_t, const ControlList &> metadataReady;
  	Signal<const ControlList &> setSensorControls;
 +	Signal<const ControlList &> setLensControls;
  
  private:
- 	void saveIspParams();
+ 	void saveIspParams(uint32_t frame);
 diff --git a/include/libcamera/internal/software_isp/swisp_stats.h b/include/libcamera/internal/software_isp/swisp_stats.h
-index d9d0d9b..2705561 100644
+index 65d826f..b4fb187 100644
 --- a/include/libcamera/internal/software_isp/swisp_stats.h
 +++ b/include/libcamera/internal/software_isp/swisp_stats.h
-@@ -22,15 +22,42 @@ namespace libcamera {
-  * wrap around.
+@@ -31,11 +31,24 @@ namespace libcamera {
+  * for some reason, no check is performed and they wrap around.
   */
  struct SwIspStats {
 +	/**
@@ -470,9 +464,12 @@ index d9d0d9b..2705561 100644
 +	 */
 +	uint32_t frame;
  	/**
- 	 * \brief Sums of colour channels of all the sampled pixels
+ 	 * \brief Sums of colour channels of all the unsaturated pixels
  	 */
- 	RGB<uint64_t> sum_;
+@@ -44,6 +57,20 @@ struct SwIspStats {
+ 	 * \brief Number of unsaturated pixels accumulated in \a sum_
+ 	 */
+ 	uint64_t numPixels_;
 +	/**
 +	 * \brief Number of zones of the zone grid in each direction
 +	 */
@@ -490,7 +487,7 @@ index d9d0d9b..2705561 100644
  	/**
  	 * \brief Number of bins in the yHistogram
  	 */
-@@ -43,6 +70,54 @@ struct SwIspStats {
+@@ -56,6 +83,54 @@ struct SwIspStats {
  	 * \brief A histogram of luminance values of all the sampled pixels
  	 */
  	Histogram yHistogram;
@@ -711,26 +708,26 @@ index 5518709..3f49314 100644
  	std::vector<SwIspStats> stats_;
  	SharedMemObject<SwIspStats> sharedStats_;
  	Benchmark bench_;
-diff --git a/include/libcamera/ipa/soft.mojom b/include/libcamera/ipa/soft.mojom
-index 77328c5..b391335 100644
---- a/include/libcamera/ipa/soft.mojom
-+++ b/include/libcamera/ipa/soft.mojom
-@@ -17,7 +17,8 @@ interface IPASoftInterface {
+diff --git a/include/libcamera/ipa/softisp.mojom b/include/libcamera/ipa/softisp.mojom
+index e42742e..98a2926 100644
+--- a/include/libcamera/ipa/softisp.mojom
++++ b/include/libcamera/ipa/softisp.mojom
+@@ -17,7 +17,8 @@ interface IPASoftIspInterface {
  	     libcamera.SharedFD fdStats,
  	     libcamera.SharedFD fdParams,
  	     libcamera.IPACameraSensorInfo sensorInfo,
 -	     libcamera.ControlInfoMap sensorControls)
 +	     libcamera.ControlInfoMap sensorControls,
 +	     libcamera.ControlInfoMap lensControls)
- 		=> (int32 ret, libcamera.ControlInfoMap ipaControls, bool ccmEnabled);
- 	start() => (int32 ret);
- 	stop();
-@@ -33,6 +34,7 @@ interface IPASoftInterface {
+ 		=> (int32 ret,
+ 		    libcamera.ControlInfoMap ipaControls,
+ 		    bool ccmEnabled, bool lscEnabled);
+@@ -35,6 +36,7 @@ interface IPASoftIspInterface {
  
- interface IPASoftEventInterface {
+ interface IPASoftIspEventInterface {
  	setSensorControls(libcamera.ControlList sensorControls);
 +	setLensControls(libcamera.ControlList lensControls);
- 	setIspParams();
+ 	paramsComputed(uint32 frame);
  	metadataReady(uint32 frame, libcamera.ControlList metadata);
  };
 diff --git a/include/linux/drm_fourcc.h b/include/linux/drm_fourcc.h
@@ -1640,7 +1637,7 @@ index 8bccad8..5ffb3a5 100644
  #define V4L2_META_FMT_UVC         v4l2_fourcc('U', 'V', 'C', 'H') /* UVC Payload Header metadata */
  #define V4L2_META_FMT_D4XX        v4l2_fourcc('D', '4', 'X', 'X') /* D4XX Payload Header metadata */
 diff --git a/src/apps/cam/main.cpp b/src/apps/cam/main.cpp
-index 120917e..2c069fb 100644
+index 17b30fa..54c9d8a 100644
 --- a/src/apps/cam/main.cpp
 +++ b/src/apps/cam/main.cpp
 @@ -10,6 +10,10 @@
@@ -1685,10 +1682,10 @@ index 120917e..2c069fb 100644
  	CamApp app;
  	int ret;
  
-diff --git a/src/ipa/simple/algorithms/adjust.cpp b/src/ipa/simple/algorithms/adjust.cpp
-index 8bf39c4..03c4f5d 100644
---- a/src/ipa/simple/algorithms/adjust.cpp
-+++ b/src/ipa/simple/algorithms/adjust.cpp
+diff --git a/src/ipa/softisp/algorithms/adjust.cpp b/src/ipa/softisp/algorithms/adjust.cpp
+index 56e2cf0..a607181 100644
+--- a/src/ipa/softisp/algorithms/adjust.cpp
++++ b/src/ipa/softisp/algorithms/adjust.cpp
 @@ -8,6 +8,11 @@
  
  #include "adjust.h"
@@ -1703,7 +1700,7 @@ index 8bf39c4..03c4f5d 100644
  
 @@ -24,7 +29,25 @@ constexpr float kDefaultSaturation = 1.0f;
  
- LOG_DEFINE_CATEGORY(IPASoftAdjust)
+ LOG_DEFINE_CATEGORY(IPASoftIspAdjust)
  
 -int Adjust::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
 +/**
@@ -1735,7 +1732,7 @@ index 8bf39c4..03c4f5d 100644
 +
 +	if (tuningData.contains("saturation")) {
 +		if (!context.ccmEnabled) {
-+			LOG(IPASoftAdjust, Warning)
++			LOG(IPASoftIspAdjust, Warning)
 +				<< "Saturation curve without Ccm, ignored";
 +		} else if (parseSaturationCurve(tuningData["saturation"])) {
 +			return -EINVAL;
@@ -1773,7 +1770,7 @@ index 8bf39c4..03c4f5d 100644
 +
 +	std::optional<std::vector<double>> ct = list(node["ct"]);
 +	if (!ct || !rising(*ct) || !((*ct)[0] > 0.0) || !(curve.fNumber > 0.0)) {
-+		LOG(IPASoftAdjust, Error) << "saturation: ct missing, not rising or fNumber invalid";
++		LOG(IPASoftIspAdjust, Error) << "saturation: ct missing, not rising or fNumber invalid";
 +		return -EINVAL;
 +	}
 +	curve.ct = *ct;
@@ -1782,14 +1779,14 @@ index 8bf39c4..03c4f5d 100644
 +	if (node.contains("lv")) {
 +		std::optional<std::vector<double>> lv = list(node["lv"]);
 +		if (!lv || !rising(*lv) || !values.isList()) {
-+			LOG(IPASoftAdjust, Error) << "saturation: lv not rising or values not a list";
++			LOG(IPASoftIspAdjust, Error) << "saturation: lv not rising or values not a list";
 +			return -EINVAL;
 +		}
 +		curve.lv = *lv;
 +		for (const ValueNode &row : values.asList()) {
 +			std::optional<std::vector<double>> r = list(row);
 +			if (!r) {
-+				LOG(IPASoftAdjust, Error) << "saturation: values not a list per lv";
++				LOG(IPASoftIspAdjust, Error) << "saturation: values not a list per lv";
 +				return -EINVAL;
 +			}
 +			curve.values.push_back(*r);
@@ -1801,19 +1798,19 @@ index 8bf39c4..03c4f5d 100644
 +	}
 +
 +	if (curve.values.size() != std::max<std::size_t>(curve.lv.size(), 1)) {
-+		LOG(IPASoftAdjust, Error) << "saturation: one list of values per lv expected";
++		LOG(IPASoftIspAdjust, Error) << "saturation: one list of values per lv expected";
 +		return -EINVAL;
 +	}
 +	for (const std::vector<double> &row : curve.values) {
 +		if (row.size() != curve.ct.size() ||
 +		    std::any_of(row.begin(), row.end(), [](double v) { return !(v >= 0.0 && v <= 2.0); })) {
-+			LOG(IPASoftAdjust, Error)
++			LOG(IPASoftIspAdjust, Error)
 +				<< "saturation: one value from 0.0 to 2.0 per ct expected";
 +			return -EINVAL;
 +		}
 +	}
 +
-+	LOG(IPASoftAdjust, Info)
++	LOG(IPASoftIspAdjust, Info)
 +		<< "Saturation curve over " << curve.ct.size() << " colour temperatures"
 +		<< (curve.lv.empty() ? "" : " and " + std::to_string(curve.lv.size()) + " light values");
 +	saturationCurve_ = std::move(curve);
@@ -1826,7 +1823,7 @@ index 8bf39c4..03c4f5d 100644
 + */
 +std::optional<float> Adjust::curveSaturation(const IPAContext &context) const
 +{
-+	if (!saturationCurve_ || !context.activeState.awb.temperatureK)
++	if (!saturationCurve_ || !context.activeState.awb.automatic.colourTemperature)
 +		return std::nullopt;
 +
 +	const SaturationCurve &c = *saturationCurve_;
@@ -1847,7 +1844,7 @@ index 8bf39c4..03c4f5d 100644
 +	std::vector<double> negMired;
 +	for (double ct : c.ct)
 +		negMired.push_back(-1e6 / ct);
-+	const auto [ci, cw] = locate(negMired, -1e6 / context.activeState.awb.temperatureK);
++	const auto [ci, cw] = locate(negMired, -1e6 / context.activeState.awb.automatic.colourTemperature);
 +	auto rowValue = [&](const std::vector<double> &row) {
 +		return row.size() == 1 ? row[0] : row[ci] + cw * (row[ci + 1] - row[ci]);
 +	};
@@ -1885,10 +1882,10 @@ index 8bf39c4..03c4f5d 100644
  	if (context.ccmEnabled && saturation) {
  		applySaturation(context.activeState.combinedMatrix, saturation.value());
  		frameContext.saturation = saturation;
-diff --git a/src/ipa/simple/algorithms/adjust.h b/src/ipa/simple/algorithms/adjust.h
-index 49c1f26..1bad556 100644
---- a/src/ipa/simple/algorithms/adjust.h
-+++ b/src/ipa/simple/algorithms/adjust.h
+diff --git a/src/ipa/softisp/algorithms/adjust.h b/src/ipa/softisp/algorithms/adjust.h
+index 1acf7cd..694a4fe 100644
+--- a/src/ipa/softisp/algorithms/adjust.h
++++ b/src/ipa/softisp/algorithms/adjust.h
 @@ -7,6 +7,9 @@
  
  #pragma once
@@ -1922,13 +1919,13 @@ index 49c1f26..1bad556 100644
 +	std::optional<SaturationCurve> saturationCurve_;
  };
  
- } /* namespace ipa::soft::algorithms */
-diff --git a/src/ipa/simple/algorithms/af.cpp b/src/ipa/simple/algorithms/af.cpp
+ } /* namespace ipa::softisp::algorithms */
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
 new file mode 100644
-index 0000000..378908b
+index 0000000..025bd33
 --- /dev/null
-+++ b/src/ipa/simple/algorithms/af.cpp
-@@ -0,0 +1,644 @@
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -0,0 +1,645 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Contrast detect autofocus for the software ISP
@@ -1936,6 +1933,7 @@ index 0000000..378908b
 +
 +#include "af.h"
 +
++#include <span>
 +#include <algorithm>
 +#include <cmath>
 +#include <errno.h>
@@ -1946,13 +1944,13 @@ index 0000000..378908b
 +
 +#include "libcamera/internal/software_isp/swisp_stats.h"
 +
-+#include "simple/ipa_context.h"
++#include "softisp/ipa_context.h"
 +
 +namespace libcamera {
 +
-+LOG_DEFINE_CATEGORY(IPASoftAf)
++LOG_DEFINE_CATEGORY(IPASoftIspAf)
 +
-+namespace ipa::soft::algorithms {
++namespace ipa::softisp::algorithms {
 +
 +/*
 + * Continuous mode: focus grid samples (one per frame while waiting) to wait
@@ -2014,7 +2012,7 @@ index 0000000..378908b
 +{
 +	const auto lens = context.lensControls.find(V4L2_CID_FOCUS_ABSOLUTE);
 +	if (lens == context.lensControls.end()) {
-+		LOG(IPASoftAf, Info) << "No focus lens, autofocus disabled";
++		LOG(IPASoftIspAf, Info) << "No focus lens, autofocus disabled";
 +		return 0;
 +	}
 +
@@ -2023,7 +2021,7 @@ index 0000000..378908b
 +
 +	auto map = tuningData["map"].get<std::vector<double>>();
 +	if (!map || map->size() < 4 || map->size() % 2) {
-+		LOG(IPASoftAf, Error) << "Af needs a map of dioptres and lens positions";
++		LOG(IPASoftIspAf, Error) << "Af needs a map of dioptres and lens positions";
 +		return -EINVAL;
 +	}
 +
@@ -2031,7 +2029,7 @@ index 0000000..378908b
 +	for (unsigned int i = 0; i < map->size(); i += 2) {
 +		if (!map_.empty() && ((*map)[i] <= map_.back().first ||
 +				      (*map)[i + 1] <= map_.back().second)) {
-+			LOG(IPASoftAf, Error) << "Af map must be ascending";
++			LOG(IPASoftIspAf, Error) << "Af map must be ascending";
 +			return -EINVAL;
 +		}
 +		map_.emplace_back((*map)[i], (*map)[i + 1]);
@@ -2072,12 +2070,12 @@ index 0000000..378908b
 +	else if (mode == "continuous")
 +		initialMode_ = controls::AfModeContinuous;
 +	else {
-+		LOG(IPASoftAf, Error) << "Unknown Af mode " << mode;
++		LOG(IPASoftIspAf, Error) << "Unknown Af mode " << mode;
 +		return -EINVAL;
 +	}
 +
 +	if (step_ <= 0.0 || climbStep_ <= 0.0 || region_ <= 0.0 || region_ > 1.0) {
-+		LOG(IPASoftAf, Error) << "Invalid Af tuning parameters";
++		LOG(IPASoftIspAf, Error) << "Invalid Af tuning parameters";
 +		return -EINVAL;
 +	}
 +
@@ -2100,7 +2098,7 @@ index 0000000..378908b
 +	enabled_ = true;
 +	mode_ = initialMode_;
 +
-+	LOG(IPASoftAf, Info)
++	LOG(IPASoftIspAf, Info)
 +		<< "Af: lens " << lensMin_ << "-" << lensMax_
 +		<< ", scan " << toCode(rangeMin_) << "-" << toCode(rangeMax_)
 +		<< " step " << step_ << " dpt, default " << toCode(defaultDioptres_);
@@ -2204,7 +2202,7 @@ index 0000000..378908b
 +	scanStart_ = frame_;
 +	moveLens(context, search_.target());
 +
-+	LOG(IPASoftAf, Debug) << "Scan " << config.min << "-" << config.max
++	LOG(IPASoftIspAf, Debug) << "Scan " << config.min << "-" << config.max
 +			      << " step " << config.step;
 +}
 +
@@ -2227,7 +2225,7 @@ index 0000000..378908b
 +	changeCount_ = 0;
 +	phase_ = mode_ == controls::AfModeContinuous ? Phase::Monitor : Phase::Idle;
 +
-+	LOG(IPASoftAf, Info)
++	LOG(IPASoftIspAf, Info)
 +		<< (result == AfSearch::Result::Done ? "Focused" : "Focus failed")
 +		<< " at " << lensCode_ << " (" << toDioptres(lensCode_)
 +		<< " dpt) after " << frame_ - scanStart_ << " frames";
@@ -2285,7 +2283,7 @@ index 0000000..378908b
 +
 +	/* A change that lasts: two samples in a row and sceneChangeFrames */
 +	if (changeCount_ >= 2 && frame_ - changeSince_ >= sceneChangeFrames_) {
-+		LOG(IPASoftAf, Debug) << "Scene change, refocus";
++		LOG(IPASoftIspAf, Debug) << "Scene change, refocus";
 +		phase_ = Phase::Wait;
 +		levelIndex_ = 0;
 +		exposureWait_ = 0;
@@ -2305,7 +2303,7 @@ index 0000000..378908b
 +{
 +	*window = {};
 +	if (value.type() != ControlTypeRectangle) {
-+		LOG(IPASoftAf, Warning)
++		LOG(IPASoftIspAf, Warning)
 +			<< "AfWindows of type " << value.type() << " ignored";
 +		return false;
 +	}
@@ -2313,7 +2311,7 @@ index 0000000..378908b
 +		*window = value.get<Rectangle>();
 +		return true;
 +	}
-+	const auto list = value.get<Span<const Rectangle>>();
++	const auto list = value.get<std::span<const Rectangle>>();
 +	if (!list.empty())
 +		*window = list[0];
 +
@@ -2339,7 +2337,7 @@ index 0000000..378908b
 +	const int64_t y1 = map(static_cast<int64_t>(window.y) + window.height, analogCrop_.y,
 +			       analogCrop_.height, sensorSize_.height);
 +	if (x1 <= x0 || y1 <= y0) {
-+		LOG(IPASoftAf, Debug) << "AfWindows " << window << " outside the frame, centred region";
++		LOG(IPASoftIspAf, Debug) << "AfWindows " << window << " outside the frame, centred region";
 +		return {};
 +	}
 +
@@ -2469,7 +2467,7 @@ index 0000000..378908b
 +		return;
 +
 +	if (stats->valid && (!stats->afGridWidth || !stats->afGridHeight)) {
-+		LOG(IPASoftAf, Warning) << "No focus statistics, autofocus off";
++		LOG(IPASoftIspAf, Warning) << "No focus statistics, autofocus off";
 +		enabled_ = false;
 +		return;
 +	}
@@ -2489,7 +2487,7 @@ index 0000000..378908b
 +
 +	const bool exposureSteady = !context.activeState.agc.converging;
 +
-+	LOG(IPASoftAf, Debug)
++	LOG(IPASoftIspAf, Debug)
 +		<< "frame " << frame << " lens " << lensCode_
 +		<< " sharpness " << m.sharpness << " level " << m.level
 +		<< (exposureSteady ? "" : " (exposure moving)");
@@ -2570,14 +2568,14 @@ index 0000000..378908b
 +
 +REGISTER_IPA_ALGORITHM(Af, "Af")
 +
-+} /* namespace ipa::soft::algorithms */
++} /* namespace ipa::softisp::algorithms */
 +
 +} /* namespace libcamera */
-diff --git a/src/ipa/simple/algorithms/af.h b/src/ipa/simple/algorithms/af.h
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
 new file mode 100644
-index 0000000..76c9b10
+index 0000000..c4a18c1
 --- /dev/null
-+++ b/src/ipa/simple/algorithms/af.h
++++ b/src/ipa/softisp/algorithms/af.h
 @@ -0,0 +1,118 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
@@ -2599,7 +2597,7 @@ index 0000000..76c9b10
 +
 +namespace libcamera {
 +
-+namespace ipa::soft::algorithms {
++namespace ipa::softisp::algorithms {
 +
 +class Af : public Algorithm
 +{
@@ -2694,14 +2692,14 @@ index 0000000..76c9b10
 +	uint32_t scanStart_ = 0;
 +};
 +
-+} /* namespace ipa::soft::algorithms */
++} /* namespace ipa::softisp::algorithms */
 +
 +} /* namespace libcamera */
-diff --git a/src/ipa/simple/algorithms/af_search.cpp b/src/ipa/simple/algorithms/af_search.cpp
+diff --git a/src/ipa/softisp/algorithms/af_search.cpp b/src/ipa/softisp/algorithms/af_search.cpp
 new file mode 100644
-index 0000000..ba1b8f9
+index 0000000..d45b5e8
 --- /dev/null
-+++ b/src/ipa/simple/algorithms/af_search.cpp
++++ b/src/ipa/softisp/algorithms/af_search.cpp
 @@ -0,0 +1,270 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
@@ -2715,7 +2713,7 @@ index 0000000..ba1b8f9
 +
 +namespace libcamera {
 +
-+namespace ipa::soft::algorithms {
++namespace ipa::softisp::algorithms {
 +
 +AfMeasurement afMeasure(const uint32_t *grid, unsigned int width,
 +			unsigned int height, unsigned int cellSamples,
@@ -2970,14 +2968,14 @@ index 0000000..ba1b8f9
 +	return Result::Move;
 +}
 +
-+} /* namespace ipa::soft::algorithms */
++} /* namespace ipa::softisp::algorithms */
 +
 +} /* namespace libcamera */
-diff --git a/src/ipa/simple/algorithms/af_search.h b/src/ipa/simple/algorithms/af_search.h
+diff --git a/src/ipa/softisp/algorithms/af_search.h b/src/ipa/softisp/algorithms/af_search.h
 new file mode 100644
-index 0000000..415d387
+index 0000000..99f480c
 --- /dev/null
-+++ b/src/ipa/simple/algorithms/af_search.h
++++ b/src/ipa/softisp/algorithms/af_search.h
 @@ -0,0 +1,102 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
@@ -2991,7 +2989,7 @@ index 0000000..415d387
 +
 +namespace libcamera {
 +
-+namespace ipa::soft::algorithms {
++namespace ipa::softisp::algorithms {
 +
 +/*
 + * Sharpness measure of a focus grid: mean squared difference between
@@ -3078,13 +3076,13 @@ index 0000000..415d387
 +	int dir_ = 1;
 +};
 +
-+} /* namespace ipa::soft::algorithms */
++} /* namespace ipa::softisp::algorithms */
 +
 +} /* namespace libcamera */
-diff --git a/src/ipa/simple/algorithms/agc.cpp b/src/ipa/simple/algorithms/agc.cpp
-index 50ead42..68e1696 100644
---- a/src/ipa/simple/algorithms/agc.cpp
-+++ b/src/ipa/simple/algorithms/agc.cpp
+diff --git a/src/ipa/softisp/algorithms/agc.cpp b/src/ipa/softisp/algorithms/agc.cpp
+index 50ead42..71d1cbf 100644
+--- a/src/ipa/softisp/algorithms/agc.cpp
++++ b/src/ipa/softisp/algorithms/agc.cpp
 @@ -11,6 +11,7 @@
  #include <cmath>
  #include <errno.h>
@@ -3093,6 +3091,18 @@ index 50ead42..68e1696 100644
  
  #include <linux/v4l2-controls.h>
  
+@@ -20,9 +21,9 @@
+ 
+ namespace libcamera {
+ 
+-LOG_DEFINE_CATEGORY(IPASoftExposure)
++LOG_DEFINE_CATEGORY(IPASoftIspExposure)
+ 
+-namespace ipa::soft::algorithms {
++namespace ipa::softisp::algorithms {
+ 
+ /*
+  * The number of bins to use for the optimal exposure calculations.
 @@ -64,9 +65,14 @@ static constexpr float kExpProportionalGain = 0.04;
   */
  static constexpr float kExpMaxStep = 0.15;
@@ -3163,7 +3173,7 @@ index 50ead42..68e1696 100644
 +	if (exposureTarget_ && tuningData.contains("exposureTolerance")) {
 +		const double stops = tuningData["exposureTolerance"].get<double>(0.0);
 +		if (!(stops >= 0.01 && stops <= 1.0)) {
-+			LOG(IPASoftExposure, Error) << "Invalid Agc exposureTolerance";
++			LOG(IPASoftIspExposure, Error) << "Invalid Agc exposureTolerance";
 +			return -EINVAL;
 +		}
 +		/* The error is in half stops */
@@ -3174,7 +3184,7 @@ index 50ead42..68e1696 100644
 +	if (metering == "zones") {
 +		zoneMetering_ = true;
 +	} else if (metering != "histogram") {
-+		LOG(IPASoftExposure, Error) << "Unknown Agc metering " << metering;
++		LOG(IPASoftIspExposure, Error) << "Unknown Agc metering " << metering;
 +		return -EINVAL;
 +	}
 +
@@ -3182,7 +3192,7 @@ index 50ead42..68e1696 100644
 +		auto w = tuningData["channelWeights"].get<std::vector<double>>();
 +		if (!w || w->size() != 3 || !((*w)[0] >= 0 && (*w)[1] >= 0 && (*w)[2] >= 0) ||
 +		    (*w)[0] + (*w)[1] + (*w)[2] <= 0.0) {
-+			LOG(IPASoftExposure, Error) << "Invalid Agc channelWeights";
++			LOG(IPASoftIspExposure, Error) << "Invalid Agc channelWeights";
 +			return -EINVAL;
 +		}
 +		channelWeights_ = { (*w)[0], (*w)[1], (*w)[2] };
@@ -3196,7 +3206,7 @@ index 50ead42..68e1696 100644
 +				total += v >= 0.0 ? v : -1e9;
 +		}
 +		if (!w || !(total > 0.0)) {
-+			LOG(IPASoftExposure, Error) << "Invalid Agc zoneWeights (25 values, not negative)";
++			LOG(IPASoftIspExposure, Error) << "Invalid Agc zoneWeights (25 values, not negative)";
 +			return -EINVAL;
 +		}
 +		std::copy(w->begin(), w->end(), zoneWeights_.begin());
@@ -3208,7 +3218,7 @@ index 50ead42..68e1696 100644
 +	if (range) {
 +		if (range->size() != 2 || !((*range)[0] >= 0.0 && (*range)[0] < (*range)[1] &&
 +					    (*range)[1] <= 1.0)) {
-+			LOG(IPASoftExposure, Error) << "Invalid Agc meteringRange";
++			LOG(IPASoftIspExposure, Error) << "Invalid Agc meteringRange";
 +			return -EINVAL;
 +		}
 +		meterLow_ = (*range)[0];
@@ -3219,28 +3229,29 @@ index 50ead42..68e1696 100644
  	    maxExposureFactor_ < 1.0 ||
  	    (minGainStep_ && *minGainStep_ <= 0.0) ||
 -	    (extensionGain_ && *extensionGain_ < 1.0)) {
+-		LOG(IPASoftExposure, Error) << "Invalid Agc tuning parameters";
 +	    (extensionGain_ && *extensionGain_ < 1.0) ||
 +	    (exposureTarget_ && (*exposureTarget_ <= 0.0 || *exposureTarget_ >= 1.0)) ||
 +	    !(maxDigitalGain_ >= 1.0 && maxDigitalGain_ <= 64.0) ||
 +	    (exposureSpeed_ && !(*exposureSpeed_ > 0.0 && *exposureSpeed_ <= 1.0)) ||
 +	    !(maxExposureStep_ > 0.0 && maxExposureStep_ <= 4.0)) {
- 		LOG(IPASoftExposure, Error) << "Invalid Agc tuning parameters";
- 		return -EINVAL;
- 	}
- 
++		LOG(IPASoftIspExposure, Error) << "Invalid Agc tuning parameters";
++		return -EINVAL;
++	}
++
 +	if (maxDigitalGain_ > 1.0 && !exposureTarget_) {
-+		LOG(IPASoftExposure, Warning)
++		LOG(IPASoftIspExposure, Warning)
 +			<< "Agc maxDigitalGain needs exposureTarget, ignored";
 +		maxDigitalGain_ = 1.0;
 +	}
 +
 +	if (zoneMetering_ && !exposureTarget_) {
-+		LOG(IPASoftExposure, Error) << "Agc zone metering needs exposureTarget";
-+		return -EINVAL;
-+	}
-+
++		LOG(IPASoftIspExposure, Error) << "Agc zone metering needs exposureTarget";
+ 		return -EINVAL;
+ 	}
+ 
 +	if ((exposureSpeed_ || range) && !exposureTarget_) {
-+		LOG(IPASoftExposure, Warning)
++		LOG(IPASoftIspExposure, Warning)
 +			<< "Agc exposureSpeed and meteringRange need exposureTarget, ignored";
 +		exposureSpeed_.reset();
 +		meterLow_ = 0.0;
@@ -3260,7 +3271,13 @@ index 50ead42..68e1696 100644
  	agc.exposureMaxExtended = agc.exposureMax;
  	agc.extensionGain = agc.againMax;
  	agc.vblankEnabled = false;
-@@ -139,30 +265,293 @@ int Agc::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+@@ -134,35 +260,298 @@ int Agc::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ 		}
+ 	}
+ 
+-	LOG(IPASoftExposure, Info)
++	LOG(IPASoftIspExposure, Info)
+ 		<< "Agc: step " << proportionalGain_ << "/" << maxStep_
  		<< ", min gain step " << agc.againMinStep
  		<< ", exposure up to " << agc.exposureMaxExtended
  		<< " (" << agc.exposureMax << " at the default frame length)"
@@ -3346,7 +3363,7 @@ index 50ead42..68e1696 100644
 +
 +	const double black = context.activeState.blc.level;
 +	const double range = 255.0 - black;
-+	const RGB<float> &gains = context.activeState.awb.gains;
++	const RGB<double> &gains = context.activeState.awb.automatic.gains;
 +	const double channelTotal = channelWeights_[0] + channelWeights_[1] + channelWeights_[2];
 +	double sum = 0.0;
 +	double weights = 0.0;
@@ -3478,14 +3495,16 @@ index 50ead42..68e1696 100644
 + * back once it is done, restoring the order of regulate().
 + */
 +void Agc::rebalanceForAf(IPAContext &context, IPAFrameContext &frameContext)
-+{
-+	const auto &agc = context.configuration.agc;
-+	int32_t &exposure = frameContext.sensor.exposure;
-+	double &again = frameContext.sensor.gain;
-+
+ {
+ 	const auto &agc = context.configuration.agc;
+ 	int32_t &exposure = frameContext.sensor.exposure;
+ 	double &again = frameContext.sensor.gain;
+ 
+-	double error = kExposureOptimal - exposureMSV;
 +	if (agc.exposureMaxExtended <= agc.exposureMax || exposure <= 0 || again <= 0.0)
 +		return;
-+
+ 
+-	if (std::abs(error) <= kExposureSatisfactory)
 +	if (context.activeState.af.busy && exposure > agc.exposureMax) {
 +		const double gain = std::min(again * exposure / agc.exposureMax, agc.againMax);
 +		const int32_t next = std::clamp<int32_t>(std::lround(exposure * again / gain),
@@ -3499,23 +3518,22 @@ index 50ead42..68e1696 100644
 +		again = std::max(again * exposure / next, agc.againMin);
 +		exposure = next;
 +	} else {
-+		return;
+ 		return;
 +	}
 +
 +	context.activeState.agc.exposure = exposure;
 +	context.activeState.agc.again = again;
-+	LOG(IPASoftExposure, Debug)
++	LOG(IPASoftIspExposure, Debug)
 +		<< (context.activeState.af.busy ? "Autofocus" : "Autofocus done")
 +		<< ": exposure " << exposure << " gain " << again;
 +}
 +
 +void Agc::regulate(IPAContext &context, IPAFrameContext &frameContext, double error)
- {
- 	const auto &agc = context.configuration.agc;
- 	int32_t &exposure = frameContext.sensor.exposure;
- 	double &again = frameContext.sensor.gain;
- 
--	double error = kExposureOptimal - exposureMSV;
++{
++	const auto &agc = context.configuration.agc;
++	int32_t &exposure = frameContext.sensor.exposure;
++	double &again = frameContext.sensor.gain;
++
 +	if (std::abs(error) <= tolerance_)
 +		return;
 +
@@ -3523,15 +3541,14 @@ index 50ead42..68e1696 100644
 +	const int32_t exposureLimit = afFrameRate_ && context.activeState.af.busy
 +					      ? std::max(agc.exposureMax, exposure)
 +					      : agc.exposureMaxExtended;
- 
--	if (std::abs(error) <= kExposureSatisfactory)
++
 +	if (exposureSpeed_) {
 +		regulateCascade(context, frameContext, factor);
-+		LOG(IPASoftExposure, Debug)
++		LOG(IPASoftIspExposure, Debug)
 +			<< "error " << error << " factor " << factor
 +			<< " exp " << exposure << " again " << again
 +			<< " digital gain " << context.activeState.agc.digitalGain;
- 		return;
++		return;
 +	}
  
  	/*
@@ -3548,7 +3565,7 @@ index 50ead42..68e1696 100644
 +	double &digitalGain = context.activeState.agc.digitalGain;
 +	if (factor < 1.0f && digitalGain > 1.0) {
 +		digitalGain = std::max(digitalGain * factor, 1.0);
-+		LOG(IPASoftExposure, Debug)
++		LOG(IPASoftIspExposure, Debug)
 +			<< "error " << error << " factor " << factor
 +			<< " digital gain " << digitalGain;
 +		return;
@@ -3556,7 +3573,7 @@ index 50ead42..68e1696 100644
 +	if (factor > 1.0f && maxDigitalGain_ > 1.0 &&
 +	    exposure >= exposureLimit && again >= agc.againMax) {
 +		digitalGain = std::min(digitalGain * factor, maxDigitalGain_);
-+		LOG(IPASoftExposure, Debug)
++		LOG(IPASoftIspExposure, Debug)
 +			<< "error " << error << " factor " << factor
 +			<< " digital gain " << digitalGain;
 +		return;
@@ -3586,9 +3603,10 @@ index 50ead42..68e1696 100644
  	context.activeState.agc.exposure = exposure;
  	context.activeState.agc.again = again;
  
- 	LOG(IPASoftExposure, Debug)
+-	LOG(IPASoftExposure, Debug)
 -		<< "exposureMSV " << exposureMSV
 -		<< " error " << error << " factor " << factor
++	LOG(IPASoftIspExposure, Debug)
 +		<< "error " << error << " factor " << factor
  		<< " exp " << exposure << " again " << again;
  }
@@ -3615,7 +3633,7 @@ index 50ead42..68e1696 100644
 +
 +		/* The statistics are taken before the digital gain */
 +		const double mean = std::max(metered * context.activeState.agc.digitalGain, 1e-4);
-+		LOG(IPASoftExposure, Debug)
++		LOG(IPASoftIspExposure, Debug)
 +			<< "zone mean " << mean << " target " << *exposureTarget_
 +			<< " exposure " << frameContext.sensor.exposure
 +			<< " gain " << frameContext.sensor.gain
@@ -3627,14 +3645,30 @@ index 50ead42..68e1696 100644
  	/*
  	 * Calculate Mean Sample Value (MSV) according to formula from:
  	 * https://www.araa.asn.au/acra/acra2007/papers/paper84final.pdf
-@@ -288,7 +696,40 @@ void Agc::process(IPAContext &context,
+@@ -271,7 +679,7 @@ void Agc::process(IPAContext &context,
+ 	unsigned int num = 0;
+ 
+ 	if (yHistValsPerBin == 0) {
+-		LOG(IPASoftExposure, Debug)
++		LOG(IPASoftIspExposure, Debug)
+ 			<< "Not adjusting exposure due to insufficient histogram data";
+ 		return;
+ 	}
+@@ -282,17 +690,50 @@ void Agc::process(IPAContext &context,
+ 	}
+ 
+ 	for (unsigned int i = 0; i < kExposureBinsCount; i++) {
+-		LOG(IPASoftExposure, Debug) << i << ": " << exposureBins[i];
++		LOG(IPASoftIspExposure, Debug) << i << ": " << exposureBins[i];
+ 		denom += exposureBins[i];
+ 		num += exposureBins[i] * (i + 1);
  	}
  
  	float exposureMSV = (denom == 0 ? 0 : static_cast<float>(num) / denom);
 -	updateExposure(context, frameContext, exposureMSV);
 +
 +	if (!exposureTarget_) {
-+		LOG(IPASoftExposure, Debug) << "exposureMSV " << exposureMSV;
++		LOG(IPASoftIspExposure, Debug) << "exposureMSV " << exposureMSV;
 +		updateExposure(context, frameContext, kExposureOptimal - exposureMSV);
 +		return;
 +	}
@@ -3646,7 +3680,7 @@ index 50ead42..68e1696 100644
 +
 +	/* The statistics are taken before the digital gain */
 +	const double mean = std::max(metered * context.activeState.agc.digitalGain, 1e-4);
-+	LOG(IPASoftExposure, Debug)
++	LOG(IPASoftIspExposure, Debug)
 +		<< "mean " << mean << " target " << *exposureTarget_
 +		<< " exposure " << frameContext.sensor.exposure
 +		<< " gain " << frameContext.sensor.gain
@@ -3669,11 +3703,16 @@ index 50ead42..68e1696 100644
  }
  
  REGISTER_IPA_ALGORITHM(Agc, "Agc")
-diff --git a/src/ipa/simple/algorithms/agc.h b/src/ipa/simple/algorithms/agc.h
-index 82a3360..02c92c9 100644
---- a/src/ipa/simple/algorithms/agc.h
-+++ b/src/ipa/simple/algorithms/agc.h
-@@ -7,8 +7,11 @@
+ 
+-} /* namespace ipa::soft::algorithms */
++} /* namespace ipa::softisp::algorithms */
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/softisp/algorithms/agc.h b/src/ipa/softisp/algorithms/agc.h
+index 82a3360..8295498 100644
+--- a/src/ipa/softisp/algorithms/agc.h
++++ b/src/ipa/softisp/algorithms/agc.h
+@@ -7,13 +7,16 @@
  
  #pragma once
  
@@ -3685,7 +3724,13 @@ index 82a3360..02c92c9 100644
  #include "algorithm.h"
  
  namespace libcamera {
-@@ -23,19 +26,48 @@ public:
+ 
+-namespace ipa::soft::algorithms {
++namespace ipa::softisp::algorithms {
+ 
+ class Agc : public Algorithm
+ {
+@@ -23,21 +26,50 @@ public:
  
  	int init(IPAContext &context, const ValueNode &tuningData) override;
  	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
@@ -3734,410 +3779,55 @@ index 82a3360..02c92c9 100644
 +	}();
  };
  
- } /* namespace ipa::soft::algorithms */
-diff --git a/src/ipa/simple/algorithms/awb.cpp b/src/ipa/simple/algorithms/awb.cpp
-index 05155c8..d2c70ea 100644
---- a/src/ipa/simple/algorithms/awb.cpp
-+++ b/src/ipa/simple/algorithms/awb.cpp
-@@ -7,13 +7,17 @@
+-} /* namespace ipa::soft::algorithms */
++} /* namespace ipa::softisp::algorithms */
  
- #include "awb.h"
- 
-+#include <algorithm>
-+#include <cmath>
- #include <numeric>
- #include <stdint.h>
-+#include <string>
- 
- #include <libcamera/base/log.h>
- 
- #include <libcamera/control_ids.h>
- 
-+#include "libipa/awb_bayes.h"
- #include "libipa/colours.h"
- #include "simple/ipa_context.h"
- 
-@@ -23,15 +27,164 @@ LOG_DEFINE_CATEGORY(IPASoftAwb)
- 
- namespace ipa::soft::algorithms {
- 
-+namespace {
-+
-+/* Initial colour temperature of the search along the curve */
-+constexpr double kDefaultColourTemperature = 5000.0;
-+
-+/*
-+ * Statistics for the search along the colour temperature curve: the means of
-+ * the colour channels above the black level, grey world like, as the rkisp1
-+ * IPA does with its single AWB window.
-+ */
-+class SoftAwbStats final : public AwbStats
-+{
-+public:
-+	SoftAwbStats(const RGB<double> &rgbMeans, bool whitePoint)
-+		: rgbMeans_(rgbMeans), whitePoint_(whitePoint)
-+	{
-+		rg_ = rgbMeans_.r() / rgbMeans_.g();
-+		bg_ = rgbMeans_.b() / rgbMeans_.g();
-+	}
-+
-+	double computeColourError(const RGB<double> &gains) const override
-+	{
-+		/*
-+		 * Either the relative error of the corrected means (as rkisp1),
-+		 * or the distance of the measured white point R/G, B/G from the
-+		 * white point of the gains, the space the curve is given in.
-+		 */
-+		const double deltaR = whitePoint_ ? 1.0 / gains.r() - rg_ : gains.r() * rg_ - 1.0;
-+		const double deltaB = whitePoint_ ? 1.0 / gains.b() - bg_ : gains.b() * bg_ - 1.0;
-+
-+		return deltaR * deltaR + deltaB * deltaB;
-+	}
-+
-+	RGB<double> rgbMeans() const override
-+	{
-+		return rgbMeans_;
-+	}
-+
-+private:
-+	RGB<double> rgbMeans_;
-+	bool whitePoint_;
-+	double rg_;
-+	double bg_;
-+};
-+
-+} /* namespace */
-+
-+/**
-+ * \brief Read the optional tuning parameters
-+ *
-+ * Without parameters the gains come from the grey world of the statistics,
-+ * limited to 4.0. With "algorithm: bayes" the gains are searched along a curve
-+ * of colour gains over the colour temperature (libipa AwbBayes, tuning keys
-+ * colourGains, priors, AwbMode, transversePos, transverseNeg as for rkisp1):
-+ * only plausible light sources result, and the colour temperature handed to
-+ * the Ccm algorithm is the one of the curve. As the software ISP measures no
-+ * lux the prior of the lowest lux entry applies.
-+ *
-+ * - speed: share of a new result taken per statistics frame (0.0 to 1.0,
-+ *   default 1.0), smooths the gains and the colour temperature
-+ * - minMean: smallest mean of a colour channel above the black level, on
-+ *   the 8-bit scale, below which the gains are kept (default 2.0)
-+ * - colourError (curve search): "gains" (default, relative error of the
-+ *   corrected means, as rkisp1) or "whitepoint" (distance of the measured
-+ *   R/G, B/G from the white point of the curve)
-+ * - statistics (curve search): "mean" (default, the whole statistics window)
-+ *   or "zones": only the zones of the statistics zone grid whose white point
-+ *   lies within greyDistance (default 0.02, in R/G and B/G) of the curve and
-+ *   that are neither dark (minMean) nor near saturation count, so that
-+ *   coloured surfaces do not pull the estimate along the curve; without such
-+ *   zones the whole window is used
-+ */
-+int Awb::init(IPAContext &context, const ValueNode &tuningData)
-+{
-+	speed_ = tuningData["speed"].get<double>(1.0);
-+	minMean_ = tuningData["minMean"].get<double>(2.0);
-+	if (!(speed_ > 0.0 && speed_ <= 1.0) || !(minMean_ >= 0.0)) {
-+		LOG(IPASoftAwb, Error) << "Invalid Awb speed or minMean";
-+		return -EINVAL;
-+	}
-+
-+	const std::string algorithm = tuningData["algorithm"].get<std::string>("grey");
-+	if (algorithm == "grey")
-+		return 0;
-+
-+	if (algorithm != "bayes") {
-+		LOG(IPASoftAwb, Error) << "Unknown Awb algorithm " << algorithm;
-+		return -EINVAL;
-+	}
-+
-+	curve_ = std::make_unique<AwbBayes>();
-+	int ret = curve_->init(tuningData);
-+	if (ret) {
-+		LOG(IPASoftAwb, Error) << "Awb: invalid colour temperature curve";
-+		return ret;
-+	}
-+
-+	const std::string error = tuningData["colourError"].get<std::string>("gains");
-+	const std::string statistics = tuningData["statistics"].get<std::string>("mean");
-+	greyDistance_ = tuningData["greyDistance"].get<double>(0.02);
-+	if ((error != "gains" && error != "whitepoint") ||
-+	    (statistics != "mean" && statistics != "zones") || !(greyDistance_ > 0.0)) {
-+		LOG(IPASoftAwb, Error) << "Invalid Awb colourError, statistics or greyDistance";
-+		return -EINVAL;
-+	}
-+	whitePointError_ = error == "whitepoint";
-+	zones_ = statistics == "zones";
-+
-+	/* White points along the curve for the zone selection */
-+	whitePoints_.clear();
-+	double ctMin = 1e9, ctMax = 0.0;
-+	for (const ValueNode &p : tuningData["colourGains"].asList()) {
-+		const double ct = p["ct"].get<double>(0.0);
-+		ctMin = std::min(ctMin, ct);
-+		ctMax = std::max(ctMax, ct);
-+	}
-+	for (double ct = ctMin; ct <= ctMax; ct += 10.0) {
-+		auto g = curve_->gainsFromColourTemperature(ct);
-+		if (g && g->r() > 0.0 && g->b() > 0.0)
-+			whitePoints_.push_back({ 1.0 / g->r(), 1.0 / g->b() });
-+	}
-+
-+	for (const auto &[id, info] : curve_->controls())
-+		context.ctrlMap[id] = info;
-+
-+	LOG(IPASoftAwb, Info) << "Awb: search along the colour temperature curve";
-+
-+	return 0;
-+}
-+
- int Awb::configure(IPAContext &context,
- 		   [[maybe_unused]] const IPAConfigInfo &configInfo)
- {
- 	auto &gains = context.activeState.awb.gains;
- 	gains = { { 1.0, 1.0, 1.0 } };
-+	context.activeState.awb.temperatureK = 0;
-+
-+	if (curve_) {
-+		auto start = curve_->gainsFromColourTemperature(kDefaultColourTemperature);
-+		if (start) {
-+			gains = { { static_cast<float>(start->r()), 1.0f,
-+				    static_cast<float>(start->b()) } };
-+			context.activeState.awb.temperatureK = kDefaultColourTemperature;
-+		}
-+	}
- 
- 	return 0;
- }
- 
-+void Awb::queueRequest([[maybe_unused]] IPAContext &context,
-+		       [[maybe_unused]] const uint32_t frame,
-+		       [[maybe_unused]] IPAFrameContext &frameContext,
-+		       const ControlList &controls)
-+{
-+	if (curve_)
-+		curve_->handleControls(controls);
-+}
-+
- void Awb::prepare(IPAContext &context,
- 		  [[maybe_unused]] const uint32_t frame,
- 		  IPAFrameContext &frameContext,
-@@ -43,6 +196,51 @@ void Awb::prepare(IPAContext &context,
- 	params->gains = gains;
- }
- 
-+/*
-+ * Sum of the zones near the curve; leaves \a means unchanged and returns 0
-+ * if there are none
-+ */
-+unsigned int Awb::greyZoneMeans(const SwIspStats *stats, double black, RGB<double> &means) const
-+{
-+	RGB<double> sum({ 0.0, 0.0, 0.0 });
-+	uint64_t count = 0;
-+	unsigned int zones = 0;
-+
-+	for (unsigned int i = 0; i < SwIspStats::kZones * SwIspStats::kZones; i++) {
-+		const uint32_t n = stats->zoneCount[i];
-+		if (!n)
-+			continue;
-+
-+		RGB<double> m;
-+		for (unsigned int c = 0; c < 3; c++)
-+			m[c] = stats->zoneSum[i][c] / static_cast<double>(n) - black;
-+
-+		/* Dark zones are noise, bright ones may be clipped in a channel */
-+		const double lo = std::min({ m.r(), m.g(), m.b() });
-+		const double hi = std::max({ m.r(), m.g(), m.b() });
-+		if (lo < minMean_ || hi > 0.9 * (255.0 - black))
-+			continue;
-+
-+		const double r = m.r() / m.g();
-+		const double b = m.b() / m.g();
-+		double best = 1e9;
-+		for (const auto &[wr, wb] : whitePoints_)
-+			best = std::min(best, (wr - r) * (wr - r) + (wb - b) * (wb - b));
-+		if (best > greyDistance_ * greyDistance_)
-+			continue;
-+
-+		sum += m * static_cast<double>(n);
-+		count += n;
-+		zones++;
-+	}
-+
-+	if (!zones || !count)
-+		return 0;
-+
-+	means = sum / static_cast<double>(count);
-+	return zones;
-+}
-+
- void Awb::process(IPAContext &context,
- 		  [[maybe_unused]] const uint32_t frame,
- 		  IPAFrameContext &frameContext,
-@@ -54,6 +252,8 @@ void Awb::process(IPAContext &context,
- 
- 	metadata.set(controls::ColourGains, { frameContext.gains.r(),
- 					      frameContext.gains.b() });
-+	if (context.activeState.awb.temperatureK)
-+		metadata.set(controls::ColourTemperature, context.activeState.awb.temperatureK);
- 
- 	if (!stats->valid)
- 		return;
-@@ -73,19 +273,55 @@ void Awb::process(IPAContext &context,
- 	 */
- 	const RGB<uint64_t> sum = stats->sum_.max(offset + minValid) - offset;
- 
--	/*
--	 * Calculate red and blue gains for AWB.
--	 * Clamp max gain at 4.0, this also avoids 0 division.
--	 */
- 	auto &gains = context.activeState.awb.gains;
--	gains = { {
--		sum.r() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.r(),
--		1.0,
--		sum.b() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.b(),
--	} };
--
--	RGB<double> rgbGains{ { 1 / gains.r(), 1 / gains.g(), 1 / gains.b() } };
--	context.activeState.awb.temperatureK = estimateCCT(rgbGains);
-+
-+	if (curve_) {
-+		/* Means on the 8-bit scale, over the sampled pixels */
-+		const double n = std::max<uint64_t>(nPixels, 1);
-+		const RGB<double> means{ { sum.r() / n, sum.g() / n, sum.b() / n } };
-+
-+		if (means.r() < minMean_ || means.g() < minMean_ || means.b() < minMean_) {
-+			LOG(IPASoftAwb, Debug) << "Too dark for Awb, means " << means;
-+			return;
-+		}
-+
-+		RGB<double> measured = means;
-+		unsigned int greyZones = 0;
-+		if (zones_)
-+			greyZones = greyZoneMeans(stats, blackLevel, measured);
-+
-+		AwbResult result = curve_->calculateAwb(SoftAwbStats(measured, whitePointError_), 0);
-+		const double ct = context.activeState.awb.temperatureK
-+					  ? speed_ * result.colourTemperature +
-+						    (1.0 - speed_) * context.activeState.awb.temperatureK
-+					  : result.colourTemperature;
-+		for (unsigned int i = 0; i < 3; i++)
-+			gains[i] = static_cast<float>(speed_ * result.gains[i] +
-+						      (1.0 - speed_) * gains[i]);
-+		context.activeState.awb.temperatureK = std::lround(ct);
-+		LOG(IPASoftAwb, Debug)
-+			<< "means " << measured << " (" << greyZones << " grey zones) curve gains "
-+			<< result.gains
-+			<< " ct " << result.colourTemperature << " -> gains " << gains
-+			<< " ct " << context.activeState.awb.temperatureK;
-+	} else {
-+		/*
-+		 * Calculate red and blue gains for AWB.
-+		 * Clamp max gain at 4.0, this also avoids 0 division.
-+		 */
-+		RGB<float> grey{ {
-+			sum.r() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.r(),
-+			1.0,
-+			sum.b() <= sum.g() / 4 ? 4.0f : static_cast<float>(sum.g()) / sum.b(),
-+		} };
-+		gains = speed_ < 1.0 ? grey * static_cast<float>(speed_) +
-+					       gains * static_cast<float>(1.0 - speed_)
-+				     : grey;
-+
-+		RGB<double> rgbGains{ { 1 / gains.r(), 1 / gains.g(), 1 / gains.b() } };
-+		context.activeState.awb.temperatureK = estimateCCT(rgbGains);
-+	}
-+
- 	metadata.set(controls::ColourTemperature, context.activeState.awb.temperatureK);
- 
- 	LOG(IPASoftAwb, Debug)
-diff --git a/src/ipa/simple/algorithms/awb.h b/src/ipa/simple/algorithms/awb.h
-index ad993f3..4787a19 100644
---- a/src/ipa/simple/algorithms/awb.h
-+++ b/src/ipa/simple/algorithms/awb.h
-@@ -7,6 +7,15 @@
- 
- #pragma once
- 
-+#include <memory>
-+#include <utility>
-+#include <vector>
-+
-+#include "libcamera/internal/software_isp/swisp_stats.h"
-+#include "libcamera/internal/vector.h"
-+
-+#include "libipa/awb.h"
-+
- #include "algorithm.h"
- 
- namespace libcamera {
-@@ -19,7 +28,11 @@ public:
- 	Awb() = default;
- 	~Awb() = default;
- 
-+	int init(IPAContext &context, const ValueNode &tuningData) override;
- 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
-+	void queueRequest(IPAContext &context, const uint32_t frame,
-+			  IPAFrameContext &frameContext,
-+			  const ControlList &controls) override;
- 	void prepare(IPAContext &context,
- 		     const uint32_t frame,
- 		     IPAFrameContext &frameContext,
-@@ -29,6 +42,19 @@ public:
- 		     IPAFrameContext &frameContext,
- 		     const SwIspStats *stats,
- 		     ControlList &metadata) override;
-+
-+private:
-+	unsigned int greyZoneMeans(const SwIspStats *stats, double black,
-+				   RGB<double> &means) const;
-+
-+	/* Search along the colour temperature curve, nullptr for grey world */
-+	std::unique_ptr<AwbAlgorithm> curve_;
-+	double speed_ = 1.0;
-+	double minMean_ = 2.0;
-+	bool whitePointError_ = false;
-+	bool zones_ = false;
-+	double greyDistance_ = 0.02;
-+	std::vector<std::pair<double, double>> whitePoints_;
- };
- 
- } /* namespace ipa::soft::algorithms */
-diff --git a/src/ipa/simple/algorithms/meson.build b/src/ipa/simple/algorithms/meson.build
-index 73c6372..2fb3173 100644
---- a/src/ipa/simple/algorithms/meson.build
-+++ b/src/ipa/simple/algorithms/meson.build
+ } /* namespace libcamera */
+diff --git a/src/ipa/softisp/algorithms/meson.build b/src/ipa/softisp/algorithms/meson.build
+index d98f4b1..cf1b9d9 100644
+--- a/src/ipa/softisp/algorithms/meson.build
++++ b/src/ipa/softisp/algorithms/meson.build
 @@ -2,6 +2,8 @@
  
- soft_simple_ipa_algorithms = files([
+ softisp_ipa_algorithms = files([
      'adjust.cpp',
 +    'af.cpp',
 +    'af_search.cpp',
      'awb.cpp',
      'agc.cpp',
      'blc.cpp',
-diff --git a/src/ipa/simple/ipa_context.h b/src/ipa/simple/ipa_context.h
-index 115a64e..3ad1624 100644
---- a/src/ipa/simple/ipa_context.h
-+++ b/src/ipa/simple/ipa_context.h
-@@ -50,7 +50,13 @@ struct IPAActiveState {
- 	struct {
- 		int32_t exposure;
- 		double again;
+diff --git a/src/ipa/softisp/ipa_context.h b/src/ipa/softisp/ipa_context.h
+index 1280f3e..e40179d 100644
+--- a/src/ipa/softisp/ipa_context.h
++++ b/src/ipa/softisp/ipa_context.h
+@@ -55,11 +55,21 @@ struct IPASessionConfiguration {
+ struct IPAActiveState {
+ 	ipa::awb::ActiveState awb;
+ 	ipa::ccm::ActiveState ccm;
+-	ipa::agc::ActiveState agc;
++	struct {
++		int32_t exposure;
++		double again;
 +		double digitalGain;
- 		bool valid;
++		bool valid;
 +		/*
 +		 * The last regulation step changed exposure, gain or digital
 +		 * gain: the image level is still moving
 +		 */
 +		bool converging;
- 	} agc;
++	} agc;
  
  	struct {
-@@ -72,6 +78,13 @@ struct IPAActiveState {
- 		std::optional<float> contrast;
- 		std::optional<float> saturation;
+ 		uint8_t level;
+-		uint32_t lastExposure;
++		int32_t lastExposure;
+ 		double lastGain;
+ 	} blc;
+ 
+@@ -73,18 +83,26 @@ struct IPAActiveState {
  	} knobs;
+ 
+ 	ipa::lsc::ActiveState lsc;
 +	struct {
 +		/* Lens position in driver units, sent when update is set */
 +		int32_t lensPosition;
@@ -4148,29 +3838,36 @@ index 115a64e..3ad1624 100644
  };
  
  struct IPAFrameContext : public FrameContext {
-@@ -83,6 +96,7 @@ struct IPAFrameContext : public FrameContext {
+ 	ipa::awb::FrameContext awb;
+ 	ipa::ccm::FrameContext ccm;
+-	ipa::agc::FrameContext agc;
+ 
+ 	struct {
+-		uint32_t exposure;
++		int32_t exposure;
+ 		double gain;
  	} sensor;
  
- 	RGB<float> gains;
 +	double digitalGain;
- 
++
  	float gamma;
  	std::optional<float> contrast;
-@@ -101,6 +115,8 @@ struct IPAContext {
- 	FCQueue<IPAFrameContext> frameContexts;
- 	ControlInfoMap::Map ctrlMap;
+ 	std::optional<float> saturation;
+@@ -107,6 +125,8 @@ struct IPAContext {
  	bool ccmEnabled = false;
+ 	bool lscEnabled = false;
+ 	ipa::lsc::ActiveState lsc;
 +	/* Controls of the focus lens, empty without a lens */
 +	ControlInfoMap lensControls;
  };
  
- } /* namespace ipa::soft */
-diff --git a/src/ipa/simple/soft_simple.cpp b/src/ipa/simple/soft_simple.cpp
-index f219d25..ca7e2e5 100644
---- a/src/ipa/simple/soft_simple.cpp
-+++ b/src/ipa/simple/soft_simple.cpp
+ } /* namespace ipa::softisp */
+diff --git a/src/ipa/softisp/softisp.cpp b/src/ipa/softisp/softisp.cpp
+index 2fcb741..a7e36a9 100644
+--- a/src/ipa/softisp/softisp.cpp
++++ b/src/ipa/softisp/softisp.cpp
 @@ -5,8 +5,12 @@
-  * Simple Software Image Processing Algorithm module
+  * Software ISP Image Processing Algorithm module
   */
  
 +#include <algorithm>
@@ -4182,15 +3879,15 @@ index f219d25..ca7e2e5 100644
  #include <sys/mman.h>
  
  #include <linux/v4l2-controls.h>
-@@ -56,6 +60,7 @@ public:
+@@ -57,6 +61,7 @@ public:
  		 const SharedFD &fdParams,
  		 const IPACameraSensorInfo &sensorInfo,
  		 const ControlInfoMap &sensorControls,
 +		 const ControlInfoMap &lensControls,
  		 ControlInfoMap *ipaControls,
- 		 bool *ccmEnabled) override;
- 	int configure(const IPAConfigInfo &configInfo) override;
-@@ -74,8 +79,25 @@ protected:
+ 		 bool *ccmEnabled,
+ 		 bool *lscEnabled) override;
+@@ -77,10 +82,25 @@ protected:
  private:
  	void updateExposure(double exposureMSV);
  
@@ -4199,6 +3896,8 @@ index f219d25..ca7e2e5 100644
 +
  	DebayerParams *params_;
  	SwIspStats *stats_;
+-
+-	/* Local parameter storage */
 +	/* Copy of the statistics of the frame being processed */
 +	SwIspStats statsCopy_;
 +	unsigned int missedStats_ = 0;
@@ -4212,27 +3911,41 @@ index f219d25..ca7e2e5 100644
 +	unsigned int statsLinePairStep_ = 0;
 +	unsigned int statsBlockStep_ = 0;
 +	unsigned int settledCount_ = 0;
-+	RGB<float> lastGains_ = RGB<float>({ 0.0, 0.0, 0.0 });
- 	std::unique_ptr<CameraSensorHelper> camHelper_;
- 	ControlInfoMap sensorInfoMap_;
++	RGB<double> lastGains_ = RGB<double>({ 0.0, 0.0, 0.0 });
+ 	struct IPAContext context_;
+ };
  
-@@ -96,6 +118,7 @@ int IPASoftSimple::init(const IPASettings &settings,
- 			const SharedFD &fdParams,
- 			const IPACameraSensorInfo &sensorInfo,
- 			const ControlInfoMap &sensorControls,
+@@ -93,13 +113,14 @@ IPASoftIsp::~IPASoftIsp()
+ }
+ 
+ int IPASoftIsp::init(const IPASettings &settings,
+-		     const SharedFD &fdStats,
+-		     const SharedFD &fdParams,
+-		     const IPACameraSensorInfo &sensorInfo,
+-		     const ControlInfoMap &sensorControls,
+-		     ControlInfoMap *ipaControls,
+-		     bool *ccmEnabled,
+-		     bool *lscEnabled)
++			const SharedFD &fdStats,
++			const SharedFD &fdParams,
++			const IPACameraSensorInfo &sensorInfo,
++			const ControlInfoMap &sensorControls,
 +			const ControlInfoMap &lensControls,
- 			ControlInfoMap *ipaControls,
- 			bool *ccmEnabled)
++			ControlInfoMap *ipaControls,
++			bool *ccmEnabled,
++			bool *lscEnabled)
  {
-@@ -107,6 +130,7 @@ int IPASoftSimple::init(const IPASettings &settings,
- 	}
+ 	context_.camHelper = CameraSensorHelperFactoryBase::create(settings.sensorModel);
+ 	if (!context_.camHelper) {
+@@ -110,6 +131,7 @@ int IPASoftIsp::init(const IPASettings &settings,
  
  	context_.sensorInfo = sensorInfo;
+ 	context_.sensorControls = sensorControls;
 +	context_.lensControls = lensControls;
  
  	/* Load the tuning data file */
  	File file(settings.configurationFile);
-@@ -135,6 +159,24 @@ int IPASoftSimple::init(const IPASettings &settings,
+@@ -138,6 +160,24 @@ int IPASoftIsp::init(const IPASettings &settings,
  	if (ret)
  		return ret;
  
@@ -4250,23 +3963,94 @@ index f219d25..ca7e2e5 100644
 +	statsLinePairStep_ = std::min(statistics["linePairStep"].get<unsigned int>(0), 64u);
 +	statsBlockStep_ = std::min(statistics["blockStep"].get<unsigned int>(0), 64u);
 +	if (statistics)
-+		LOG(IPASoft, Info)
++		LOG(IPASoftIsp, Info)
 +			<< "Statistics every " << statsIntervalSettled_ << " frames when settled, steps "
 +			<< statsLinePairStep_ << "/" << statsBlockStep_ << " (0: backend default)";
 +
  	*ccmEnabled = context_.ccmEnabled;
+ 	*lscEnabled = context_.lscEnabled;
  
- 	params_ = nullptr;
-@@ -267,6 +309,8 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
+@@ -186,6 +226,22 @@ int IPASoftIsp::init(const IPASettings &settings,
+ 	ControlInfoMap::Map ctrlMap = context_.ctrlMap;
+ 	*ipaControls = ControlInfoMap(std::move(ctrlMap), controls::controls);
  
- int IPASoftSimple::start()
- {
-+	settledCount_ = 0;
-+	lastGains_ = RGB<float>({ 0.0, 0.0, 0.0 });
++	/*
++	 * Check if the sensor driver supports the controls required by the
++	 * exposure control. Their limits are read in configure(), as e.g. the
++	 * limits for V4L2_CID_EXPOSURE depend on the configured sensor
++	 * resolution.
++	 */
++	if (sensorControls.find(V4L2_CID_EXPOSURE) == sensorControls.end()) {
++		LOG(IPASoftIsp, Error) << "Don't have exposure control";
++		return -EINVAL;
++	}
++
++	if (sensorControls.find(V4L2_CID_ANALOGUE_GAIN) == sensorControls.end()) {
++		LOG(IPASoftIsp, Error) << "Don't have gain control";
++		return -EINVAL;
++	}
++
  	return 0;
  }
  
-@@ -288,6 +332,14 @@ void IPASoftSimple::computeParams(const uint32_t frame)
+@@ -198,12 +254,47 @@ int IPASoftIsp::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCo
+ 	context_.activeState = {};
+ 	context_.frameContexts.clear();
+ 
++	/* Limits of exposure and gain for the exposure control (Agc) */
++	const ControlInfo &exposureInfo = context_.sensorControls.find(V4L2_CID_EXPOSURE)->second;
++	const ControlInfo &gainInfo = context_.sensorControls.find(V4L2_CID_ANALOGUE_GAIN)->second;
++	auto &agc = context_.configuration.agc;
++
++	agc.lineDuration =
++		context_.sensorInfo.minLineLength * 1.0s / context_.sensorInfo.pixelRate;
++	agc.exposureMin = exposureInfo.min().get<int32_t>();
++	agc.exposureMax = exposureInfo.max().get<int32_t>();
++	if (!agc.exposureMin) {
++		LOG(IPASoftIsp, Warning) << "Minimum exposure is zero, that can't be linear";
++		agc.exposureMin = 1;
++	}
++
++	int32_t againMin = gainInfo.min().get<int32_t>();
++	int32_t againMax = gainInfo.max().get<int32_t>();
++	int32_t againDef = gainInfo.def().get<int32_t>();
++
++	if (context_.camHelper) {
++		agc.againMin = context_.camHelper->gain(againMin);
++		agc.againMax = context_.camHelper->gain(againMax);
++		agc.again10 = std::max(agc.againMin, 1.0);
++		agc.againMinStep = (agc.againMax - agc.againMin) / 100.0;
++	} else {
++		agc.againMax = againMax;
++		agc.again10 = againDef;
++		agc.againMin = againMin;
++		agc.againMinStep = 1.0;
++	}
++
+ 	for (const auto &algo : algorithms()) {
+ 		int ret = algo->configure(context_, configInfo);
+ 		if (ret)
+ 			return ret;
+ 	}
+ 
++	LOG(IPASoftIsp, Info)
++		<< "Exposure " << agc.exposureMin << "-" << agc.exposureMax
++		<< ", gain " << agc.againMin << "-" << agc.againMax
++		<< " (" << agc.againMinStep << ")";
++
+ 	*ipaControls = { ControlInfoMap::Map(context_.ctrlMap), controls::controls };
+ 
+ 	return 0;
+@@ -211,6 +302,8 @@ int IPASoftIsp::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCo
+ 
+ int IPASoftIsp::start()
+ {
++	settledCount_ = 0;
++	lastGains_ = RGB<double>({ 0.0, 0.0, 0.0 });
+ 	return 0;
+ }
+ 
+@@ -232,6 +325,14 @@ void IPASoftIsp::computeParams(const uint32_t frame)
  	context_.activeState.combinedMatrix = Matrix<float, 3, 3>::identity();
  
  	IPAFrameContext &frameContext = context_.frameContexts.get(frame);
@@ -4281,8 +4065,8 @@ index f219d25..ca7e2e5 100644
  	for (const auto &algo : algorithms())
  		algo->prepare(context_, frame, frameContext, params_);
  	params_->combinedMatrix = context_.activeState.combinedMatrix;
-@@ -295,22 +347,133 @@ void IPASoftSimple::computeParams(const uint32_t frame)
- 	setIspParams.emit();
+@@ -239,33 +340,146 @@ void IPASoftIsp::computeParams(const uint32_t frame)
+ 	paramsComputed.emit(frame);
  }
  
 +/*
@@ -4295,7 +4079,7 @@ index f219d25..ca7e2e5 100644
 + * The focus grid alone, gathered on frames without the other statistics: copy
 + * it if it belongs to \a frame
 + */
-+void IPASoftSimple::copyAfGrid(uint32_t frame)
++void IPASoftIsp::copyAfGrid(uint32_t frame)
 +{
 +	statsCopy_.afGridValid = false;
 +
@@ -4317,7 +4101,7 @@ index f219d25..ca7e2e5 100644
 +	statsCopy_.afGridFrame = frame;
 +}
 +
-+const SwIspStats *IPASoftSimple::frameStats(uint32_t frame)
++const SwIspStats *IPASoftIsp::frameStats(uint32_t frame)
 +{
 +	statsCopy_.valid = false;
 +	statsCopy_.afGridValid = false;
@@ -4350,7 +4134,7 @@ index f219d25..ca7e2e5 100644
 +		return &statsCopy_;
 +
 +	if (missedStats_++ % 100 == 0)
-+		LOG(IPASoft, Warning)
++		LOG(IPASoftIsp, Warning)
 +			<< "Statistics of frame " << frame << " not available ("
 +			<< (stats_->valid ? "buffer holds frame " + std::to_string(stats_->frame)
 +					  : std::string("buffer being written"))
@@ -4359,16 +4143,16 @@ index f219d25..ca7e2e5 100644
 +	return &statsCopy_;
 +}
 +
- void IPASoftSimple::processStats(const uint32_t frame,
- 				 [[maybe_unused]] const uint32_t bufferId,
- 				 const ControlList &sensorControls)
+ void IPASoftIsp::processStats(const uint32_t frame,
+-			      [[maybe_unused]] const uint32_t bufferId,
+-			      const ControlList &sensorControls)
++				 [[maybe_unused]] const uint32_t bufferId,
++				 const ControlList &sensorControls)
  {
  	IPAFrameContext &frameContext = context_.frameContexts.get(frame);
  
--	frameContext.sensor.exposure =
--		sensorControls.get(V4L2_CID_EXPOSURE).get<int32_t>();
--	int32_t again = sensorControls.get(V4L2_CID_ANALOGUE_GAIN).get<int32_t>();
--	frameContext.sensor.gain = camHelper_ ? camHelper_->gain(again) : again;
+-	std::tie(frameContext.sensor.exposure, frameContext.sensor.gain) =
+-		agc::extractControls(sensorControls, context_.camHelper.get());
 +	/*
 +	 * The sensor controls of the frame come from the delayed controls of
 +	 * the pipeline. Without usable values keep those of the last frame
@@ -4379,9 +4163,9 @@ index f219d25..ca7e2e5 100644
 +	if (exposure.type() == ControlTypeInteger32 && gain.type() == ControlTypeInteger32) {
 +		frameContext.sensor.exposure = exposure.get<int32_t>();
 +		int32_t again = gain.get<int32_t>();
-+		frameContext.sensor.gain = camHelper_ ? camHelper_->gain(again) : again;
++		frameContext.sensor.gain = context_.camHelper ? context_.camHelper->gain(again) : again;
 +	} else {
-+		LOG(IPASoft, Error)
++		LOG(IPASoftIsp, Error)
 +			<< "Frame " << frame << ": sensor controls missing or of the wrong type"
 +			<< " (exposure type " << static_cast<int>(exposure.type())
 +			<< ", gain type " << static_cast<int>(gain.type()) << "), keeping the last values";
@@ -4403,7 +4187,7 @@ index f219d25..ca7e2e5 100644
 +	 */
 +	if (stats->valid) {
 +		const auto &agc = context_.activeState.agc;
-+		const RGB<float> &gains = context_.activeState.awb.gains;
++		const RGB<double> &gains = context_.activeState.awb.automatic.gains;
 +		bool awbSteady = true;
 +		for (unsigned int c = 0; c < 3; c++) {
 +			if (!(lastGains_[c] > 0.0f) ||
@@ -4420,7 +4204,23 @@ index f219d25..ca7e2e5 100644
  	/* Sanity check */
  	if (!sensorControls.contains(V4L2_CID_EXPOSURE) ||
  	    !sensorControls.contains(V4L2_CID_ANALOGUE_GAIN)) {
-@@ -334,6 +497,15 @@ void IPASoftSimple::processStats(const uint32_t frame,
+-		LOG(IPASoft, Error) << "Control(s) missing";
++		LOG(IPASoftIsp, Error) << "Control(s) missing";
+ 		return;
+ 	}
+ 
+-	ControlList ctrls(sensorInfoMap_);
++	ControlList ctrls(context_.sensorControls);
+ 
+ 	auto &againNew = frameContext.sensor.gain;
+ 	ctrls.set(V4L2_CID_EXPOSURE, frameContext.sensor.exposure);
+ 	ctrls.set(V4L2_CID_ANALOGUE_GAIN,
+-		  static_cast<int32_t>(camHelper_ ? camHelper_->gainCode(againNew) : againNew));
++		  static_cast<int32_t>(context_.camHelper ? context_.camHelper->gainCode(againNew) : againNew));
+ 
+ 	const auto &agc = context_.configuration.agc;
+ 	if (agc.vblankEnabled) {
+@@ -276,6 +490,15 @@ void IPASoftIsp::processStats(const uint32_t frame,
  	}
  
  	setSensorControls.emit(ctrls);
@@ -4435,7 +4235,7 @@ index f219d25..ca7e2e5 100644
 +	}
  }
  
- std::string IPASoftSimple::logPrefix() const
+ std::string IPASoftIsp::logPrefix() const
 diff --git a/src/libcamera/bayer_format.cpp b/src/libcamera/bayer_format.cpp
 index 3dab91f..8fdf2f3 100644
 --- a/src/libcamera/bayer_format.cpp
@@ -4573,10 +4373,10 @@ index 2d54d39..10d5d5a 100644
        fourcc: DRM_FORMAT_SRGGB16
        mod: PISP_FORMAT_MOD_COMPRESS_MODE1
 diff --git a/src/libcamera/pipeline/simple/simple.cpp b/src/libcamera/pipeline/simple/simple.cpp
-index a01faed..6e6bf05 100644
+index 703d426..a2ca20c 100644
 --- a/src/libcamera/pipeline/simple/simple.cpp
 +++ b/src/libcamera/pipeline/simple/simple.cpp
-@@ -34,6 +34,7 @@
+@@ -35,6 +35,7 @@
  #include <libcamera/stream.h>
  
  #include "libcamera/internal/camera.h"
@@ -4584,7 +4384,7 @@ index a01faed..6e6bf05 100644
  #include "libcamera/internal/camera_manager.h"
  #include "libcamera/internal/camera_sensor.h"
  #include "libcamera/internal/camera_sensor_properties.h"
-@@ -373,6 +374,7 @@ private:
+@@ -376,6 +377,7 @@ private:
  	void ispStatsReady(uint32_t frame, uint32_t bufferId);
  	void metadataReady(uint32_t frame, const ControlList &metadata);
  	void setSensorControls(const ControlList &sensorControls);
@@ -4592,7 +4392,7 @@ index a01faed..6e6bf05 100644
  };
  
  class SimpleCameraConfiguration : public CameraConfiguration
-@@ -619,7 +621,8 @@ int SimpleCameraData::init()
+@@ -622,7 +624,8 @@ int SimpleCameraData::init()
  	 * Instantiate Soft ISP if this is enabled for the given driver and no converter is used.
  	 */
  	if (!converter_ && pipe->swIspEnabled()) {
@@ -4602,7 +4402,7 @@ index a01faed..6e6bf05 100644
  		if (!swIsp_->isValid()) {
  			LOG(SimplePipeline, Warning)
  				<< "Failed to create software ISP, disabling software debayering";
-@@ -630,6 +633,7 @@ int SimpleCameraData::init()
+@@ -633,6 +636,7 @@ int SimpleCameraData::init()
  			swIsp_->ispStatsReady.connect(this, &SimpleCameraData::ispStatsReady);
  			swIsp_->metadataReady.connect(this, &SimpleCameraData::metadataReady);
  			swIsp_->setSensorControls.connect(this, &SimpleCameraData::setSensorControls);
@@ -4610,7 +4410,7 @@ index a01faed..6e6bf05 100644
  		}
  	}
  
-@@ -1073,6 +1077,24 @@ void SimpleCameraData::setSensorControls(const ControlList &sensorControls)
+@@ -1078,6 +1082,24 @@ void SimpleCameraData::setSensorControls(const ControlList &sensorControls)
  	}
  }
  
@@ -4635,7 +4435,7 @@ index a01faed..6e6bf05 100644
  /* Retrieve all source pads connected to a sink pad through active routes. */
  std::vector<const MediaPad *> SimpleCameraData::routedSourcePads(MediaPad *sink)
  {
-@@ -1235,6 +1257,18 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
+@@ -1256,6 +1278,18 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
  	const SimpleCameraData::Configuration *maxPipeConfig = nullptr;
  	pipeConfig_ = nullptr;
  
@@ -4654,13 +4454,15 @@ index a01faed..6e6bf05 100644
  	for (const SimpleCameraData::Configuration *pipeConfig : *configs) {
  		const Size &captureSize = pipeConfig->captureSize;
  		const Size &maxOutputSize = pipeConfig->outputSizes.max;
-@@ -1243,11 +1277,13 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
- 		    maxOutputSize.height >= maxProcessedStreamSize.height &&
+@@ -1277,11 +1311,15 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
  		    captureSize.width >= maxRawStreamSize.width &&
  		    captureSize.height >= maxRawStreamSize.height) {
--			if (!pipeConfig_ || captureSize < pipeConfig_->captureSize)
-+			if (!pipeConfig_ || captureSize < pipeConfig_->captureSize ||
-+			    better(pipeConfig, pipeConfig_))
+ 			if (!pipeConfig_ || captureSize < pipeConfig_->captureSize ||
+-			    (captureSize <= pipeConfig_->captureSize && !curCfgPacked && newCfgPacked))
++			    better(pipeConfig, pipeConfig_) ||
++			    (captureSize <= pipeConfig_->captureSize &&
++			     !better(pipeConfig_, pipeConfig) &&
++			     !curCfgPacked && newCfgPacked))
  				pipeConfig_ = pipeConfig;
  		}
  
@@ -4671,10 +4473,10 @@ index a01faed..6e6bf05 100644
  	}
  
 diff --git a/src/libcamera/software_isp/debayer.cpp b/src/libcamera/software_isp/debayer.cpp
-index 56446f5..27f96b7 100644
+index 4f66590..480e4dc 100644
 --- a/src/libcamera/software_isp/debayer.cpp
 +++ b/src/libcamera/software_isp/debayer.cpp
-@@ -132,6 +132,20 @@ Debayer::~Debayer()
+@@ -174,6 +174,20 @@ Debayer::~Debayer()
   * \return The valid size ranges or an empty range if there are none
   */
  
@@ -4695,7 +4497,7 @@ index 56446f5..27f96b7 100644
  /**
   * \fn const SharedFD &Debayer::getStatsFD()
   * \brief Get the file descriptor for the statistics
-@@ -142,6 +156,27 @@ Debayer::~Debayer()
+@@ -184,6 +198,27 @@ Debayer::~Debayer()
   * \return The file descriptor pointing to the statistics data
   */
  
@@ -4724,7 +4526,7 @@ index 56446f5..27f96b7 100644
   * \fn unsigned int Debayer::frameSize()
   * \brief Get the output frame size
 diff --git a/src/libcamera/software_isp/debayer.h b/src/libcamera/software_isp/debayer.h
-index 28f1b85..8333d6c 100644
+index e30a052..f7b6817 100644
 --- a/src/libcamera/software_isp/debayer.h
 +++ b/src/libcamera/software_isp/debayer.h
 @@ -11,7 +11,11 @@
@@ -4739,7 +4541,7 @@ index 28f1b85..8333d6c 100644
  
  #include <libcamera/base/log.h>
  #include <libcamera/base/object.h>
-@@ -54,8 +58,20 @@ public:
+@@ -55,8 +59,20 @@ public:
  
  	virtual SizeRange sizes(PixelFormat inputFormat, const Size &inputSize) = 0;
  
@@ -4761,10 +4563,10 @@ index 28f1b85..8333d6c 100644
  
  	Signal<FrameBuffer *> inputBufferReady;
 diff --git a/src/libcamera/software_isp/debayer_cpu.cpp b/src/libcamera/software_isp/debayer_cpu.cpp
-index 49382b4..fa9d9e6 100644
+index 91867ba..a4b9ca9 100644
 --- a/src/libcamera/software_isp/debayer_cpu.cpp
 +++ b/src/libcamera/software_isp/debayer_cpu.cpp
-@@ -27,6 +27,7 @@
+@@ -28,6 +28,7 @@
  #include "libcamera/internal/framebuffer.h"
  #include "libcamera/internal/global_configuration.h"
  #include "libcamera/internal/mapped_framebuffer.h"
@@ -4772,7 +4574,7 @@ index 49382b4..fa9d9e6 100644
  
  namespace libcamera {
  
-@@ -50,6 +51,7 @@ private:
+@@ -51,6 +52,7 @@ private:
  	void memcpyNextLine(const uint8_t *linePointers[]);
  	void process2(uint32_t frame, const uint8_t *src, uint8_t *dst);
  	void process4(uint32_t frame, const uint8_t *src, uint8_t *dst);
@@ -4780,7 +4582,7 @@ index 49382b4..fa9d9e6 100644
  
  	/* Max. supported Bayer pattern height is 4, debayering this requires 5 lines */
  	static constexpr unsigned int kMaxLineBuffers = 5;
-@@ -63,6 +65,7 @@ private:
+@@ -64,6 +66,7 @@ private:
  	unsigned int lineBufferIndex_;
  	std::vector<uint8_t> lineBuffers_[kMaxLineBuffers];
  	bool enableInputMemcpy_;
@@ -4788,7 +4590,7 @@ index 49382b4..fa9d9e6 100644
  };
  
  /**
-@@ -75,7 +78,7 @@ DebayerCpuThread::DebayerCpuThread(DebayerCpu *debayer, unsigned int threadIndex
+@@ -76,7 +79,7 @@ DebayerCpuThread::DebayerCpuThread(DebayerCpu *debayer, unsigned int threadIndex
  				   bool enableInputMemcpy)
  	: Thread("DebayerCpu:" + std::to_string(threadIndex)),
  	  debayer_(debayer), threadIndex_(threadIndex),
@@ -4797,7 +4599,7 @@ index 49382b4..fa9d9e6 100644
  {
  	moveToThread(this);
  }
-@@ -459,6 +462,17 @@ int DebayerCpu::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &conf
+@@ -460,6 +463,17 @@ int DebayerCpu::getInputConfig(PixelFormat inputFormat, DebayerInputConfig &conf
  		return 0;
  	}
  
@@ -4815,7 +4617,7 @@ index 49382b4..fa9d9e6 100644
  	if (bayerFormat.bitDepth == 12 &&
  	    bayerFormat.packing == BayerFormat::Packing::CSI2 &&
  	    isStandardBayerOrder(bayerFormat.order)) {
-@@ -597,7 +611,8 @@ int DebayerCpu::setDebayerFunctions(PixelFormat inputFormat,
+@@ -580,7 +594,8 @@ int DebayerCpu::setDebayerFunctions(PixelFormat inputFormat,
  	}
  
  	if (bayerFormat.bitDepth == 10 &&
@@ -4825,9 +4627,9 @@ index 49382b4..fa9d9e6 100644
  		switch (bayerFormat.order) {
  		case BayerFormat::BGGR:
  			SET_DEBAYER_METHODS(debayer10P_BGBG_BGR888, debayer10P_GRGR_BGR888)
-@@ -646,7 +661,19 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
- 	if (getInputConfig(inputCfg.pixelFormat, inputConfig_) != 0)
+@@ -633,7 +648,19 @@ int DebayerCpu::configure(const StreamConfiguration &inputCfg,
  		return -EINVAL;
+ 	}
  
 -	if (stats_->configure(inputCfg, threads_.size()) != 0)
 +	/*
@@ -4846,7 +4648,7 @@ index 49382b4..fa9d9e6 100644
  		return -EINVAL;
  
  	const Size &statsPatternSize = stats_->patternSize();
-@@ -743,7 +770,10 @@ void DebayerCpuThread::configure(unsigned int yStart, unsigned int yEnd)
+@@ -730,7 +757,10 @@ void DebayerCpuThread::configure(unsigned int yStart, unsigned int yEnd)
  	lineBufferLength_ = debayer_->window_.width * inputConfig.bpp / 8 +
  			    2 * lineBufferPadding_;
  
@@ -4858,8 +4660,8 @@ index 49382b4..fa9d9e6 100644
  		for (unsigned int i = 0; i <= inputConfig.patternSize.height; i++)
  			lineBuffers_[i].resize(lineBufferLength_);
  	}
-@@ -787,17 +817,24 @@ DebayerCpu::strideAndFrameSize(const PixelFormat &outputFormat, const Size &size
- 	return std::make_tuple(stride, stride * size.height);
+@@ -768,17 +798,24 @@ DebayerCpu::strideAndFrameSize(const PixelFormat &outputFormat, const Size &size
+ 	return std::make_tuple(info.stride(size.width, 0, 8), info.frameSize(size, 8));
  }
  
 +void DebayerCpuThread::copyLine(uint8_t *dst, const uint8_t *src)
@@ -4887,7 +4689,7 @@ index 49382b4..fa9d9e6 100644
  		linePointers[i + 1] = lineBuffers_[i].data() + lineBufferPadding_;
  	}
  
-@@ -820,12 +857,11 @@ void DebayerCpuThread::memcpyNextLine(const uint8_t *linePointers[])
+@@ -801,12 +838,11 @@ void DebayerCpuThread::memcpyNextLine(const uint8_t *linePointers[])
  {
  	const unsigned int patternHeight = debayer_->inputConfig_.patternSize.height;
  
@@ -4904,7 +4706,7 @@ index 49382b4..fa9d9e6 100644
  
  	lineBufferIndex_ = (lineBufferIndex_ + 1) % (patternHeight + 1);
 diff --git a/src/libcamera/software_isp/debayer_cpu.h b/src/libcamera/software_isp/debayer_cpu.h
-index 5281c65..c5c7ea8 100644
+index ae57089..1e574ab 100644
 --- a/src/libcamera/software_isp/debayer_cpu.h
 +++ b/src/libcamera/software_isp/debayer_cpu.h
 @@ -147,6 +147,7 @@ private:
@@ -4916,10 +4718,10 @@ index 5281c65..c5c7ea8 100644
  
  	debayerFn debayer0_;
 diff --git a/src/libcamera/software_isp/debayer_egl.cpp b/src/libcamera/software_isp/debayer_egl.cpp
-index 02651fe..c3c2254 100644
+index 33933b1..023f58c 100644
 --- a/src/libcamera/software_isp/debayer_egl.cpp
 +++ b/src/libcamera/software_isp/debayer_egl.cpp
-@@ -642,8 +642,12 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
+@@ -645,8 +645,12 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
  
  	metadata.planes()[0].bytesused = output->planes()[0].length;
  
@@ -4936,10 +4738,10 @@ index 02651fe..c3c2254 100644
  		if (!inMapped) {
 diff --git a/src/libcamera/software_isp/debayer_mtk_dip.cpp b/src/libcamera/software_isp/debayer_mtk_dip.cpp
 new file mode 100644
-index 0000000..f2046c6
+index 0000000..1db6a4b
 --- /dev/null
 +++ b/src/libcamera/software_isp/debayer_mtk_dip.cpp
-@@ -0,0 +1,1075 @@
+@@ -0,0 +1,1074 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Debayering on the MediaTek MT6785 ISP pass 2 (DIP)
@@ -5446,7 +5248,7 @@ index 0000000..f2046c6
 +
 +int DebayerMtkDip::configure(const StreamConfiguration &inputCfg,
 +			     const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
-+			     bool ccmEnabled)
++			     bool ccmEnabled, bool lscEnabled)
 +{
 +	if (outputCfgs.size() != 1) {
 +		LOG(Debayer, Error)
@@ -5461,7 +5263,7 @@ index 0000000..f2046c6
 +		LOG(Debayer, Info)
 +			<< "DIP not used for " << inputCfg.pixelFormat << " to "
 +			<< outputCfg.pixelFormat << ", debayering on the CPU";
-+		int ret = cpu_->configure(inputCfg, outputCfgs, ccmEnabled);
++		int ret = cpu_->configure(inputCfg, outputCfgs, ccmEnabled, lscEnabled);
 +		outputConfig_ = cpu_->outputConfig_;
 +		inputConfig_ = cpu_->inputConfig_;
 +		return ret;
@@ -5557,7 +5359,6 @@ index 0000000..f2046c6
 +	inputConfig_.patternSize = patternSize(inputCfg.pixelFormat);
 +	inputConfig_.bpp = bayer.bitDepth;
 +	inputConfig_.stride = inputCfg.stride;
-+	outputConfig_.bpp = 12;
 +	outputConfig_.stride = mainFormat.planes[0].bpl;
 +	outputConfig_.frameSize = mainFormat.planes[0].size;
 +	inputPixelFormat_ = inputCfg.pixelFormat;
@@ -6017,10 +5818,10 @@ index 0000000..f2046c6
 +} /* namespace libcamera */
 diff --git a/src/libcamera/software_isp/debayer_mtk_dip.h b/src/libcamera/software_isp/debayer_mtk_dip.h
 new file mode 100644
-index 0000000..f8c6a10
+index 0000000..5e43231
 --- /dev/null
 +++ b/src/libcamera/software_isp/debayer_mtk_dip.h
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,148 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Debayering on the MediaTek MT6785 ISP pass 2 (DIP)
@@ -6066,7 +5867,8 @@ index 0000000..f8c6a10
 +
 +	int configure(const StreamConfiguration &inputCfg,
 +		      const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
-+		      bool ccmEnabled) override;
++		      bool ccmEnabled,
++		      bool lscEnabled) override;
 +
 +	std::vector<PixelFormat> formats(PixelFormat inputFormat) override;
 +	std::tuple<unsigned int, unsigned int>
@@ -6183,10 +5985,10 @@ index 15f9e40..55a0eab 100644
  ])
 diff --git a/src/libcamera/software_isp/mtk_dip_params.cpp b/src/libcamera/software_isp/mtk_dip_params.cpp
 new file mode 100644
-index 0000000..e14b038
+index 0000000..37937a8
 --- /dev/null
 +++ b/src/libcamera/software_isp/mtk_dip_params.cpp
-@@ -0,0 +1,1100 @@
+@@ -0,0 +1,1101 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Translation of the software ISP parameters into MT6785 DIP parameter blocks
@@ -6194,6 +5996,7 @@ index 0000000..e14b038
 +
 +#include "libcamera/internal/software_isp/mtk_dip_params.h"
 +
++#include <span>
 +#include <algorithm>
 +#include <array>
 +#include <cmath>
@@ -6330,7 +6133,7 @@ index 0000000..e14b038
 + * \brief Convert a software ISP black level to Q0.16 of full scale
 + *
 + * The software ISP expresses the black level as an 8-bit pixel value divided
-+ * by 255 (see the simple IPA), independent of the sensor bit depth. The DIP
++ * by 255 (see the softisp IPA), independent of the sensor bit depth. The DIP
 + * expects a fraction of full scale in 16 bits, so 16 / 255 (64 at 10 bits)
 + * becomes 16 << 8.
 + */
@@ -6360,7 +6163,7 @@ index 0000000..e14b038
 + *
 + * \return The curve, or std::nullopt if the points are invalid
 + */
-+std::optional<ToneCurve> ToneCurve::fromPoints(Span<const float> xy)
++std::optional<ToneCurve> ToneCurve::fromPoints(std::span<const float> xy)
 +{
 +	if (xy.size() < 4 || xy.size() % 2)
 +		return std::nullopt;
@@ -6479,9 +6282,9 @@ index 0000000..e14b038
 +	if (!(common > 1.0f))
 +		return 1.0f;
 +
-+	const float level = std::clamp(std::max({ params.blackLevel[0], params.blackLevel[1],
-+						  params.blackLevel[2] }),
-+				       0.0f, 0.99f);
++	const float level = std::clamp<float>(std::max({ params.blackLevel[0], params.blackLevel[1],
++							 params.blackLevel[2] }),
++					      0.0f, 0.99f);
 +	const float maxCommon = kMaxBlcGain * (1.0f - level);
 +
 +	return std::min(common, maxCommon);
@@ -7068,7 +6871,7 @@ index 0000000..e14b038
 + * commit() records only the blocks the buffer carries.
 + */
 +size_t ParamsEncoder::encode(const DebayerParams &params, BayerFormat::Order order,
-+			     Span<uint8_t> buffer)
++			     std::span<uint8_t> buffer)
 +{
 +	const auto channels = bayerChannels(order);
 +
@@ -7077,7 +6880,7 @@ index 0000000..e14b038
 +	struct mtk_dip_params_blc blc = {};
 +	fillHeader(&blc, MTK_DIP_PARAMS_BLOCK_BLC);
 +	for (unsigned int i = 0; i < MTK_DIP_BAYER_CHANNELS; i++) {
-+		const float level = std::clamp(params.blackLevel[channels[i]], 0.0f, 0.99f);
++		const float level = std::clamp<float>(params.blackLevel[channels[i]], 0.0f, 0.99f);
 +		blc.level[i] = toBlackLevel(level);
 +		/*
 +		 * Stretch the range above the black level back to full scale,
@@ -7288,7 +7091,7 @@ index 0000000..e14b038
 +
 +} /* namespace libcamera */
 diff --git a/src/libcamera/software_isp/software_isp.cpp b/src/libcamera/software_isp/software_isp.cpp
-index c73a16c..255f556 100644
+index 627625b..1ed66b6 100644
 --- a/src/libcamera/software_isp/software_isp.cpp
 +++ b/src/libcamera/software_isp/software_isp.cpp
 @@ -24,6 +24,7 @@
@@ -7307,7 +7110,7 @@ index c73a16c..255f556 100644
  
  /**
   * \file software_isp.cpp
-@@ -72,15 +74,24 @@ LOG_DEFINE_CATEGORY(SoftwareIsp)
+@@ -72,14 +74,23 @@ LOG_DEFINE_CATEGORY(SoftwareIsp)
   * ready
   */
  
@@ -7322,9 +7125,8 @@ index c73a16c..255f556 100644
  /**
   * \brief Constructs SoftwareIsp object
   * \param[in] pipe The pipeline handler in use
-  * \param[in] sensor Pointer to the CameraSensor instance owned by the pipeline
+  * \param[in] sensor Pointer to the CameraSensor instance owned by the pipeline handler
   * \param[out] ipaControls The IPA controls to update
-  * handler
 + * \param[in] lens The focus lens of the sensor, if any
   */
  SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
@@ -7333,7 +7135,7 @@ index c73a16c..255f556 100644
  	: ispWorkerThread_("SWIspWorker"),
  	  dmaHeap_(DmaBufAllocator::DmaBufAllocatorFlag::CmaHeap |
  		   DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap |
-@@ -106,20 +117,35 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+@@ -105,20 +116,35 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
  	}
  	stats->statsReady.connect(this, &SoftwareIsp::statsReady);
  
@@ -7370,9 +7172,9 @@ index c73a16c..255f556 100644
 +
 +#if HAVE_DEBAYER_EGL
 +	if (!debayer_ && (!softISPMode || softISPMode == "gpu" || softISPMode == "mtk-dip")) {
- 		if (eGL::isAvailable()) {
- 			debayer_ = std::make_unique<DebayerEGL>(std::move(stats), cm);
- 		} else {
+ 		auto display = eGL::probeDisplay();
+ 		if (display != EGL_NO_DISPLAY) {
+ 			debayer_ = std::make_unique<DebayerEGL>(std::move(stats), cm, display);
 @@ -149,6 +175,7 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
  	 */
  	std::string ipaTuningFile =
@@ -7381,13 +7183,14 @@ index c73a16c..255f556 100644
  
  	IPACameraSensorInfo sensorInfo{};
  	int ret = sensor->sensorInfo(&sensorInfo);
-@@ -162,10 +189,49 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+@@ -162,11 +189,51 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
  			 sharedParams_.fd(),
  			 sensorInfo,
  			 sensor->controls(),
 +			 lens ? lens->controls() : ControlInfoMap(),
  			 ipaControls,
- 			 &ccmEnabled_);
+ 			 &ccmEnabled_,
+ 			 &lscEnabled_);
  	if (ret) {
 -		LOG(SoftwareIsp, Error) << "IPA init failed";
 +		/*
@@ -7409,7 +7212,7 @@ index c73a16c..255f556 100644
 +					    : "");
 +		} else {
 +			LOG(SoftwareIsp, Warning) << "Retrying with '" << fallback << "'";
-+			ipa_ = pipe->createIPA<ipa::soft::IPAProxySoft>(0, 0);
++			ipa_ = pipe->createIPA<ipa::softisp::IPAProxySoftIsp>(0, 0);
 +		}
 +
 +		if (ipa_ && !fallback.empty() && fallback != ipaTuningFile) {
@@ -7422,7 +7225,8 @@ index c73a16c..255f556 100644
 +					 sensor->controls(),
 +					 lens ? lens->controls() : ControlInfoMap(),
 +					 ipaControls,
-+					 &ccmEnabled_);
++					 &ccmEnabled_,
++					 &lscEnabled_);
 +		}
 +	}
 +	if (ret) {
@@ -7432,7 +7236,7 @@ index c73a16c..255f556 100644
  		debayer_.reset();
  		return;
  	}
-@@ -176,6 +242,9 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
+@@ -177,6 +244,9 @@ SoftwareIsp::SoftwareIsp(PipelineHandler *pipe, const CameraSensor *sensor,
  					    metadataReady.emit(frame, metadata);
  				    });
  	ipa_->setSensorControls.connect(this, &SoftwareIsp::setSensorCtrls);
@@ -7442,7 +7246,7 @@ index c73a16c..255f556 100644
  
  	debayer_->moveToThread(&ispWorkerThread_);
  }
-@@ -233,6 +302,18 @@ std::vector<PixelFormat> SoftwareIsp::formats(PixelFormat inputFormat)
+@@ -234,6 +304,18 @@ std::vector<PixelFormat> SoftwareIsp::formats(PixelFormat inputFormat)
  	return debayer_->formats(inputFormat);
  }
  
@@ -7461,7 +7265,7 @@ index c73a16c..255f556 100644
  /**
   * \brief Get the supported output sizes for the given input format and size
   * \param[in] inputFormat The input format
-@@ -321,6 +402,11 @@ int SoftwareIsp::exportBuffers(const Stream *stream, unsigned int count,
+@@ -323,6 +405,11 @@ int SoftwareIsp::exportBuffers(const Stream *stream, unsigned int count,
  	if (stream == nullptr)
  		return -EINVAL;
  
@@ -7603,7 +7407,7 @@ index 0000000..67eee31
 +
 +} /* namespace libcamera */
 diff --git a/src/libcamera/software_isp/swstats_cpu.cpp b/src/libcamera/software_isp/swstats_cpu.cpp
-index 7fb77ce..58c41bf 100644
+index 7463381..f5fc670 100644
 --- a/src/libcamera/software_isp/swstats_cpu.cpp
 +++ b/src/libcamera/software_isp/swstats_cpu.cpp
 @@ -11,6 +11,10 @@
@@ -7626,7 +7430,7 @@ index 7fb77ce..58c41bf 100644
  namespace libcamera {
  
  /**
-@@ -162,27 +168,43 @@ LOG_DEFINE_CATEGORY(SwStatsCpu)
+@@ -162,9 +168,13 @@ LOG_DEFINE_CATEGORY(SwStatsCpu)
  SwStatsCpu::SwStatsCpu(const CameraManager &cm)
  	: sharedStats_("softIsp_stats"), bench_(cm, "CPU stats")
  {
@@ -7640,7 +7444,8 @@ index 7fb77ce..58c41bf 100644
 +	sharedStats_->skippedFrame = UINT32_MAX;
  }
  
- static constexpr unsigned int kRedYMul = 77; /* 0.299 * 256 */
+ /*
+@@ -179,14 +189,19 @@ static constexpr unsigned int kRedYMul = 77; /* 0.299 * 256 */
  static constexpr unsigned int kGreenYMul = 150; /* 0.587 * 256 */
  static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
  
@@ -7650,7 +7455,8 @@ index 7fb77ce..58c41bf 100644
 -                                          \
 -	uint64_t sumR = 0;                \
 -	uint64_t sumG = 0;                \
--	uint64_t sumB = 0;
+-	uint64_t sumB = 0;                \
+-	uint64_t nSamples = 0;
 +#define SWSTATS_START_LINE_STATS(pixel_t)                                      \
 +	pixel_t r, g, g2, b;                                                   \
 +	uint64_t yVal;                                                         \
@@ -7658,36 +7464,39 @@ index 7fb77ce..58c41bf 100644
 +	uint64_t sumR = 0;                                                     \
 +	uint64_t sumG = 0;                                                     \
 +	uint64_t sumB = 0;                                                     \
++	uint64_t nSamples = 0;                                                 \
 +                                                                               \
 +	/* Zone of each sampled block (every 4 pixels) along the line */       \
 +	const uint8_t *zoneCol = zoneColumns_.data();                         \
 +	RGB<uint64_t> *zone = &stats.zoneSum[zoneRow * SwIspStats::kZones];    \
 +	uint32_t *zoneCount = &stats.zoneCount[zoneRow * SwIspStats::kZones];
  
- #define SWSTATS_ACCUMULATE_LINE_STATS(div) \
- 	sumR += r;                         \
- 	sumG += g;                         \
- 	sumB += b;                         \
-+	{                                  \
-+		const uint8_t zc = *zoneCol++; \
-+		zone[zc].r() += r;         \
-+		zone[zc].g() += g;         \
-+		zone[zc].b() += b;         \
-+		zoneCount[zc]++;           \
-+	}                                  \
-                                            \
- 	yVal = r * kRedYMul;               \
- 	yVal += g * kGreenYMul;            \
-@@ -194,7 +216,7 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
- 	stats.sum_.g() += sumG;     \
- 	stats.sum_.b() += sumB;
+ #define SWSTATS_ACCUMULATE_LINE_STATS(div)      \
+ 	if (r < kSaturationThreshold * (div) && \
+@@ -196,6 +211,13 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 		sumG += g;                      \
+ 		sumB += b;                      \
+ 		nSamples++;                     \
++	}                                       \
++	{                                       \
++		const uint8_t zc = *zoneCol++;  \
++		zone[zc].r() += r;              \
++		zone[zc].g() += g;              \
++		zone[zc].b() += b;              \
++		zoneCount[zc]++;                \
+ 	}                                       \
+                                                 \
+ 	yVal = r * kRedYMul;                    \
+@@ -209,7 +231,7 @@ static constexpr unsigned int kBlueYMul = 29; /* 0.114 * 256 */
+ 	stats.sum_.b() += sumB;     \
+ 	stats.numPixels_ += nSamples;
  
 -void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
 +void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats, unsigned int zoneRow)
  {
  	const uint8_t *src0 = src[1] + window_.x;
  	const uint8_t *src1 = src[2] + window_.x;
-@@ -205,7 +227,7 @@ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
+@@ -220,7 +242,7 @@ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
  		std::swap(src0, src1);
  
  	/* x += 4 sample every other 2x2 block */
@@ -7696,7 +7505,7 @@ index 7fb77ce..58c41bf 100644
  		b = src0[x];
  		g = src0[x + 1];
  		g2 = src1[x];
-@@ -219,7 +241,7 @@ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
+@@ -234,7 +256,7 @@ void SwStatsCpu::statsBGGR8Line0(const uint8_t *src[], SwIspStats &stats)
  	SWSTATS_FINISH_LINE_STATS()
  }
  
@@ -7705,7 +7514,7 @@ index 7fb77ce..58c41bf 100644
  {
  	const uint16_t *src0 = (const uint16_t *)src[1] + window_.x;
  	const uint16_t *src1 = (const uint16_t *)src[2] + window_.x;
-@@ -230,7 +252,7 @@ void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats)
+@@ -245,7 +267,7 @@ void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats)
  		std::swap(src0, src1);
  
  	/* x += 4 sample every other 2x2 block */
@@ -7714,7 +7523,7 @@ index 7fb77ce..58c41bf 100644
  		b = src0[x];
  		g = src0[x + 1];
  		g2 = src1[x];
-@@ -245,7 +267,7 @@ void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats)
+@@ -260,7 +282,7 @@ void SwStatsCpu::statsBGGR10Line0(const uint8_t *src[], SwIspStats &stats)
  	SWSTATS_FINISH_LINE_STATS()
  }
  
@@ -7723,7 +7532,7 @@ index 7fb77ce..58c41bf 100644
  {
  	const uint16_t *src0 = (const uint16_t *)src[1] + window_.x;
  	const uint16_t *src1 = (const uint16_t *)src[2] + window_.x;
-@@ -256,7 +278,7 @@ void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats)
+@@ -271,7 +293,7 @@ void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats)
  		std::swap(src0, src1);
  
  	/* x += 4 sample every other 2x2 block */
@@ -7732,7 +7541,7 @@ index 7fb77ce..58c41bf 100644
  		b = src0[x];
  		g = src0[x + 1];
  		g2 = src1[x];
-@@ -271,7 +293,7 @@ void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats)
+@@ -286,7 +308,7 @@ void SwStatsCpu::statsBGGR12Line0(const uint8_t *src[], SwIspStats &stats)
  	SWSTATS_FINISH_LINE_STATS()
  }
  
@@ -7741,7 +7550,7 @@ index 7fb77ce..58c41bf 100644
  {
  	const uint8_t *src0 = src[1] + window_.x * 5 / 4;
  	const uint8_t *src1 = src[2] + window_.x * 5 / 4;
-@@ -283,7 +305,7 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
+@@ -298,7 +320,7 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
  	SWSTATS_START_LINE_STATS(uint8_t)
  
  	/* x += 5 sample every other 2x2 block */
@@ -7750,7 +7559,7 @@ index 7fb77ce..58c41bf 100644
  		/* BGGR */
  		b = src0[x];
  		g = src0[x + 1];
-@@ -297,7 +319,7 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
+@@ -312,7 +334,7 @@ void SwStatsCpu::statsBGGR10PLine0(const uint8_t *src[], SwIspStats &stats)
  	SWSTATS_FINISH_LINE_STATS()
  }
  
@@ -7759,7 +7568,7 @@ index 7fb77ce..58c41bf 100644
  {
  	const uint8_t *src0 = src[1] + window_.x * 5 / 4;
  	const uint8_t *src1 = src[2] + window_.x * 5 / 4;
-@@ -309,7 +331,7 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
+@@ -324,7 +346,7 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
  	SWSTATS_START_LINE_STATS(uint8_t)
  
  	/* x += 5 sample every other 2x2 block */
@@ -7768,7 +7577,7 @@ index 7fb77ce..58c41bf 100644
  		/* GBRG */
  		g = src0[x];
  		b = src0[x + 1];
-@@ -323,7 +345,7 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
+@@ -338,7 +360,7 @@ void SwStatsCpu::statsGBRG10PLine0(const uint8_t *src[], SwIspStats &stats)
  	SWSTATS_FINISH_LINE_STATS()
  }
  
@@ -7777,7 +7586,7 @@ index 7fb77ce..58c41bf 100644
  {
  	const uint8_t *src0 = src[1] + window_.x * 3 / 2;
  	const uint8_t *src1 = src[2] + window_.x * 3 / 2;
-@@ -335,7 +357,7 @@ void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats)
+@@ -350,7 +372,7 @@ void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats)
  		std::swap(src0, src1);
  
  	/* x += 6 sample every other 2x2 block */
@@ -7786,7 +7595,7 @@ index 7fb77ce..58c41bf 100644
  		b = src0[x];
  		g = src0[x + 1];
  		g2 = src1[x];
-@@ -349,7 +371,7 @@ void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats)
+@@ -364,7 +386,7 @@ void SwStatsCpu::statsBGGR12PLine0(const uint8_t *src[], SwIspStats &stats)
  	SWSTATS_FINISH_LINE_STATS()
  }
  
@@ -7795,7 +7604,7 @@ index 7fb77ce..58c41bf 100644
  {
  	const uint8_t *src0 = src[1] + window_.x * 3 / 2;
  	const uint8_t *src1 = src[2] + window_.x * 3 / 2;
-@@ -361,7 +383,7 @@ void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
+@@ -376,7 +398,7 @@ void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
  		std::swap(src0, src1);
  
  	/* x += 6 sample every other 2x2 block */
@@ -7804,7 +7613,7 @@ index 7fb77ce..58c41bf 100644
  		g = src0[x];
  		b = src0[x + 1];
  		r = src1[x];
-@@ -375,12 +397,225 @@ void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
+@@ -390,12 +412,225 @@ void SwStatsCpu::statsGBRG12PLine0(const uint8_t *src[], SwIspStats &stats)
  	SWSTATS_FINISH_LINE_STATS()
  }
  
@@ -8030,9 +7839,9 @@ index 7fb77ce..58c41bf 100644
  void SwStatsCpu::startFrame(uint32_t frame)
  {
  	if (frame % kStatPerNumFrames)
-@@ -392,6 +627,9 @@ void SwStatsCpu::startFrame(uint32_t frame)
- 	for (auto &s : stats_) {
+@@ -408,6 +643,9 @@ void SwStatsCpu::startFrame(uint32_t frame)
  		s.sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		s.numPixels_ = 0;
  		s.yHistogram.fill(0);
 +		std::fill_n(s.afGrid.begin(), afGridSize_.width * afGridSize_.height, 0);
 +		s.zoneSum.fill(RGB<uint64_t>({ 0, 0, 0 }));
@@ -8040,20 +7849,20 @@ index 7fb77ce..58c41bf 100644
  	}
  }
  
-@@ -404,21 +642,83 @@ void SwStatsCpu::startFrame(uint32_t frame)
+@@ -420,23 +658,85 @@ void SwStatsCpu::startFrame(uint32_t frame)
   */
  void SwStatsCpu::finishFrame(uint32_t frame, uint32_t bufferId)
  {
 -	bool valid = frame % kStatPerNumFrames == 0;
 +	bool valid = wantsFrame(frame) && statsThisFrame_;
 +	const unsigned int gridCells = afGridSize_.width * afGridSize_.height;
- 
++
 +	/* A frame skipped on purpose (longer interval): tell the consumer */
 +	if (!valid && frame % kStatPerNumFrames == 0) {
 +		sharedStats_->skippedFrame = frame;
 +		std::atomic_thread_fence(std::memory_order_release);
 +	}
-+
+ 
 +	/*
 +	 * Focus grid without the other statistics: only the grid and its
 +	 * frame number change, the full statistics of the last frame with
@@ -8090,12 +7899,14 @@ index 7fb77ce..58c41bf 100644
 +		std::atomic_thread_fence(std::memory_order_release);
 +
  		sharedStats_->sum_ = RGB<uint64_t>({ 0, 0, 0 });
+ 		sharedStats_->numPixels_ = 0;
  		sharedStats_->yHistogram.fill(0);
 +		std::fill_n(sharedStats_->afGrid.begin(), cells, 0);
 +		sharedStats_->zoneSum.fill(RGB<uint64_t>({ 0, 0, 0 }));
 +		sharedStats_->zoneCount.fill(0);
  		for (const auto &s : stats_) {
  			sharedStats_->sum_ += s.sum_;
+ 			sharedStats_->numPixels_ += s.numPixels_;
 +			for (unsigned int j = 0; j < SwIspStats::kZones * SwIspStats::kZones; j++) {
 +				sharedStats_->zoneSum[j] += s.zoneSum[j];
 +				sharedStats_->zoneCount[j] += s.zoneCount[j];
@@ -8126,7 +7937,7 @@ index 7fb77ce..58c41bf 100644
  	statsReady.emit(frame, bufferId);
  }
  
-@@ -468,7 +768,13 @@ int SwStatsCpu::setupStandardBayerOrder(BayerFormat::Order order)
+@@ -486,7 +786,13 @@ int SwStatsCpu::setupStandardBayerOrder(BayerFormat::Order order)
  int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int statsBufferCount)
  {
  	stride_ = inputCfg.stride;
@@ -8140,7 +7951,7 @@ index 7fb77ce..58c41bf 100644
  
  	BayerFormat bayerFormat =
  		BayerFormat::fromPixelFormat(inputCfg.pixelFormat);
-@@ -480,14 +786,21 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+@@ -498,14 +804,21 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
  		case 8:
  			stats0_ = &SwStatsCpu::statsBGGR8Line0;
  			sumShift_ = 0;
@@ -8162,7 +7973,7 @@ index 7fb77ce..58c41bf 100644
  			return 0;
  		}
  	}
-@@ -500,6 +813,8 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+@@ -518,6 +831,8 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
  			patternSize_.width = 4; /* 5 bytes per *4* pixels */
  		else
  			patternSize_.width = 2; /* 3 bytes for *2* pixels */
@@ -8171,7 +7982,7 @@ index 7fb77ce..58c41bf 100644
  
  		patternSize_.height = 2;
  
-@@ -509,16 +824,51 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
+@@ -527,16 +842,51 @@ int SwStatsCpu::configure(const StreamConfiguration &inputCfg, unsigned int stat
  		sumShift_ = 0;
  		processFrame_ = &SwStatsCpu::processBayerFrame2;
  
@@ -8223,7 +8034,7 @@ index 7fb77ce..58c41bf 100644
  			return 0;
  		default:
  			break;
-@@ -570,6 +920,99 @@ void SwStatsCpu::setWindow(const Rectangle &window)
+@@ -588,6 +938,99 @@ void SwStatsCpu::setWindow(const Rectangle &window)
  	window_.width = (window_.width > xShift_ ? window_.width - xShift_ : 0);
  	window_.width &= ~(patternSize_.width - 1);
  	window_.height &= ~(patternSize_.height - 1);
@@ -8323,7 +8134,7 @@ index 7fb77ce..58c41bf 100644
  }
  
  void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
-@@ -577,20 +1020,45 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+@@ -595,20 +1038,45 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
  	const uint8_t *src = in.planes()[0].data();
  	const uint8_t *linePointers[3];
  
@@ -8377,7 +8188,7 @@ index 7fb77ce..58c41bf 100644
  	}
  }
  
-@@ -604,16 +1072,34 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
+@@ -622,16 +1090,34 @@ void SwStatsCpu::processBayerFrame2(MappedFrameBuffer &in)
   */
  void SwStatsCpu::processFrame(uint32_t frame, uint32_t bufferId, MappedFrameBuffer &input)
  {
@@ -8417,7 +8228,7 @@ index 7fb77ce..58c41bf 100644
  
  } /* namespace libcamera */
 diff --git a/src/libcamera/v4l2_device.cpp b/src/libcamera/v4l2_device.cpp
-index 786c385..fbe693b 100644
+index 258c82b..3c4860d 100644
 --- a/src/libcamera/v4l2_device.cpp
 +++ b/src/libcamera/v4l2_device.cpp
 @@ -327,6 +327,33 @@ int V4L2Device::setControls(ControlList *ctrls, const V4L2Request *request)
@@ -8474,10 +8285,10 @@ index e8b3eb9..4afbb3d 100644
  		{ formats::SBGGR12, "12-bit Bayer BGBG/GRGR" } },
  	{ V4L2PixelFormat(V4L2_PIX_FMT_SGBRG12),
 diff --git a/test/meson.build b/test/meson.build
-index 054e0e1..86dcc9c 100644
+index f54d5f7..5033414 100644
 --- a/test/meson.build
 +++ b/test/meson.build
-@@ -35,6 +35,7 @@ subdir('media_device')
+@@ -36,6 +36,7 @@ subdir('pipeline')
  subdir('process')
  subdir('py')
  subdir('serialization')
@@ -8516,7 +8327,7 @@ index 0000000..b26fd15
 +endforeach
 diff --git a/test/software_isp/mtisp_raw.cpp b/test/software_isp/mtisp_raw.cpp
 new file mode 100644
-index 0000000..60789cd
+index 0000000..e7f1c44
 --- /dev/null
 +++ b/test/software_isp/mtisp_raw.cpp
 @@ -0,0 +1,264 @@
@@ -8725,7 +8536,7 @@ index 0000000..60789cd
 +		std::tie(outCfg.stride, outCfg.frameSize) =
 +			cpu.strideAndFrameSize(outCfg.pixelFormat, outCfg.size);
 +
-+		if (cpu.configure(inCfg, { outCfg }, false)) {
++		if (cpu.configure(inCfg, { outCfg }, false, false)) {
 +			std::cerr << "CPU debayer does not take " << inputFormat << std::endl;
 +			return TestFail;
 +		}
@@ -8838,7 +8649,7 @@ index 0000000..2fbbc04
 +TEST_REGISTER(MtkDipFallbackTest)
 diff --git a/test/software_isp/mtk_dip_params.cpp b/test/software_isp/mtk_dip_params.cpp
 new file mode 100644
-index 0000000..01b44f9
+index 0000000..823244f
 --- /dev/null
 +++ b/test/software_isp/mtk_dip_params.cpp
 @@ -0,0 +1,721 @@
@@ -9254,8 +9065,8 @@ index 0000000..01b44f9
 +		}
 +
 +		DebayerParams params;
-+		params.blackLevel = RGB<float>({ 16.0f / 255.0f, 16.0f / 255.0f, 16.0f / 255.0f });
-+		params.gains = RGB<float>({ 2.0f, 1.0f, 1.5f });
++		params.blackLevel = RGB<double>({ 16.0f / 255.0f, 16.0f / 255.0f, 16.0f / 255.0f });
++		params.gains = RGB<double>({ 2.0f, 1.0f, 1.5f });
 +		params.combinedMatrix = Matrix<float, 3, 3>({ 1.5f, -0.25f, -0.25f,
 +							      -0.5f, 2.0f, -0.5f,
 +							      0.0f, -1.0f, 2.0f });
@@ -9366,7 +9177,7 @@ index 0000000..01b44f9
 +		}
 +
 +		/* Not queued (no commit): the change is sent again with the next buffer */
-+		params.gains = RGB<float>({ 2.0f, 1.0f, 1.25f });
++		params.gains = RGB<double>({ 2.0f, 1.0f, 1.25f });
 +		size = encoder.encode(params, BayerFormat::RGGB, buf);
 +		wb = reinterpret_cast<const mtk_dip_params_wb *>(
 +			findBlock(buf.data(), MTK_DIP_PARAMS_BLOCK_WB));
@@ -9419,7 +9230,7 @@ index 0000000..01b44f9
 +	int testGainSplit()
 +	{
 +		DebayerParams params;
-+		params.blackLevel = RGB<float>({ 16.0f / 255.0f, 16.0f / 255.0f, 16.0f / 255.0f });
++		params.blackLevel = RGB<double>({ 16.0f / 255.0f, 16.0f / 255.0f, 16.0f / 255.0f });
 +		params.gamma = 1.0f / 2.2f;
 +		std::vector<uint8_t> buf(MTK_DIP_PARAMS_MAX_SIZE);
 +
@@ -9436,7 +9247,7 @@ index 0000000..01b44f9
 +		const mtk_dip_params_wb *wb;
 +
 +		/* Digital gain 2 on white balance 1.5 / 1 / 3: 2 into BLC, the rest in WB */
-+		params.gains = RGB<float>({ 3.0f, 2.0f, 6.0f });
++		params.gains = RGB<double>({ 3.0f, 2.0f, 6.0f });
 +		if (commonGain(params) != 2.0f || !blocks(blc, wb) ||
 +		    blc->gain[0] != std::lround(2.0f / (1.0f - 16.0f / 255.0f) * 4096.0f) ||
 +		    wb->gain[0] != 0x3000 || wb->gain[1] != 0x1000 || wb->gain[2] != 0x1000 ||
@@ -9446,7 +9257,7 @@ index 0000000..01b44f9
 +		}
 +
 +		/* Beyond the WB range: the BLC gain saturates, nothing is lost below it */
-+		params.gains = RGB<float>({ 20.0f, 16.0f, 40.0f });
++		params.gains = RGB<double>({ 20.0f, 16.0f, 40.0f });
 +		const float common = commonGain(params);
 +		if (!blocks(blc, wb) || blc->gain[0] != 0xffff ||
 +		    std::abs(common - kMaxBlcGain * (1.0f - 16.0f / 255.0f)) > 1e-4f ||
@@ -9457,7 +9268,7 @@ index 0000000..01b44f9
 +		}
 +
 +		/* Gains below 1.0 stay in WB, BLC only stretches */
-+		params.gains = RGB<float>({ 0.5f, 1.0f, 2.0f });
++		params.gains = RGB<double>({ 0.5f, 1.0f, 2.0f });
 +		if (commonGain(params) != 1.0f || !blocks(blc, wb) ||
 +		    blc->gain[0] != 4370 || wb->gain[3] != 0x0800) {
 +			std::cerr << "Gains below 1.0 wrong" << std::endl;
