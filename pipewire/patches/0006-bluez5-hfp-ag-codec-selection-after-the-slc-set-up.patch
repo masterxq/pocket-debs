@@ -1,0 +1,128 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 14:05:00 +0100
+Subject: [PATCH] bluez5: HFP AG: codec selection after the SLC set-up
+Description:
+ The audio gateway sent the unsolicited +BCS for the initial codec right
+ after AT+CMER. When both sides support three-way calling, the set-up of
+ the service level connection goes on with AT+CHLD=? (the AG announces
+ three-way calling since the call control with ModemManager). A car took
+ the +BCS in between as an error: it answered AT+BCS, closed RFCOMM 30 ms
+ later and dropped the link, every time; with mSBC switched off the
+ connection stayed.
+ .
+ The codec is chosen (or the CVSD transport created) when the set-up is
+ complete: after AT+CMER as before, after the reply to AT+CHLD=? when both
+ sides support three-way calling, and at the next command if the HF goes
+ on without AT+CHLD=?.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: no
+License: MIT (as the patched file)
+Last-Update: 2026-12-19
+---
+diff --git a/spa/plugins/bluez5/backend-native.c b/spa/plugins/bluez5/backend-native.c
+index 21ff5ec..56abb11 100644
+--- a/spa/plugins/bluez5/backend-native.c
++++ b/spa/plugins/bluez5/backend-native.c
+@@ -225,6 +225,7 @@ struct rfcomm {
+ 	unsigned int codec_negotiation_supported:1;
+ 	unsigned int hfp_ag_switching_codec:1;
+ 	unsigned int hfp_ag_initial_codec_setup:2;
++	unsigned int hfp_ag_slc_chld:1;
+ 	unsigned int cind_call_active:1;
+ 	unsigned int cind_call_notify:1;
+ 	unsigned int extended_error_reporting:1;
+@@ -1105,6 +1106,29 @@ static void rfcomm_hfp_ag_set_cind(struct rfcomm *rfcomm, bool call_active)
+ 	rfcomm_send_reply(rfcomm, "+CIEV: 2,%d", rfcomm->cind_call_active);
+ }
+ 
++/* The service level connection is complete: choose the codec and create the transport. */
++static void rfcomm_hfp_ag_slc_done(struct rfcomm *rfcomm)
++{
++	struct impl *backend = rfcomm->backend;
++	const struct media_codec *best_codec = codec_list_best(backend, &rfcomm->supported_codec_list);
++
++	/* switch to better codec by sending unsolicited +BCS message */
++	if (rfcomm->codec_negotiation_supported && best_codec &&
++			best_codec->id != SPA_BLUETOOTH_AUDIO_CODEC_CVSD) {
++		spa_log_debug(backend->log, "RFCOMM initial codec setup");
++		rfcomm->hfp_ag_initial_codec_setup = HFP_AG_INITIAL_CODEC_SETUP_SEND;
++		rfcomm_send_reply(rfcomm, "+BCS: %u", best_codec->codec_id);
++		codec_switch_start_timer(rfcomm, HFP_CODEC_SWITCH_INITIAL_TIMEOUT_MSEC);
++	} else {
++		if (rfcomm_new_transport(rfcomm, HFP_AUDIO_CODEC_CVSD) < 0) {
++			// TODO: We should manage the missing transport
++		} else {
++			spa_bt_device_connect_profile(rfcomm->device, rfcomm->profile);
++			rfcomm_emit_volume_changed(rfcomm, -1, SPA_BT_VOLUME_INVALID);
++		}
++	}
++}
++
+ static bool rfcomm_hfp_ag(struct rfcomm *rfcomm, char* buf)
+ {
+ 	struct impl *backend = rfcomm->backend;
+@@ -1121,6 +1145,12 @@ static bool rfcomm_hfp_ag(struct rfcomm *rfcomm, char* buf)
+ 	int xapl_product;
+ 	int xapl_features;
+ 
++	if (rfcomm->hfp_ag_slc_chld && !spa_strstartswith(buf, "AT+CHLD=?")) {
++		/* the HF went on without asking for the call hold services */
++		rfcomm->hfp_ag_slc_chld = false;
++		rfcomm_hfp_ag_slc_done(rfcomm);
++	}
++
+ 	if (sscanf(buf, "AT+BRSF=%u", &features) == 1) {
+ 		unsigned int ag_features = SPA_BT_HFP_AG_FEATURE_NONE;
+ 
+@@ -1157,6 +1187,9 @@ static bool rfcomm_hfp_ag(struct rfcomm *rfcomm, char* buf)
+ 		/* send reply to HF with the features supported by Audio Gateway (=computer) */
+ 		ag_features |= mm_supported_features(backend->modemmanager);
+ 		ag_features |= SPA_BT_HFP_AG_FEATURE_HF_INDICATORS | SPA_BT_HFP_AG_FEATURE_ESCO_S4;
++		/* with three-way calling on both sides the SLC set-up ends with AT+CHLD=? */
++		rfcomm->hfp_ag_slc_chld = (features & SPA_BT_HFP_HF_FEATURE_3WAY) &&
++			(ag_features & SPA_BT_HFP_AG_FEATURE_3WAY);
+ 		rfcomm_send_reply(rfcomm, "+BRSF: %u", ag_features);
+ 		rfcomm_send_reply(rfcomm, "OK");
+ 	} else if (spa_strstartswith(buf, "AT+BAC=")) {
+@@ -1200,7 +1233,6 @@ static bool rfcomm_hfp_ag(struct rfcomm *rfcomm, char* buf)
+ 		                  backend->battery_level);
+ 		rfcomm_send_reply(rfcomm, "OK");
+ 	} else if (spa_strstartswith(buf, "AT+CMER")) {
+-		const struct media_codec *best_codec = codec_list_best(backend, &rfcomm->supported_codec_list);
+ 		int mode, keyp, disp, ind;
+ 
+ 		rfcomm->slc_configured = true;
+@@ -1212,25 +1244,18 @@ static bool rfcomm_hfp_ag(struct rfcomm *rfcomm, char* buf)
+ 		else
+ 			rfcomm->cind_call_notify = false;
+ 
+-		/* switch to better codec by sending unsolicited +BCS message */
+-		if (rfcomm->codec_negotiation_supported && best_codec &&
+-				best_codec->id != SPA_BLUETOOTH_AUDIO_CODEC_CVSD) {
+-			spa_log_debug(backend->log, "RFCOMM initial codec setup");
+-			rfcomm->hfp_ag_initial_codec_setup = HFP_AG_INITIAL_CODEC_SETUP_SEND;
+-			rfcomm_send_reply(rfcomm, "+BCS: %u", best_codec->codec_id);
+-			codec_switch_start_timer(rfcomm, HFP_CODEC_SWITCH_INITIAL_TIMEOUT_MSEC);
+-		} else {
+-			if (rfcomm_new_transport(rfcomm, HFP_AUDIO_CODEC_CVSD) < 0) {
+-				// TODO: We should manage the missing transport
+-			} else {
+-				spa_bt_device_connect_profile(rfcomm->device, rfcomm->profile);
+-				rfcomm_emit_volume_changed(rfcomm, -1, SPA_BT_VOLUME_INVALID);
+-			}
+-		}
++		/* An HF that still has AT+CHLD=? to send takes an unsolicited +BCS now as an
++		 * error and disconnects (seen with a car): wait for the end of its set-up. */
++		if (!rfcomm->hfp_ag_slc_chld)
++			rfcomm_hfp_ag_slc_done(rfcomm);
+ 	} else if (spa_strstartswith(buf, "AT+CHLD=?")) {
+ 		/* part of the SLC set-up when both sides support three-way calling */
+ 		rfcomm_send_reply(rfcomm, "+CHLD: (0,1,1x,2,2x,3)");
+ 		rfcomm_send_reply(rfcomm, "OK");
++		if (rfcomm->hfp_ag_slc_chld) {
++			rfcomm->hfp_ag_slc_chld = false;
++			rfcomm_hfp_ag_slc_done(rfcomm);
++		}
+ 	} else if (spa_streq(buf, "")) {
+ 		/* No commands, reply OK (ITU-T Rec. V.250 Sec. 5.2.1 & 5.6) */
+ 		rfcomm_send_reply(rfcomm, "OK");
