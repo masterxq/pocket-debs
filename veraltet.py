@@ -7,13 +7,15 @@
 #     umbenannten Bibliothek (libx265-216 -> libx265-217), unseres noch an der alten. Die alte bleibt meist noch eine
 #     Weile in der Suite, faellt dann aber weg; ein Neubau gegen die Suite bringt die neue.
 # Beides behebt ein Neubau des Rezepts (neue REVISION, ./bau.sh neubau). Pakete anderer Herkunft in der Registry
-# werden nur gemeldet (FREMD).
+# werden nur gemeldet (FREMD), ebenso ein Uebergang einer Bibliothek, die eines unserer Rezepte baut (WARTET): ein
+# Neubau braechte Debians Bibliothek ohne unsere Patches, erst muss jenes Rezept nachgezogen werden.
 #   veraltet.py <ordner> <quelle...>   <ordner>: debian-<arch>, debian-all, registry-<arch>, registry-all (Packages)
 #                                     und optional ergebnis/ (.deb eines Baus, ersetzen die gleichnamigen der
 #                                     Registry; dann werden nur sie geprueft); <quelle...> die gewaehlten Rezepte.
 #                                     Umgebung: ARCH (Standard arm64), EIGEN (alle Rezepte dieses Repos, Leerzeichen
 #                                     getrennt; Standard die gewaehlten).
-# Ausgabe je Befund eine Zeile "<quelle> <paket>: <grund>" (fremde: "FREMD <quelle> <paket>: <grund>").
+# Ausgabe je Befund eine Zeile "<quelle> <paket>: <grund>" (fremde: "FREMD <quelle> <paket>: <grund>", wartende:
+# "WARTET <quelle> <paket>: <grund>").
 # Rueckgabe 0 nichts gefunden, 3 Befund bei unseren Quellen.
 import glob
 import os
@@ -177,7 +179,14 @@ def main():
                 for alt in sorted(nu - nd):
                     for neu in sorted(nd - nu):
                         if stamm(alt) == stamm(neu) and stamm(alt) != alt:
-                            befunde.append(f"Uebergang in Debian {d['Version']}: {alt} -> {neu}")
+                            # kommt die alte Bibliothek aus einem unserer Rezepte, braechte ein Neubau Debians
+                            # Bibliothek ohne unsere Patches herein: erst jenes Rezept nachziehen
+                            lq = quelle(reg[alt])[0] if alt in reg else None
+                            if lq in eigene and lq != q:
+                                print(f"WARTET {q} {p}: Uebergang in Debian {d['Version']}: {alt} -> {neu},"
+                                      f" erst ./bau.sh nachziehen {lq}")
+                            else:
+                                befunde.append(f"Uebergang in Debian {d['Version']}: {alt} -> {neu}")
         for b in befunde:
             if q in quellen:
                 eigen += 1
