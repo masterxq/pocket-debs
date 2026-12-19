@@ -1,0 +1,146 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 13:51:56 +0100
+Subject: [PATCH] FetchJob: keep the fields of a BODYSTRUCTURE part
+Description:
+ The parser dropped the parameters, the content id, the transfer encoding
+ and the size of every part, and for text parts also the disposition (it
+ took the MD5 field for it). Build the MIME header of the part from all
+ fields and let KMime parse it, so that a client can pick single parts by
+ size, name and charset without fetching the message.
+Forwarded: no
+License: LGPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-19
+---
+ src/fetchjob.cpp | 97 ++++++++++++++++++++++++++++++++++++++----------
+ 1 file changed, 78 insertions(+), 19 deletions(-)
+
+diff --git a/src/fetchjob.cpp b/src/fetchjob.cpp
+index 7826f0e..50add2d 100644
+--- a/src/fetchjob.cpp
++++ b/src/fetchjob.cpp
+@@ -29,6 +29,7 @@ public:
+     static void parsePart(const QByteArray &structure, int &pos, KMime::Content *content);
+     static QByteArray parseString(const QByteArray &structure, int &pos);
+     static QByteArray parseSentence(const QByteArray &structure, int &pos);
++    static QByteArray parseParameters(const QByteArray &sentence);
+     static void skipLeadingSpaces(const QByteArray &structure, int &pos);
+ 
+     void emitPendings()
+@@ -430,6 +431,41 @@ void FetchJobPrivate::parseBodyStructure(const QByteArray &structure, int &pos,
+     pos++;
+ }
+ 
++// Turns a parenthesized list of attribute/value pairs, as in the body
++// parameters or the disposition of a BODYSTRUCTURE, into the parameters of a
++// MIME header: ; key="value"; ...
++QByteArray FetchJobPrivate::parseParameters(const QByteArray &sentence)
++{
++    QByteArray result;
++    if (!sentence.startsWith('(')) {
++        return result;
++    }
++
++    int pos = 1;
++    while (pos < sentence.size() && sentence[pos] != ')') {
++        const int start = pos;
++        const QByteArray key = parseString(sentence, pos);
++        if (pos >= sentence.size()) {
++            break;
++        }
++        QByteArray value = parseString(sentence, pos);
++        if (pos == start) { // not a string: give up instead of looping forever
++            break;
++        }
++        skipLeadingSpaces(sentence, pos);
++        if (key.isEmpty()) {
++            continue;
++        }
++        value.replace('\\', "\\\\");
++        value.replace('"', "\\\"");
++        value.replace('\r', "");
++        value.replace('\n', "");
++        result += "; " + key.toLower() + "=\"" + value + '"';
++    }
++
++    return result;
++}
++
+ void FetchJobPrivate::parsePart(const QByteArray &structure, int &pos, KMime::Content *content)
+ {
+     if (structure[pos] != '(') {
+@@ -438,33 +474,56 @@ void FetchJobPrivate::parsePart(const QByteArray &structure, int &pos, KMime::Co
+ 
+     pos++;
+ 
+-    QByteArray mainType = parseString(structure, pos);
+-    QByteArray subType = parseString(structure, pos);
++    // The fields of the part become its MIME header, so that the content
++    // answers for charset, name, encoding and disposition as it would for a
++    // message that was fetched as a whole. The size is kept in Content-Length.
++    const QByteArray mainType = parseString(structure, pos).toLower();
++    const QByteArray subType = parseString(structure, pos).toLower();
+ 
+-    content->contentType()->setMimeType(mainType + '/' + subType);
++    QByteArray head = "Content-Type: " + mainType + '/' + subType + parseParameters(parseSentence(structure, pos)) + '\n';
+ 
+-    parseSentence(structure, pos); // Ditch the parameters... FIXME: Read it to get charset and name
+-    parseString(structure, pos); // ... and the id
++    const QByteArray id = parseString(structure, pos);
++    if (!id.isEmpty()) {
++        head += "Content-ID: " + id + '\n';
++    }
+ 
+-    content->contentDescription()->from7BitString(parseString(structure, pos));
++    const QByteArray description = parseString(structure, pos);
++    if (!description.isEmpty()) {
++        head += "Content-Description: " + description + '\n';
++    }
+ 
+-    parseString(structure, pos); // Ditch the encoding too
+-    parseString(structure, pos); // ... and the size
+-    parseString(structure, pos); // ... and the line count
++    const QByteArray encoding = parseString(structure, pos);
++    if (!encoding.isEmpty()) {
++        head += "Content-Transfer-Encoding: " + encoding.toLower() + '\n';
++    }
+ 
+-    QByteArray disposition = parseSentence(structure, pos);
+-    if (disposition.contains("INLINE")) {
+-        content->contentDisposition()->setDisposition(KMime::Headers::CDinline);
+-    } else if (disposition.contains("ATTACHMENT")) {
+-        content->contentDisposition()->setDisposition(KMime::Headers::CDattachment);
++    const QByteArray size = parseString(structure, pos);
++    if (!size.isEmpty()) {
++        head += "Content-Length: " + size + '\n';
++    }
++
++    if (mainType == "text") {
++        parseString(structure, pos); // the line count
++    } else if (mainType == "message" && subType == "rfc822") {
++        parseSentence(structure, pos); // the envelope
++        parseSentence(structure, pos); // the body structure
++        parseString(structure, pos); // the line count
+     }
+-    if ((content->contentDisposition()->disposition() == KMime::Headers::CDattachment
+-         || content->contentDisposition()->disposition() == KMime::Headers::CDinline)
+-        && disposition.contains("FILENAME")) {
+-        QByteArray filename = disposition.remove(0, disposition.indexOf("FILENAME") + 11).split('\"')[0];
+-        content->contentDisposition()->setFilename(QLatin1StringView(filename));
++
++    parseSentence(structure, pos); // the MD5
++
++    QByteArray disposition = parseSentence(structure, pos);
++    if (disposition.startsWith('(')) {
++        int dpos = 1;
++        const QByteArray type = parseString(disposition, dpos).toLower();
++        if (!type.isEmpty()) {
++            head += "Content-Disposition: " + type + parseParameters(parseSentence(disposition, dpos)) + '\n';
++        }
+     }
+ 
++    content->setHead(head);
++    content->parse();
++
+     // Consume what's left
+     while (pos < structure.size() && structure[pos] != ')') {
+         skipLeadingSpaces(structure, pos);

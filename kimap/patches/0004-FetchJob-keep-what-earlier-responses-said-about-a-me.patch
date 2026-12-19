@@ -1,0 +1,115 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 06:08:06 +0100
+Subject: [PATCH] FetchJob: keep what earlier responses said about a message
+Description:
+ A server may send a second FETCH response for a message within one command,
+ Dovecot does so when fetching a part sets a keyword. The second response
+ replaced the first one, and the UID and the fetched parts were lost.
+Forwarded: no
+License: LGPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-19
+---
+ autotests/fetchjobtest.cpp | 40 ++++++++++++++++++++++++++++++++++++++
+ src/fetchjob.cpp           | 15 ++++++++++----
+ 2 files changed, 51 insertions(+), 4 deletions(-)
+
+diff --git a/autotests/fetchjobtest.cpp b/autotests/fetchjobtest.cpp
+index b4babf9..6433c41 100644
+--- a/autotests/fetchjobtest.cpp
++++ b/autotests/fetchjobtest.cpp
+@@ -186,6 +186,46 @@ private Q_SLOTS:
+         m_msgs.clear();
+     }
+ 
++    void testFetchSecondResponse()
++    {
++        // The server reports new flags for a message it has just answered for.
++        QList<QByteArray> scenario;
++        scenario << FakeServer::preauth() << "C: A000001 UID FETCH 50 (BODY.PEEK[2] UID)"
++                 << "S: * 5 FETCH (UID 50 BODY[2] {4}\r\nabcd)"
++                 << "S: * 5 FETCH (FLAGS (\\Seen $HasAttachment))"
++                 << "S: A000001 OK fetch done";
++
++        KIMAP::FetchJob::FetchScope scope;
++        scope.mode = KIMAP::FetchJob::FetchScope::Content;
++        scope.parts.append("2");
++
++        FakeServer fakeServer;
++        fakeServer.setScenario(scenario);
++        fakeServer.startAndWait();
++
++        KIMAP::Session session(QStringLiteral("127.0.0.1"), 5989);
++
++        auto job = new KIMAP::FetchJob(&session);
++        job->setUidBased(true);
++        job->setSequenceSet(KIMAP::ImapSet(50));
++        job->setScope(scope);
++        connect(job, &KIMAP::FetchJob::messagesAvailable, this, &FetchJobTest::onMessagesAvailable);
++        QVERIFY(job->exec());
++
++        QCOMPARE(m_msgs.count(), 1);
++        const KIMAP::Message msg = m_msgs.value(5);
++        QCOMPARE(msg.uid, 50);
++        QVERIFY(msg.parts.contains("2"));
++        QCOMPARE(msg.parts.value("2")->body(), QByteArray("abcd"));
++        QVERIFY(msg.flags.contains("\\Seen"));
++
++        QVERIFY(fakeServer.isAllScenarioDone());
++        fakeServer.quit();
++
++        m_signals.clear();
++        m_msgs.clear();
++    }
++
+     void testFetchStructure()
+     {
+         QList<QByteArray> scenario;
+diff --git a/src/fetchjob.cpp b/src/fetchjob.cpp
+index 54b389e..2b902f4 100644
+--- a/src/fetchjob.cpp
++++ b/src/fetchjob.cpp
+@@ -251,10 +251,14 @@ void FetchJob::handleResponse(const Response &response)
+             const QList<QByteArray> content = response.content[3].toList();
+ 
+             QSet<QByteArray> binaryPartsIds;
+-            Message msg;
++            // The server may answer for one message in several responses,
++            // and may add one nobody asked for (new flags): what is known
++            // about the message already is kept.
++            Message msg = d->pendingMsgs.value(id);
+             auto message = std::make_shared<KMime::Message>();
+             bool shouldParseMessage = false;
+-            MessageParts parts;
++            bool hasMessageData = false;
++            MessageParts parts = msg.parts;
+ 
+             for (QList<QByteArray>::ConstIterator it = content.constBegin(); it != content.constEnd(); ++it) {
+                 QByteArray str = *it;
+@@ -270,6 +274,7 @@ void FetchJob::handleResponse(const Response &response)
+                 } else if (str == "RFC822.SIZE") {
+                     msg.size = it->toLongLong();
+                 } else if (str == "INTERNALDATE") {
++                    hasMessageData = true;
+                     message->date()->setDateTime(QDateTime::fromString(QLatin1StringView(*it), Qt::RFC2822Date));
+                 } else if (str == "FLAGS") {
+                     if ((*it).startsWith('(') && (*it).endsWith(')')) {
+@@ -319,6 +324,7 @@ void FetchJob::handleResponse(const Response &response)
+                         } else {
+                             message->setHead(*it);
+                             shouldParseMessage = true;
++                            hasMessageData = true;
+                         }
+                     } else { // full payload
+                         if (str == "BODY[]") {
+@@ -372,8 +378,9 @@ void FetchJob::handleResponse(const Response &response)
+             // For the headers mode the message is built in several
+             // steps, hence why we wait it to be done until putting it
+             // in the pending queue.
+-            if (d->scope.mode == FetchScope::Headers || d->scope.mode == FetchScope::HeaderAndContent || d->scope.mode == FetchScope::HeaderAndContentBinary
+-                || d->scope.mode == FetchScope::FullHeaders) {
++            if ((d->scope.mode == FetchScope::Headers || d->scope.mode == FetchScope::HeaderAndContent || d->scope.mode == FetchScope::HeaderAndContentBinary
++                 || d->scope.mode == FetchScope::FullHeaders)
++                && (hasMessageData || !msg.message)) {
+                 msg.message = message;
+             }
+ 

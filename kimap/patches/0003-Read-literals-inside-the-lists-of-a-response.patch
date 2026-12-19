@@ -1,0 +1,163 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 14:04:14 +0100
+Subject: [PATCH] Read literals inside the lists of a response
+Description:
+ A server may send any string as a literal, Dovecot does so for file names
+ with non-ASCII characters. Inside a sublist the stream parser took the
+ bytes of the literal for structure, and the BODYSTRUCTURE parser of
+ FetchJob ran into an endless loop at the line break after the size.
+Forwarded: no
+License: LGPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-19
+---
+ autotests/fetchjobtest.cpp | 30 +++++++++++++++++++++++++++---
+ src/fetchjob.cpp           | 21 ++++++++++++++++++++-
+ src/imapstreamparser.cpp   | 32 ++++++++++++++++++++++++++++++++
+ 3 files changed, 79 insertions(+), 4 deletions(-)
+
+diff --git a/autotests/fetchjobtest.cpp b/autotests/fetchjobtest.cpp
+index 88b82e4..b4babf9 100644
+--- a/autotests/fetchjobtest.cpp
++++ b/autotests/fetchjobtest.cpp
+@@ -190,9 +190,14 @@ private Q_SLOTS:
+     {
+         QList<QByteArray> scenario;
+         scenario
+-            << FakeServer::preauth() << "C: A000001 FETCH 1:2 (BODYSTRUCTURE UID)"
++            << FakeServer::preauth() << "C: A000001 FETCH 1:3 (BODYSTRUCTURE UID)"
+             << R"(S: * 1 FETCH (UID 10 BODYSTRUCTURE ("TEXT" "PLAIN" ("CHARSET" "ISO-8859-1") NIL NIL "7BIT" 5 1 NIL NIL NIL)))"
+             << R"(S: * 2 FETCH (UID 20 BODYSTRUCTURE (((("TEXT" "PLAIN" ("CHARSET" "ISO-8859-1") NIL NIL "7BIT" 72 4 NIL NIL NIL)("TEXT" "HTML" ("CHARSET" "ISO-8859-1") NIL NIL "QUOTED-PRINTABLE" 281 5 NIL NIL NIL) "ALTERNATIVE" ("BOUNDARY" "0001") NIL NIL)("IMAGE" "GIF" ("NAME" "B56.gif") "<B56@goomoji.gmail>" NIL "BASE64" 528 NIL NIL NIL) "RELATED" ("BOUNDARY" "0002") NIL NIL)("IMAGE" "JPEG" ("NAME" "photo.jpg") NIL NIL "BASE64" 53338 NIL ("ATTACHMENT" ("FILENAME" "photo.jpg")) NIL) "MIXED" ("BOUNDARY" "0003") NIL NIL)))"
++            // A text part that is an attachment, and a file name sent as a literal that holds a parenthesis and a quote
++            << "S: * 3 FETCH (UID 30 BODYSTRUCTURE ((\"text\" \"plain\" (\"charset\" \"utf-8\") NIL NIL \"8bit\" 43 3 NIL NIL NIL NIL)"
++               "(\"text\" \"plain\" (\"charset\" \"us-ascii\" \"name\" \"notes.txt\") NIL NIL \"7bit\" 12 1 NIL (\"attachment\" (\"filename\" \"notes.txt\")) NIL NIL)"
++               "(\"application\" \"pdf\" NIL \"<p1@example.com>\" NIL \"base64\" 6856 NIL (\"attachment\" (\"filename\" {12}\r\nScan 1).\"pdf)) NIL NIL)"
++               " \"mixed\" (\"boundary\" \"0004\") NIL NIL NIL))"
+             << "S: A000001 OK fetch done";
+ 
+         KIMAP::FetchJob::FetchScope scope;
+@@ -206,7 +211,7 @@ private Q_SLOTS:
+ 
+         auto job = new KIMAP::FetchJob(&session);
+         job->setUidBased(false);
+-        job->setSequenceSet(KIMAP::ImapSet(1, 2));
++        job->setSequenceSet(KIMAP::ImapSet(1, 3));
+         job->setScope(scope);
+ 
+         connect(job, &KIMAP::FetchJob::messagesAvailable, this, &FetchJobTest::onMessagesAvailable);
+@@ -214,7 +219,26 @@ private Q_SLOTS:
+         bool result = job->exec();
+         QVERIFY(result);
+         QVERIFY(m_signals.count() > 0);
+-        QCOMPARE(m_msgs.count(), 2);
++        QCOMPARE(m_msgs.count(), 3);
++        {
++            // The fields of the parts
++            const auto html = m_msgs[2].message->contents()[0]->contents()[0]->contents()[1];
++            QCOMPARE(html->contentType()->mimeType(), QByteArray("text/html"));
++            QCOMPARE(html->contentType()->charset(), QByteArray("ISO-8859-1"));
++            QCOMPARE(html->contentTransferEncoding()->encoding(), KMime::Headers::CEquPr);
++            QCOMPARE(html->headerByType("Content-Length")->asUnicodeString(), QStringLiteral("281"));
++            const auto gif = m_msgs[2].message->contents()[0]->contents()[1];
++            QCOMPARE(gif->contentType()->name(), QStringLiteral("B56.gif"));
++            QCOMPARE(gif->contentID()->identifier(), QByteArray("B56@goomoji.gmail"));
++
++            const auto parts = m_msgs[3].message->contents();
++            QCOMPARE(parts.size(), 3);
++            QVERIFY(!parts[0]->contentDisposition(KMime::DontCreate));
++            QCOMPARE(parts[1]->contentDisposition()->disposition(), KMime::Headers::CDattachment);
++            QCOMPARE(parts[1]->contentDisposition()->filename(), QStringLiteral("notes.txt"));
++            QCOMPARE(parts[2]->contentDisposition()->filename(), QStringLiteral("Scan 1).\"pdf"));
++            QCOMPARE(parts[2]->headerByType("Content-Length")->asUnicodeString(), QStringLiteral("6856"));
++        }
+         QCOMPARE(m_msgs[1].message->attachments().count(), 0);
+         QCOMPARE(m_msgs[2].message->attachments().count(), 1);
+         QCOMPARE(m_msgs[2].message->contents().size(), 2);
+diff --git a/src/fetchjob.cpp b/src/fetchjob.cpp
+index d7f2a73..54b389e 100644
+--- a/src/fetchjob.cpp
++++ b/src/fetchjob.cpp
+@@ -564,12 +564,17 @@ QByteArray FetchJobPrivate::parseSentence(const QByteArray &structure, int &pos)
+             pos++;
+             stack--;
+             break;
+-        default:
++        default: {
++            const int before = pos;
+             skipLeadingSpaces(structure, pos);
+             parseString(structure, pos);
+             skipLeadingSpaces(structure, pos);
++            if (pos == before) { // a character no string starts with
++                pos++;
++            }
+             break;
+         }
++        }
+     } while (pos < structure.size() && stack != 0);
+ 
+     result = structure.mid(start, pos - start);
+@@ -602,8 +607,22 @@ QByteArray FetchJobPrivate::parseString(const QByteArray &structure, int &pos)
+             }
+             pos++;
+         }
++    } else if (structure[pos] == '{') { // literal: {size} CRLF bytes
++        const qsizetype end = structure.indexOf('}', pos);
++        bool ok = false;
++        const qsizetype size = end < 0 ? 0 : structure.mid(pos + 1, end - pos - 1).toLongLong(&ok);
++        if (!ok || size < 0 || end + 3 + size > structure.size()) {
++            pos = structure.size(); // broken: nothing more to read
++            return result;
++        }
++        result = structure.mid(end + 3, size);
++        pos = end + 3 + size;
++        return result;
+     } else { // unquoted string
+         for (;;) {
++            if (pos >= structure.size()) {
++                break;
++            }
+             if (structure[pos] == ' ' || structure[pos] == '(' || structure[pos] == ')' || structure[pos] == '[' || structure[pos] == ']'
+                 || structure[pos] == '\n' || structure[pos] == '\r' || structure[pos] == '"') {
+                 break;
+diff --git a/src/imapstreamparser.cpp b/src/imapstreamparser.cpp
+index 24c0f9b..b6ca652 100644
+--- a/src/imapstreamparser.cpp
++++ b/src/imapstreamparser.cpp
+@@ -238,6 +238,38 @@ QList<QByteArray> ImapStreamParser::readParenthesizedList()
+                 continue;
+             }
+         }
++        if (m_data.at(i) == '{' && count > 0) {
++            // A literal inside a sublist: its bytes are data and may hold
++            // parentheses and quotes. Step over it; who reads the sublist
++            // finds the literal in it.
++            auto j = i + 1;
++            qint64 size = 0;
++            bool digits = false;
++            for (;;) {
++                if (!waitForMoreData(m_data.length() <= j)) {
++                    m_position = j;
++                    throw ImapParserException("Unable to read more data");
++                }
++                const char c = m_data.at(j);
++                if (c < '0' || c > '9') {
++                    break;
++                }
++                size = size * 10 + (c - '0');
++                digits = true;
++                ++j;
++            }
++            if (digits && m_data.at(j) == '}') {
++                j += 3; // the brace and CRLF
++                while (m_data.length() < j + size) {
++                    if (!waitForMoreData(true)) {
++                        m_position = i;
++                        throw ImapParserException("Unable to read more data");
++                    }
++                }
++                i = j + size;
++                continue;
++            }
++        }
+         if (m_data.at(i) == '[') {
+             concatToLast = true;
+             if (result.isEmpty()) {
