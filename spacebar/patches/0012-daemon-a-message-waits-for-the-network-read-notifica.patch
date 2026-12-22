@@ -1,0 +1,340 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 17:21:33 +0100
+Subject: [PATCH] daemon: a message waits for the network, read notifications
+ are closed
+Description:
+ Without a network a message failed at once. It now stays pending for up
+ to 20 minutes and is sent when the modem of its SIM is registered again;
+ after that time it fails and a notification says so. The time is checked
+ after each wait, so a message is not sent hours later out of a long
+ sleep. Messages left pending by an earlier run are marked as failed at
+ start.
+ .
+ The notifications of a conversation are closed when the conversation is
+ opened or marked as read.
+Forwarded: no
+
+diff --git a/daemon/channellogger.cpp b/daemon/channellogger.cpp
+index 39fe1e4..4f79cc0 100644
+--- a/daemon/channellogger.cpp
++++ b/daemon/channellogger.cpp
+@@ -8,6 +8,7 @@
+ #include "settingsmanager.h"
+ 
+ #include <QCoroFuture>
++#include <QCoroTimer>
+ #include <QDBusConnection>
+ #include <QDBusReply>
+ #include <QLocale>
+@@ -25,6 +26,9 @@
+ #include <QCoroDBusPendingReply>
+ #include <QCoroFuture>
+ 
++// how long a message waits for the network before it fails
++static constexpr int SEND_WAIT_SECONDS = 20 * 60;
++
+ static bool isScreenSaverActive()
+ {
+     bool active = false;
+@@ -47,6 +51,8 @@ ChannelLogger::ChannelLogger(std::optional<QString> &modemPath, QObject *parent)
+     PhoneNumber::setCountryCode(countryCode());
+ 
+     m_database.migrate();
++    // nothing is being sent yet: what the last run left as being sent was not sent
++    QCoro::waitFor(m_database.failPendingSentMessages());
+ 
+     connect(&ModemController::instance(), &ModemController::messageAdded, this, [this](ModemManager::Sms::Ptr msg) {
+         handleIncomingMessage(msg);
+@@ -121,6 +127,7 @@ void ChannelLogger::markChatAsRead(const QStringList &phoneNumberList)
+ {
+     PhoneNumberList phoneList{phoneNumberList};
+     QCoro::waitFor(m_database.markChatAsRead(phoneList));
++    closeNotifications(phoneList);
+     Q_EMIT chatRead(phoneList.toString());
+ }
+ 
+@@ -473,19 +480,56 @@ QCoro::Task<QString> ChannelLogger::sendMessageSMS(PhoneNumber phoneNumber, QStr
+     // add message to database
+     co_await addMessage(message);
+ 
+-    auto maybeReply = ModemController::instance().createMessage(m, sim);
++    // Without a network the message waits for it instead of failing, for a limited time. The time is
++    // checked after each wait, so that a message is not sent hours later out of a long sleep.
++    const QDateTime deadline = QDateTime::currentDateTime().addSecs(SEND_WAIT_SECONDS);
++    bool waited = false;
++    QString error;
++    while (true) {
++        if (ModemController::instance().registered(sim)) {
++            error = co_await trySendSMS(m, message, sim);
++            // an error in a network is final, one that came with the loss of the network is not
++            if (error.isEmpty() || ModemController::instance().registered(sim)) {
++                break;
++            }
++        } else {
++            error = QStringLiteral("No network");
++        }
++        if (!waited) {
++            waited = true;
++            qInfo() << "Message" << message.id << "waits for the network until" << deadline.toString(Qt::ISODate) << "after:" << error;
++        }
++        co_await QCoro::sleepFor(std::chrono::seconds(5));
++        if (QDateTime::currentDateTime() >= deadline) {
++            break;
++        }
++    }
+ 
+-    if (!maybeReply) {
++    if (!error.isEmpty()) {
++        qWarning() << "Message" << message.id << "not sent:" << error;
+         m_database.updateMessageDeliveryState(message.id, MessageState::Failed);
+         updateMessage(message);
++        if (waited) {
++            notifySendFailed(message);
++        }
++    } else if (waited) {
++        qInfo() << "Message" << message.id << "sent after waiting for the network";
++    }
++
++    co_return error;
++}
++
++QCoro::Task<QString> ChannelLogger::trySendSMS(ModemManager::ModemMessaging::Message m, Message message, QString sim)
++{
++    auto maybeReply = ModemController::instance().createMessage(m, sim);
++
++    if (!maybeReply) {
+         co_return QStringLiteral("No modem");
+     }
+ 
+     const QDBusReply<QDBusObjectPath> msgPathResult = co_await *maybeReply;
+ 
+     if (!msgPathResult.isValid()) {
+-        m_database.updateMessageDeliveryState(message.id, MessageState::Failed);
+-        updateMessage(message);
+         co_return msgPathResult.error().message();
+     }
+ 
+@@ -538,9 +582,6 @@ QCoro::Task<QString> ChannelLogger::sendMessageSMS(PhoneNumber phoneNumber, QStr
+     QDBusReply<void> sendResult = co_await mmMessage->send();
+ 
+     if (!sendResult.isValid()) {
+-        m_database.updateMessageDeliveryState(message.id, MessageState::Failed);
+-        updateMessage(message);
+-
+         co_return sendResult.error().message();
+     }
+ 
+@@ -684,12 +725,56 @@ void ChannelLogger::createNotification(Message &message)
+     auto defaultAction = notification->addDefaultAction(i18nc("@action open message in application", "Open"));
+     connect(defaultAction, &KNotificationAction::activated, this, openApp);
+ 
++    m_notifications.insert(message.phoneNumberList.toString(), notification);
++
+     notification->sendEvent();
+ }
+ 
++void ChannelLogger::notifySendFailed(const Message &message)
++{
++    auto *notification = new KNotification(QStringLiteral("messageNotSent"));
++    notification->setComponentName(SL("spacebar"));
++    notification->setIconName(SL("dialog-error"));
++
++    QString name = KPeople::PersonData(ContactPhoneNumberMapper::instance().uriForNumber(message.phoneNumberList.first()), this).name();
++    if (name.isEmpty()) {
++        name = message.phoneNumberList.first().toNational();
++    }
++    notification->setTitle(i18n("Message not sent"));
++    notification->setText(i18n("The message to %1 could not be sent: no network.", name));
++    notification->setHint(SL("x-kde-conversation-id"), message.phoneNumberList.toString());
++
++    const QString numbers = message.phoneNumberList.toString();
++    auto defaultAction = notification->addDefaultAction(i18nc("@action open message in application", "Open"));
++    connect(defaultAction, &KNotificationAction::activated, this, [notification, numbers]() {
++        notification->close();
++        auto *job = new KIO::CommandLauncherJob(SL("spacebar"), {numbers});
++        job->setStartupId(notification->xdgActivationToken().toUtf8());
++        job->setDesktopName(SL("org.kde.spacebar"));
++        job->start();
++    });
++
++    notification->sendEvent();
++}
++
++void ChannelLogger::closeNotifications(const PhoneNumberList &phoneNumberList)
++{
++    const auto notifications = m_notifications.values(phoneNumberList.toString());
++    m_notifications.remove(phoneNumberList.toString());
++    for (const auto &notification : notifications) {
++        if (notification) {
++            notification->close();
++        }
++    }
++}
++
+ void ChannelLogger::disableNotificationsForNumber(const QString &numbers)
+ {
+     m_disabledNotificationNumber = PhoneNumberList(numbers);
++    // the conversation is open now: its messages are read
++    if (!m_disabledNotificationNumber.isEmpty()) {
++        closeNotifications(m_disabledNotificationNumber);
++    }
+ }
+ 
+ QCoro::Task<bool> ChannelLogger::handleTapbackReaction(Message &message, const QString &reactNumber)
+diff --git a/daemon/channellogger.h b/daemon/channellogger.h
+index 65a294f..68b34a6 100644
+--- a/daemon/channellogger.h
++++ b/daemon/channellogger.h
+@@ -4,7 +4,9 @@
+ 
+ #pragma once
+ 
++#include <QMultiHash>
+ #include <QObject>
++#include <QPointer>
+ 
+ #include <optional>
+ 
+@@ -25,6 +27,8 @@ constexpr std::array<QStringView, 6> TAPBACK_REMOVED = {u"Removed a heart from 
+ 
+ constexpr std::array<QStringView, 6> TAPBACK_ADDED = {u"Loved “", u"Liked “", u"Disliked “", u"Laughed at “", u"Emphasized “", u"Questioned “"};
+ 
++class KNotification;
++
+ class ChannelLogger : public QObject
+ {
+     Q_OBJECT
+@@ -88,6 +92,10 @@ private:
+                                   const int size = 0,
+                                   const QString &sim = QString());
+     QCoro::Task<QString> sendMessageSMS(PhoneNumber phoneNumber, QString id, QString text, QString sim = QString());
++    // one attempt to send the stored message; the error, empty if the modem took the message
++    QCoro::Task<QString> trySendSMS(ModemManager::ModemMessaging::Message m, Message message, QString sim);
++    void notifySendFailed(const Message &message);
++    void closeNotifications(const PhoneNumberList &phoneNumberList);
+     QCoro::Task<QString>
+     sendMessageMMS(const PhoneNumberList &phoneNumberList, const QString &id, const QString &text, const QStringList &files, const qint64 totalSize);
+     QCoro::Task<void> sendCancelResponse(const QString &transactionId);
+@@ -115,6 +123,9 @@ private:
+ 
+     PhoneNumberList m_disabledNotificationNumber;
+ 
++    // notifications of received messages by conversation, closed when the conversation is read
++    QMultiHash<QString, QPointer<KNotification>> m_notifications;
++
+     PhoneNumber m_ownNumber;
+ 
+     bool m_dataConnected;
+diff --git a/lib/database/database.cpp b/lib/database/database.cpp
+index b21b001..f7e1233 100644
+--- a/lib/database/database.cpp
++++ b/lib/database/database.cpp
+@@ -102,6 +102,11 @@ QCoro::Task<> Database::updateMessageDeliveryState(const QString &id, const Mess
+     co_await m_database->execute(SL("UPDATE Messages SET delivered = ? WHERE id == ?"), state, id);
+ }
+ 
++QCoro::Task<> Database::failPendingSentMessages()
++{
++    co_await m_database->execute(SL("UPDATE Messages SET delivered = ? WHERE delivered == ? AND sentByMe == True"), MessageState::Failed, MessageState::Pending);
++}
++
+ QCoro::Task<> Database::updateMessageSent(const QString &id, const QString &messageId, const QString &contentLocation)
+ {
+     co_await m_database->execute(SL("UPDATE Messages SET messageId = ?, contentLocation = ? WHERE id == ?"), messageId, contentLocation, id);
+diff --git a/lib/database/database.h b/lib/database/database.h
+index dc81063..aae75de 100644
+--- a/lib/database/database.h
++++ b/lib/database/database.h
+@@ -167,6 +167,8 @@ public:
+     QCoro::Task<> deleteMessage(const QString &id);
+     QCoro::Task<std::vector<Message>> messagesForNumber(const PhoneNumberList &phoneNumberList, const QString &id = QString(), const int limit = 0) const;
+     QCoro::Task<> updateMessageDeliveryState(const QString &id, const MessageState state);
++    // messages that were still being sent when the process ended were not sent
++    QCoro::Task<> failPendingSentMessages();
+     QCoro::Task<> updateMessageSent(const QString &id, const QString &messageId, const QString &contentLocation);
+     QCoro::Task<> updateMessageDeliveryReport(const QString &messageId);
+     QCoro::Task<> updateMessageReadReport(const QString &messageId, const PhoneNumber &fromNumber);
+diff --git a/lib/telephonySupport/modemcontroller.cpp b/lib/telephonySupport/modemcontroller.cpp
+index 0938369..127e348 100644
+--- a/lib/telephonySupport/modemcontroller.cpp
++++ b/lib/telephonySupport/modemcontroller.cpp
+@@ -81,6 +81,32 @@ std::optional<QDBusPendingReply<QDBusObjectPath>> ModemController::createMessage
+     return m_msgManager->createMessage(m);
+ }
+ 
++bool ModemController::registered(const QString &simIdentifier) const
++{
++    const QString sim = simIdentifier.isEmpty() ? defaultSimIdentifier() : simIdentifier;
++    for (const auto &device : ModemManager::modemDevices()) {
++        if (sim.isEmpty() ? device != m_modem : (!device->sim() || device->sim()->simIdentifier() != sim)) {
++            continue;
++        }
++        if (!device->hasInterface(ModemManager::ModemDevice::GsmInterface)) {
++            return false;
++        }
++        const auto modem3gpp = device->interface(ModemManager::ModemDevice::GsmInterface).objectCast<ModemManager::Modem3gpp>();
++        switch (modem3gpp->registrationState()) {
++        case MM_MODEM_3GPP_REGISTRATION_STATE_HOME:
++        case MM_MODEM_3GPP_REGISTRATION_STATE_ROAMING:
++        case MM_MODEM_3GPP_REGISTRATION_STATE_HOME_SMS_ONLY:
++        case MM_MODEM_3GPP_REGISTRATION_STATE_ROAMING_SMS_ONLY:
++        case MM_MODEM_3GPP_REGISTRATION_STATE_HOME_CSFB_NOT_PREFERRED:
++        case MM_MODEM_3GPP_REGISTRATION_STATE_ROAMING_CSFB_NOT_PREFERRED:
++            return true;
++        default:
++            return false;
++        }
++    }
++    return false;
++}
++
+ void ModemController::initAllMessaging()
+ {
+     for (const auto &device : ModemManager::modemDevices()) {
+diff --git a/lib/telephonySupport/modemcontroller.h b/lib/telephonySupport/modemcontroller.h
+index d124756..ee5e0ae 100644
+--- a/lib/telephonySupport/modemcontroller.h
++++ b/lib/telephonySupport/modemcontroller.h
+@@ -23,6 +23,8 @@ public:
+ 
+     // creates the message on the modem with the SIM (ICCID), with the default SIM if empty; nothing if no modem has the SIM
+     std::optional<QDBusPendingReply<QDBusObjectPath>> createMessage(ModemManager::ModemMessaging::Message m, const QString &simIdentifier = QString());
++    // whether the modem with the SIM (ICCID), with the default SIM if empty, is registered in a network
++    bool registered(const QString &simIdentifier = QString()) const;
+     void deleteMessage(const QString &uni);
+ 
+     // messages of all modems
+diff --git a/po/de/spacebar.po b/po/de/spacebar.po
+index 08556a7..fecd368 100644
+--- a/po/de/spacebar.po
++++ b/po/de/spacebar.po
+@@ -538,6 +538,13 @@ msgctxt "@label name of a SIM card"
+ msgid "SIM"
+ msgstr "SIM"
+ 
++msgid "Message not sent"
++msgstr "Nachricht nicht gesendet"
++
++#, kde-format
++msgid "The message to %1 could not be sent: no network."
++msgstr "Die Nachricht an %1 konnte nicht gesendet werden: kein Netz."
++
+ #, kde-format
+ msgctxt "@action:button %1 is the name of a SIM"
+ msgid "Send through %1"
+diff --git a/spacebar.notifyrc b/spacebar.notifyrc
+index fc0e6f6..50d9223 100644
+--- a/spacebar.notifyrc
++++ b/spacebar.notifyrc
+@@ -119,3 +119,11 @@ Comment[zh_CN]=收到来自某人的消息
+ Comment[zh_TW]=收到某人的簡訊
+ Action=Popup|Sound
+ Sound=Oxygen-Im-Nudge.ogg
++
++[Event/messageNotSent]
++Name=Message not sent
++Name[de]=Nachricht nicht gesendet
++Comment=A message could not be sent
++Comment[de]=Eine Nachricht konnte nicht gesendet werden
++Action=Popup|Sound
++Sound=Oxygen-Im-Nudge.ogg
