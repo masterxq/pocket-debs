@@ -1,0 +1,130 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Tue, 22 Dec 2026 16:17:59 +0100
+Subject: [PATCH] daemon: keep the arguments of a message being sent alive
+Description:
+ The coroutine that sends a message ran as a lambda with captures and
+ passed them on by reference. The lambda is gone after the first
+ suspension, so the SIM of the message was read from released memory
+ once the message had been stored: the message was stored with the right
+ SIM, but no modem was found for it and it failed, depending on what the
+ memory held by then. The arguments are passed by value now and live in
+ the coroutine frames; the same for a tapback.
+ .
+ When no modem has the SIM asked for, the warning names the SIM and the
+ SIM of every modem in shortened form.
+Forwarded: no
+
+diff --git a/daemon/channellogger.cpp b/daemon/channellogger.cpp
+index c3a48cc..39fe1e4 100644
+--- a/daemon/channellogger.cpp
++++ b/daemon/channellogger.cpp
+@@ -410,19 +410,21 @@ void ChannelLogger::sendMessage(const QString &numbers,
+ {
+     PhoneNumberList phoneNumberList = PhoneNumberList(numbers);
+ 
+-    [this, phoneNumberList, id, text, files, totalSize, sim]() -> QCoro::Task<void> {
++    // the arguments live in the coroutine frame: captures of the lambda are gone after its first suspension
++    [](ChannelLogger *self, PhoneNumberList phoneNumberList, QString id, QString text, QStringList files, qint64 totalSize, QString sim)
++        -> QCoro::Task<void> {
+         QString result;
+         // check if it is a MMS message
+         if (phoneNumberList.size() > 1 || files.length() > 0) {
+             if (SettingsManager::self()->groupConversation()) {
+-                sendMessageMMS(phoneNumberList, id, text, files, totalSize);
++                self->sendMessageMMS(phoneNumberList, id, text, files, totalSize);
+             } else {
+                 // send as individual messages
+                 for (const auto &phoneNumber : phoneNumberList) {
+                     if (files.length() > 0) {
+-                        sendMessageMMS(PhoneNumberList(phoneNumber.toInternational()), Database::generateRandomId(), text, files, totalSize);
++                        self->sendMessageMMS(PhoneNumberList(phoneNumber.toInternational()), Database::generateRandomId(), text, files, totalSize);
+                     } else {
+-                        result = co_await sendMessageSMS(phoneNumber, Database::generateRandomId(), text, sim);
++                        result = co_await self->sendMessageSMS(phoneNumber, Database::generateRandomId(), text, sim);
+                     }
+                 }
+ 
+@@ -432,10 +434,10 @@ void ChannelLogger::sendMessage(const QString &numbers,
+                 message.phoneNumberList = phoneNumberList;
+                 message.datetime = QDateTime::currentDateTime();
+                 message.deliveryStatus = MessageState::Sent;
+-                updateMessage(message);
++                self->updateMessage(message);
+             }
+         } else {
+-            result = co_await sendMessageSMS(phoneNumberList.first(), id, text, sim);
++            result = co_await self->sendMessageSMS(phoneNumberList.first(), id, text, sim);
+         }
+ 
+         if (result.isEmpty()) {
+@@ -443,7 +445,7 @@ void ChannelLogger::sendMessage(const QString &numbers,
+         } else {
+             qDebug() << "Failed successfully" << result;
+         }
+-    }();
++    }(this, phoneNumberList, id, text, files, totalSize, sim);
+ }
+ 
+ void ChannelLogger::sendTapback(const QString &numbers, const QString &id, const QString &tapback, const bool &isRemoved)
+@@ -451,7 +453,8 @@ void ChannelLogger::sendTapback(const QString &numbers, const QString &id, const
+     sendTapbackHandler(numbers, id, tapback, isRemoved);
+ }
+ 
+-QCoro::Task<QString> ChannelLogger::sendMessageSMS(const PhoneNumber &phoneNumber, const QString &id, const QString &text, const QString &sim)
++// by value: sim is read after the first suspension
++QCoro::Task<QString> ChannelLogger::sendMessageSMS(PhoneNumber phoneNumber, QString id, QString text, QString sim)
+ {
+     ModemManager::ModemMessaging::Message m;
+     m.number = phoneNumber.toE164();
+@@ -775,7 +778,7 @@ QCoro::Task<bool> ChannelLogger::saveTapback(Message &message,
+     co_return false;
+ }
+ 
+-QCoro::Task<void> ChannelLogger::sendTapbackHandler(const QString &numbers, const QString &id, const QString &tapback, const bool &isRemoved)
++QCoro::Task<void> ChannelLogger::sendTapbackHandler(QString numbers, QString id, QString tapback, bool isRemoved)
+ {
+     Message message = (co_await m_database.messagesForNumber(PhoneNumberList(numbers), id)).front();
+     const int idx = std::find(TAPBACK_KEYS.cbegin(), TAPBACK_KEYS.cend(), tapback) - TAPBACK_KEYS.cbegin();
+diff --git a/daemon/channellogger.h b/daemon/channellogger.h
+index 8f79f07..65a294f 100644
+--- a/daemon/channellogger.h
++++ b/daemon/channellogger.h
+@@ -87,7 +87,7 @@ private:
+                                   const QDateTime &expires = QDateTime(),
+                                   const int size = 0,
+                                   const QString &sim = QString());
+-    QCoro::Task<QString> sendMessageSMS(const PhoneNumber &phoneNumber, const QString &id, const QString &text, const QString &sim = QString());
++    QCoro::Task<QString> sendMessageSMS(PhoneNumber phoneNumber, QString id, QString text, QString sim = QString());
+     QCoro::Task<QString>
+     sendMessageMMS(const PhoneNumberList &phoneNumberList, const QString &id, const QString &text, const QStringList &files, const qint64 totalSize);
+     QCoro::Task<void> sendCancelResponse(const QString &transactionId);
+@@ -105,7 +105,7 @@ private:
+                                   std::span<const QStringView> list,
+                                   const bool &isAdd,
+                                   const bool &isImage);
+-    QCoro::Task<void> sendTapbackHandler(const QString &numbers, const QString &id, const QString &tapback, const bool &isRemoved);
++    QCoro::Task<void> sendTapbackHandler(QString numbers, QString id, QString tapback, bool isRemoved);
+ 
+     Database m_database;
+ 
+diff --git a/lib/telephonySupport/modemcontroller.cpp b/lib/telephonySupport/modemcontroller.cpp
+index f5f9f23..0938369 100644
+--- a/lib/telephonySupport/modemcontroller.cpp
++++ b/lib/telephonySupport/modemcontroller.cpp
+@@ -61,7 +61,15 @@ std::optional<QDBusPendingReply<QDBusObjectPath>> ModemController::createMessage
+             return device->messagingInterface()->createMessage(m);
+         }
+         if (!simIdentifier.isEmpty()) {
+-            qWarning() << "No modem has the SIM to send the message through";
++            // shortened identifiers: enough to tell the SIMs apart in a log
++            const auto shortened = [](const QString &identifier) {
++                return QStringLiteral("%1..%2 (%3)").arg(identifier.left(4), identifier.right(2)).arg(identifier.size());
++            };
++            QStringList seen;
++            for (const auto &device : ModemManager::modemDevices()) {
++                seen << device->uni().section(u'/', -1) + u'=' + (device->sim() ? shortened(device->sim()->simIdentifier()) : QStringLiteral("no SIM"));
++            }
++            qWarning() << "No modem has the SIM to send the message through, wanted" << shortened(simIdentifier) << "modems:" << seen;
+             return {};
+         }
+     }
