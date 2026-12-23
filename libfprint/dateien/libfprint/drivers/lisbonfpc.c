@@ -615,6 +615,8 @@ lisbonfpc_suspend (FpDevice *device)
   FpiDeviceLisbonFpc *self = FPI_DEVICE_LISBONFPC (device);
 
   g_clear_handle_id (&self->watch, g_source_remove);
+  /* the identification has to stay armed: its cancellation would be confirmed only after the resume */
+  g_clear_handle_id (&self->retry_timer, g_source_remove);
   fpi_device_suspend_complete (device, NULL);
 }
 
