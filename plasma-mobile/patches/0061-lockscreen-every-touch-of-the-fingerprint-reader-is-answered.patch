@@ -1,0 +1,456 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 00:00:00 +0100
+Subject: [PATCH] lockscreen: every touch of the fingerprint reader is answered
+Description:
+ While a finger does not unlock (PIN needed after a restart, tries used
+ up, no finger enrolled), nothing asks the reader to recognize one, and a
+ touch had no effect at all: the display stayed off, the keypad with the
+ reason did not open.
+ .
+ Watch the reader itself during that time: a new key of the device
+ presets, fingerprintTouchFile, names a sysfs attribute whose poll()
+ returns on a touch. A touch then turns the display on (PowerDevil
+ requestDisplay) and opens the keypad with the reason, like a rejected
+ finger.
+ .
+ The keypad also says why a finger was rejected (not recognized, touched
+ too briefly) while it still can unlock.
+Author: masterxq
+Forwarded: no
+License: GPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-24
+---
+diff --git a/components/CMakeLists.txt b/components/CMakeLists.txt
+index 1223ae9..4c9e24a 100644
+--- a/components/CMakeLists.txt
++++ b/components/CMakeLists.txt
+@@ -13,5 +13,6 @@ add_subdirectory(windowplugin)
+ add_subdirectory(shellsettingsplugin)
+ add_subdirectory(wallpaperimageplugin)
+ add_subdirectory(dpmsplugin)
++add_subdirectory(fingerprinttouchplugin)
+ add_subdirectory(screenbrightnessplugin)
+ add_subdirectory(raiselockscreenplugin)
+diff --git a/components/fingerprinttouchplugin/CMakeLists.txt b/components/fingerprinttouchplugin/CMakeLists.txt
+new file mode 100644
+index 0000000..58d44bb
+--- /dev/null
++++ b/components/fingerprinttouchplugin/CMakeLists.txt
+@@ -0,0 +1,13 @@
++# SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++# SPDX-License-Identifier: GPL-2.0-or-later
++
++ecm_add_qml_module(fingerprinttouchplugin URI org.kde.plasma.private.mobileshell.fingerprinttouchplugin GENERATE_PLUGIN_SOURCE)
++
++target_sources(fingerprinttouchplugin PRIVATE fingerprinttouch.cpp fingerprinttouch.h)
++
++target_link_libraries(fingerprinttouchplugin PRIVATE
++    Qt::Qml
++    Qt::DBus
++)
++
++ecm_finalize_qml_module(fingerprinttouchplugin)
+diff --git a/components/fingerprinttouchplugin/fingerprinttouch.cpp b/components/fingerprinttouchplugin/fingerprinttouch.cpp
+new file mode 100644
+index 0000000..6c31f48
+--- /dev/null
++++ b/components/fingerprinttouchplugin/fingerprinttouch.cpp
+@@ -0,0 +1,101 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "fingerprinttouch.h"
++
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCall>
++#include <QDebug>
++
++#include <unistd.h>
++
++using namespace Qt::StringLiterals;
++
++// one touch gives several interrupts while the reader looks at the finger
++static constexpr qint64 s_touchIntervalMs = 700;
++
++static constexpr uint s_displayTimeMs = 10000;
++
++FingerprintTouch::FingerprintTouch(QObject *parent)
++    : QObject(parent)
++{
++}
++
++FingerprintTouch::~FingerprintTouch() = default;
++
++QString FingerprintTouch::file() const
++{
++    return m_file;
++}
++
++void FingerprintTouch::setFile(const QString &file)
++{
++    if (file == m_file) {
++        return;
++    }
++    m_file = file;
++    update();
++    Q_EMIT fileChanged();
++}
++
++bool FingerprintTouch::active() const
++{
++    return m_active;
++}
++
++void FingerprintTouch::setActive(bool active)
++{
++    if (active == m_active) {
++        return;
++    }
++    m_active = active;
++    update();
++    Q_EMIT activeChanged();
++}
++
++void FingerprintTouch::update()
++{
++    m_notifier.reset();
++    m_attribute.close();
++    if (!m_active || m_file.isEmpty()) {
++        return;
++    }
++
++    m_attribute.setFileName(m_file);
++    if (!m_attribute.open(QIODevice::ReadOnly | QIODevice::Unbuffered)) {
++        qWarning() << "Cannot watch the fingerprint reader:" << m_file << m_attribute.errorString();
++        return;
++    }
++    // touches before now do not count
++    acknowledge();
++    m_lastTouch.invalidate();
++
++    m_notifier = std::make_unique<QSocketNotifier>(m_attribute.handle(), QSocketNotifier::Exception);
++    connect(m_notifier.get(), &QSocketNotifier::activated, this, [this] {
++        acknowledge();
++        const bool sameTouch = m_lastTouch.isValid() && m_lastTouch.elapsed() < s_touchIntervalMs;
++        m_lastTouch.start();
++        if (!sameTouch) {
++            Q_EMIT touched();
++        }
++    });
++}
++
++void FingerprintTouch::acknowledge()
++{
++    // reading a sysfs attribute from its start arms poll() again
++    char value[16];
++    [[maybe_unused]] const ssize_t size = pread(m_attribute.handle(), value, sizeof(value), 0);
++}
++
++void FingerprintTouch::requestDisplay()
++{
++    QDBusMessage message = QDBusMessage::createMethodCall(u"org.kde.Solid.PowerManagement"_s,
++                                                          u"/org/kde/Solid/PowerManagement"_s,
++                                                          u"org.kde.Solid.PowerManagement.WakeState"_s,
++                                                          u"requestDisplay"_s);
++    // only for the reason, the reader may be touched in a pocket; input keeps the display on
++    message << u"fingerprint-touch"_s << s_displayTimeMs;
++    QDBusConnection::sessionBus().asyncCall(message);
++}
+diff --git a/components/fingerprinttouchplugin/fingerprinttouch.h b/components/fingerprinttouchplugin/fingerprinttouch.h
+new file mode 100644
+index 0000000..6264e1b
+--- /dev/null
++++ b/components/fingerprinttouchplugin/fingerprinttouch.h
+@@ -0,0 +1,57 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <QElapsedTimer>
++#include <QFile>
++#include <QObject>
++#include <QSocketNotifier>
++#include <QString>
++#include <qqmlregistration.h>
++
++#include <memory>
++
++/**
++ * Reports touches of a fingerprint reader while nobody asks it to recognize a finger.
++ *
++ * The file is a sysfs attribute whose poll() returns when the reader detects a finger.
++ */
++class FingerprintTouch : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++
++    Q_PROPERTY(QString file READ file WRITE setFile NOTIFY fileChanged)
++    Q_PROPERTY(bool active READ active WRITE setActive NOTIFY activeChanged)
++
++public:
++    explicit FingerprintTouch(QObject *parent = nullptr);
++    ~FingerprintTouch() override;
++
++    QString file() const;
++    void setFile(const QString &file);
++
++    bool active() const;
++    void setActive(bool active);
++
++    /**
++     * Ask PowerDevil for the display because of a touch; its configuration may keep the display off.
++     */
++    Q_INVOKABLE void requestDisplay();
++
++Q_SIGNALS:
++    void fileChanged();
++    void activeChanged();
++    void touched();
++
++private:
++    void update();
++    void acknowledge();
++
++    QString m_file;
++    bool m_active = false;
++    QFile m_attribute;
++    std::unique_ptr<QSocketNotifier> m_notifier;
++    QElapsedTimer m_lastTouch;
++};
+diff --git a/components/shellsettingsplugin/mobileshellsettings.cpp b/components/shellsettingsplugin/mobileshellsettings.cpp
+index a659393..729fdf3 100644
+--- a/components/shellsettingsplugin/mobileshellsettings.cpp
++++ b/components/shellsettingsplugin/mobileshellsettings.cpp
+@@ -54,6 +54,7 @@ MobileShellSettings::MobileShellSettings(QObject *parent)
+             Q_EMIT lockscreenLeftButtonActionChanged();
+             Q_EMIT lockscreenRightButtonActionChanged();
+             Q_EMIT fingerprintReaderChanged();
++            Q_EMIT fingerprintTouchFileChanged();
+         }
+         if (group.name() == QUICKSETTINGS_CONFIG_GROUP) {
+             Q_EMIT quickSettingsColumnsChanged();
+@@ -365,3 +366,9 @@ MobileShellSettings::FingerprintReader MobileShellSettings::fingerprintReader()
+     }
+     return group.readEntry("fingerprintReader", false) ? FingerprintReaderPresent : FingerprintReaderAbsent;
+ }
++
++QString MobileShellSettings::fingerprintTouchFile() const
++{
++    auto group = KConfigGroup{m_config, LOCKSCREEN_CONFIG_GROUP};
++    return group.readEntry("fingerprintTouchFile", QString());
++}
+diff --git a/components/shellsettingsplugin/mobileshellsettings.h b/components/shellsettingsplugin/mobileshellsettings.h
+index 369608c..3e28e35 100644
+--- a/components/shellsettingsplugin/mobileshellsettings.h
++++ b/components/shellsettingsplugin/mobileshellsettings.h
+@@ -63,6 +63,7 @@ class MobileShellSettings : public QObject
+ 
+     // lockscreen fingerprint indicator, set by the device preset
+     Q_PROPERTY(FingerprintReader fingerprintReader READ fingerprintReader NOTIFY fingerprintReaderChanged)
++    Q_PROPERTY(QString fingerprintTouchFile READ fingerprintTouchFile NOTIFY fingerprintTouchFileChanged)
+ 
+ public:
+     MobileShellSettings(QObject *parent = nullptr);
+@@ -336,6 +337,12 @@ public:
+      */
+     FingerprintReader fingerprintReader() const;
+ 
++    /**
++     * The sysfs attribute that reports touches of the fingerprint reader (key fingerprintTouchFile in the group
++     * Lockscreen), set by the device preset; empty if the device has none.
++     */
++    QString fingerprintTouchFile() const;
++
+ Q_SIGNALS:
+     void vibrationsEnabledChanged();
+     void vibrationDurationChanged();
+@@ -359,6 +366,7 @@ Q_SIGNALS:
+     void lockscreenLeftButtonActionChanged();
+     void lockscreenRightButtonActionChanged();
+     void fingerprintReaderChanged();
++    void fingerprintTouchFileChanged();
+ 
+ private:
+     void updateNavigationBarsInPlasma();
+diff --git a/devices/configs/motorola,lisbon.conf b/devices/configs/motorola,lisbon.conf
+index 8694b41..0eb112d 100644
+--- a/devices/configs/motorola,lisbon.conf
++++ b/devices/configs/motorola,lisbon.conf
+@@ -6,6 +6,7 @@ name=Motorola Moto G60s
+ 
+ [Lockscreen]
+ fingerprintReader=true
++fingerprintTouchFile=/sys/class/fingerprint/fpc_spi/irq
+ 
+ [Location]
+ switch=true
+diff --git a/devices/spec.conf b/devices/spec.conf
+index 0967931..6c72a2f 100644
+--- a/devices/spec.conf
++++ b/devices/spec.conf
+@@ -11,6 +11,10 @@ name=My Phone
+ # icon, struck through while a finger does not unlock, and the reason in the keypad; with false it shows no fingerprint
+ # icon. If not set, the icon shows while the screen locker waits for a finger.
+ fingerprintReader=
++# A sysfs attribute whose poll() returns when the fingerprint reader is touched, readable by the user. With it a touch
++# turns the display on and opens the keypad with the reason also while a finger does not unlock (e.g. after a restart),
++# when nothing asks the reader to recognize a finger. If not set, such a touch does nothing.
++fingerprintTouchFile=
+ 
+ # Location
+ [Location]
+diff --git a/envmanager/devicepresets.cpp b/envmanager/devicepresets.cpp
+index 98d3657..51c7527 100644
+--- a/envmanager/devicepresets.cpp
++++ b/envmanager/devicepresets.cpp
+@@ -92,6 +92,7 @@ void DevicePresets::initialize()
+     auto presetLockscreenGroup = KConfigGroup{presetConfig, u"Lockscreen"_s};
+     auto mobileLockscreenGroup = KConfigGroup{m_mobileConfig, u"Lockscreen"_s};
+     setKey(presetLockscreenGroup, presetLockscreenGroup, mobileLockscreenGroup, u"fingerprintReader"_s, u"fingerprintReader"_s);
++    setKey(presetLockscreenGroup, presetLockscreenGroup, mobileLockscreenGroup, u"fingerprintTouchFile"_s, u"fingerprintTouchFile"_s);
+ 
+     // Location
+     auto presetLocationGroup = KConfigGroup{presetConfig, u"Location"_s};
+diff --git a/po/de/plasma_shell_org.kde.plasma.phone.po b/po/de/plasma_shell_org.kde.plasma.phone.po
+index f5aaeaa..e0694b9 100644
+--- a/po/de/plasma_shell_org.kde.plasma.phone.po
++++ b/po/de/plasma_shell_org.kde.plasma.phone.po
+@@ -88,6 +88,14 @@ msgstr "PIN eingeben"
+ msgid "Wrong PIN"
+ msgstr "Falsche PIN"
+ 
++#: contents/lockscreen/LockScreenState.qml:105
++msgid "Fingerprint not recognized"
++msgstr "Fingerabdruck nicht erkannt"
++
++#: contents/lockscreen/LockScreenState.qml:108
++msgid "Touch was too short, leave the finger on the sensor"
++msgstr "Zu kurz berührt, Finger auf dem Sensor liegen lassen"
++
+ #: contents/views/Panel.qml:318
+ msgid "Panel Focus Indicator"
+ msgstr "Indikator für den Kontrollleistenfokus"
+diff --git a/shell/contents/lockscreen/Keypad.qml b/shell/contents/lockscreen/Keypad.qml
+index 7e3e265..63f8754 100644
+--- a/shell/contents/lockscreen/Keypad.qml
++++ b/shell/contents/lockscreen/Keypad.qml
+@@ -155,13 +155,13 @@ Item {
+             }
+         }
+ 
+-        // why a finger does not unlock now (e.g. the PIN is needed first after a restart)
++        // why a finger does not unlock now (e.g. the PIN is needed first after a restart), or did not
+         Label {
+             id: fingerprintReasonLabel
+             Layout.alignment: Qt.AlignHCenter
+             Layout.maximumWidth: Kirigami.Units.gridUnit * 14
+             visible: text !== ""
+-            text: root.lockScreenState.fingerprintReason
++            text: root.lockScreenState.fingerprintMessage
+             horizontalAlignment: Text.AlignHCenter
+             wrapMode: Text.WordWrap
+             color: 'white'
+diff --git a/shell/contents/lockscreen/LockScreen.qml b/shell/contents/lockscreen/LockScreen.qml
+index d05d722..76530d6 100644
+--- a/shell/contents/lockscreen/LockScreen.qml
++++ b/shell/contents/lockscreen/LockScreen.qml
+@@ -11,6 +11,7 @@ import org.kde.notificationmanager as Notifications
+ import org.kde.plasma.private.mobileshell as MobileShell
+ import org.kde.plasma.private.mobileshell.state as MobileShellState
+ import org.kde.plasma.private.mobileshell.dpmsplugin as DPMS
++import org.kde.plasma.private.mobileshell.fingerprinttouchplugin as FingerprintTouchPlugin
+ import org.kde.plasma.components 3.0 as PC3
+ import org.kde.plasma.private.mobileshell.shellsettingsplugin as ShellSettings
+ import org.kde.plasma.private.mobileshell.hapticsplugin as HapticsPlugin
+@@ -130,8 +131,11 @@ Item {
+     DPMS.DPMSUtil {
+         id: dpms
+ 
++        property double turnedOffTime: 0
++
+         onDpmsTurnedOff: (screen) => {
+             if (screen.name === Screen.name) {
++                turnedOffTime = Date.now();
+                 flickable.goToClosePosition();
+                 lockScreenState.resetPassword();
+                 lockScreenState.isKeyboardMode = false;
+@@ -140,6 +144,22 @@ Item {
+         }
+     }
+ 
++    // While a finger does not unlock, nothing asks the reader to recognize one: a touch still turns the display on and
++    // is answered with the reason
++    FingerprintTouchPlugin.FingerprintTouch {
++        file: ShellSettings.Settings.fingerprintTouchFile
++        active: root.lockScreenState.fingerprintIndicatorStruck && !root.lockScreenState.canBeUnlocked
++
++        onTouched: {
++            // the hand that just turned the display off may still move over the reader
++            if (Date.now() - dpms.turnedOffTime < 1000) {
++                return;
++            }
++            requestDisplay();
++            root.lockScreenState.fingerprintFailed();
++        }
++    }
++
+     // Container for lockscreen contents
+     Item {
+         id: lockscreenContainer
+diff --git a/shell/contents/lockscreen/LockScreenState.qml b/shell/contents/lockscreen/LockScreenState.qml
+index 5ad825d..7b8a703 100644
+--- a/shell/contents/lockscreen/LockScreenState.qml
++++ b/shell/contents/lockscreen/LockScreenState.qml
+@@ -67,6 +67,12 @@ QtObject {
+     readonly property bool fingerprintIndicatorStruck: hasFingerprintReader && fingerprintStopped
+     readonly property string fingerprintReason: fingerprintIndicatorStruck ? fingerprintStopReason : ""
+ 
++    // why the last finger was rejected; until the keypad is left
++    property string fingerprintError: ""
++
++    // what the keypad says about the finger
++    readonly property string fingerprintMessage: fingerprintReason !== "" ? fingerprintReason : fingerprintError
++
+     // last message of the fingerprint authenticator and when it came (ms since the epoch)
+     property string lastFingerprintMessage: ""
+     property double lastFingerprintMessageTime: 0
+@@ -86,6 +92,18 @@ QtObject {
+     // whether we are in keyboard mode (hiding the numpad)
+     property bool isKeyboardMode: false
+ 
++    // the messages of pam_fprintd arrive translated: compare with its own translation; other messages show as they are
++    function describeFingerprintError(message: string): string {
++        switch (message) {
++        case i18nd("fprintd", "Failed to match fingerprint"):
++            return i18nd("plasma_shell_org.kde.plasma.phone", "Fingerprint not recognized");
++        case i18nd("fprintd", "Finger scan was too fast, try again"):
++        case i18nd("fprintd", "Swipe was too short, try again"):
++            return i18nd("plasma_shell_org.kde.plasma.phone", "Touch was too short, leave the finger on the sensor");
++        }
++        return message;
++    }
++
+     property string pinLabel: enterPinLabel
+     // the lock screen runs in the greeter of kscreenlocker, whose default translation domain is its own
+     readonly property string enterPinLabel: i18nd("plasma_shell_org.kde.plasma.phone", "Enter PIN")
+@@ -97,6 +115,9 @@ QtObject {
+ 
+     // the user left the keypad without unlocking (keypad closed, display turned off)
+     signal unlockCancelled()
++    onUnlockCancelled: fingerprintError = ""
++
++    // a finger was rejected, or touched the reader while it does not unlock
+     signal fingerprintFailed()
+ 
+     Component.onCompleted: {
+@@ -208,6 +229,7 @@ QtObject {
+             if (what & ScreenLocker.Authenticator.Fingerprint) {
+                 root.lastFingerprintMessage = authenticator.errorMessage;
+                 root.lastFingerprintMessageTime = Date.now();
++                root.fingerprintError = root.describeFingerprintError(authenticator.errorMessage);
+                 root.fingerprintFailed();
+             }
+         }
