@@ -46,6 +46,9 @@ struct _FpiDeviceLisbonFpc
   gint     stages;
   gint     stage;
   guint    remaining;
+  guint    retry_timer;  /* a rejected image waits for a better one of the same touch */
+  gint     acquired;     /* acquired code of that image */
+  gboolean retry;        /* the running identification is canceled to report it */
 };
 
 G_DECLARE_FINAL_TYPE (FpiDeviceLisbonFpc, fpi_device_lisbonfpc, FPI, DEVICE_LISBONFPC, FpDevice)
@@ -162,6 +165,72 @@ lisbonfpc_print_fid (FpPrint *print)
   return fid;
 }
 
+/* ------------------------------------------------------------------ rejected images */
+
+/*
+ * An image that cannot be compared (ACQ 1..5: partial, insufficient, dirty, too slow, too fast) gives no result: the
+ * HAL waits for the next touch. Often it takes a good image of the same touch within 100 ms. If none follows, the
+ * user has to learn that the touch did not count: end the identification with a retry error.
+ */
+#define LISBONFPC_RETRY_DELAY_MS 400
+
+static void
+lisbonfpc_retry_reset (FpiDeviceLisbonFpc *self)
+{
+  g_clear_handle_id (&self->retry_timer, g_source_remove);
+  self->retry = FALSE;
+}
+
+static gboolean
+lisbonfpc_retry_timeout (gpointer user_data)
+{
+  FpiDeviceLisbonFpc *self = FPI_DEVICE_LISBONFPC (user_data);
+
+  self->retry_timer = 0;
+  /* the retry is reported when the bridge confirms with ERR canceled; a result that comes first counts */
+  if (self->fd >= 0 && send (self->fd, "CANCEL", 6, MSG_NOSIGNAL) == 6)
+    self->retry = TRUE;
+  return G_SOURCE_REMOVE;
+}
+
+static void
+lisbonfpc_acquired (FpiDeviceLisbonFpc *self, gint code)
+{
+  if (code == 0)
+    {
+      g_clear_handle_id (&self->retry_timer, g_source_remove);
+    }
+  else if (code >= 1 && code <= 5 && !self->retry)
+    {
+      self->acquired = code;
+      if (!self->retry_timer)
+        self->retry_timer = g_timeout_add (LISBONFPC_RETRY_DELAY_MS, lisbonfpc_retry_timeout, self);
+    }
+}
+
+static void
+lisbonfpc_report_retry (FpiDeviceLisbonFpc *self)
+{
+  FpDevice *device = FP_DEVICE (self);
+  FpDeviceRetry reason = FP_DEVICE_RETRY_GENERAL;
+
+  if (self->acquired == 1)
+    reason = FP_DEVICE_RETRY_CENTER_FINGER;
+  else if (self->acquired == 5)
+    reason = FP_DEVICE_RETRY_TOO_FAST;
+
+  if (fpi_device_get_current_action (device) == FPI_DEVICE_ACTION_VERIFY)
+    {
+      fpi_device_verify_report (device, FPI_MATCH_ERROR, NULL, fpi_device_retry_new (reason));
+      fpi_device_verify_complete (device, NULL);
+    }
+  else
+    {
+      fpi_device_identify_report (device, NULL, NULL, fpi_device_retry_new (reason));
+      fpi_device_identify_complete (device, NULL);
+    }
+}
+
 /* ------------------------------------------------------------------ answers of the bridge */
 
 static void
@@ -245,9 +314,16 @@ lisbonfpc_match_message (FpiDeviceLisbonFpc *self, const gchar *msg)
   FpDevice *device = FP_DEVICE (self);
   FpiDeviceAction action = fpi_device_get_current_action (device);
   guint value;
+  gint code;
 
+  if (sscanf (msg, "ACQ %d", &code) == 1)
+    {
+      lisbonfpc_acquired (self, code);
+      return;
+    }
   if (sscanf (msg, "OK %u", &value) != 1)
-    return;	/* ACQ */
+    return;
+  lisbonfpc_retry_reset (self);
 
   if (action == FPI_DEVICE_ACTION_VERIFY)
     {
@@ -289,7 +365,15 @@ lisbonfpc_message (FpiDeviceLisbonFpc *self, const gchar *msg)
 
   if (g_str_has_prefix (msg, "ERR "))
     {
+      gboolean retry = self->retry && g_str_equal (msg, "ERR canceled") && !fpi_device_action_is_cancelled (device);
+
       fp_dbg ("bridge: %s", msg);
+      lisbonfpc_retry_reset (self);
+      if (retry)
+        {
+          lisbonfpc_report_retry (self);
+          return;
+        }
       lisbonfpc_complete_error (device, lisbonfpc_error (msg + 4));
       return;
     }
@@ -356,6 +440,7 @@ lisbonfpc_readable (gint fd, GIOCondition condition, gpointer user_data)
     {
       fp_warn ("fingerprint bridge closed the connection");
       self->watch = 0;
+      lisbonfpc_retry_reset (self);
       lisbonfpc_complete_error (FP_DEVICE (self),
                                 fpi_device_error_new_msg (FP_DEVICE_ERROR_REMOVED, "Fingerprint bridge gone"));
       return G_SOURCE_REMOVE;
@@ -433,6 +518,7 @@ lisbonfpc_close (FpDevice *device)
   FpiDeviceLisbonFpc *self = FPI_DEVICE_LISBONFPC (device);
 
   g_clear_handle_id (&self->watch, g_source_remove);
+  lisbonfpc_retry_reset (self);
   if (self->fd >= 0)
     close (self->fd);
   self->fd = -1;
@@ -470,6 +556,7 @@ lisbonfpc_match (FpDevice *device)
         }
     }
 
+  lisbonfpc_retry_reset (FPI_DEVICE_LISBONFPC (device));
   lisbonfpc_request (device, "IDENTIFY");
 }
 
