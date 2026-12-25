@@ -1,0 +1,374 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 02:55:11 +0100
+Subject: [PATCH] daemon: a tone at the end of a call
+Description:
+ Two short falling notes tell that a call is over, whoever ended it, on the
+ output of the call: earpiece, speaker or Bluetooth device. The call mode of
+ callaudiod ends and paused players go on after the tone. A call that was not
+ answered had no call audio and gets no tone; a call that begins during the
+ tone ends it.
+ .
+ The session manager has to keep the audio path of the call for about a second
+ after its end, else the tone comes from the default output.
+Forwarded: no
+License: LGPL-2.0-or-later AND LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-25
+---
+ kde-telephony-daemon/src/CMakeLists.txt     |  11 ++
+ kde-telephony-daemon/src/call-end-tone.cpp  | 187 ++++++++++++++++++++
+ kde-telephony-daemon/src/call-end-tone.h    |  49 +++++
+ kde-telephony-daemon/src/dialer-manager.cpp |  14 +-
+ kde-telephony-daemon/src/dialer-manager.h   |   3 +
+ 5 files changed, 263 insertions(+), 1 deletion(-)
+ create mode 100644 kde-telephony-daemon/src/call-end-tone.cpp
+ create mode 100644 kde-telephony-daemon/src/call-end-tone.h
+
+diff --git a/kde-telephony-daemon/src/CMakeLists.txt b/kde-telephony-daemon/src/CMakeLists.txt
+index 17f79b7..e76b5de 100644
+--- a/kde-telephony-daemon/src/CMakeLists.txt
++++ b/kde-telephony-daemon/src/CMakeLists.txt
+@@ -6,6 +6,7 @@ set(ktelephonyd_SRCS
+     main.cpp
+     dialer-utils.cpp
+     call-audio-routes.cpp
++    call-end-tone.cpp
+     contact-utils.cpp
+     dialer-manager.cpp
+     notification-manager.cpp
+@@ -89,6 +90,16 @@ if (TUXLING)
+ else()
+     pkg_check_modules(WIREPLUMBER wireplumber-0.5 IMPORTED_TARGET)
+ endif()
++# the tone at the end of a call
++if (TUXLING)
++    pkg_check_modules(PIPEWIRE libpipewire-0.3 REQUIRED IMPORTED_TARGET)
++else()
++    pkg_check_modules(PIPEWIRE libpipewire-0.3 IMPORTED_TARGET)
++endif()
++if (PIPEWIRE_FOUND)
++    target_link_libraries(kde-telephony-daemon PkgConfig::PIPEWIRE)
++    target_compile_definitions(kde-telephony-daemon PRIVATE HAVE_PIPEWIRE)
++endif()
+ if (WIREPLUMBER_FOUND)
+     target_link_libraries(kde-telephony-daemon PkgConfig::WIREPLUMBER)
+     target_compile_definitions(kde-telephony-daemon PRIVATE HAVE_WIREPLUMBER)
+diff --git a/kde-telephony-daemon/src/call-end-tone.cpp b/kde-telephony-daemon/src/call-end-tone.cpp
+new file mode 100644
+index 0000000..08b7220
+--- /dev/null
++++ b/kde-telephony-daemon/src/call-end-tone.cpp
+@@ -0,0 +1,187 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++//
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include "call-end-tone.h"
++
++#include <QDebug>
++
++#ifdef HAVE_PIPEWIRE
++#include <pipewire/pipewire.h>
++#include <spa/param/audio/format-utils.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <numbers>
++
++using namespace std::chrono_literals;
++
++static constexpr int Rate = 48000;
++// from the end of the call: the tone and the time the stream needs to start; shorter than the time the session
++// manager keeps the audio path
++static constexpr auto Duration = 800ms;
++
++// two soft falling notes, within the band of a narrow band headset
++static QList<float> endTone()
++{
++    struct Note {
++        double frequency;
++        double seconds;
++    };
++    static constexpr Note notes[] = {{660, 0.14}, {0, 0.05}, {440, 0.2}};
++    static constexpr double Level = 0.12;
++    static constexpr double Ramp = 0.012;
++
++    QList<float> samples;
++    for (const Note &note : notes) {
++        const int count = int(note.seconds * Rate);
++        for (int i = 0; i < count; ++i) {
++            const double t = double(i) / Rate;
++            const double envelope = std::min({1.0, t / Ramp, (note.seconds - t) / Ramp});
++            samples.append(float(Level * envelope * std::sin(2 * std::numbers::pi * note.frequency * t)));
++        }
++    }
++    return samples;
++}
++
++static const pw_stream_events streamEvents = [] {
++    pw_stream_events events = {};
++    events.version = PW_VERSION_STREAM_EVENTS;
++    events.process = [](void *data) {
++        static_cast<CallEndTone *>(data)->process();
++    };
++    return events;
++}();
++#endif
++
++CallEndTone::CallEndTone(QObject *parent)
++    : QObject(parent)
++{
++    m_timer.setSingleShot(true);
++    connect(&m_timer, &QTimer::timeout, this, [this] {
++        closeStream();
++        Q_EMIT finished();
++    });
++#ifdef HAVE_PIPEWIRE
++    m_timer.setInterval(Duration);
++    pw_init(nullptr, nullptr);
++#endif
++}
++
++CallEndTone::~CallEndTone()
++{
++    closeStream();
++}
++
++void CallEndTone::play()
++{
++    closeStream();
++    openStream();
++    m_timer.start();
++}
++
++void CallEndTone::stop()
++{
++    m_timer.stop();
++    closeStream();
++}
++
++bool CallEndTone::isPlaying() const
++{
++    return m_timer.isActive();
++}
++
++#ifdef HAVE_PIPEWIRE
++void CallEndTone::openStream()
++{
++    if (m_samples.isEmpty()) {
++        m_samples = endTone();
++    }
++    m_position = 0;
++
++    m_loop = pw_thread_loop_new("call-end-tone", nullptr);
++    if (!m_loop) {
++        return;
++    }
++    // The volume of the output applies, not one stored for this application.
++    pw_properties *properties = pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio",
++                                                  PW_KEY_MEDIA_CATEGORY, "Playback",
++                                                  PW_KEY_NODE_NAME, "call-end-tone",
++                                                  PW_KEY_NODE_LATENCY, "1024/48000",
++                                                  "state.restore-props", "false",
++                                                  "state.restore-target", "false",
++                                                  nullptr);
++    m_stream = pw_stream_new_simple(pw_thread_loop_get_loop(m_loop), "call-end-tone", properties, &streamEvents, this);
++    if (!m_stream) {
++        qWarning() << "No tone for the end of the call: no connection to PipeWire";
++        closeStream();
++        return;
++    }
++
++    uint8_t buffer[1024];
++    spa_pod_builder builder;
++    spa_pod_builder_init(&builder, buffer, sizeof(buffer));
++    spa_audio_info_raw info = {};
++    info.format = SPA_AUDIO_FORMAT_F32;
++    info.rate = Rate;
++    info.channels = 1;
++    info.position[0] = SPA_AUDIO_CHANNEL_MONO;
++    const spa_pod *params[] = {spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info)};
++    const auto flags = pw_stream_flags(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS);
++    if (pw_stream_connect(m_stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, flags, params, 1) < 0 || pw_thread_loop_start(m_loop) < 0) {
++        qWarning() << "No tone for the end of the call";
++        closeStream();
++    }
++}
++
++void CallEndTone::closeStream()
++{
++    if (m_loop) {
++        pw_thread_loop_stop(m_loop);
++    }
++    if (m_stream) {
++        pw_stream_destroy(m_stream);
++        m_stream = nullptr;
++    }
++    if (m_loop) {
++        pw_thread_loop_destroy(m_loop);
++        m_loop = nullptr;
++    }
++}
++
++void CallEndTone::process()
++{
++    pw_buffer *buffer = pw_stream_dequeue_buffer(m_stream);
++    if (!buffer) {
++        return;
++    }
++    spa_data &data = buffer->buffer->datas[0];
++    if (auto *out = static_cast<float *>(data.data)) {
++        qsizetype frames = data.maxsize / sizeof(float);
++        if (buffer->requested) {
++            frames = std::min(frames, qsizetype(buffer->requested));
++        }
++        const qsizetype left = std::min(frames, m_samples.size() - m_position);
++        std::copy_n(m_samples.constData() + m_position, left, out);
++        std::fill(out + left, out + frames, 0.0F);
++        m_position += left;
++        data.chunk->offset = 0;
++        data.chunk->stride = sizeof(float);
++        data.chunk->size = frames * sizeof(float);
++    }
++    pw_stream_queue_buffer(m_stream, buffer);
++}
++#else
++void CallEndTone::openStream()
++{
++}
++
++void CallEndTone::closeStream()
++{
++}
++
++void CallEndTone::process()
++{
++}
++#endif
+diff --git a/kde-telephony-daemon/src/call-end-tone.h b/kde-telephony-daemon/src/call-end-tone.h
+new file mode 100644
+index 0000000..0fad657
+--- /dev/null
++++ b/kde-telephony-daemon/src/call-end-tone.h
+@@ -0,0 +1,49 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++//
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <QList>
++#include <QObject>
++#include <QTimer>
++
++struct pw_thread_loop;
++struct pw_stream;
++
++/**
++ * @brief The short tone that tells that a call is over
++ *
++ * It is played on the default output, which is the output of the call: the
++ * session manager keeps the audio path of a call open for a moment after its
++ * end (tuxling: the modem-manager plugin of WirePlumber).
++ */
++class CallEndTone : public QObject
++{
++    Q_OBJECT
++public:
++    explicit CallEndTone(QObject *parent = nullptr);
++    ~CallEndTone() override;
++
++    /// finished() follows in any case, also without a sound server
++    void play();
++    /// ends it at once, without finished()
++    void stop();
++    bool isPlaying() const;
++
++    /// called from the thread of the sound server
++    void process();
++
++Q_SIGNALS:
++    void finished();
++
++private:
++    void openStream();
++    void closeStream();
++
++    QTimer m_timer;
++    QList<float> m_samples;
++    qsizetype m_position = 0;
++    pw_thread_loop *m_loop = nullptr;
++    pw_stream *m_stream = nullptr;
++};
+diff --git a/kde-telephony-daemon/src/dialer-manager.cpp b/kde-telephony-daemon/src/dialer-manager.cpp
+index b47a681..724a2dd 100644
+--- a/kde-telephony-daemon/src/dialer-manager.cpp
++++ b/kde-telephony-daemon/src/dialer-manager.cpp
+@@ -101,6 +101,7 @@ DialerManager::DialerManager(QObject *parent)
+     if (!call_audio_init(&err)) {
+         qWarning() << "Failed to init callaudio" << err->message;
+     }
++    connect(&m_endTone, &CallEndTone::finished, this, &DialerManager::onEndToneFinished);
+ }
+ 
+ DialerManager::~DialerManager()
+@@ -241,6 +242,9 @@ void DialerManager::onUtilsCallStateChanged(const DialerTypes::CallData &callDat
+ // The players paused for a call go on when the last call is over, answered or not.
+ void DialerManager::resumeMedia()
+ {
++    if (m_endTone.isPlaying()) {
++        return;
++    }
+     const bool callsOver = std::all_of(m_callStates.cbegin(), m_callStates.cend(), [](DialerTypes::CallState state) {
+         return state == DialerTypes::CallState::Terminated;
+     });
+@@ -259,12 +263,20 @@ void DialerManager::updateAudioMode()
+     qDebug() << Q_FUNC_INFO << "call audio" << callAudio;
+     m_audioRoutes.setActive(callAudio);
+     if (callAudio) {
++        m_endTone.stop();
+         enable_call_mode();
+     } else {
+-        enable_default_mode();
++        // the output of the call is kept until the tone is over
++        m_endTone.play();
+     }
+ }
+ 
++void DialerManager::onEndToneFinished()
++{
++    enable_default_mode();
++    resumeMedia();
++}
++
+ void DialerManager::onUtilsSpeakerModeRequested()
+ {
+ #ifdef LOWER_LIBCALLAUDIO_VERSION
+diff --git a/kde-telephony-daemon/src/dialer-manager.h b/kde-telephony-daemon/src/dialer-manager.h
+index 2f4e26d..fcee77a 100644
+--- a/kde-telephony-daemon/src/dialer-manager.h
++++ b/kde-telephony-daemon/src/dialer-manager.h
+@@ -12,6 +12,7 @@
+ #include "callutilsinterface.h"
+ 
+ #include "call-audio-routes.h"
++#include "call-end-tone.h"
+ #include "dialer-utils.h"
+ 
+ class DialerManager : public QObject
+@@ -46,6 +47,7 @@ public Q_SLOTS:
+ 
+ private:
+     void updateAudioMode();
++    void onEndToneFinished();
+     void updateAudioRoutes();
+     void pauseMedia();
+     void resumeMedia();
+@@ -57,6 +59,7 @@ private:
+     DialerUtils *m_dialerUtils;
+     QSet<QString> m_pausedSources;
+     CallAudioRoutes m_audioRoutes;
++    CallEndTone m_endTone;
+ 
+     // the calls and their states; callaudiod is in call mode while one of them needs the call audio
+     QHash<QString, DialerTypes::CallState> m_callStates;
