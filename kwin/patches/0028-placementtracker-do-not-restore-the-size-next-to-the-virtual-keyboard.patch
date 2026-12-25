@@ -1,0 +1,255 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 23:30:00 +0100
+Subject: [PATCH] placementtracker: do not restore the size a window had next to the virtual keyboard
+Description:
+ The placement tracker remembers the geometry of a window per output layout
+ and restores it when the layout comes back. While the virtual keyboard is
+ shown that is the reduced geometry. If the keyboard is hidden while the
+ screen is rotated (e.g. by locking the screen), rotating back restored the
+ reduced geometry and nothing gave the window its size back until the
+ keyboard was opened and closed again.
+ .
+ Remember the geometry the window gets back when the keyboard closes, and
+ derive the geometry of maximized and fullscreen windows from their state.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: no
+License: GPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-25
+---
+diff --git a/autotests/integration/inputmethod_test.cpp b/autotests/integration/inputmethod_test.cpp
+index 95433e27e..b6b2558cf 100644
+--- a/autotests/integration/inputmethod_test.cpp
++++ b/autotests/integration/inputmethod_test.cpp
+@@ -9,6 +9,7 @@
+ #include "kwin_wayland_test.h"
+ 
+ #include "core/output.h"
++#include "core/outputconfiguration.h"
+ #include "inputmethod.h"
+ #include "inputpanelv1window.h"
+ #include "keyboard_input.h"
+@@ -29,10 +30,13 @@
+ #include <QDBusConnection>
+ #include <QDBusMessage>
+ #include <QDBusPendingReply>
++#include <QElapsedTimer>
++#include <QEventLoop>
+ #include <QPainter>
+ #include <QRasterWindow>
+ #include <QSignalSpy>
+ #include <QTest>
++#include <QTimer>
+ 
+ #include <KWayland/Client/compositor.h>
+ #include <KWayland/Client/connection_thread.h>
+@@ -60,6 +64,8 @@ private Q_SLOTS:
+     void cleanup();
+ 
+     void testOpenClose();
++    void testRotateWhileOpen_data();
++    void testRotateWhileOpen();
+     void testEnableDisableV3();
+     void testEnableActive();
+     void testShowPanelWithoutInputContext();
+@@ -192,6 +198,114 @@ void InputMethodTest::testOpenClose()
+     QVERIFY(Test::waitForWindowClosed(window));
+ }
+ 
++void InputMethodTest::testRotateWhileOpen_data()
++{
++    QTest::addColumn<bool>("hideWhileRotated");
++
++    QTest::addRow("keyboard hidden while rotated") << true;
++    QTest::addRow("keyboard hidden after rotating back") << false;
++}
++
++void InputMethodTest::testRotateWhileOpen()
++{
++    // A maximized window must not get the size it had next to the keyboard back when the screen is
++    // rotated back after the keyboard was hidden.
++    QFETCH(bool, hideWhileRotated);
++
++    // The Wayland connections are flushed when the event loop blocks, which QTRY_* does not do.
++    const auto waitUntil = [](const auto &condition, int timeout = 5000) {
++        QElapsedTimer timer;
++        timer.start();
++        while (!condition()) {
++            if (timer.hasExpired(timeout)) {
++                return false;
++            }
++            QEventLoop loop;
++            QTimer::singleShot(10, &loop, &QEventLoop::quit);
++            loop.exec();
++        }
++        return true;
++    };
++
++    LogicalOutput *output = workspace()->outputs().front();
++    const auto rotate = [output](OutputTransform::Kind transform) {
++        OutputConfiguration config;
++        config.changeSet(output->backendOutput())->transform = OutputTransform(transform);
++        workspace()->applyOutputConfiguration(config);
++    };
++    const auto resetRotation = qScopeGuard([&rotate]() {
++        rotate(OutputTransform::Normal);
++    });
++
++    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
++    std::unique_ptr<Test::XdgToplevel> shellSurface(Test::createXdgToplevelSurface(surface.get()));
++    QSize requestedSize;
++    connect(shellSurface.get(), &Test::XdgToplevel::configureRequested, this, [&requestedSize](const QSize &size) {
++        requestedSize = size;
++    });
++    connect(shellSurface->xdgSurface(), &Test::XdgSurface::configureRequested, this, [&](quint32 serial) {
++        shellSurface->xdgSurface()->ack_configure(serial);
++        if (!requestedSize.isEmpty()) {
++            Test::render(surface.get(), requestedSize, Qt::red);
++        }
++    });
++    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(500, 500), Qt::red);
++    QVERIFY(window);
++    window->maximize(MaximizeFull);
++    const auto maximizeArea = [window]() {
++        return workspace()->clientArea(MaximizeArea, window);
++    };
++    QVERIFY(waitUntil([&]() {
++        return window->frameGeometry() == maximizeArea();
++    }));
++    const RectF fullGeometry = window->frameGeometry();
++
++    std::unique_ptr<KWayland::Client::TextInput> textInput(Test::waylandTextInputManager()->createTextInput(Test::waylandSeat()));
++    touchNow();
++    textInput->enable(surface.get());
++    textInput->showInputPanel();
++    QVERIFY(waitUntil([&]() {
++        return kwinApp()->inputMethod()->isVisible();
++    }));
++    QVERIFY(waitUntil([&]() {
++        return window->frameGeometry().height() < fullGeometry.height();
++    }));
++
++    rotate(OutputTransform::Rotate90);
++    QVERIFY(waitUntil([&]() {
++        return window->frameGeometry().width() == maximizeArea().width();
++    }));
++    QVERIFY(window->frameGeometry().width() != fullGeometry.width());
++
++    if (hideWhileRotated) {
++        textInput->hideInputPanel();
++        QVERIFY(waitUntil([&]() {
++            return window->frameGeometry() == maximizeArea();
++        }));
++    }
++
++    rotate(OutputTransform::Normal);
++    QVERIFY(waitUntil([&]() {
++        return window->frameGeometry().width() == fullGeometry.width();
++    }));
++    if (!hideWhileRotated) {
++        QVERIFY(waitUntil([&]() {
++            return window->frameGeometry().height() < fullGeometry.height();
++        }));
++        textInput->hideInputPanel();
++    }
++    QVERIFY(waitUntil([&]() {
++        return window->frameGeometry() == fullGeometry;
++    }));
++    // no late resize
++    QVERIFY(!waitUntil([&]() {
++        return window->frameGeometry() != fullGeometry;
++    }, 100));
++
++    shellSurface.reset();
++    QVERIFY(Test::waitForWindowClosed(window));
++}
++
+ void InputMethodTest::testEnableDisableV3()
+ {
+     // Create an xdg_toplevel surface and wait for the compositor to catch up.
+diff --git a/src/placementtracker.cpp b/src/placementtracker.cpp
+index 534bc61a8..ce86a4776 100644
+--- a/src/placementtracker.cpp
++++ b/src/placementtracker.cpp
+@@ -14,6 +14,14 @@
+ namespace KWin
+ {
+ 
++// The size of a window that makes room for the virtual keyboard is only valid as long as the keyboard
++// is shown, remember the geometry it gets back afterwards.
++static RectF geometryWithoutKeyboard(const Window *window)
++{
++    const RectF restore = window->keyboardGeometryRestore();
++    return restore.isEmpty() ? window->moveResizeGeometry() : restore;
++}
++
+ PlacementTracker::PlacementTracker(Workspace *workspace)
+     : m_workspace(workspace)
+ {
+@@ -23,7 +31,7 @@ PlacementTracker::WindowData PlacementTracker::dataForWindow(Window *window) con
+ {
+     return WindowData{
+         .outputUuid = window->moveResizeOutput()->uuid(),
+-        .geometry = window->moveResizeGeometry(),
++        .geometry = geometryWithoutKeyboard(window),
+         .maximize = window->requestedMaximizeMode(),
+         .quickTile = window->requestedQuickTileMode(),
+         .geometryRestore = window->geometryRestore(),
+@@ -127,7 +135,12 @@ void PlacementTracker::restore(const QString &key)
+                 window->setQuickTileMode(newData.quickTile, newData.geometry.center());
+                 window->setMaximize(newData.maximize & MaximizeMode::MaximizeVertical, newData.maximize & MaximizeMode::MaximizeHorizontal);
+                 window->setFullScreen(newData.fullscreen);
+-                window->moveResize(newData.geometry);
++                if (newData.fullscreen || newData.maximize != MaximizeRestore) {
++                    // the geometry follows from the state and the current area
++                    window->moveResize(window->ensureSpecialStateGeometry(newData.geometry));
++                } else {
++                    window->moveResize(newData.geometry);
++                }
+                 window->setGeometryRestore(newData.geometryRestore);
+                 window->setFullscreenGeometryRestore(newData.fullscreenGeometryRestore);
+                 m_lastRestoreData[window] = dataForWindow(window);
+@@ -149,7 +162,7 @@ void PlacementTracker::saveGeometry(Window *window)
+ {
+     if (m_inhibitCount == 0) {
+         auto &data = m_data[m_currentKey][window];
+-        data.geometry = window->moveResizeGeometry();
++        data.geometry = geometryWithoutKeyboard(window);
+         data.outputUuid = window->moveResizeOutput()->uuid();
+     }
+ }
+diff --git a/src/window.h b/src/window.h
+index d7d45d337..52f4e3920 100644
+--- a/src/window.h
++++ b/src/window.h
+@@ -1292,6 +1292,18 @@ public:
+      */
+     RectF virtualKeyboardGeometry() const;
+ 
++    /**
++     * The geometry that the window gets back when the virtual keyboard closes. Empty if the window
++     * does not make room for the virtual keyboard.
++     */
++    RectF keyboardGeometryRestore() const;
++
++    /**
++     * Returns the geometry the window has to have in its requested fullscreen, maximize or tile
++     * state, or @p geometry if it is in none of them.
++     */
++    RectF ensureSpecialStateGeometry(const RectF &geometry);
++
+     /**
+      * Sets the geometry of the virtual keyboard, The window may resize itself in order to make space for the keyboard
+      * This geometry is in global coordinates
+@@ -1805,12 +1817,9 @@ protected:
+     QString shortcutCaptionSuffix() const;
+     virtual void updateCaption() = 0;
+ 
+-    // The geometry that the window should be restored when the virtual keyboard closes
+-    RectF keyboardGeometryRestore() const;
+     void setKeyboardGeometryRestore(const RectF &geom);
+ 
+     RectF moveToArea(const RectF &geometry, const RectF &oldArea, const RectF &newArea);
+-    RectF ensureSpecialStateGeometry(const RectF &geometry);
+ 
+     void cleanTabBox();
+     void maybeSendFrameCallback();
