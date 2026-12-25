@@ -1,0 +1,673 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 04:24:07 +0100
+Subject: [PATCH] dialer: codes for the network with readable results
+Description:
+ - the modem daemon no longer blocks while the network answers a code (an incoming call did not ring meanwhile) and
+   waits longer than the 25 s of D-Bus; the reply to an answer is shown
+ - results of service codes (call waiting, forwarding, barring, numbers) and errors in words of the user
+ - a code goes through the SIM whose button was pressed, no longer always through the default one: switching a
+   service changed the wrong SIM
+ - closing the sheet while the network waits for an answer ends the session, it refused the next code
+Forwarded: no
+License: LGPL-2.0-or-later AND LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-25
+---
+ modem-daemon/src/mm-modem-controller.cpp  |  54 ++--
+ modem-daemon/src/mm-modem-controller.h    |   2 +
+ plasma-dialer/src/qml/Main.qml            |  10 +-
+ plasma-dialer/src/qml/USSDSheet.qml       | 128 ++++++++-
+ plasma-dialer/src/qml/dialpad/Dialpad.qml |   2 -
+ po/de/plasma-dialer.po                    | 316 +++++++++++++++++++++-
+ 6 files changed, 461 insertions(+), 51 deletions(-)
+
+diff --git a/modem-daemon/src/mm-modem-controller.cpp b/modem-daemon/src/mm-modem-controller.cpp
+index 93e535f..828cec7 100644
+--- a/modem-daemon/src/mm-modem-controller.cpp
++++ b/modem-daemon/src/mm-modem-controller.cpp
+@@ -4,6 +4,11 @@
+ 
+ #include "mm-modem-controller.h"
+ 
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++
+ ModemManagerController::ModemManagerController(QObject *parent)
+     : ModemController(parent)
+ {
+@@ -35,6 +40,29 @@ QString ModemManagerController::equipmentIdentifier(const QString &deviceUni)
+     return modemIface->equipmentIdentifier();
+ }
+ 
++void ModemManagerController::ussdCall(const QString &deviceUni, const QString &method, const QString &text)
++{
++    // Not through ModemManagerQt: its calls end after the 25 s of D-Bus, but the network takes longer for some codes
++    // (ModemManager waits up to two minutes). Never blocking: an incoming call has to ring meanwhile.
++    constexpr int timeout = 150 * 1000;
++    QDBusMessage message = QDBusMessage::createMethodCall(QStringLiteral(MM_DBUS_SERVICE), deviceUni, QStringLiteral(MM_DBUS_INTERFACE_MODEM_MODEM3GPP_USSD), method);
++    message << text;
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message, timeout), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, deviceUni](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        const QDBusPendingReply<QString> reply = *watcher;
++        if (reply.isError()) {
++            qDebug() << "USSD request failed" << reply.error();
++            // the user cancelled it: nothing to report
++            if (reply.error().name() != QLatin1String(MM_CORE_ERROR_DBUS_PREFIX ".Cancelled")) {
++                Q_EMIT ussdErrorReceived(deviceUni, reply.error().message());
++            }
++            return;
++        }
++        Q_EMIT ussdInitiateComplete(deviceUni, reply.value());
++    });
++}
++
+ void ModemManagerController::ussdInitiate(const QString &deviceUni, const QString &command)
+ {
+     const auto modem = ModemManager::findModemDevice(deviceUni);
+@@ -49,23 +77,7 @@ void ModemManagerController::ussdInitiate(const QString &deviceUni, const QStrin
+         Q_EMIT ussdErrorReceived(deviceUni, tr("The modem is not ready, or has no SIM card"));
+         return;
+     }
+-    QDBusPendingReply<QString> reply = modem3gppUssdInterface->initiate(command);
+-    /*
+-        During the following call to waitForFinished(), the DBus client waits for the DBus server to send a reply.
+-        In the meantime, the ModemManager instance will send the USSD request and wait for an USSD response.
+-        Once the ModemManager instance has received an USSD response, it will send a DBus response as well as a state update, in a possibly undefined order.
+-        Even if the state update would be sent before the DBus response, it will be received from this code after the DBus response, as waitForFinished() waits
+-       for the correct DBus response and queues any other DBus activity (such as the state update). Hence, the state update will always be received later than
+-       waitForFinished() returns. Hence, the ussdInitiateComplete() call will contain the correct message, but the corresponding state update will only happen
+-       (milliseconds) later.
+-    */
+-    reply.waitForFinished();
+-    if (reply.isError()) {
+-        qDebug() << Q_FUNC_INFO << reply.error();
+-        Q_EMIT ussdErrorReceived(deviceUni, reply.error().message());
+-        return;
+-    }
+-    Q_EMIT ussdInitiateComplete(deviceUni, reply.value());
++    ussdCall(deviceUni, QStringLiteral("Initiate"), command);
+ }
+ 
+ void ModemManagerController::ussdRespond(const QString &deviceUni, const QString &reply)
+@@ -82,13 +94,7 @@ void ModemManagerController::ussdRespond(const QString &deviceUni, const QString
+         Q_EMIT ussdErrorReceived(deviceUni, tr("The modem is not ready, or has no SIM card"));
+         return;
+     }
+-    QDBusPendingReply<QString> dbusReply = modem3gppUssdInterface->respond(reply);
+-    dbusReply.waitForFinished();
+-    if (dbusReply.isError()) {
+-        qDebug() << Q_FUNC_INFO << dbusReply.error();
+-        Q_EMIT ussdErrorReceived(deviceUni, dbusReply.error().message());
+-        return;
+-    }
++    ussdCall(deviceUni, QStringLiteral("Respond"), reply);
+ }
+ 
+ void ModemManagerController::ussdCancel(const QString &deviceUni)
+diff --git a/modem-daemon/src/mm-modem-controller.h b/modem-daemon/src/mm-modem-controller.h
+index d7cde01..ac1a6ac 100644
+--- a/modem-daemon/src/mm-modem-controller.h
++++ b/modem-daemon/src/mm-modem-controller.h
+@@ -68,6 +68,8 @@ private:
+ 
+     QSharedPointer<ModemManager::Modem3gpp> modem3gppInterface(const QSharedPointer<ModemManager::ModemDevice> modemDevice);
+ 
++    // method of the USSD interface of the modem, reported with ussdInitiateComplete or ussdErrorReceived
++    void ussdCall(const QString &deviceUni, const QString &method, const QString &text);
+     QSharedPointer<ModemManager::Modem3gppUssd> modem3gppUssdInterface(const QSharedPointer<ModemManager::ModemDevice> modemDevice);
+ 
+     QSharedPointer<ModemManager::ModemVoice> voiceInterface(const QSharedPointer<ModemManager::ModemDevice> modemDevice);
+diff --git a/plasma-dialer/src/qml/Main.qml b/plasma-dialer/src/qml/Main.qml
+index 05c8588..8d26d2c 100644
+--- a/plasma-dialer/src/qml/Main.qml
++++ b/plasma-dialer/src/qml/Main.qml
+@@ -166,7 +166,7 @@ Kirigami.ApplicationWindow {
+     }
+ 
+     onUssdUserInitiated: deviceUni => {
+-        ussdSheet.deviceUni = deviceUni;
++        ussdSheet.startRequest(deviceUni);
+         ussdSheet.open(); // open it already since async interaction is not immediate
+     }
+ 
+@@ -338,14 +338,14 @@ Kirigami.ApplicationWindow {
+         }
+ 
+         function onStateChanged(deviceUni, state) {
+-            ussdSheet.changeState(state);
++            // the other SIM has its own session
++            if (deviceUni === ussdSheet.deviceUni)
++                ussdSheet.changeState(state);
+         }
+ 
+         function onErrorReceived(deviceUni, error) {
++            ussdSheet.deviceUni = deviceUni;
+             ussdSheet.showError(error);
+-        }
+-
+-        function onInitiated(deviceUni, command) {
+             ussdSheet.open();
+         }
+ 
+diff --git a/plasma-dialer/src/qml/USSDSheet.qml b/plasma-dialer/src/qml/USSDSheet.qml
+index a60cd48..0121996 100644
+--- a/plasma-dialer/src/qml/USSDSheet.qml
++++ b/plasma-dialer/src/qml/USSDSheet.qml
+@@ -12,15 +12,25 @@ Kirigami.Dialog {
+     property bool isError: false
+     property string messageText: ""
+     property bool replyRequested: false
++    // an earlier session is still open, it refuses every code until it ends
++    property bool sessionBlocked: false
+     // the modem of the session
+     property string deviceUni
+ 
+     signal responseReady(string response)
+     signal cancelSessionRequested()
+ 
++    // wait for the reply to a code or an answer
++    function startRequest(deviceUni) {
++        ussdSheet.deviceUni = deviceUni;
++        isError = false;
++        replyRequested = false;
++        messageText = "";
++    }
++
+     function showNotification(text) {
+         isError = false;
+-        ussdSheet.messageText = text;
++        ussdSheet.messageText = text === "" ? i18n("The network answered without a text.") : text.split("\n").map(serviceText).join("\n");
+     }
+ 
+     function changeState(state) {
+@@ -29,18 +39,111 @@ Kirigami.Dialog {
+ 
+     function showError(errorMessage) {
+         isError = true;
+-        ussdSheet.messageText = errorMessage;
++        sessionBlocked = errorMessage.includes("session is already active");
++        ussdSheet.messageText = sessionBlocked ? i18n("An earlier session with the network is still open.") : errorText(errorMessage);
+     }
+ 
+-    onVisibleChanged: {
+-        if (!visible) {
+-            ussdSheet.messageText = "";
+-            ussdSheet.isError = false;
+-            ussdSheet.replyRequested = false;
+-        }
++    // The result of a service code (call waiting, forwarding, ...) comes from ModemManager in English with a fixed form:
++    //   <service>: <state>[ (<class>[, <class>...])][ to <number>][ after <n> s]
++    // Everything else is text of the network and stays as it is.
++    function serviceText(line) {
++        const parts = line.match(/^([^:]+): ([a-z ]+?)(?: \(([^)]+)\))?(?: to (\S+))?(?: after (\d+) s)?$/);
++        if (!parts || !(parts[1] in serviceNames) || !(parts[2] in stateNames))
++            return line;
++
++        let text = i18nc("@info a service of the network, its state", "%1: %2", serviceNames[parts[1]], stateNames[parts[2]]);
++        // calls are what counts here: the classes are only named when they are not among them
++        const classes = parts[3] ? parts[3].split(", ") : [];
++        if (classes.length > 0 && !classes.includes("voice"))
++            text += " " + i18nc("@info the service is only on for fax, data, ...", "(not for calls, only: %1)", classes.map(name => classNames[name] ?? name).join(", "));
++        if (parts[4])
++            text += "\n" + i18nc("@info number calls are forwarded to", "To %1", parts[4]);
++        if (parts[5])
++            text += "\n" + i18ncp("@info time until a call is forwarded", "After %1 second", "After %1 seconds", Number(parts[5]));
++        return text;
++    }
++
++    function errorText(message) {
++        // ModemManager puts the kind of the error in front: "Operation not supported: The network ..."
++        const known = Object.keys(errorTexts).find(text => message === text || message.endsWith(": " + text));
++        if (known)
++            return errorTexts[known];
++        const start = Object.keys(serviceNames).map(name => message.indexOf(name + ": ")).filter(index => index >= 0);
++        if (start.length > 0)
++            message = message.slice(Math.min(...start));
++        const parts = message.match(/^([^:]+): (.*)$/);
++        if (!parts || !(parts[1] in serviceNames))
++            return message;
++        const service = serviceNames[parts[1]];
++        if (parts[2] === "wrong password")
++            return i18nc("@info a service of the network", "%1: wrong password", service);
++        if (parts[2] === "no answer from the modem")
++            return i18nc("@info a service of the network", "%1: no answer", service);
++        const details = parts[2].replace(/^refused by the network or the modem \((.*)\)$/, "$1");
++        if (details === "Unknown error")
++            return i18nc("@info a service of the network", "%1: refused by the network", service);
++        return i18nc("@info a service of the network, details in English", "%1: refused by the network (%2)", service, details);
++    }
++
++    readonly property var serviceNames: ({
++        "Call waiting": i18nc("@info service of the network", "Call waiting"),
++        "Call forwarding, all calls": i18nc("@info service of the network", "Forwarding of all calls"),
++        "Call forwarding when busy": i18nc("@info service of the network", "Forwarding when busy"),
++        "Call forwarding when not answered": i18nc("@info service of the network", "Forwarding when not answered"),
++        "Call forwarding when not reachable": i18nc("@info service of the network", "Forwarding when not reachable"),
++        "Call forwarding, all kinds": i18nc("@info service of the network", "All kinds of forwarding"),
++        "Call forwarding, all conditional kinds": i18nc("@info service of the network", "Forwarding when busy, not answered or not reachable"),
++        "Barring of outgoing calls": i18nc("@info service of the network", "Barring of outgoing calls"),
++        "Barring of outgoing international calls": i18nc("@info service of the network", "Barring of outgoing international calls"),
++        "Barring of outgoing international calls except home": i18nc("@info service of the network", "Barring of outgoing international calls except to the home country"),
++        "Barring of incoming calls": i18nc("@info service of the network", "Barring of incoming calls"),
++        "Barring of incoming calls when roaming": i18nc("@info service of the network", "Barring of incoming calls abroad"),
++        "Barring of all calls": i18nc("@info service of the network", "Barring of all calls"),
++        "Barring of all outgoing calls": i18nc("@info service of the network", "All barring of outgoing calls"),
++        "Barring of all incoming calls": i18nc("@info service of the network", "All barring of incoming calls"),
++        "Own number": i18nc("@info service of the network", "Own number on outgoing calls"),
++        "Number of the caller": i18nc("@info service of the network", "Number of the caller"),
++        "Number of the called party": i18nc("@info service of the network", "Number of the person called"),
++        "Own number when called": i18nc("@info service of the network", "Own number on incoming calls"),
++        "Barring password": i18nc("@info service of the network", "Barring password"),
++        "USSD": i18nc("@info a code like *100# that the network answers", "Code")
++    })
++    readonly property var stateNames: ({
++        "enabled": i18nc("@info state of a service of the network", "on"),
++        "disabled": i18nc("@info state of a service of the network", "off"),
++        "registered": i18nc("@info state of a service of the network", "set up and on"),
++        "erased": i18nc("@info state of a service of the network", "deleted"),
++        "changed": i18nc("@info state of a service of the network", "changed"),
++        "unknown": i18nc("@info state of a service of the network", "unknown"),
++        "not available": i18nc("@info state of a service of the network", "not available"),
++        "no information": i18nc("@info state of a service of the network", "no information from the network"),
++        "shown": i18nc("@info state of the own number", "shown"),
++        "hidden": i18nc("@info state of the own number", "hidden"),
++        "always hidden": i18nc("@info state of the own number", "always hidden")
++    })
++    readonly property var classNames: ({
++        "data": i18nc("@info kind of connection", "data"),
++        "fax": i18nc("@info kind of connection", "fax")
++    })
++    readonly property var errorTexts: ({
++        "No answer from the network": i18n("No answer from the network."),
++        "The network does not support this code": i18n("The network does not know this code."),
++        "The network ended the session without an answer": i18n("The network ended the session without an answer."),
++        "The modem is still busy with the previous code": i18n("The previous code is still being processed. Try again in a moment."),
++        "This code is not for the network, use the settings of the phone": i18n("This code is not for the network. Change the PIN of the SIM card in the settings."),
++        "The text is empty, too long or has characters that cannot be sent": i18n("The text is empty, too long or has characters that cannot be sent.")
++    })
++
++    // closed while the network waits for an answer: without the end of the session it refuses the next code
++    onClosed: {
++        if (replyRequested)
++            cancelSessionRequested();
++        replyRequested = false;
++        messageText = "";
++        isError = false;
+     }
+ 
+-    title: isError ? i18n("USSD Error") : i18n("USSD Message")
++    title: isError ? i18nc("@title:window", "Code Failed") : i18nc("@title:window", "Message from the Network")
+     padding: Kirigami.Units.largeSpacing
+ 
+     contentItem: ColumnLayout {
+@@ -62,6 +165,9 @@ Kirigami.Dialog {
+ 
+         Loader {
+             Layout.fillWidth: true
++            // any other error has ended the session
++            active: !ussdSheet.isError || ussdSheet.sessionBlocked
++            visible: active
+             sourceComponent: ussdSheet.isError ? cancelButtonComponent : responseFieldComponent
+ 
+             Component {
+@@ -82,8 +188,10 @@ Kirigami.Dialog {
+                             icon.name: "document-send"
+                             enabled: responseField.text !== ""
+                             onTriggered: {
+-                                ussdSheet.responseReady(responseField.text);
++                                const response = responseField.text;
+                                 responseField.text = "";
++                                ussdSheet.startRequest(ussdSheet.deviceUni);
++                                ussdSheet.responseReady(response);
+                             }
+                         }
+                     ]
+diff --git a/plasma-dialer/src/qml/dialpad/Dialpad.qml b/plasma-dialer/src/qml/dialpad/Dialpad.qml
+index dcba68a..ce3de11 100644
+--- a/plasma-dialer/src/qml/dialpad/Dialpad.qml
++++ b/plasma-dialer/src/qml/dialpad/Dialpad.qml
+@@ -81,8 +81,6 @@ GridLayout {
+             deviceUni = severalSims ? mainDeviceUni : applicationWindow().selectModem();
+         }
+         if (isSpecialCode(number)) {
+-            // USSD always goes through the default SIM
+-            deviceUni = applicationWindow().selectModem();
+             applicationWindow().ussdUserInitiated(deviceUni);
+             UssdUtils.initiate(deviceUni, number);
+         } else if (number === "*#06#") {
+diff --git a/po/de/plasma-dialer.po b/po/de/plasma-dialer.po
+index 79f11bb..158dab6 100644
+--- a/po/de/plasma-dialer.po
++++ b/po/de/plasma-dialer.po
+@@ -305,16 +305,6 @@ msgstr "Symmetrisches Wischen"
+ msgid "Asymmetric Swipe"
+ msgstr "Asymmetrisches Wischen"
+ 
+-#: src/qml/USSDSheet.qml:39
+-#, kde-format
+-msgid "USSD Error"
+-msgstr "USSD-Fehler"
+-
+-#: src/qml/USSDSheet.qml:39
+-#, kde-format
+-msgid "USSD Message"
+-msgstr "USSD-Nachricht"
+-
+ #: src/qml/USSDSheet.qml:70
+ #, kde-format
+ msgid "Write response..."
+@@ -576,3 +566,309 @@ msgstr "Alle Einträge löschen. Sie lassen sich nicht wiederherstellen."
+ msgctxt "@info"
+ msgid "No SIM card: the call may not be possible"
+ msgstr "Keine SIM-Karte: Der Anruf ist vielleicht nicht möglich"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info a service of the network, its state"
++msgid "%1: %2"
++msgstr "%1: %2"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info the service is only on for fax, data, ..."
++msgid "(not for calls, only: %1)"
++msgstr "(nicht für Anrufe, nur: %1)"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info number calls are forwarded to"
++msgid "To %1"
++msgstr "An %1"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info a service of the network"
++msgid "%1: wrong password"
++msgstr "%1: falsches Passwort"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info a service of the network"
++msgid "%1: no answer"
++msgstr "%1: keine Antwort"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info a service of the network, details in English"
++msgid "%1: refused by the network (%2)"
++msgstr "%1: vom Netz abgelehnt (%2)"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Call waiting"
++msgstr "Anklopfen"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Forwarding of all calls"
++msgstr "Umleitung aller Anrufe"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Forwarding when busy"
++msgstr "Umleitung bei besetzt"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Forwarding when not answered"
++msgstr "Umleitung bei keiner Antwort"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Forwarding when not reachable"
++msgstr "Umleitung bei nicht erreichbar"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "All kinds of forwarding"
++msgstr "Alle Umleitungen"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Forwarding when busy, not answered or not reachable"
++msgstr "Umleitung bei besetzt, keiner Antwort oder nicht erreichbar"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Barring of outgoing calls"
++msgstr "Sperre für abgehende Anrufe"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Barring of outgoing international calls"
++msgstr "Sperre für abgehende Auslandsanrufe"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Barring of outgoing international calls except to the home country"
++msgstr "Sperre für abgehende Auslandsanrufe außer ins Heimatland"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Barring of incoming calls"
++msgstr "Sperre für ankommende Anrufe"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Barring of incoming calls abroad"
++msgstr "Sperre für ankommende Anrufe im Ausland"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Barring of all calls"
++msgstr "Sperre für alle Anrufe"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "All barring of outgoing calls"
++msgstr "Alle Sperren für abgehende Anrufe"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "All barring of incoming calls"
++msgstr "Alle Sperren für ankommende Anrufe"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Own number on outgoing calls"
++msgstr "Eigene Nummer bei abgehenden Anrufen"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Number of the caller"
++msgstr "Nummer des Anrufers"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Number of the person called"
++msgstr "Nummer des Angerufenen"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Own number on incoming calls"
++msgstr "Eigene Nummer bei ankommenden Anrufen"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info service of the network"
++msgid "Barring password"
++msgstr "Sperrpasswort"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info a code like *100# that the network answers"
++msgid "Code"
++msgstr "Code"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info state of a service of the network"
++msgid "on"
++msgstr "ein"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info state of a service of the network"
++msgid "off"
++msgstr "aus"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info state of a service of the network"
++msgid "set up and on"
++msgstr "eingerichtet und ein"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info state of a service of the network"
++msgid "deleted"
++msgstr "gelöscht"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info state of a service of the network"
++msgid "changed"
++msgstr "geändert"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info state of a service of the network"
++msgid "unknown"
++msgstr "unbekannt"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info state of a service of the network"
++msgid "not available"
++msgstr "nicht verfügbar"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info state of a service of the network"
++msgid "no information from the network"
++msgstr "keine Auskunft vom Netz"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info state of the own number"
++msgid "shown"
++msgstr "wird angezeigt"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info state of the own number"
++msgid "hidden"
++msgstr "unterdrückt"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info state of the own number"
++msgid "always hidden"
++msgstr "immer unterdrückt"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info kind of connection"
++msgid "data"
++msgstr "Daten"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info kind of connection"
++msgid "fax"
++msgstr "Fax"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@title:window"
++msgid "Code Failed"
++msgstr "Code fehlgeschlagen"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@title:window"
++msgid "Message from the Network"
++msgstr "Nachricht vom Netz"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgid "The network answered without a text."
++msgstr "Das Netz hat ohne Text geantwortet."
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgid "No answer from the network."
++msgstr "Keine Antwort vom Netz."
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgid "The network does not know this code."
++msgstr "Das Netz kennt diesen Code nicht."
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgid "The network ended the session without an answer."
++msgstr "Das Netz hat die Sitzung ohne Antwort beendet."
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgid "The previous code is still being processed. Try again in a moment."
++msgstr "Der vorige Code wird noch bearbeitet. Bitte gleich noch einmal versuchen."
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgid "This code is not for the network. Change the PIN of the SIM card in the settings."
++msgstr "Dieser Code ist nicht für das Netz. Die PIN der SIM-Karte lässt sich in den Einstellungen ändern."
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgid "The text is empty, too long or has characters that cannot be sent."
++msgstr "Der Text ist leer, zu lang oder enthält Zeichen, die sich nicht senden lassen."
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info time until a call is forwarded"
++msgid "After %1 second"
++msgid_plural "After %1 seconds"
++msgstr[0] "Nach %1 Sekunde"
++msgstr[1] "Nach %1 Sekunden"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgctxt "@info a service of the network"
++msgid "%1: refused by the network"
++msgstr "%1: vom Netz abgelehnt"
++
++#: plasma-dialer/src/qml/USSDSheet.qml
++#, kde-format
++msgid "An earlier session with the network is still open."
++msgstr "Eine frühere Sitzung mit dem Netz ist noch offen."
+-- 
+2.53.0
+
