@@ -939,13 +939,7 @@ def two_outdated_end(b):
     b.steady(call1="held")
 
 
-LATER = {
-    "two_reject_refused": "commands for two calls",
-    "two_accept_twice": "commands for two calls",
-    "two_accept_after_first_ended": "commands for two calls",
-    "two_and_a_third": "commands for two calls",
-    "two_caller_gone_before_accept": "commands for two calls",
-}
+LATER = {}
 
 
 def run_one(build, name, verbose, keep):
