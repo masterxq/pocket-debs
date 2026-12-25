@@ -1,0 +1,511 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 02:01:28 +0100
+Subject: [PATCH] telephony: calls on two SIMs, held calls and modems that go away
+Description:
+ The sleep inhibitor follows the calls: it is released when the modem of a
+ call or ModemManager goes away, kept while another call goes on, and taken
+ as soon as a call is placed. The ringing notification is closed by its own
+ call only, not by the end of another one, and a waiting call rings when the
+ other call is over. A held call that is the only one left can be hung up.
+ Callers without an earlier call are no longer let through as callbacks when
+ unknown numbers are blocked. A service code on a modem without USSD fails
+ with a message instead of a crash. The call history is grouped by day.
+Forwarded: no
+License: LGPL-2.0-or-later AND LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-25
+---
+ .../src/notification-manager.cpp              |  24 +++--
+ .../src/notification-manager.h                |   4 +-
+ .../src/active-call-model.cpp                 |  10 +-
+ .../src/active-call-model.h                   |   2 +-
+ .../src/call-history-model.cpp                |   2 +
+ .../src/call-model.cpp                        |   1 +
+ .../src/call-model.h                          |   4 +-
+ modem-daemon/src/call-manager.cpp             | 101 +++++++++---------
+ modem-daemon/src/call-manager.h               |   2 +
+ modem-daemon/src/mm-modem-controller.cpp      |  28 ++++-
+ plasma-dialer/src/qml/HistoryPage.qml         |  16 ++-
+ plasma-dialer/src/qml/USSDSheet.qml           |   4 +
+ .../src/qml/call/InCallInlineMessage.qml      |   2 +-
+ 13 files changed, 132 insertions(+), 68 deletions(-)
+
+diff --git a/kde-telephony-daemon/src/notification-manager.cpp b/kde-telephony-daemon/src/notification-manager.cpp
+index c2bbad4..564df62 100644
+--- a/kde-telephony-daemon/src/notification-manager.cpp
++++ b/kde-telephony-daemon/src/notification-manager.cpp
+@@ -118,7 +118,7 @@ void NotificationManager::onCallAdded(const QString &deviceUni,
+ void NotificationManager::onCallDeleted(const QString &deviceUni, const QString &callUni)
+ {
+     qDebug() << Q_FUNC_INFO << "call deleted" << deviceUni << callUni;
+-    handleCallInteraction();
++    handleCallInteraction(callUni);
+     m_calls.removeIf([&callUni](const Call &call) {
+         return call.callUni == callUni;
+     });
+@@ -155,7 +155,7 @@ void NotificationManager::onCallStateChanged(const DialerTypes::CallData &callDa
+ 
+     if (callData.direction == DialerTypes::CallDirection::Incoming) {
+         if (callData.state == DialerTypes::CallState::Terminated) {
+-            handleCallInteraction();
++            handleCallInteraction(callData.id);
+ 
+             // It rang here and ended without being answered or hung up here. The reason tells nothing: a caller
+             // who gives up ends the call like any other.
+@@ -163,8 +163,12 @@ void NotificationManager::onCallStateChanged(const DialerTypes::CallData &callDa
+                 openMissedCallNotification(callData.communicationWith, callerDisplay);
+             }
+         }
++        // a waiting call rings once the other call is over
++        if (callData.state == DialerTypes::CallState::RingingIn && !m_unansweredCalls.contains(callData.id)) {
++            handleIncomingCall(QString(), callData.id, callData.communicationWith);
++        }
+         if (callData.state == DialerTypes::CallState::Active) {
+-            handleCallInteraction();
++            handleCallInteraction(callData.id);
+             m_callStarted = true;
+             m_unansweredCalls.remove(callData.id);
+         }
+@@ -374,7 +378,7 @@ void NotificationManager::accept(const QString &deviceUni, const QString &callUn
+     if (reply.isError()) {
+         qDebug() << Q_FUNC_INFO << reply.error();
+     }
+-    closeRingingNotification();
++    handleCallInteraction(callUni);
+ }
+ 
+ void NotificationManager::hangUp(const QString &deviceUni, const QString &callUni)
+@@ -384,7 +388,7 @@ void NotificationManager::hangUp(const QString &deviceUni, const QString &callUn
+     if (reply.isError()) {
+         qDebug() << Q_FUNC_INFO << reply.error();
+     }
+-    closeRingingNotification();
++    handleCallInteraction(callUni);
+ }
+ 
+ void NotificationManager::handleIncomingCall(const QString &deviceUni, const QString &callUni, const QString &communicationWith)
+@@ -411,7 +415,7 @@ void NotificationManager::handleIncomingCall(const QString &deviceUni, const QSt
+             QString lastIncoming = m_callHistoryDatabase->lastCall(communicationWith, static_cast<int>(DialerTypes::CallDirection::Incoming));
+             QDateTime lastTime = QDateTime::fromString(lastIncoming, QStringLiteral("yyyy-MM-ddThh:mm:ss.zzz"));
+             qint64 diff = lastTime.msecsTo(QDateTime::currentDateTime());
+-            if (diff / 1000 / 60 < Config::self()->callbackInterval()) {
++            if (lastTime.isValid() && diff / 1000 / 60 < Config::self()->callbackInterval()) {
+                 allowed = true;
+             }
+         }
+@@ -453,13 +457,19 @@ void NotificationManager::handleIncomingCall(const QString &deviceUni, const QSt
+ 
+     // The shell presents it: feedback, display on, and while the screen is locked the call screen over the lock
+     // screen through the default action. In do not disturb mode it does none of that and the call rings out.
++    m_ringingCall = callUni;
+     openRingingNotification(deviceUni, callUni, callerDisplay, notificationEvent);
+     m_unansweredCalls.insert(callUni);
+ 
+ }
+ 
+-void NotificationManager::handleCallInteraction()
++// The call was answered or is over: it rings no more. Another call may still ring.
++void NotificationManager::handleCallInteraction(const QString &callUni)
+ {
++    if (callUni != m_ringingCall) {
++        return;
++    }
++    m_ringingCall.clear();
+     stopHapticsFeedback();
+     closeRingingNotification();
+ }
+diff --git a/kde-telephony-daemon/src/notification-manager.h b/kde-telephony-daemon/src/notification-manager.h
+index ed1af00..bbb5033 100644
+--- a/kde-telephony-daemon/src/notification-manager.h
++++ b/kde-telephony-daemon/src/notification-manager.h
+@@ -75,7 +75,9 @@ private:
+     void hangUp(const QString &deviceUni, const QString &callUni);
+ 
+     void handleIncomingCall(const QString &deviceUni, const QString &callUni, const QString &communicationWith);
+-    void handleCallInteraction();
++    void handleCallInteraction(const QString &callUni);
++    // the call the ringing notification is about
++    QString m_ringingCall;
+ 
+     CallHistoryDatabase *m_callHistoryDatabase;
+ 
+diff --git a/kde-telephony-plugin-declarative/src/active-call-model.cpp b/kde-telephony-plugin-declarative/src/active-call-model.cpp
+index 8667a7c..0ccf939 100644
+--- a/kde-telephony-plugin-declarative/src/active-call-model.cpp
++++ b/kde-telephony-plugin-declarative/src/active-call-model.cpp
+@@ -67,6 +67,8 @@ QVariant ActiveCallModel::data(const QModelIndex &index, int role) const
+         return m_calls[row].startedAt;
+     case Roles::DurationRole:
+         return m_calls[row].duration;
++    case Roles::DateRole:
++        return m_calls[row].startedAt.date().toString(Qt::ISODate);
+     }
+     return {};
+ }
+@@ -272,6 +274,12 @@ DialerTypes::CallData ActiveCallModel::findActiveCall()
+             return call;
+         }
+     }
++    // only a held call is left: it can still be hung up
++    for (const auto &call : std::as_const(m_calls)) {
++        if (call.state == DialerTypes::CallState::Held) {
++            return call;
++        }
++    }
+     return {};
+ }
+ 
+@@ -290,7 +298,7 @@ void ActiveCallModel::updateActiveCallProps()
+     setCommunicationWith(call.communicationWith);
+     setAccount(call.account);
+     setActive(true);
+-    setInCall(call.state == DialerTypes::CallState::Active);
++    setInCall(call.state == DialerTypes::CallState::Active || call.state == DialerTypes::CallState::Held);
+     setIncoming(call.direction == DialerTypes::CallDirection::Incoming);
+     setDuration(call.duration);
+ 
+diff --git a/kde-telephony-plugin-declarative/src/active-call-model.h b/kde-telephony-plugin-declarative/src/active-call-model.h
+index baae936..5468cfe 100644
+--- a/kde-telephony-plugin-declarative/src/active-call-model.h
++++ b/kde-telephony-plugin-declarative/src/active-call-model.h
+@@ -82,7 +82,7 @@ private:
+     bool m_inCall = false;
+     bool m_incoming = false;
+     QString m_communicationWith;
+-    qulonglong m_duration;
++    qulonglong m_duration = 0;
+     QString m_account;
+ 
+     void updateTimers();
+diff --git a/kde-telephony-plugin-declarative/src/call-history-model.cpp b/kde-telephony-plugin-declarative/src/call-history-model.cpp
+index 64f5023..7b50232 100644
+--- a/kde-telephony-plugin-declarative/src/call-history-model.cpp
++++ b/kde-telephony-plugin-declarative/src/call-history-model.cpp
+@@ -140,6 +140,8 @@ QVariant CallHistoryModel::data(const QModelIndex &index, int role) const
+         return m_calls[row].startedAt;
+     case Roles::DurationRole:
+         return m_calls[row].duration;
++    case Roles::DateRole:
++        return m_calls[row].startedAt.date().toString(Qt::ISODate);
+     }
+     return {};
+ }
+diff --git a/kde-telephony-plugin-declarative/src/call-model.cpp b/kde-telephony-plugin-declarative/src/call-model.cpp
+index e50a6f3..4878063 100644
+--- a/kde-telephony-plugin-declarative/src/call-model.cpp
++++ b/kde-telephony-plugin-declarative/src/call-model.cpp
+@@ -23,5 +23,6 @@ QHash<int, QByteArray> CallModel::roleNames() const
+     roleNames[CallAttemptDurationRole] = "callAttemptDuration";
+     roleNames[StartedAtRole] = "startedAt";
+     roleNames[DurationRole] = "duration";
++    roleNames[DateRole] = "date";
+     return roleNames;
+ }
+diff --git a/kde-telephony-plugin-declarative/src/call-model.h b/kde-telephony-plugin-declarative/src/call-model.h
+index 6a7108f..1efc1c9 100644
+--- a/kde-telephony-plugin-declarative/src/call-model.h
++++ b/kde-telephony-plugin-declarative/src/call-model.h
+@@ -25,7 +25,9 @@ public:
+         StateReasonRole,
+         CallAttemptDurationRole,
+         StartedAtRole,
+-        DurationRole
++        DurationRole,
++        // day of the call as yyyy-MM-dd, for the sections of a list
++        DateRole
+     };
+     Q_ENUM(Roles)
+ 
+diff --git a/modem-daemon/src/call-manager.cpp b/modem-daemon/src/call-manager.cpp
+index c32b54c..1ce48fe 100644
+--- a/modem-daemon/src/call-manager.cpp
++++ b/modem-daemon/src/call-manager.cpp
+@@ -5,6 +5,8 @@
+ 
+ #include "call-manager.h"
+ 
++#include <algorithm>
++
+ #include <QCoreApplication>
+ #include <QDBusConnection>
+ #include <QDBusInterface>
+@@ -44,12 +46,15 @@ void CallManager::onCallAdded(const QString &deviceUni,
+ {
+     qDebug() << "call added:" << deviceUni << callUni;
+     m_callUtils->addCall(deviceUni, callUni, callDirection, callState, callStateReason, communicationWith);
++    updateSleepInhibitor();
+ }
+ 
+ void CallManager::onCallDeleted(const QString &deviceUni, const QString &callUni)
+ {
+     qDebug() << "call deleted:" << deviceUni << callUni;
+     m_callUtils->deleteCall(deviceUni, callUni);
++    // also the calls of a modem that is gone, which never end
++    updateSleepInhibitor();
+ }
+ 
+ void CallManager::onCallStateChanged(const DialerTypes::CallData &callData)
+@@ -57,63 +62,57 @@ void CallManager::onCallStateChanged(const DialerTypes::CallData &callData)
+     qDebug() << "new call state:" << callData.state << callData.stateReason;
+     m_callUtils->setCallState(callData);
+ 
+-    // Add inhibition in logind when call is active.
+-    // Otherwise if powerdevil is configured to suspend device after a few minutes,
+-    // it will happily put it into suspend, freezing calls.
+-    //
+-    // For XDG spec, see also:
+-    // https://gitlab.freedesktop.org/xdg/xdg-specs/-/issues/99
+-    //
+-    // For Solid support state, see also:
+-    // https://invent.kde.org/frameworks/solid/-/blob/79bdd41abcd479f486976596fcca40b388caa9b2/CMakeLists.txt#L97-L104
+-    switch (callData.state) {
+-    case DialerTypes::CallState::Active: {
+-        qDebug() << "logind sleep inhibitor: starting";
+-
+-        if (m_inhibitSleepFd) {
+-            qDebug() << "logind sleep inhibitor: already inhibited";
+-            break;
+-        }
+-
+-        auto bus = QDBusConnection::systemBus();
+-
+-        if (!bus.isConnected()) {
+-            qDebug() << "logind sleep inhibitor: error: D-Bus system bus is not connected";
+-            break;
+-        }
+-
+-        QDBusMessage sleepInhibitCall = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.login1"),
+-                                                                       QStringLiteral("/org/freedesktop/login1"),
+-                                                                       QStringLiteral("org.freedesktop.login1.Manager"),
+-                                                                       QStringLiteral("Inhibit"));
+-        sleepInhibitCall.setArguments(
+-            {QStringLiteral("sleep"), QCoreApplication::instance()->applicationName(), tr("Active call inhibits system suspend"), QStringLiteral("block")});
+-        QDBusReply<QDBusUnixFileDescriptor> reply = bus.call(sleepInhibitCall);
+-
+-        if (!reply.isValid()) {
+-            qDebug() << "logind sleep inhibitor: error: call failed";
+-            break;
+-        }
+-
+-        auto const fd = reply.value();
+-        if (!fd.isValid()) {
+-            qDebug() << "logind sleep inhibitor: error: call returned an invalid file descriptor";
+-            break;
+-        }
+-        m_inhibitSleepFd = fd;
+-        qDebug() << "logind sleep inhibitor: success";
+-        break;
+-    }
+-    case DialerTypes::CallState::Terminated: {
++    if (callData.state == DialerTypes::CallState::Terminated) {
+         QString deviceUni; // TODO: improve deviceUni getter
+         m_modemController->deleteCall(deviceUni, callData.id);
++    }
++    updateSleepInhibitor();
++}
++
++// Add inhibition in logind while there is a call that was placed or answered.
++// Otherwise if powerdevil is configured to suspend device after a few minutes,
++// it will happily put it into suspend, freezing calls.
++//
++// For XDG spec, see also:
++// https://gitlab.freedesktop.org/xdg/xdg-specs/-/issues/99
++//
++// For Solid support state, see also:
++// https://invent.kde.org/frameworks/solid/-/blob/79bdd41abcd479f486976596fcca40b388caa9b2/CMakeLists.txt#L97-L104
++void CallManager::updateSleepInhibitor()
++{
++    const DialerTypes::CallDataVector calls = m_modemController->fetchCalls();
++    const bool wanted = std::any_of(calls.cbegin(), calls.cend(), [](const DialerTypes::CallData &call) {
++        return call.state == DialerTypes::CallState::Dialing || call.state == DialerTypes::CallState::RingingOut
++            || call.state == DialerTypes::CallState::Active || call.state == DialerTypes::CallState::Held;
++    });
++    if (wanted == m_inhibitSleepFd.has_value()) {
++        return;
++    }
++    if (!wanted) {
+         m_inhibitSleepFd.reset();
+         qDebug() << "logind sleep inhibitor: turned off";
+-        break;
++        return;
+     }
+-    default:
+-        break;
++
++    auto bus = QDBusConnection::systemBus();
++    if (!bus.isConnected()) {
++        qDebug() << "logind sleep inhibitor: error: D-Bus system bus is not connected";
++        return;
++    }
++
++    QDBusMessage sleepInhibitCall = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.login1"),
++                                                                   QStringLiteral("/org/freedesktop/login1"),
++                                                                   QStringLiteral("org.freedesktop.login1.Manager"),
++                                                                   QStringLiteral("Inhibit"));
++    sleepInhibitCall.setArguments(
++        {QStringLiteral("sleep"), QCoreApplication::instance()->applicationName(), tr("Active call inhibits system suspend"), QStringLiteral("block")});
++    QDBusReply<QDBusUnixFileDescriptor> reply = bus.call(sleepInhibitCall);
++    if (!reply.isValid() || !reply.value().isValid()) {
++        qWarning() << "logind sleep inhibitor: error:" << reply.error().message();
++        return;
+     }
++    m_inhibitSleepFd = reply.value();
++    qDebug() << "logind sleep inhibitor: success";
+ }
+ 
+ void CallManager::onUtilsCreatedCall(const QString &deviceUni, const QString &callUni)
+diff --git a/modem-daemon/src/call-manager.h b/modem-daemon/src/call-manager.h
+index 97a867a..b64b0b8 100644
+--- a/modem-daemon/src/call-manager.h
++++ b/modem-daemon/src/call-manager.h
+@@ -36,6 +36,8 @@ private Q_SLOTS:
+     void onUtilsCallsRequested();
+ 
+ private:
++    void updateSleepInhibitor();
++
+     ModemController *m_modemController;
+     CallUtils *m_callUtils;
+ 
+diff --git a/modem-daemon/src/mm-modem-controller.cpp b/modem-daemon/src/mm-modem-controller.cpp
+index 2e23193..93e535f 100644
+--- a/modem-daemon/src/mm-modem-controller.cpp
++++ b/modem-daemon/src/mm-modem-controller.cpp
+@@ -10,6 +10,7 @@ ModemManagerController::ModemManagerController(QObject *parent)
+     // queued: the modem object handles the new interfaces before it is used
+     connect(ModemManager::notifier(), &ModemManager::Notifier::modemAdded, this, &ModemManagerController::onModemAdded, Qt::QueuedConnection);
+     connect(ModemManager::notifier(), &ModemManager::Notifier::modemRemoved, this, &ModemManagerController::onModemRemoved);
++    connect(ModemManager::notifier(), &ModemManager::Notifier::serviceDisappeared, this, &ModemManagerController::onServiceDisappeared);
+     init();
+ }
+ 
+@@ -43,6 +44,11 @@ void ModemManagerController::ussdInitiate(const QString &deviceUni, const QStrin
+         return;
+     }
+     const auto modem3gppUssdInterface = this->modem3gppUssdInterface(modem);
++    if (modem3gppUssdInterface.isNull()) {
++        qDebug() << Q_FUNC_INFO << "USSD interface not found";
++        Q_EMIT ussdErrorReceived(deviceUni, tr("The modem is not ready, or has no SIM card"));
++        return;
++    }
+     QDBusPendingReply<QString> reply = modem3gppUssdInterface->initiate(command);
+     /*
+         During the following call to waitForFinished(), the DBus client waits for the DBus server to send a reply.
+@@ -71,6 +77,11 @@ void ModemManagerController::ussdRespond(const QString &deviceUni, const QString
+         return;
+     }
+     const auto modem3gppUssdInterface = this->modem3gppUssdInterface(modem);
++    if (modem3gppUssdInterface.isNull()) {
++        qDebug() << Q_FUNC_INFO << "USSD interface not found";
++        Q_EMIT ussdErrorReceived(deviceUni, tr("The modem is not ready, or has no SIM card"));
++        return;
++    }
+     QDBusPendingReply<QString> dbusReply = modem3gppUssdInterface->respond(reply);
+     dbusReply.waitForFinished();
+     if (dbusReply.isError()) {
+@@ -89,6 +100,11 @@ void ModemManagerController::ussdCancel(const QString &deviceUni)
+         return;
+     }
+     const auto modem3gppUssdInterface = this->modem3gppUssdInterface(modem);
++    if (modem3gppUssdInterface.isNull()) {
++        qDebug() << Q_FUNC_INFO << "USSD interface not found";
++        Q_EMIT ussdErrorReceived(deviceUni, tr("The modem is not ready, or has no SIM card"));
++        return;
++    }
+     modem3gppUssdInterface->cancel();
+ }
+ 
+@@ -198,6 +214,12 @@ void ModemManagerController::onServiceAppeared()
+ 
+ void ModemManagerController::onServiceDisappeared()
+ {
++    // ModemManagerQt does not announce the modems of a service that is gone one by one
++    const QStringList deviceUniList = m_modemContexts.keys();
++    for (const QString &deviceUni : deviceUniList) {
++        removeModem(deviceUni);
++    }
++    updateDeviceUniList();
+ }
+ 
+ void ModemManagerController::onModemAdded(const QString &udi)
+@@ -407,8 +429,10 @@ CallObject *ModemManagerController::voiceCallObject(const QSharedPointer<ModemMa
+     auto callObject = new CallObject(parent);
+     callObject->setId(call->uni());
+     callObject->setProtocol(QStringLiteral("tel"));
+-    callObject->setProvider(device->sim()->operatorIdentifier());
+-    callObject->setAccount(device->sim()->simIdentifier());
++    if (const auto sim = device->sim()) {
++        callObject->setProvider(sim->operatorIdentifier());
++        callObject->setAccount(sim->simIdentifier());
++    }
+     callObject->setCommunicationWith(call->number());
+     callObject->setDirection(static_cast<DialerTypes::CallDirection>(call->direction()));
+     callObject->setState(static_cast<DialerTypes::CallState>(call->state()));
+diff --git a/plasma-dialer/src/qml/HistoryPage.qml b/plasma-dialer/src/qml/HistoryPage.qml
+index c7a7b41..c91cd59 100644
+--- a/plasma-dialer/src/qml/HistoryPage.qml
++++ b/plasma-dialer/src/qml/HistoryPage.qml
+@@ -71,7 +71,17 @@ Kirigami.ScrollablePage {
+             property: "date"
+ 
+             delegate: Kirigami.ListSectionHeader {
+-                label: Qt.formatDate(section, Qt.locale().dateFormat(Locale.LongFormat))
++                label: {
++                    const day = Date.fromLocaleDateString(Qt.locale("C"), section, "yyyy-MM-dd");
++                    const today = new Date();
++                    // midday: a day is not always 24 hours long
++                    const age = Math.round((new Date(today.getFullYear(), today.getMonth(), today.getDate(), 12) - new Date(day.getFullYear(), day.getMonth(), day.getDate(), 12)) / 86400000);
++                    if (age === 0)
++                        return i18nc("@title:group calls of this day", "Today");
++                    if (age === 1)
++                        return i18nc("@title:group calls of this day", "Yesterday");
++                    return day.toLocaleDateString(Qt.locale(), Locale.LongFormat);
++                }
+             }
+ 
+         }
+@@ -96,8 +106,8 @@ Kirigami.ScrollablePage {
+     Kirigami.PromptDialog {
+         id: promptDialog
+ 
+-        title: "Clear history?"
+-        subtitle: "Delete the call history log without option to restore it"
++        title: i18nc("@title:window", "Clear history?")
++        subtitle: i18n("Delete the call history log without option to restore it")
+         standardButtons: Kirigami.Dialog.Ok | Kirigami.Dialog.Cancel
+         onAccepted: CallHistoryModel.clear()
+         onRejected: close()
+diff --git a/plasma-dialer/src/qml/USSDSheet.qml b/plasma-dialer/src/qml/USSDSheet.qml
+index c4f44db..a60cd48 100644
+--- a/plasma-dialer/src/qml/USSDSheet.qml
++++ b/plasma-dialer/src/qml/USSDSheet.qml
+@@ -12,6 +12,8 @@ Kirigami.Dialog {
+     property bool isError: false
+     property string messageText: ""
+     property bool replyRequested: false
++    // the modem of the session
++    property string deviceUni
+ 
+     signal responseReady(string response)
+     signal cancelSessionRequested()
+@@ -33,6 +35,8 @@ Kirigami.Dialog {
+     onVisibleChanged: {
+         if (!visible) {
+             ussdSheet.messageText = "";
++            ussdSheet.isError = false;
++            ussdSheet.replyRequested = false;
+         }
+     }
+ 
+diff --git a/plasma-dialer/src/qml/call/InCallInlineMessage.qml b/plasma-dialer/src/qml/call/InCallInlineMessage.qml
+index fd12717..ab523f7 100644
+--- a/plasma-dialer/src/qml/call/InCallInlineMessage.qml
++++ b/plasma-dialer/src/qml/call/InCallInlineMessage.qml
+@@ -10,7 +10,7 @@ import org.kde.telephony
+ Kirigami.InlineMessage {
+     type: Kirigami.MessageType.Information
+     visible: ActiveCallModel.active
+-    text: i18n("Active call list")
++    text: i18nc("@info", "Ongoing call")
+     actions: [
+         Kirigami.Action {
+             icon.name: "call-start"

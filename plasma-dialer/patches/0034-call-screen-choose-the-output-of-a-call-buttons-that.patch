@@ -1,0 +1,1247 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 02:01:28 +0100
+Subject: [PATCH] call screen: choose the output of a call, buttons that show the state
+Description:
+ The session manager publishes the outputs of a call in its metadata: with a
+ headset or a Bluetooth device the speaker button opens a choice, else it
+ switches the speaker. The telephony daemon is connected to it during a call
+ only. Buttons that are on are filled and say what is on. The keypad has the
+ size of the dial page, and a new call begins with the caller again.
+ .
+ Players paused for a call go on when the last call is over, also when it
+ was not answered and the dialer does not run.
+Forwarded: no
+License: LGPL-2.0-or-later AND LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-25
+---
+ kde-telephony-daemon/src/CMakeLists.txt       |  12 ++
+ .../src/call-audio-routes.cpp                 | 183 ++++++++++++++++++
+ kde-telephony-daemon/src/call-audio-routes.h  |  67 +++++++
+ kde-telephony-daemon/src/dialer-manager.cpp   |  57 +++++-
+ kde-telephony-daemon/src/dialer-manager.h     |   5 +
+ kde-telephony-daemon/src/dialer-utils.cpp     |  25 +++
+ kde-telephony-daemon/src/dialer-utils.h       |  11 ++
+ .../manual/org.kde.telephony.DialerUtils.xml  |  15 ++
+ .../src/declarative-dialer-utils.cpp          | 103 +++++++++-
+ .../src/declarative-dialer-utils.h            |  41 +++-
+ plasma-dialer/src/CMakeLists.txt              |   2 +
+ plasma-dialer/src/qml/call/ActiveCallView.qml |   1 -
+ .../src/qml/call/AudioRouteButton.qml         | 123 ++++++++++++
+ plasma-dialer/src/qml/call/CallPage.qml       | 108 +++++++----
+ plasma-dialer/src/qml/call/CallPageButton.qml | 105 +++++-----
+ 15 files changed, 747 insertions(+), 111 deletions(-)
+ create mode 100644 kde-telephony-daemon/src/call-audio-routes.cpp
+ create mode 100644 kde-telephony-daemon/src/call-audio-routes.h
+ create mode 100644 plasma-dialer/src/qml/call/AudioRouteButton.qml
+
+diff --git a/kde-telephony-daemon/src/CMakeLists.txt b/kde-telephony-daemon/src/CMakeLists.txt
+index e0dbeab..17f79b7 100644
+--- a/kde-telephony-daemon/src/CMakeLists.txt
++++ b/kde-telephony-daemon/src/CMakeLists.txt
+@@ -5,6 +5,7 @@
+ set(ktelephonyd_SRCS
+     main.cpp
+     dialer-utils.cpp
++    call-audio-routes.cpp
+     contact-utils.cpp
+     dialer-manager.cpp
+     notification-manager.cpp
+@@ -82,6 +83,17 @@ target_link_libraries(kde-telephony-daemon
+     contactphonenumbermapper
+     )
+ 
++# the outputs of a call offered by the session manager
++if (TUXLING)
++    pkg_check_modules(WIREPLUMBER wireplumber-0.5 REQUIRED IMPORTED_TARGET)
++else()
++    pkg_check_modules(WIREPLUMBER wireplumber-0.5 IMPORTED_TARGET)
++endif()
++if (WIREPLUMBER_FOUND)
++    target_link_libraries(kde-telephony-daemon PkgConfig::WIREPLUMBER)
++    target_compile_definitions(kde-telephony-daemon PRIVATE HAVE_WIREPLUMBER)
++endif()
++
+ if (KTactileFeedback_FOUND)
+     target_link_libraries(kde-telephony-daemon KTactileFeedback::KTactileFeedback)
+     target_compile_definitions(kde-telephony-daemon PUBLIC HAVE_K_TACTILE_FEEDBACK)
+diff --git a/kde-telephony-daemon/src/call-audio-routes.cpp b/kde-telephony-daemon/src/call-audio-routes.cpp
+new file mode 100644
+index 0000000..a00cab9
+--- /dev/null
++++ b/kde-telephony-daemon/src/call-audio-routes.cpp
+@@ -0,0 +1,183 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++//
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include "call-audio-routes.h"
++
++#include <QDebug>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++
++#ifdef HAVE_WIREPLUMBER
++#include <wp/wp.h>
++#endif
++
++#ifdef HAVE_WIREPLUMBER
++static constexpr const char *RoutesKey = "call.audio.routes";
++static constexpr const char *RouteKey = "call.audio.route";
++static constexpr const char *WantedKey = "call.audio.route.wanted";
++#endif
++
++CallAudioRoutes::CallAudioRoutes(QObject *parent)
++    : QObject(parent)
++{
++    m_retry.setSingleShot(true);
++    m_retry.setInterval(1000);
++    connect(&m_retry, &QTimer::timeout, this, [this] {
++        disconnectCore();
++        if (m_active) {
++            connectCore();
++        }
++    });
++#ifdef HAVE_WIREPLUMBER
++    wp_init(static_cast<WpInitFlags>(WP_INIT_PIPEWIRE | WP_INIT_SPA_TYPES));
++#endif
++}
++
++CallAudioRoutes::~CallAudioRoutes()
++{
++    disconnectCore();
++}
++
++void CallAudioRoutes::setActive(bool active)
++{
++    if (m_active == active) {
++        return;
++    }
++    m_active = active;
++    m_retry.stop();
++    if (active) {
++        connectCore();
++    } else {
++        disconnectCore();
++        clear();
++    }
++}
++
++QList<CallAudioRoutes::Route> CallAudioRoutes::routes() const
++{
++    return m_routes;
++}
++
++QString CallAudioRoutes::current() const
++{
++    return m_current;
++}
++
++void CallAudioRoutes::clear()
++{
++    if (m_routes.isEmpty() && m_current.isEmpty()) {
++        return;
++    }
++    m_routes.clear();
++    m_current.clear();
++    Q_EMIT changed();
++}
++
++#ifdef HAVE_WIREPLUMBER
++void CallAudioRoutes::request(const QString &id)
++{
++    if (m_metadata) {
++        wp_metadata_set(m_metadata, 0, WantedKey, "Spa:String", id.toUtf8().constData());
++    }
++}
++
++void CallAudioRoutes::connectCore()
++{
++    m_core = wp_core_new(nullptr, nullptr, nullptr);
++    g_signal_connect_swapped(m_core, "disconnected", G_CALLBACK(+[](CallAudioRoutes *self) {
++                                 // not from within the signal of the object that is dropped
++                                 self->m_retry.start();
++                             }),
++                             this);
++
++    m_objects = wp_object_manager_new();
++    wp_object_manager_add_interest(m_objects, WP_TYPE_METADATA, WP_CONSTRAINT_TYPE_PW_GLOBAL_PROPERTY, "metadata.name", "=s", "default", nullptr);
++    wp_object_manager_request_object_features(m_objects, WP_TYPE_METADATA, WP_OBJECT_FEATURES_ALL);
++    g_signal_connect_swapped(m_objects, "object-added", G_CALLBACK(+[](CallAudioRoutes *self, WpMetadata *metadata) {
++                                 if (self->m_metadata) {
++                                     g_signal_handlers_disconnect_by_data(self->m_metadata, self);
++                                     g_object_unref(self->m_metadata);
++                                 }
++                                 self->m_metadata = WP_METADATA(g_object_ref(metadata));
++                                 g_signal_connect_swapped(metadata, "changed", G_CALLBACK(+[](CallAudioRoutes *self, guint, const gchar *key) {
++                                                              // no key: everything was removed
++                                                              if (!key || g_str_equal(key, RoutesKey) || g_str_equal(key, RouteKey)) {
++                                                                  self->read();
++                                                              }
++                                                          }),
++                                                          self);
++                                 self->read();
++                             }),
++                             this);
++    // the session manager went away, with it what it offered
++    g_signal_connect_swapped(m_objects, "object-removed", G_CALLBACK(+[](CallAudioRoutes *self, WpMetadata *metadata) {
++                                 if (self->m_metadata == metadata) {
++                                     g_signal_handlers_disconnect_by_data(metadata, self);
++                                     g_clear_object(&self->m_metadata);
++                                     self->clear();
++                                 }
++                             }),
++                             this);
++    wp_core_install_object_manager(m_core, m_objects);
++
++    if (!wp_core_connect(m_core)) {
++        m_retry.start();
++    }
++}
++
++void CallAudioRoutes::disconnectCore()
++{
++    if (m_metadata) {
++        g_signal_handlers_disconnect_by_data(m_metadata, this);
++        g_clear_object(&m_metadata);
++    }
++    if (m_objects) {
++        g_signal_handlers_disconnect_by_data(m_objects, this);
++        g_clear_object(&m_objects);
++    }
++    if (m_core) {
++        g_signal_handlers_disconnect_by_data(m_core, this);
++        wp_core_disconnect(m_core);
++        g_clear_object(&m_core);
++    }
++}
++
++void CallAudioRoutes::read()
++{
++    QList<Route> routes;
++    const QByteArray json(wp_metadata_find(m_metadata, 0, RoutesKey, nullptr));
++    const QJsonArray entries = QJsonDocument::fromJson(json).array();
++    for (const QJsonValue &value : entries) {
++        const QString id = value[QLatin1String("id")].toString();
++        if (!id.isEmpty()) {
++            routes.append({id, value[QLatin1String("name")].toString()});
++        }
++    }
++    const QString current = QString::fromUtf8(wp_metadata_find(m_metadata, 0, RouteKey, nullptr));
++    if (routes == m_routes && current == m_current) {
++        return;
++    }
++    m_routes = routes;
++    m_current = current;
++    Q_EMIT changed();
++}
++#else
++void CallAudioRoutes::request(const QString &id)
++{
++    Q_UNUSED(id)
++}
++
++void CallAudioRoutes::connectCore()
++{
++}
++
++void CallAudioRoutes::disconnectCore()
++{
++}
++
++void CallAudioRoutes::read()
++{
++}
++#endif
+diff --git a/kde-telephony-daemon/src/call-audio-routes.h b/kde-telephony-daemon/src/call-audio-routes.h
+new file mode 100644
+index 0000000..e24a65e
+--- /dev/null
++++ b/kde-telephony-daemon/src/call-audio-routes.h
+@@ -0,0 +1,67 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++//
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <QList>
++#include <QObject>
++#include <QString>
++#include <QTimer>
++
++typedef struct _WpCore WpCore;
++typedef struct _WpObjectManager WpObjectManager;
++typedef struct _WpMetadata WpMetadata;
++
++/**
++ * @brief The outputs a call can be heard on, as the session manager offers them
++ *
++ * The session manager decides where the audio of a call goes. A policy script
++ * that lets the user choose publishes in the metadata object "default":
++ *   call.audio.routes        the outputs, a JSON array of { "id", "name" }
++ *   call.audio.route         the id of the one in use
++ * and follows
++ *   call.audio.route.wanted  the id the user asked for
++ * The ids are "earpiece", "headset" (wired), "speaker" and "bt"; "name" is the
++ * name of an external device. Without such a script nothing is published.
++ */
++class CallAudioRoutes : public QObject
++{
++    Q_OBJECT
++public:
++    struct Route {
++        QString id;
++        QString name;
++        bool operator==(const Route &) const = default;
++    };
++
++    explicit CallAudioRoutes(QObject *parent = nullptr);
++    ~CallAudioRoutes() override;
++
++    /// connected to PipeWire only while there is a call
++    void setActive(bool active);
++
++    /// empty if the session manager offers no choice
++    QList<Route> routes() const;
++    QString current() const;
++    void request(const QString &id);
++
++Q_SIGNALS:
++    void changed();
++
++private:
++    void connectCore();
++    void disconnectCore();
++    void read();
++    void clear();
++
++    QList<Route> m_routes;
++    QString m_current;
++    bool m_active = false;
++    // PipeWire not running or restarted during a call
++    QTimer m_retry;
++
++    WpCore *m_core = nullptr;
++    WpObjectManager *m_objects = nullptr;
++    WpMetadata *m_metadata = nullptr;
++};
+diff --git a/kde-telephony-daemon/src/dialer-manager.cpp b/kde-telephony-daemon/src/dialer-manager.cpp
+index 5db15bc..b47a681 100644
+--- a/kde-telephony-daemon/src/dialer-manager.cpp
++++ b/kde-telephony-daemon/src/dialer-manager.cpp
+@@ -131,6 +131,11 @@ void DialerManager::setDialerUtils(DialerUtils *dialerUtils)
+     connect(m_dialerUtils, &DialerUtils::muteRequested, this, &DialerManager::onUtilsMuteRequested);
+     connect(m_dialerUtils, &DialerUtils::speakerModeRequested, this, &DialerManager::onUtilsSpeakerModeRequested);
+ 
++    connect(m_dialerUtils, &DialerUtils::audioRouteRequested, this, &DialerManager::onUtilsAudioRouteRequested);
++    connect(m_dialerUtils, &DialerUtils::speakerModeChanged, this, &DialerManager::updateAudioRoutes);
++    connect(&m_audioRoutes, &CallAudioRoutes::changed, this, &DialerManager::updateAudioRoutes);
++    updateAudioRoutes();
++
+     // callaudiod publishes its state as D-Bus properties; follow it instead of
+     // reading it once (right after D-Bus activation it is not known yet).
+     QDBusConnection::sessionBus().connect(QStringLiteral("org.mobian_project.CallAudio"),
+@@ -209,6 +214,7 @@ void DialerManager::onUtilsCallDeleted(const QString &deviceUni, const QString &
+     Q_UNUSED(deviceUni);
+     m_callStates.remove(callUni);
+     updateAudioMode();
++    resumeMedia();
+ }
+ 
+ void DialerManager::onUtilsCallsChanged(const DialerTypes::CallDataVector &calls)
+@@ -218,10 +224,7 @@ void DialerManager::onUtilsCallsChanged(const DialerTypes::CallDataVector &calls
+         m_callStates.insert(call.id, call.state);
+     }
+     updateAudioMode();
+-
+-    if (calls.isEmpty()) {
+-        unpauseMedia();
+-    }
++    resumeMedia();
+ }
+ 
+ void DialerManager::onUtilsCallStateChanged(const DialerTypes::CallData &callData)
+@@ -232,6 +235,18 @@ void DialerManager::onUtilsCallStateChanged(const DialerTypes::CallData &callDat
+     qDebug() << Q_FUNC_INFO << "new call state:" << callData.state;
+     m_callStates.insert(callData.id, callData.state);
+     updateAudioMode();
++    resumeMedia();
++}
++
++// The players paused for a call go on when the last call is over, answered or not.
++void DialerManager::resumeMedia()
++{
++    const bool callsOver = std::all_of(m_callStates.cbegin(), m_callStates.cend(), [](DialerTypes::CallState state) {
++        return state == DialerTypes::CallState::Terminated;
++    });
++    if (callsOver) {
++        unpauseMedia();
++    }
+ }
+ 
+ void DialerManager::updateAudioMode()
+@@ -242,6 +257,7 @@ void DialerManager::updateAudioMode()
+     }
+     m_callAudio = callAudio;
+     qDebug() << Q_FUNC_INFO << "call audio" << callAudio;
++    m_audioRoutes.setActive(callAudio);
+     if (callAudio) {
+         enable_call_mode();
+     } else {
+@@ -291,6 +307,39 @@ void DialerManager::onUtilsMuteChanged(bool muted)
+     mute_mic(muted, this);
+ }
+ 
++void DialerManager::onUtilsAudioRouteRequested(const QString &id)
++{
++    // The speaker belongs to callaudiod, which also turns it off after the call. All other outputs are the
++    // choice of the session manager, which takes the wanted one once the speaker is off.
++    if (id == QLatin1String("speaker")) {
++        enable_speaker(true, this);
++        return;
++    }
++    m_audioRoutes.request(id);
++    if (m_dialerUtils->speakerMode()) {
++        enable_speaker(false, this);
++    }
++}
++
++void DialerManager::updateAudioRoutes()
++{
++    QStringList ids;
++    QStringList names;
++    const QList<CallAudioRoutes::Route> routes = m_audioRoutes.routes();
++    for (const CallAudioRoutes::Route &route : routes) {
++        ids.append(route.id);
++        names.append(route.name);
++    }
++    if (ids.contains(m_audioRoutes.current())) {
++        m_dialerUtils->showAudioRoutes(ids, names, m_audioRoutes.current());
++        return;
++    }
++    // the session manager offers no choice: what callaudiod can switch
++    m_dialerUtils->showAudioRoutes({QStringLiteral("earpiece"), QStringLiteral("speaker")},
++                                   {QString(), QString()},
++                                   m_dialerUtils->speakerMode() ? QStringLiteral("speaker") : QStringLiteral("earpiece"));
++}
++
+ void DialerManager::pauseMedia()
+ {
+     auto sessionBus = QDBusConnection::sessionBus();
+diff --git a/kde-telephony-daemon/src/dialer-manager.h b/kde-telephony-daemon/src/dialer-manager.h
+index 86ff38c..2f4e26d 100644
+--- a/kde-telephony-daemon/src/dialer-manager.h
++++ b/kde-telephony-daemon/src/dialer-manager.h
+@@ -11,6 +11,7 @@
+ 
+ #include "callutilsinterface.h"
+ 
++#include "call-audio-routes.h"
+ #include "dialer-utils.h"
+ 
+ class DialerManager : public QObject
+@@ -35,6 +36,7 @@ private Q_SLOTS:
+     void onUtilsCallStateChanged(const DialerTypes::CallData &callData);
+     void onUtilsMuteChanged(bool muted);
+     void onUtilsSpeakerModeChanged(bool enabled);
++    void onUtilsAudioRouteRequested(const QString &id);
+     void onCallAudioPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated);
+ 
+ public Q_SLOTS:
+@@ -44,7 +46,9 @@ public Q_SLOTS:
+ 
+ private:
+     void updateAudioMode();
++    void updateAudioRoutes();
+     void pauseMedia();
++    void resumeMedia();
+     void unpauseMedia();
+     void showMute(bool muted);
+     void showSpeakerMode(bool enabled);
+@@ -52,6 +56,7 @@ private:
+     org::kde::telephony::CallUtils *m_callUtils;
+     DialerUtils *m_dialerUtils;
+     QSet<QString> m_pausedSources;
++    CallAudioRoutes m_audioRoutes;
+ 
+     // the calls and their states; callaudiod is in call mode while one of them needs the call audio
+     QHash<QString, DialerTypes::CallState> m_callStates;
+diff --git a/kde-telephony-daemon/src/dialer-utils.cpp b/kde-telephony-daemon/src/dialer-utils.cpp
+index 5111ecd..d72ec2d 100644
+--- a/kde-telephony-daemon/src/dialer-utils.cpp
++++ b/kde-telephony-daemon/src/dialer-utils.cpp
+@@ -62,6 +62,31 @@ void DialerUtils::setSpeakerMode(bool enabled)
+     }
+ }
+ 
++QStringList DialerUtils::audioRoutes(QStringList &names, QString &current)
++{
++    names = m_audioRouteNames;
++    current = m_audioRoute;
++    return m_audioRoutes;
++}
++
++void DialerUtils::setAudioRoute(const QString &id)
++{
++    if (m_audioRoutes.contains(id) && id != m_audioRoute) {
++        Q_EMIT audioRouteRequested(id);
++    }
++}
++
++void DialerUtils::showAudioRoutes(const QStringList &ids, const QStringList &names, const QString &current)
++{
++    if (m_audioRoutes == ids && m_audioRouteNames == names && m_audioRoute == current) {
++        return;
++    }
++    m_audioRoutes = ids;
++    m_audioRouteNames = names;
++    m_audioRoute = current;
++    Q_EMIT audioRoutesChanged(ids, names, current);
++}
++
+ void DialerUtils::fetchMute()
+ {
+     Q_EMIT muteRequested();
+diff --git a/kde-telephony-daemon/src/dialer-utils.h b/kde-telephony-daemon/src/dialer-utils.h
+index 4665b27..34100f2 100644
+--- a/kde-telephony-daemon/src/dialer-utils.h
++++ b/kde-telephony-daemon/src/dialer-utils.h
+@@ -6,6 +6,7 @@
+ #pragma once
+ 
+ #include <QObject>
++#include <QStringList>
+ 
+ class QDBusServiceWatcher;
+ 
+@@ -22,6 +23,10 @@ public Q_SLOTS:
+     bool speakerMode();
+     void setMute(bool muted);
+     void setSpeakerMode(bool enabled);
++    // Outputs of the call: ids, the names of external devices, and the one in use. A chosen one is a request
++    // (audioRouteRequested), what is shown follows the actual output.
++    QStringList audioRoutes(QStringList &names, QString &current);
++    void setAudioRoute(const QString &id);
+     void fetchMute();
+     void fetchSpeakerMode();
+     void syncSettings();
+@@ -30,10 +35,13 @@ public Q_SLOTS:
+ 
+ public:
+     bool callScreenShown() const;
++    void showAudioRoutes(const QStringList &ids, const QStringList &names, const QString &current);
+ 
+ Q_SIGNALS:
+     void muteChanged(bool muted);
+     void speakerModeChanged(bool enabled);
++    void audioRoutesChanged(const QStringList &ids, const QStringList &names, const QString &current);
++    void audioRouteRequested(const QString &id);
+     void muteRequested();
+     void speakerModeRequested();
+     void callScreenShownChanged();
+@@ -44,5 +52,8 @@ private:
+     bool m_mute = false;
+     bool m_speakerMode = false;
+     bool m_callScreenShown = false;
++    QStringList m_audioRoutes;
++    QStringList m_audioRouteNames;
++    QString m_audioRoute;
+     QDBusServiceWatcher *m_dialerWatcher;
+ };
+diff --git a/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.DialerUtils.xml b/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.DialerUtils.xml
+index 16cafeb..badb405 100644
+--- a/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.DialerUtils.xml
++++ b/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.DialerUtils.xml
+@@ -13,6 +13,16 @@
+     <method name="setSpeakerMode">
+       <arg name="enabled" type="b" direction="in"/>
+     </method>
++    <!-- The outputs the call can be heard on: "earpiece", "headset", "speaker", "bt". names has the name of the
++         device for each of them, empty for the ones of the phone. -->
++    <method name="audioRoutes">
++      <arg name="ids" type="as" direction="out"/>
++      <arg name="names" type="as" direction="out"/>
++      <arg name="current" type="s" direction="out"/>
++    </method>
++    <method name="setAudioRoute">
++      <arg name="id" type="s" direction="in"/>
++    </method>
+     <method name="fetchMute"></method>
+     <method name="fetchSpeakerMode"></method>
+     <method name="syncSettings"></method>
+@@ -25,6 +35,11 @@
+     <signal name="speakerModeChanged">
+       <arg name="enabled" type="b" direction="out"/>
+     </signal>
++    <signal name="audioRoutesChanged">
++      <arg name="ids" type="as" direction="out"/>
++      <arg name="names" type="as" direction="out"/>
++      <arg name="current" type="s" direction="out"/>
++    </signal>
+     <signal name="muteRequested"></signal>
+     <signal name="speakerModeRequested"></signal>
+   </interface>
+diff --git a/kde-telephony-plugin-declarative/src/declarative-dialer-utils.cpp b/kde-telephony-plugin-declarative/src/declarative-dialer-utils.cpp
+index 7211ebc..5b275f6 100644
+--- a/kde-telephony-plugin-declarative/src/declarative-dialer-utils.cpp
++++ b/kde-telephony-plugin-declarative/src/declarative-dialer-utils.cpp
+@@ -5,25 +5,108 @@
+ #include "declarative-dialer-utils.h"
+ 
+ DeclarativeDialerUtils::DeclarativeDialerUtils(QObject *parent)
+-    : org::kde::telephony::DialerUtils(QString::fromLatin1(staticInterfaceName()),
+-                                       QStringLiteral("/org/kde/telephony/DialerUtils/tel/mm"),
+-                                       QDBusConnection::sessionBus(),
+-                                       parent)
++    : QObject(parent)
++    , m_interface(new org::kde::telephony::DialerUtils(QString::fromLatin1(org::kde::telephony::DialerUtils::staticInterfaceName()),
++                                                       QStringLiteral("/org/kde/telephony/DialerUtils/tel/mm"),
++                                                       QDBusConnection::sessionBus(),
++                                                       this))
+ {
+-    if (!isValid()) {
++    if (!m_interface->isValid()) {
+         qDebug() << Q_FUNC_INFO << "Could not initiate DialerUtils interface";
+         return;
+     }
+-    connect(this, &org::kde::telephony::DialerUtils::muteChanged, this, &DeclarativeDialerUtils::muteChanged);
+-    connect(this, &org::kde::telephony::DialerUtils::speakerModeChanged, this, &DeclarativeDialerUtils::speakerModeChanged);
++    connect(m_interface, &org::kde::telephony::DialerUtils::muteChanged, this, &DeclarativeDialerUtils::updateMute);
++    connect(m_interface, &org::kde::telephony::DialerUtils::speakerModeChanged, this, &DeclarativeDialerUtils::updateSpeakerMode);
++    connect(m_interface, &org::kde::telephony::DialerUtils::audioRoutesChanged, this, &DeclarativeDialerUtils::updateAudioRoutes);
++
++    m_mute = m_interface->mute();
++    m_speakerMode = m_interface->speakerMode();
++    QStringList names;
++    QString current;
++    const QDBusReply<QStringList> ids = m_interface->audioRoutes(names, current);
++    if (ids.isValid()) {
++        updateAudioRoutes(ids.value(), names, current);
++    }
+ }
+ 
+-void DeclarativeDialerUtils::syncSettings()
++bool DeclarativeDialerUtils::mute() const
++{
++    return m_mute;
++}
++
++bool DeclarativeDialerUtils::speakerMode() const
+ {
+-    org::kde::telephony::DialerUtils::syncSettings();
++    return m_speakerMode;
++}
++
++QVariantList DeclarativeDialerUtils::audioRoutes() const
++{
++    return m_audioRoutes;
++}
++
++QString DeclarativeDialerUtils::audioRoute() const
++{
++    return m_audioRoute;
+ }
+ 
+ bool DeclarativeDialerUtils::isValid() const
+ {
+-    return org::kde::telephony::DialerUtils::isValid();
++    return m_interface->isValid();
++}
++
++void DeclarativeDialerUtils::setMute(bool muted)
++{
++    m_interface->setMute(muted);
++}
++
++void DeclarativeDialerUtils::setSpeakerMode(bool enabled)
++{
++    m_interface->setSpeakerMode(enabled);
++}
++
++void DeclarativeDialerUtils::setAudioRoute(const QString &id)
++{
++    m_interface->setAudioRoute(id);
++}
++
++void DeclarativeDialerUtils::setCallScreenShown(bool shown)
++{
++    m_interface->setCallScreenShown(shown);
++}
++
++void DeclarativeDialerUtils::syncSettings()
++{
++    m_interface->syncSettings();
++}
++
++void DeclarativeDialerUtils::updateMute(bool muted)
++{
++    if (m_mute != muted) {
++        m_mute = muted;
++        Q_EMIT muteChanged();
++    }
++}
++
++void DeclarativeDialerUtils::updateSpeakerMode(bool enabled)
++{
++    if (m_speakerMode != enabled) {
++        m_speakerMode = enabled;
++        Q_EMIT speakerModeChanged();
++    }
++}
++
++void DeclarativeDialerUtils::updateAudioRoutes(const QStringList &ids, const QStringList &names, const QString &current)
++{
++    QVariantList routes;
++    for (qsizetype i = 0; i < ids.size(); ++i) {
++        routes.append(QVariantMap{{QStringLiteral("id"), ids.at(i)}, {QStringLiteral("name"), names.value(i)}});
++    }
++    if (m_audioRoutes != routes) {
++        m_audioRoutes = routes;
++        Q_EMIT audioRoutesChanged();
++    }
++    if (m_audioRoute != current) {
++        m_audioRoute = current;
++        Q_EMIT audioRouteChanged();
++    }
+ }
+diff --git a/kde-telephony-plugin-declarative/src/declarative-dialer-utils.h b/kde-telephony-plugin-declarative/src/declarative-dialer-utils.h
+index 3279907..89c28b4 100644
+--- a/kde-telephony-plugin-declarative/src/declarative-dialer-utils.h
++++ b/kde-telephony-plugin-declarative/src/declarative-dialer-utils.h
+@@ -5,24 +5,53 @@
+ #pragma once
+ 
+ #include <QObject>
++#include <QVariantList>
+ 
+ #include "dialerutilsinterface.h"
+ 
+-class DeclarativeDialerUtils : public org::kde::telephony::DialerUtils
++// Owns the D-Bus interface instead of being one: the properties of a QDBusAbstractInterface are taken for
++// properties of the service, QML cannot read a list from it.
++class DeclarativeDialerUtils : public QObject
+ {
+     Q_OBJECT
+     Q_PROPERTY(bool mute READ mute WRITE setMute NOTIFY muteChanged)
+     Q_PROPERTY(bool speakerMode READ speakerMode WRITE setSpeakerMode NOTIFY speakerModeChanged)
+-    Q_PROPERTY(bool isValid READ isValid NOTIFY isValidChanged)
++    // the outputs the call can be heard on, each with id and name (of an external device, else empty)
++    Q_PROPERTY(QVariantList audioRoutes READ audioRoutes NOTIFY audioRoutesChanged)
++    // id of the one in use
++    Q_PROPERTY(QString audioRoute READ audioRoute NOTIFY audioRouteChanged)
++    Q_PROPERTY(bool isValid READ isValid CONSTANT)
+ 
+ public:
+-    DeclarativeDialerUtils(QObject *parent = nullptr);
+-    Q_INVOKABLE void syncSettings();
++    explicit DeclarativeDialerUtils(QObject *parent = nullptr);
++
++    bool mute() const;
++    bool speakerMode() const;
++    QVariantList audioRoutes() const;
++    QString audioRoute() const;
+     bool isValid() const;
+ 
++    // requests; the properties follow the state the daemon reports
++    Q_INVOKABLE void setMute(bool muted);
++    Q_INVOKABLE void setSpeakerMode(bool enabled);
++    Q_INVOKABLE void setAudioRoute(const QString &id);
++    Q_INVOKABLE void setCallScreenShown(bool shown);
++    Q_INVOKABLE void syncSettings();
++
+ Q_SIGNALS:
+-    // empty parameter list is a moc limitation for NOTIFY
+     void muteChanged();
+     void speakerModeChanged();
+-    void isValidChanged();
++    void audioRoutesChanged();
++    void audioRouteChanged();
++
++private:
++    void updateMute(bool muted);
++    void updateSpeakerMode(bool enabled);
++    void updateAudioRoutes(const QStringList &ids, const QStringList &names, const QString &current);
++
++    org::kde::telephony::DialerUtils *const m_interface;
++    bool m_mute = false;
++    bool m_speakerMode = false;
++    QVariantList m_audioRoutes;
++    QString m_audioRoute;
+ };
+diff --git a/plasma-dialer/src/CMakeLists.txt b/plasma-dialer/src/CMakeLists.txt
+index 8e302a6..5fa9e38 100644
+--- a/plasma-dialer/src/CMakeLists.txt
++++ b/plasma-dialer/src/CMakeLists.txt
+@@ -38,11 +38,13 @@ qt_target_qml_sources(plasma-dialer QML_FILES
+     qml/call/Avatar.qml
+     qml/call/ActiveCallView.qml
+     qml/call/CallPageButton.qml
++    qml/call/AudioRouteButton.qml
+     qml/history/HistoryDelegate.qml
+     qml/dialpad/Dialpad.qml
+     qml/dialpad/DialerButton.qml
+     qml/dialpad/DialerIconButton.qml
+     qml/dialpad/CallButton.qml
++    qml/dialpad/SuggestionDelegate.qml
+     qml/dialpad/SimBadge.qml
+     qml/USSDSheet.qml
+     qml/ImeiSheet.qml
+diff --git a/plasma-dialer/src/qml/call/ActiveCallView.qml b/plasma-dialer/src/qml/call/ActiveCallView.qml
+index 6cbbdba..d18d352 100644
+--- a/plasma-dialer/src/qml/call/ActiveCallView.qml
++++ b/plasma-dialer/src/qml/call/ActiveCallView.qml
+@@ -19,7 +19,6 @@ Item {
+ 
+     Layout.fillWidth: true
+     Layout.fillHeight: true
+-    Layout.minimumHeight: parent.height / 2
+ 
+     property string contactUri: ContactUtils.revision >= 0 && ActiveCallModel.communicationWith !== "" ? ContactUtils.personUri(ActiveCallModel.communicationWith) : ""
+ 
+diff --git a/plasma-dialer/src/qml/call/AudioRouteButton.qml b/plasma-dialer/src/qml/call/AudioRouteButton.qml
+new file mode 100644
+index 0000000..c83e835
+--- /dev/null
++++ b/plasma-dialer/src/qml/call/AudioRouteButton.qml
+@@ -0,0 +1,123 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++// SPDX-License-Identifier: LGPL-2.0-or-later
++
++import QtQuick
++import QtQuick.Controls as Controls
++import QtQuick.Layouts
++import org.kde.kirigami as Kirigami
++import org.kde.telephony
++
++// Where the call is heard. With two outputs a tap switches to the other one,
++// with more it opens the choice.
++CallPageButton {
++    id: button
++
++    // entries: id and name (of an external device)
++    readonly property var routes: DialerUtils.audioRoutes
++    readonly property string current: DialerUtils.audioRoute
++    property alias choice: popup
++
++    function routeIcon(id) {
++        switch (id) {
++        case "speaker":
++            return "audio-speakers-symbolic";
++        case "headset":
++            return "audio-headphones-symbolic";
++        case "bt":
++            return "network-bluetooth-symbolic";
++        }
++        return "handset";
++    }
++
++    function routeName(id, name) {
++        if (name)
++            return name;
++        switch (id) {
++        case "speaker":
++            return i18nc("@action:button output of the call", "Speaker");
++        case "headset":
++            return i18nc("@action:button output of the call", "Headset");
++        case "bt":
++            return i18nc("@action:button output of the call", "Bluetooth");
++        }
++        return i18nc("@action:button output of the call", "Earpiece");
++    }
++
++    iconSource: routeIcon(current)
++    // the name of the device is in the choice, it is too long for the button
++    text: routeName(current, "")
++    toggledOn: current === "speaker"
++    opensChoice: routes.length > 2
++    enabled: routes.length > 1
++    onClicked: {
++        if (opensChoice)
++            popup.open();
++        else
++            DialerUtils.setAudioRoute(routes.find(route => route.id !== current).id);
++    }
++
++    Controls.Popup {
++        id: popup
++
++        readonly property real rowHeight: Kirigami.Units.gridUnit * 2.8
++
++        y: -height - Kirigami.Units.largeSpacing
++        x: Math.round((button.width - width) / 2)
++        width: Kirigami.Units.gridUnit * 15
++        margins: Kirigami.Units.largeSpacing
++        padding: Kirigami.Units.smallSpacing
++        modal: true
++
++        contentItem: ColumnLayout {
++            spacing: 0
++
++            Repeater {
++                model: button.routes
++
++                Controls.ItemDelegate {
++                    id: row
++
++                    required property var modelData
++                    readonly property bool isCurrent: modelData.id === button.current
++
++                    Layout.fillWidth: true
++                    Layout.preferredHeight: popup.rowHeight
++                    readonly property string name: button.routeName(modelData.id, modelData.name)
++                    Accessible.name: name
++                    onClicked: {
++                        DialerUtils.setAudioRoute(modelData.id);
++                        popup.close();
++                    }
++
++                    contentItem: RowLayout {
++                        spacing: Kirigami.Units.largeSpacing
++
++                        Kirigami.Icon {
++                            Layout.preferredWidth: Kirigami.Units.iconSizes.smallMedium
++                            Layout.preferredHeight: Kirigami.Units.iconSizes.smallMedium
++                            source: button.routeIcon(row.modelData.id)
++                            isMask: true
++                            color: row.isCurrent ? Kirigami.Theme.highlightColor : Kirigami.Theme.textColor
++                        }
++
++                        Controls.Label {
++                            Layout.fillWidth: true
++                            text: row.name
++                            elide: Text.ElideRight
++                            font.bold: row.isCurrent
++                        }
++
++                        Kirigami.Icon {
++                            Layout.preferredWidth: Kirigami.Units.iconSizes.small
++                            Layout.preferredHeight: Kirigami.Units.iconSizes.small
++                            visible: row.isCurrent
++                            source: "checkmark-symbolic"
++                            isMask: true
++                            color: Kirigami.Theme.highlightColor
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
+diff --git a/plasma-dialer/src/qml/call/CallPage.qml b/plasma-dialer/src/qml/call/CallPage.qml
+index e37f7d6..894ee41 100644
+--- a/plasma-dialer/src/qml/call/CallPage.qml
++++ b/plasma-dialer/src/qml/call/CallPage.qml
+@@ -31,6 +31,12 @@ Kirigami.Page {
+         return applicationWindow().activeCallDeviceUni();
+     }
+ 
++    // the next call begins with its caller, not with the keypad of the last one
++    onCallActiveChanged: {
++        if (!callActive)
++            activeCallSwipeView.currentIndex = 0;
++    }
++
+     function activeCallUni() {
+         return ActiveCallModel.activeCallUni();
+     }
+@@ -53,17 +59,22 @@ Kirigami.Page {
+ 
+     // held to the ear the screen is off; on the speaker the phone is looked at
+     ProximityScreen {
+-        active: callPage.callControls && !DialerUtils.speakerMode
++        active: callPage.callControls && DialerUtils.audioRoute === "earpiece"
+     }
+ 
+     title: i18nc("This is a noun", "Call")
+     // above the lock screen: no way back to the pages of the dialer
+     globalToolBarStyle: applicationWindow().lockscreenMode ? Kirigami.ApplicationHeaderStyle.None : Kirigami.ApplicationHeaderStyle.ToolBar
+ 
+-    ColumnLayout {
++    // the controls beside the caller when the page is wide
++    readonly property bool sideBySide: width > height && width >= Kirigami.Units.gridUnit * 28
++
++    GridLayout {
+         id: activeCallUi
+ 
+-        spacing: Kirigami.Units.largeSpacing
++        columns: callPage.sideBySide ? 2 : 1
++        columnSpacing: Kirigami.Units.gridUnit
++        rowSpacing: Kirigami.Units.largeSpacing
+ 
+         anchors {
+             fill: parent
+@@ -75,18 +86,40 @@ Kirigami.Page {
+ 
+             Layout.fillWidth: true
+             Layout.fillHeight: true
+-            Layout.minimumHeight: parent.height / 2
++            Layout.rowSpan: callPage.sideBySide ? 2 : 1
++            clip: true
+             // only the keypad button changes the view: a swipe during a call is rarely meant
+             interactive: false
+ 
+             ActiveCallView {
+                 id: activeCallView
+             }
+-            Dialpad {
+-                id: dialPad
++            // the keys have the size they have on the dial page; who is on the phone stays visible
++            Item {
++                Controls.Label {
++                    anchors {
++                        top: parent.top
++                        left: parent.left
++                        right: parent.right
++                        topMargin: Kirigami.Units.smallSpacing
++                    }
++                    visible: !callPage.sideBySide || parent.height > dialPad.height + height
++                    horizontalAlignment: Text.AlignHCenter
++                    elide: Text.ElideRight
++                    text: i18nc("@info name or number of the caller, duration of the call", "%1 · %2", ContactUtils.displayString(callPage.callCommunicationWith), callPage.secondsToTimeString(callPage.callDuration))
++                }
+ 
+-                showBottomRow: false
+-                focus: true
++                Dialpad {
++                    id: dialPad
++
++                    anchors.bottom: parent.bottom
++                    anchors.horizontalCenter: parent.horizontalCenter
++                    width: Math.min(parent.width, Kirigami.Units.gridUnit * 22)
++                    height: Math.min(parent.height - Kirigami.Units.gridUnit * 2, Kirigami.Units.gridUnit * 16)
++                    showBottomRow: false
++                    sendsTones: true
++                    focus: true
++                }
+             }
+         }
+ 
+@@ -94,62 +127,48 @@ Kirigami.Page {
+         RowLayout {
+             id: buttonRow
+ 
+-            Layout.alignment: Qt.AlignHCenter
+-            Layout.maximumWidth: Kirigami.Units.gridUnit * 16
+-            Layout.minimumHeight: Kirigami.Units.gridUnit * 3.5
+-            Layout.preferredHeight: dialerButton.implicitHeight
++            Layout.alignment: Qt.AlignHCenter | (callPage.sideBySide ? Qt.AlignBottom : Qt.AlignVCenter)
++            Layout.bottomMargin: Kirigami.Units.gridUnit
++            // a layout fills its cell by default, and takes the room of the caller while the call rings
++            Layout.fillHeight: false
++            Layout.fillWidth: false
+             spacing: Kirigami.Units.smallSpacing
+ 
+             CallPageButton {
+                 id: dialerButton
++
+                 visible: callPage.callControls
+                 // tones only reach the other side of an answered call
+                 enabled: callPage.inCall
+-
+-                function switchToogle() {
+-                    // activeCallSwipeView: 0 is ActiveCallView, 1 is Dialpad
+-                    if (toggledOn)
+-                        activeCallSwipeView.currentIndex = 0;
+-                    else
+-                        activeCallSwipeView.currentIndex = 1;
+-                }
+-
+-                Layout.fillHeight: true
+-                Layout.fillWidth: true
+                 iconSource: "input-dialpad-symbolic"
+                 text: i18n("Keypad")
+-                onClicked: switchToogle()
+-                toggledOn: (activeCallSwipeView.currentIndex == 1)
++                toggledOn: activeCallSwipeView.currentIndex === 1
++                onClicked: activeCallSwipeView.currentIndex = toggledOn ? 0 : 1
+             }
+ 
+-            CallPageButton {
+-                id: speakerButton
+-                visible: callPage.callControls
++            AudioRouteButton {
++                id: audioRouteButton
+ 
+-                Layout.fillHeight: true
+-                Layout.fillWidth: true
+-                iconSource: "audio-speakers-symbolic"
+-                text: i18nc("As in 'loudspeaker'", "Speaker")
+-                toggledOn: DialerUtils.speakerMode
+-                onClicked: DialerUtils.setSpeakerMode(!toggledOn);
++                visible: callPage.callControls
+             }
+ 
+             CallPageButton {
+                 id: muteButton
+-                visible: callPage.callControls
+ 
+-                Layout.fillHeight: true
+-                Layout.fillWidth: true
++                visible: callPage.callControls
+                 iconSource: toggledOn ? "microphone-sensitivity-muted-symbolic" : "microphone-sensitivity-high-symbolic"
+-                text: i18nc("@action:button", "Mute")
++                text: toggledOn ? i18nc("@action:button state of the microphone", "Muted") : i18nc("@action:button state of the microphone", "Microphone")
+                 toggledOn: DialerUtils.mute
+-                onClicked: DialerUtils.setMute(!toggledOn);
++                onClicked: DialerUtils.setMute(!toggledOn)
+             }
+         }
+ 
+         Item {
+             Layout.minimumHeight: Kirigami.Units.gridUnit * 3.5
++            Layout.preferredHeight: Kirigami.Units.gridUnit * 3.5
++            Layout.alignment: callPage.sideBySide ? Qt.AlignTop : Qt.AlignVCenter
+             Layout.fillWidth: true
++            Layout.maximumWidth: callPage.sideBySide ? Kirigami.Units.gridUnit * 18 : -1
+ 
+             Loader {
+                 id: answerControlLoader
+@@ -213,13 +232,16 @@ Kirigami.Page {
+                     height: Kirigami.Units.gridUnit * 3.5
+                     width: height
+                     radius: height / 2
+-                    color: "red"
++                    color: Kirigami.Theme.negativeTextColor
+                     opacity: endCallButton.pressed ? 0.5 : 1
+ 
+                     Kirigami.Icon {
+-                        source: "call-stop"
+-                        anchors.fill: parent
+-                        anchors.margins: Kirigami.Units.largeSpacing
++                        // the handset of the call button laid down: the call-stop icon is red itself
++                        source: "call-start"
++                        rotation: 135
++                        anchors.centerIn: parent
++                        width: Math.round(parent.width * 0.45)
++                        height: width
+                         color: "white"
+                         isMask: true
+                     }
+diff --git a/plasma-dialer/src/qml/call/CallPageButton.qml b/plasma-dialer/src/qml/call/CallPageButton.qml
+index df55355..a6adb50 100644
+--- a/plasma-dialer/src/qml/call/CallPageButton.qml
++++ b/plasma-dialer/src/qml/call/CallPageButton.qml
+@@ -1,64 +1,75 @@
+-/*
+- *   SPDX-FileCopyrightText: 2020 Devin Lin <espidev@gmail.com>
+- *
+- *   SPDX-License-Identifier: LGPL-2.0-or-later
+- */
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++// SPDX-License-Identifier: LGPL-2.0-or-later
+ 
+ import QtQuick
+-import QtQuick.Controls
++import QtQuick.Controls as Controls
+ import QtQuick.Layouts
+ import org.kde.kirigami as Kirigami
+ 
+-Rectangle {
+-    id: buttonRoot
++// Round button of the call page. Icon and text always tell the present state,
++// not what a tap would do; the disc is filled while the state differs from
++// that of a normal call.
++Controls.AbstractButton {
++    id: button
+ 
+-    property bool toggledOn
+-    property string text
+     property string iconSource
++    // filled disc
++    property bool toggledOn: false
++    // the tap opens a choice instead of switching
++    property bool opensChoice: false
+ 
+-    signal clicked()
++    readonly property real diameter: Kirigami.Units.gridUnit * 3.2
+ 
+-    radius: Kirigami.Units.smallSpacing
+-    opacity: enabled ? 1 : 0.5
+-    color: {
+-        if (mouseArea.pressed)
+-            return Qt.darker(Kirigami.Theme.backgroundColor, 1.1);
+-        else if (mouseArea.containsMouse)
+-            return Qt.darker(Kirigami.Theme.backgroundColor, 1.03);
+-        else if (buttonRoot.toggledOn)
+-            return Qt.rgba(Kirigami.Theme.highlightColor.r, Kirigami.Theme.highlightColor.g, Kirigami.Theme.highlightColor.b, 0.7);
+-        else
+-            return Kirigami.Theme.backgroundColor;
+-    }
+-
+-    MouseArea {
+-        id: mouseArea
++    implicitWidth: Kirigami.Units.gridUnit * 5.5
++    implicitHeight: diameter + Kirigami.Units.smallSpacing + label.implicitHeight
++    opacity: enabled ? 1 : 0.4
++    Accessible.name: text
+ 
+-        anchors.fill: parent
+-        onClicked: buttonRoot.clicked()
+-    }
++    contentItem: Item {
++        Rectangle {
++            id: disc
+ 
+-    ColumnLayout {
+-        anchors.fill: parent
+-        spacing: Kirigami.Units.smallSpacing
++            anchors.top: parent.top
++            anchors.horizontalCenter: parent.horizontalCenter
++            width: button.diameter
++            height: width
++            radius: width / 2
++            color: button.toggledOn ? Kirigami.Theme.highlightColor : Kirigami.ColorUtils.linearInterpolation(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, 0.14)
++            opacity: button.pressed ? 0.6 : 1
+ 
+-        Kirigami.Icon {
+-            Layout.alignment: Qt.AlignHCenter | Qt.AlignBottom
+-            Layout.preferredHeight: Kirigami.Units.gridUnit * 1.5
+-            Layout.preferredWidth: Kirigami.Units.gridUnit * 1.5
+-            color: buttonRoot.toggledOn ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+-            source: buttonRoot.iconSource
++            Kirigami.Icon {
++                anchors.centerIn: parent
++                width: Math.round(button.diameter * 0.45)
++                height: width
++                source: button.iconSource
++                isMask: true
++                color: button.toggledOn ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
++            }
+         }
+ 
+-        Label {
+-            Layout.alignment: Qt.AlignHCenter | Qt.AlignTop
+-            color: buttonRoot.toggledOn ? Kirigami.Theme.highlightedTextColor : Kirigami.Theme.textColor
+-            horizontalAlignment: Text.AlignHCenter
+-            elide: Text.ElideMiddle
+-            text: buttonRoot.text
+-            font.pointSize: Kirigami.Theme.defaultFont.pointSize * 1.05
+-        }
++        RowLayout {
++            anchors.top: disc.bottom
++            anchors.topMargin: Kirigami.Units.smallSpacing
++            anchors.horizontalCenter: parent.horizontalCenter
++            width: Math.min(implicitWidth, parent.width)
++            spacing: Math.round(Kirigami.Units.smallSpacing / 2)
+ 
+-    }
++            Controls.Label {
++                id: label
++
++                Layout.fillWidth: true
++                elide: Text.ElideRight
++                text: button.text
++            }
+ 
++            Kirigami.Icon {
++                Layout.preferredWidth: Math.round(Kirigami.Units.iconSizes.small * 0.75)
++                Layout.preferredHeight: Layout.preferredWidth
++                visible: button.opensChoice
++                source: "arrow-up-symbolic"
++                isMask: true
++                color: Kirigami.Theme.textColor
++            }
++        }
++    }
+ }

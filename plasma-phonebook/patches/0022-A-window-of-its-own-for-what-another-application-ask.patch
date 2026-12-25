@@ -1,0 +1,298 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 02:02:01 +0100
+Subject: [PATCH] A window of its own for what another application asked for
+Description:
+ --show-contact, --edit-contact and --new-contact opened their page above the
+ contact list of the main window: back led to the list of all contacts instead
+ of the application that asked, and the main window lost its place. Each
+ request now has a window without the list below. When it is closed the window
+ of the other application is in front again; the main window, if there is one,
+ stays as it was. A contact shown before is replaced, an open editor stays.
+Forwarded: no
+License: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-25
+---
+ src/CMakeLists.txt        |  1 +
+ src/main.cpp              | 76 ++++++++++++++++++++++++---------------
+ src/qml/DetailPage.qml    |  6 +++-
+ src/qml/Main.qml          | 42 ----------------------
+ src/qml/RequestWindow.qml | 71 ++++++++++++++++++++++++++++++++++++
+ 5 files changed, 125 insertions(+), 71 deletions(-)
+ create mode 100644 src/qml/RequestWindow.qml
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 4f8d339..f3c50f7 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -12,6 +12,7 @@ ecm_add_qml_module(plasma-phonebook URI org.kde.phonebook DEPENDENCIES "org.kde.
+ ecm_target_qml_sources(plasma-phonebook
+     SOURCES
+     qml/Main.qml
++    qml/RequestWindow.qml
+     qml/ContactsPage.qml
+     qml/ContactListItem.qml
+     qml/RoundImage.qml
+diff --git a/src/main.cpp b/src/main.cpp
+index 3e0b384..13cce06 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -9,6 +9,7 @@
+ #include <QApplication>
+ #include <QCommandLineOption>
+ #include <QCommandLineParser>
++#include <QPointer>
+ #include <QQmlApplicationEngine>
+ #include <QQuickWindow>
+ #include <QUrl>
+@@ -52,8 +53,8 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
+     parser.addOptions({newContactOption, phoneOption, editContactOption, showContactOption});
+     parser.process(app);
+ 
+-    // What the command line asks for: an action for Main.handleRequest and
+-    // its argument.
++    // What the command line asks for: the action and the argument of a
++    // RequestWindow.
+     const auto request = [&]() -> QPair<QString, QString> {
+         if (parser.isSet(editContactOption)) {
+             return {QStringLiteral("edit"), parser.value(editContactOption)};
+@@ -86,40 +87,59 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
+     qRegisterMetaType<KContacts::Impp>();
+     qRegisterMetaType<KContacts::PhoneNumber>();
+ 
+-    engine.loadFromModule("org.kde.phonebook", "Main");
++    QPointer<QQuickWindow> mainWindow;
++    QPointer<QQuickWindow> requestWindow;
+ 
+-    if (engine.rootObjects().isEmpty()) {
+-        return -1;
+-    }
++    const auto load = [&engine](const char *type, const QVariantMap &properties = {}) -> QQuickWindow * {
++        const qsizetype count = engine.rootObjects().size();
++        engine.setInitialProperties(properties);
++        engine.loadFromModule("org.kde.phonebook", type);
++        const auto rootObjects = engine.rootObjects();
++        return rootObjects.size() > count ? qobject_cast<QQuickWindow *>(rootObjects.last()) : nullptr;
++    };
+ 
+-    QQuickWindow *window = nullptr;
+-    const auto rootObjects = engine.rootObjects();
+-    for (auto obj : rootObjects) {
+-        auto view = qobject_cast<QQuickWindow *>(obj);
+-        if (view) {
+-            KConfig dataResource(QStringLiteral("data"), KConfig::SimpleConfig, QStandardPaths::AppDataLocation);
+-            KConfigGroup windowGroup(&dataResource, QStringLiteral("Window"));
+-            KWindowConfig::restoreWindowSize(view, windowGroup);
+-            KWindowConfig::restoreWindowPosition(view, windowGroup);
+-            window = view;
+-            break;
++    // Shows the window the command line asks for: the main window, or one of
++    // its own for a request of another application.
++    const auto openWindow = [&]() -> QQuickWindow * {
++        const auto [action, argument] = request();
++        if (action.isEmpty()) {
++            if (!mainWindow) {
++                mainWindow = load("Main");
++                if (mainWindow) {
++                    KConfig dataResource(QStringLiteral("data"), KConfig::SimpleConfig, QStandardPaths::AppDataLocation);
++                    KConfigGroup windowGroup(&dataResource, QStringLiteral("Window"));
++                    KWindowConfig::restoreWindowSize(mainWindow, windowGroup);
++                    KWindowConfig::restoreWindowPosition(mainWindow, windowGroup);
++                }
++            }
++            return mainWindow;
+         }
+-    }
+ 
+-    const auto handleRequest = [&](bool atStart) {
+-        const auto [action, argument] = request();
+-        if (window && !action.isEmpty()) {
+-            QMetaObject::invokeMethod(window, "handleRequest", Q_ARG(QVariant, action), Q_ARG(QVariant, argument), Q_ARG(QVariant, atStart));
++        QQuickWindow *previous = requestWindow;
++        requestWindow = load("RequestWindow", {{QStringLiteral("action"), action}, {QStringLiteral("argument"), argument}});
++        if (requestWindow) {
++            QObject::connect(requestWindow, &QWindow::visibleChanged, requestWindow, [window = requestWindow.data()](bool visible) {
++                if (!visible) {
++                    window->deleteLater();
++                }
++            });
++            // The contact shown before is done with, an editor stays open.
++            if (previous && !previous->property("editing").toBool()) {
++                previous->close();
++            }
+         }
++        return requestWindow;
+     };
+-    handleRequest(true);
++
++    if (!openWindow()) {
++        return -1;
++    }
+ 
+ #ifndef Q_OS_ANDROID
+     QObject::connect(&service, &KDBusService::activateRequested, &app, [&](const QStringList &arguments, const QString &) {
+-        if (!arguments.isEmpty() && parser.parse(arguments)) {
+-            handleRequest(false);
+-        }
+-        if (window) {
++        // Started without arguments through D-Bus: the main window.
++        parser.parse(arguments.isEmpty() ? app.arguments().first(1) : arguments);
++        if (QQuickWindow *window = openWindow()) {
+             // The activation token of the second start is in
+             // XDG_ACTIVATION_TOKEN, which requestActivate() uses on Wayland.
+             window->show();
+@@ -128,7 +148,7 @@ Q_DECL_EXPORT int main(int argc, char *argv[])
+         }
+     });
+ #endif
+-    
++
+     // required for X11
+     app.setWindowIcon(QIcon::fromTheme(QStringLiteral("org.kde.phonebook")));
+ 
+diff --git a/src/qml/DetailPage.qml b/src/qml/DetailPage.qml
+index 2c5c66a..722e665 100644
+--- a/src/qml/DetailPage.qml
++++ b/src/qml/DetailPage.qml
+@@ -108,7 +108,11 @@ FormCard.FormCardPage {
+                         applicationWindow().showPassiveNotification(ContactController.errorText(ContactController.lastError(page.personUri)))
+                         return
+                     }
+-                    pageStack.pop()
++                    if (pageStack.depth > 1) {
++                        pageStack.pop()
++                    } else {
++                        applicationWindow().close()
++                    }
+                 }
+             }
+         }
+diff --git a/src/qml/Main.qml b/src/qml/Main.qml
+index 8eacac9..97483e7 100644
+--- a/src/qml/Main.qml
++++ b/src/qml/Main.qml
+@@ -28,48 +28,6 @@ Kirigami.ApplicationWindow {
+ 
+     pageStack.initialPage: ContactsPage {}
+ 
+-    // A process that was started only to add or edit a contact (from another
+-    // application) ends when the editor is closed.
+-    property bool editorOnly: false
+-
+-    // Request from the command line: "new" with a phone number, "edit" or
+-    // "show" with a person URI. atStart tells whether this process was
+-    // started for it.
+-    function handleRequest(action, argument, atStart) {
+-        // Back to the list first, so that back from the request leads there.
+-        while (pageStack.layers.depth > 1) {
+-            pageStack.layers.pop()
+-        }
+-        pageStack.pop(pageStack.initialPage)
+-        root.editorOnly = atStart && action !== "show"
+-        switch (action) {
+-        case "new":
+-            pageStack.pushDialogLayer(Qt.resolvedUrl("AddContactPage.qml"), {
+-                state: "create",
+-                initialPhoneNumber: argument
+-            })
+-            break
+-        case "edit":
+-        case "show":
+-            const page = pageStack.push(Qt.resolvedUrl("DetailPage.qml"), {
+-                personUri: argument
+-            })
+-            if (action === "edit") {
+-                page.edit()
+-            }
+-            break
+-        }
+-    }
+-
+-    Connections {
+-        target: root.pageStack.layers
+-        function onDepthChanged() {
+-            if (root.editorOnly && root.pageStack.layers.depth <= 1) {
+-                Qt.quit()
+-            }
+-        }
+-    }
+-
+     pageStack.globalToolBar.style: Kirigami.ApplicationHeaderStyle.Titles
+     pageStack.globalToolBar.showNavigationButtons: Kirigami.ApplicationHeaderStyle.ShowBackButton
+ 
+diff --git a/src/qml/RequestWindow.qml b/src/qml/RequestWindow.qml
+new file mode 100644
+index 0000000..934ba3b
+--- /dev/null
++++ b/src/qml/RequestWindow.qml
+@@ -0,0 +1,71 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++//
++// SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++
++import QtQuick
++import org.kde.kirigami as Kirigami
++import org.kde.people as KPeople
++
++import org.kde.phonebook
++
++// What another application asked for (see the command line options): one
++// contact, or the editor. It has a window of its own without the contact list
++// below. When it is closed the window of the other application is in front
++// again, and the main window, if there is one, is as the user left it.
++Kirigami.ApplicationWindow {
++    id: root
++
++    // "show" or "edit" with a person URI, "new" with a phone number
++    required property string action
++    required property string argument
++
++    // Whether something that is not saved may be entered here.
++    readonly property bool editing: action !== "show" || pageStack.layers.depth > 1
++
++    title: pageStack.currentItem?.title || i18n("Phonebook")
++
++    width: Kirigami.Units.gridUnit * 25
++    height: Kirigami.Units.gridUnit * 35
++    minimumWidth: Kirigami.Units.gridUnit * 15
++    minimumHeight: Kirigami.Units.gridUnit * 20
++
++    pageStack.globalToolBar.style: Kirigami.ApplicationHeaderStyle.Titles
++    pageStack.globalToolBar.showNavigationButtons: Kirigami.ApplicationHeaderStyle.ShowBackButton
++
++    // The editor is the first page here, not a dialog over another one.
++    function openEditor(properties) {
++        const page = pageStack.push(Qt.resolvedUrl("AddContactPage.qml"), properties)
++        page.Kirigami.PageStack.closeDialog.connect(() => root.close())
++    }
++
++    Component.onCompleted: {
++        switch (action) {
++        case "new":
++            openEditor({
++                state: "create",
++                initialPhoneNumber: argument
++            })
++            break
++        case "edit":
++            const person = personData.createObject(root, { personUri: argument }).person
++            openEditor({
++                state: "update",
++                person: person,
++                personUri: argument,
++                addressee: ContactController.addresseeFromVCard(person.contactCustomProperty("vcard"))
++            })
++            break
++        case "show":
++            pageStack.push(Qt.resolvedUrl("DetailPage.qml"), {
++                personUri: argument
++            })
++            break
++        }
++    }
++
++    Component {
++        id: personData
++
++        KPeople.PersonData {}
++    }
++}
