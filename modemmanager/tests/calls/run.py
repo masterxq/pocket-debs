@@ -587,6 +587,19 @@ def one_noecpi_out(b):
     b.steady()
 
 
+def one_noecpi_out_refused(b):
+    """The result code of ATD on the command channel."""
+    b.modem.progress = False
+    b.modem.fail["D+%s;" % B] = "BUSY"
+    result = b.dial("+" + B)
+    b.expect()
+    pause(0.5)
+    if not result:
+        raise Failed("Start still waits for ATD")
+    b.modem.call_in(A)      # the command channel is free again
+    b.expect(1.5, call2="ringing-in")
+
+
 def one_service_query(b):
     """The reply to the query of the call waiting service looks like the report of a waiting call."""
     result = b.request(b.path, MM + ".Modem.Voice", "CallWaitingQuery")
@@ -927,17 +940,6 @@ def two_outdated_end(b):
 
 
 LATER = {
-    "two_outdated_list_together": "messages without index",
-    "one_noecpi_out": "messages without index",
-    "one_ring_after_accept": "messages without index",
-    "one_clip_after_accept": "messages without index",
-    "one_no_carrier_next_answered": "messages without index",
-    "two_reject_at_once": "messages without index",
-    "two_noecpi": "messages without index",
-    "two_first_ends": "messages without index",
-    "two_held_ends_there": "messages without index",
-    "two_late_no_carrier": "messages without index",
-    "two_first_ends_withheld": "messages without index",
     "two_reject_refused": "commands for two calls",
     "two_accept_twice": "commands for two calls",
     "two_accept_after_first_ended": "commands for two calls",
