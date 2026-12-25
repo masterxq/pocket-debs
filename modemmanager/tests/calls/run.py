@@ -909,15 +909,6 @@ def two_outdated_list(b):
 
 
 LATER = {
-    "two_same_number": "the same number in two calls",
-    "two_reports_apart": "the same number in two calls",
-    "two_hold_and_swap": "the same number in two calls",
-    "two_hangup_and_accept": "the same number in two calls",
-    "two_hangup_all": "the same number in two calls",
-    "two_restart": "the same number in two calls",
-    "two_reject": "the same number in two calls",
-    "two_list_before_progress": "the same number in two calls",
-    "two_active_ends_there": "the same number in two calls",
     "one_end_during_answer": "a terminated call comes back",
     "two_late_ok_after_end": "a terminated call comes back",
     "two_outdated_list": "outdated AT+CLCC answer",
