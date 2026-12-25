@@ -909,8 +909,6 @@ def two_outdated_list(b):
 
 
 LATER = {
-    "one_end_during_answer": "a terminated call comes back",
-    "two_late_ok_after_end": "a terminated call comes back",
     "two_outdated_list": "outdated AT+CLCC answer",
     "one_noecpi_out": "messages without index",
     "one_ring_after_accept": "messages without index",
