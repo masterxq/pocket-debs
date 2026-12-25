@@ -182,6 +182,8 @@ struct _MMBroadbandModemMtkEccciPrivate {
     gint    eif_id;
     /* outgoing calls (bit = call id) the network plays in-band tones for */
     guint   inband_calls;
+    /* counts the progress reports that change the call list, see "Voice: call list" */
+    guint   call_changes;
     guint   eif_type;
     guint   eif_mtu;
 
@@ -651,6 +653,10 @@ ecpi_received (MMPortSerialAt           *port,
         return;
     if (id < 32 && type != ECPI_PROGRESS)
         self->priv->inband_calls &= ~(1u << id);
+
+    if (type == ECPI_SETUP || type == ECPI_ALERT || type == ECPI_CONNECTED ||
+        (type >= ECPI_ID_ASSIGNED && type <= ECPI_DISCONNECTED))
+        self->priv->call_changes++;
 
     g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
     if (!list)
@@ -3423,7 +3429,23 @@ messaging_enable_unsolicited_events (MMIfaceModemMessaging *self,
 }
 
 /*****************************************************************************/
-/* Voice: call list (+CLCC) with the in-band ringing of "Call progress" */
+/* Voice: call list (+CLCC) with the in-band ringing of "Call progress"
+ *
+ * The reply comes on another channel than the progress reports (+ECPI). When
+ * a call changed between the command and its reply, the list may be older
+ * than the report: a new call missing in it would be taken as ended, a call
+ * that just ended would come back. Such a list is thrown away and read anew.
+ * When the calls keep changing the reading fails: ModemManager has the state
+ * of the calls from the reports then. */
+
+#define CALL_LIST_ATTEMPTS 3
+
+typedef struct {
+    guint changes;  /* call_changes when the list was asked for */
+    guint attempts;
+} CallListContext;
+
+static void call_list_read (GTask *task);
 
 static gboolean
 voice_load_call_list_finish (MMIfaceModemVoice  *self,
@@ -3483,12 +3505,25 @@ parent_voice_load_call_list_ready (MMIfaceModemVoice *_self,
                                    GTask             *task)
 {
     MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (_self);
+    CallListContext          *ctx = g_task_get_task_data (task);
     GError                   *error = NULL;
     GList                    *list = NULL;
     GList                    *l;
 
     if (!iface_modem_voice_parent->load_call_list_finish (_self, res, &list, &error)) {
         g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+    if (ctx->changes != self->priv->call_changes) {
+        mm_3gpp_call_info_list_free (list);
+        if (ctx->attempts < CALL_LIST_ATTEMPTS) {
+            mm_obj_dbg (self, "a call changed while the call list was read: reading it again");
+            call_list_read (task);
+            return;
+        }
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
+                                 "the calls changed while the call list was read");
         g_object_unref (task);
         return;
     }
@@ -3518,13 +3553,28 @@ parent_voice_load_call_list_ready (MMIfaceModemVoice *_self,
 }
 
 static void
+call_list_read (GTask *task)
+{
+    MMBroadbandModemMtkEccci *self = g_task_get_source_object (task);
+    CallListContext          *ctx = g_task_get_task_data (task);
+
+    ctx->changes = self->priv->call_changes;
+    ctx->attempts++;
+    iface_modem_voice_parent->load_call_list (MM_IFACE_MODEM_VOICE (self),
+                                              (GAsyncReadyCallback) parent_voice_load_call_list_ready,
+                                              task);
+}
+
+static void
 voice_load_call_list (MMIfaceModemVoice   *self,
                       GAsyncReadyCallback  callback,
                       gpointer             user_data)
 {
-    iface_modem_voice_parent->load_call_list (self,
-                                              (GAsyncReadyCallback) parent_voice_load_call_list_ready,
-                                              g_task_new (self, NULL, callback, user_data));
+    GTask *task;
+
+    task = g_task_new (self, NULL, callback, user_data);
+    g_task_set_task_data (task, g_new0 (CallListContext, 1), g_free);
+    call_list_read (task);
 }
 
 /*****************************************************************************/

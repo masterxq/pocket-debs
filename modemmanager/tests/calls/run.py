@@ -896,20 +896,38 @@ def two_caller_gone_before_accept(b):
     b.steady(call1="active")
 
 
-def two_outdated_list(b):
+def two_outdated_list(b, together=False):
     """AT+CLCC was answered before the second call, the answer is read after its progress report."""
     m = b.modem
     held(b)
     m.hold.add("+CLCC")
     b.wait(lambda: m.held, "call list asked")
-    m.call_in(B)
+    m.call_in(B, together)
     b.expect(call1="held", call2="waiting")
     m.release()
     b.steady(call1="held", call2="waiting")
 
 
+def two_outdated_list_together(b):
+    two_outdated_list(b, together=True)
+
+
+def two_outdated_end(b):
+    """AT+CLCC still lists the second call, the answer is read after the report of its end."""
+    m = b.modem
+    waiting(b)
+    b.voice("HoldAndAccept")
+    b.steady(call1="held", call2="active")
+    m.hold.add("+CLCC")
+    b.wait(lambda: m.held, "call list asked")
+    m.gone(m.calls[1])
+    b.expect(call1="held")
+    m.release()
+    b.steady(call1="held")
+
+
 LATER = {
-    "two_outdated_list": "outdated AT+CLCC answer",
+    "two_outdated_list_together": "messages without index",
     "one_noecpi_out": "messages without index",
     "one_ring_after_accept": "messages without index",
     "one_clip_after_accept": "messages without index",
