@@ -68,12 +68,14 @@
 #include "mm-iface-modem-voice.h"
 #include "mm-iface-modem-3gpp.h"
 #include "mm-iface-modem-3gpp-profile-manager.h"
+#include "mm-iface-modem-3gpp-ussd.h"
 #include "mm-iface-modem-messaging.h"
 #include "mm-kernel-device.h"
 #include "mm-log-object.h"
 #include "mm-modem-helpers.h"
 #include "mm-sms-part.h"
 #include "mm-sms-part-3gpp.h"
+#include "mm-ussd-mtk-eccci.h"
 
 /* Dual SIM settings (see above), the same file lisbon-modem reads */
 #define SIM_CONFIG_FILE  "/etc/lisbon/modem-sim"
@@ -128,11 +130,17 @@
 /* Operator settings the modem picked for the SIM: +ESBPID: <x>,<id> (and, with AT+EDSBP=2,
  * +EDSBP: <id>,<1 switching|0 done>) */
 #define SBP_REGEX "\\r\\n\\+(ESBPID|EDSBP):\\s*([^\\r\\n]*)\\r\\n"
+/* Text of the network (see "USSD and service codes" below): +CUSD: <status>[,"<text>",<dcs>]. The text can have line
+ * breaks and quotation marks. */
+#define CUSD_REGEX "\\r\\n\\+CUSD:[ \\t]*(\\d)[ \\t]*(?:,[ \\t]*\"((?s:.*?))\"[ \\t]*,[ \\t]*(\\d+)[ \\t]*)?\\r\\n"
+/* Reply to *#30#, +CLIP: <n>,<m>; an incoming call has the number in quotation marks there */
+#define CLIP_REPLY_REGEX "\\r\\n\\+CLIP:[ \\t]*(\\d)[ \\t]*,[ \\t]*(\\d)[ \\t]*\\r\\n"
 #define SIM_URC_REGEX "\\r\\n\\+(?:EUSIM|ESIMIND|EIND|ESIMECC|ESMLSTATUS):[^\\r\\n]*\\r\\n"
 
 static void iface_modem_init                      (MMIfaceModemInterface                   *iface);
 static void iface_modem_3gpp_init                 (MMIfaceModem3gppInterface               *iface);
 static void iface_modem_3gpp_profile_manager_init (MMIfaceModem3gppProfileManagerInterface *iface);
+static void iface_modem_3gpp_ussd_init            (MMIfaceModem3gppUssdInterface           *iface);
 static void iface_modem_messaging_init            (MMIfaceModemMessagingInterface          *iface);
 static void iface_modem_voice_init                (MMIfaceModemVoiceInterface              *iface);
 static void sbp_received (MMPortSerialAt *port, GMatchInfo *match_info, MMBroadbandModemMtkEccci *self);
@@ -183,6 +191,14 @@ struct _MMBroadbandModemMtkEccciPrivate {
     gchar   *ia_protocol;
     gboolean table_loaded;
     gchar   *table_extra;
+
+    /* codes from the dial pad (see "USSD and service codes"): the request the caller waits for, the timer for the
+     * reply of the network, and the channel a service code occupies until the modem answers it */
+    GRegex         *cusd_regex;
+    GRegex         *clip_reply_regex;
+    GTask          *ussd_task;
+    guint           ussd_timer;
+    MMPortSerialAt *ussd_port;
 };
 
 G_DEFINE_TYPE_EXTENDED (MMBroadbandModemMtkEccci, mm_broadband_modem_mtk_eccci, MM_TYPE_BROADBAND_MODEM, 0,
@@ -190,6 +206,7 @@ G_DEFINE_TYPE_EXTENDED (MMBroadbandModemMtkEccci, mm_broadband_modem_mtk_eccci, 
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init)
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP, iface_modem_3gpp_init)
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP_PROFILE_MANAGER, iface_modem_3gpp_profile_manager_init)
+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP_USSD, iface_modem_3gpp_ussd_init)
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_MESSAGING, iface_modem_messaging_init)
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, iface_modem_voice_init))
 
@@ -3156,6 +3173,9 @@ sms_ack (MMBroadbandModemMtkEccci *self,
 {
     SmsAckContext *ctx;
 
+    /* a service code occupies the URC channel for longer than the network waits */
+    if (port == self->priv->ussd_port && mm_base_modem_peek_port_primary (MM_BASE_MODEM (self)))
+        port = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
     ctx = g_new0 (SmsAckContext, 1);
     ctx->port = g_object_ref (port);
     ctx->status_report = status_report;
@@ -3600,6 +3620,397 @@ voice_enable_unsolicited_events (MMIfaceModemVoice   *self,
 }
 
 /*****************************************************************************/
+/* USSD and service codes (Modem3gpp.Ussd)
+ *
+ * The modem takes the two kinds of codes from the dial pad on different ways, and the generic code of ModemManager
+ * reaches neither: it sends the code as hexadecimal digits, which this modem takes literally.
+ *
+ * Service codes (call waiting, forwarding, barring, numbers): AT+ECUSD=1,1,"<code>". The reply is that of the 3GPP
+ * command for the service (+CCWA, +CCFC, +CLCK, +CLIR, ...) on the same channel before OK, measured after 5 to 16 s:
+ * the modem goes to 2G for it. Calls have to be approved, answered and hung up in that time, so the command
+ * goes to the URC channel and leaves the command channel free. The caller gets a text (see mm-ussd-mtk-eccci.c).
+ *
+ * Everything else is USSD: AT+ECUSD=2,1,"<string>",15, answered with OK at once and with +CUSD on the URC channel
+ * some seconds later. This network closes the session together with the answer: status 2 ("terminated by the
+ * network") with a text is an answer. After status 1 the network waits for a reply (Respond), sent in the same way.
+ *
+ * PIN and PUK codes are refused, they would go to the network in the clear.
+ *
+ * A request is done exactly once: by the reply, an error, the timer or a cancellation. Whatever comes later finds
+ * no request and is a message of the network, or nothing. */
+
+#define USSD_COMMAND_TIMEOUT  30 /* seconds until OK */
+#define USSD_SERVICE_TIMEOUT 120 /* seconds until the reply to a service code */
+#define USSD_REPLY_TIMEOUT    60 /* seconds from OK to +CUSD */
+
+typedef struct {
+    MMMtkServiceCode *service;  /* NULL: USSD */
+    gboolean          accepted; /* USSD: the modem said OK */
+    gchar            *clip;     /* reply to *#30#, taken out by its handler */
+} UssdContext;
+
+static void
+ussd_context_free (UssdContext *ctx)
+{
+    g_clear_pointer (&ctx->service, mm_mtk_service_code_free);
+    g_free (ctx->clip);
+    g_free (ctx);
+}
+
+static void
+ussd_set_state (MMBroadbandModemMtkEccci    *self,
+                MMModem3gppUssdSessionState  state)
+{
+    /* unknown while the modem is not enabled */
+    if (mm_iface_modem_3gpp_ussd_get_state (MM_IFACE_MODEM_3GPP_USSD (self)) != MM_MODEM_3GPP_USSD_SESSION_STATE_UNKNOWN)
+        mm_iface_modem_3gpp_ussd_update_state (MM_IFACE_MODEM_3GPP_USSD (self), state);
+}
+
+/* The request is done: with a text, or with an error */
+static void
+ussd_done (MMBroadbandModemMtkEccci    *self,
+           MMModem3gppUssdSessionState  state,
+           gchar                       *text,
+           GError                      *error)
+{
+    g_autoptr(GTask) task = g_steal_pointer (&self->priv->ussd_task);
+
+    if (self->priv->ussd_timer) {
+        g_source_remove (self->priv->ussd_timer);
+        self->priv->ussd_timer = 0;
+    }
+    ussd_set_state (self, state);
+    g_assert (task && !text != !error);
+    if (error)
+        g_task_return_error (task, error);
+    else
+        g_task_return_pointer (task, text, g_free);
+}
+
+static void
+ussd_end_session (MMBroadbandModemMtkEccci *self)
+{
+    mm_base_modem_at_command (MM_BASE_MODEM (self), "+ECUSD=2,2", 10, FALSE, NULL, NULL);
+}
+
+static gboolean
+ussd_reply_timeout (MMBroadbandModemMtkEccci *self)
+{
+    self->priv->ussd_timer = 0;
+    ussd_end_session (self);
+    ussd_done (self, MM_MODEM_3GPP_USSD_SESSION_STATE_IDLE, NULL,
+               g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_TIMEOUT, "No answer from the network"));
+    return G_SOURCE_REMOVE;
+}
+
+/* An error of the modem, in words for the user where ModemManager has only a number */
+static GError *
+ussd_error (UssdContext *ctx,
+            GError      *error)
+{
+    const gchar *what = ctx->service ? mm_mtk_service_code_name (ctx->service) : "USSD";
+    GError      *result;
+
+    if (g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_INCORRECT_PASSWORD))
+        result = g_error_new (error->domain, error->code, "%s: wrong password", what);
+    else if (g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN))
+        result = g_error_new (error->domain, error->code, "%s: refused by the network or the modem (%s)",
+                              what, error->message);
+    else if (g_error_matches (error, MM_SERIAL_ERROR, MM_SERIAL_ERROR_RESPONSE_TIMEOUT))
+        result = g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_TIMEOUT, "%s: no answer from the modem", what);
+    else
+        result = g_error_new (error->domain, error->code, "%s: %s", what, error->message);
+    g_error_free (error);
+    return result;
+}
+
+static void
+ussd_service_ready (MMBaseModem  *modem,
+                    GAsyncResult *res,
+                    GTask        *request)
+{
+    g_autoptr(GTask)          task = request;
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (modem);
+    UssdContext              *ctx = g_task_get_task_data (task);
+    GError                   *error = NULL;
+    const gchar              *reply;
+
+    reply = mm_base_modem_at_command_full_finish (modem, res, &error);
+    g_clear_object (&self->priv->ussd_port);
+    if (task != self->priv->ussd_task) {
+        mm_obj_dbg (self, "reply to a cancelled service code");
+        g_clear_error (&error);
+        return;
+    }
+    if (error)
+        ussd_done (self, MM_MODEM_3GPP_USSD_SESSION_STATE_IDLE, NULL, ussd_error (ctx, error));
+    else
+        ussd_done (self, MM_MODEM_3GPP_USSD_SESSION_STATE_IDLE,
+                   mm_mtk_service_code_text (ctx->service, ctx->clip ? ctx->clip : reply), NULL);
+}
+
+static void
+ussd_command_ready (MMBaseModem  *modem,
+                    GAsyncResult *res,
+                    GTask        *request)
+{
+    g_autoptr(GTask)          task = request;
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (modem);
+    UssdContext              *ctx = g_task_get_task_data (task);
+    GError                   *error = NULL;
+
+    mm_base_modem_at_command_finish (modem, res, &error);
+    if (task != self->priv->ussd_task) {
+        g_clear_error (&error);
+        return;
+    }
+    if (error) {
+        ussd_done (self, MM_MODEM_3GPP_USSD_SESSION_STATE_IDLE, NULL, ussd_error (ctx, error));
+        return;
+    }
+    ctx->accepted = TRUE;
+    self->priv->ussd_timer = g_timeout_add_seconds (USSD_REPLY_TIMEOUT, (GSourceFunc) ussd_reply_timeout, self);
+}
+
+static void
+cusd_received (MMPortSerialAt           *port,
+               GMatchInfo               *info,
+               MMBroadbandModemMtkEccci *self)
+{
+    UssdContext                 *ctx = self->priv->ussd_task ? g_task_get_task_data (self->priv->ussd_task) : NULL;
+    MMModem3gppUssdSessionState  state = MM_MODEM_3GPP_USSD_SESSION_STATE_IDLE;
+    g_autofree gchar            *raw = NULL;
+    g_autofree gchar            *text = NULL;
+    GError                      *error = NULL;
+    guint                        status = 0, dcs = 15;
+
+    mm_get_uint_from_match_info (info, 1, &status);
+    mm_get_uint_from_match_info (info, 3, &dcs);
+    raw = g_match_info_fetch (info, 2);
+    if (raw && raw[0])
+        text = g_strchomp (mm_mtk_ussd_decode (raw, dcs));
+    /* text and codes can be private: not logged here */
+    mm_obj_dbg (self, "message of the network: status %u, %s text, coding %u", status, text ? "with" : "no", dcs);
+
+    if (status == 1)
+        state = MM_MODEM_3GPP_USSD_SESSION_STATE_USER_RESPONSE;
+
+    if (!ctx) {
+        if (status == 1)
+            mm_iface_modem_3gpp_ussd_update_network_request (MM_IFACE_MODEM_3GPP_USSD (self), text ? text : "");
+        else if (text)
+            mm_iface_modem_3gpp_ussd_update_network_notification (MM_IFACE_MODEM_3GPP_USSD (self), text);
+        ussd_set_state (self, state);
+        return;
+    }
+    /* the end of an earlier session, not the answer to this request */
+    if (!text && status == 2 && !ctx->accepted) {
+        mm_obj_dbg (self, "end of an earlier USSD session");
+        return;
+    }
+    if (text || status <= 1) {
+        ussd_done (self, state, text ? g_steal_pointer (&text) : g_strdup (""), NULL);
+        return;
+    }
+    switch (status) {
+    case 2:
+        error = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_ABORTED, "The network ended the session without an answer");
+        break;
+    case 4:
+        error = g_error_new_literal (MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_NOT_SUPPORTED,
+                                     "The network does not support this code");
+        break;
+    case 5:
+        error = g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_TIMEOUT, "No answer from the network");
+        break;
+    default:
+        error = g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "The network did not answer the code (status %u)", status);
+        break;
+    }
+    ussd_done (self, MM_MODEM_3GPP_USSD_SESSION_STATE_IDLE, NULL, error);
+}
+
+/* Without this handler that of an incoming call takes the line, creates a call and swallows the OK after it */
+static void
+clip_reply_received (MMPortSerialAt           *port,
+                     GMatchInfo               *info,
+                     MMBroadbandModemMtkEccci *self)
+{
+    UssdContext *ctx = self->priv->ussd_task ? g_task_get_task_data (self->priv->ussd_task) : NULL;
+
+    if (ctx && ctx->service) {
+        g_free (ctx->clip);
+        ctx->clip = g_strstrip (g_match_info_fetch (info, 0));
+    }
+}
+
+static gchar *
+ussd_send_finish (MMIfaceModem3gppUssd  *self,
+                  GAsyncResult          *res,
+                  GError               **error)
+{
+    return g_task_propagate_pointer (G_TASK (res), error);
+}
+
+static void
+ussd_send_service (MMBroadbandModemMtkEccci *self,
+                   GTask                    *task)
+{
+    UssdContext      *ctx = g_task_get_task_data (task);
+    g_autofree gchar *command = mm_mtk_service_code_command (ctx->service);
+    MMPortSerialAt   *port;
+
+    port = mm_base_modem_get_port_secondary (MM_BASE_MODEM (self));
+    if (!port)
+        port = mm_base_modem_get_port_primary (MM_BASE_MODEM (self));
+    if (!port) {
+        ussd_done (self, MM_MODEM_3GPP_USSD_SESSION_STATE_IDLE, NULL,
+                   g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "No AT channel"));
+        return;
+    }
+    /* handlers added last are asked first: here, after that for incoming calls */
+    mm_port_serial_at_add_unsolicited_msg_handler (port, self->priv->clip_reply_regex,
+                                                   (MMPortSerialAtUnsolicitedMsgFn) clip_reply_received, self, NULL);
+    self->priv->ussd_port = port;
+    mm_base_modem_at_command_full (MM_BASE_MODEM (self), MM_IFACE_PORT_AT (port), command, USSD_SERVICE_TIMEOUT,
+                                   FALSE, FALSE, NULL, (GAsyncReadyCallback) ussd_service_ready, g_object_ref (task));
+}
+
+static void
+ussd_send (MMIfaceModem3gppUssd *iface,
+           const gchar          *command,
+           GAsyncReadyCallback   callback,
+           gpointer              user_data)
+{
+    MMBroadbandModemMtkEccci    *self = MM_BROADBAND_MODEM_MTK_ECCCI (iface);
+    MMModem3gppUssdSessionState  state = mm_iface_modem_3gpp_ussd_get_state (iface);
+    g_autoptr(GTask)             task = g_task_new (self, NULL, callback, user_data);
+    g_autoptr(MMMtkServiceCode)  service = NULL;
+    g_autofree gchar            *code = g_strstrip (g_strdup (command));
+    g_autofree gchar            *quoted = NULL;
+    g_autofree gchar            *at = NULL;
+    MMMtkCodeKind                kind = MM_MTK_CODE_USSD;
+    UssdContext                 *ctx;
+
+    /* after a cancelled service code the modem is still busy with it */
+    if (self->priv->ussd_task || self->priv->ussd_port) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_IN_PROGRESS,
+                                 "The modem is still busy with the previous code");
+        return;
+    }
+    /* the reply to a question of the network is never a service code */
+    if (state != MM_MODEM_3GPP_USSD_SESSION_STATE_USER_RESPONSE)
+        kind = mm_mtk_code_parse (code, &service);
+    if (kind == MM_MTK_CODE_LOCAL) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                 "This code is not for the network, use the settings of the phone");
+        return;
+    }
+    if (kind == MM_MTK_CODE_USSD && !(quoted = mm_mtk_ussd_quote (code))) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_INVALID_ARGS,
+                                 "The text is empty, too long or has characters that cannot be sent");
+        return;
+    }
+
+    ctx = g_new0 (UssdContext, 1);
+    ctx->service = g_steal_pointer (&service);
+    g_task_set_task_data (task, ctx, (GDestroyNotify) ussd_context_free);
+    self->priv->ussd_task = g_object_ref (task);
+    ussd_set_state (self, MM_MODEM_3GPP_USSD_SESSION_STATE_ACTIVE);
+
+    if (ctx->service) {
+        ussd_send_service (self, task);
+        return;
+    }
+    at = g_strdup_printf ("+ECUSD=2,1,\"%s\",%d", quoted, MM_MODEM_GSM_USSD_SCHEME_7BIT);
+    mm_base_modem_at_command (MM_BASE_MODEM (self), at, USSD_COMMAND_TIMEOUT, FALSE,
+                              (GAsyncReadyCallback) ussd_command_ready, g_object_ref (task));
+}
+
+static gboolean
+ussd_cancel_finish (MMIfaceModem3gppUssd  *self,
+                    GAsyncResult          *res,
+                    GError               **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+ussd_cancel (MMIfaceModem3gppUssd *iface,
+             GAsyncReadyCallback   callback,
+             gpointer              user_data)
+{
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (iface);
+    g_autoptr(GTask)          task = g_task_new (self, NULL, callback, user_data);
+    gboolean                  service = FALSE;
+
+    if (self->priv->ussd_task) {
+        service = !!((UssdContext *) g_task_get_task_data (self->priv->ussd_task))->service;
+        ussd_done (self, MM_MODEM_3GPP_USSD_SESSION_STATE_IDLE, NULL,
+                   g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_CANCELLED, "Cancelled"));
+    } else if (mm_iface_modem_3gpp_ussd_get_state (iface) != MM_MODEM_3GPP_USSD_SESSION_STATE_USER_RESPONSE) {
+        g_task_return_boolean (task, TRUE);
+        return;
+    }
+    ussd_set_state (self, MM_MODEM_3GPP_USSD_SESSION_STATE_IDLE);
+    /* The caller does not wait for the modem: there is nothing to do when it refuses, with no session left. A service
+     * code cannot be taken back, it goes on without anyone waiting for it. */
+    if (!service)
+        ussd_end_session (self);
+    g_task_return_boolean (task, TRUE);
+}
+
+static gboolean
+ussd_setup_cleanup_finish (MMIfaceModem3gppUssd  *self,
+                           GAsyncResult          *res,
+                           GError               **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+ussd_set_handlers (MMBroadbandModemMtkEccci *self,
+                   gboolean                  enable)
+{
+    MMPortSerialAt *ports[2];
+    guint           i;
+
+    ports[0] = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
+    ports[1] = mm_base_modem_peek_port_secondary (MM_BASE_MODEM (self));
+    for (i = 0; i < G_N_ELEMENTS (ports); i++)
+        if (ports[i])
+            mm_port_serial_at_add_unsolicited_msg_handler (ports[i], self->priv->cusd_regex,
+                                                           enable ? (MMPortSerialAtUnsolicitedMsgFn) cusd_received : NULL,
+                                                           enable ? self : NULL, NULL);
+}
+
+static void
+ussd_setup_unsolicited_events (MMIfaceModem3gppUssd *self,
+                               GAsyncReadyCallback   callback,
+                               gpointer              user_data)
+{
+    g_autoptr(GTask) task = g_task_new (self, NULL, callback, user_data);
+
+    ussd_set_handlers (MM_BROADBAND_MODEM_MTK_ECCCI (self), TRUE);
+    g_task_return_boolean (task, TRUE);
+}
+
+static void
+ussd_cleanup_unsolicited_events (MMIfaceModem3gppUssd *iface,
+                                 GAsyncReadyCallback   callback,
+                                 gpointer              user_data)
+{
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (iface);
+    g_autoptr(GTask)          task = g_task_new (self, NULL, callback, user_data);
+
+    ussd_set_handlers (self, FALSE);
+    if (self->priv->ussd_task)
+        ussd_done (self, MM_MODEM_3GPP_USSD_SESSION_STATE_IDLE, NULL,
+                   g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_ABORTED, "The modem was switched off"));
+    g_task_return_boolean (task, TRUE);
+}
+
+/*****************************************************************************/
 
 MMBroadbandModemMtkEccci *
 mm_broadband_modem_mtk_eccci_new (const gchar  *device,
@@ -3659,6 +4070,10 @@ mm_broadband_modem_mtk_eccci_init (MMBroadbandModemMtkEccci *self)
     g_assert (self->priv->sim_urc_regex);
     self->priv->sbp_regex = g_regex_new (SBP_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     g_assert (self->priv->sbp_regex);
+    self->priv->cusd_regex = g_regex_new (CUSD_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    g_assert (self->priv->cusd_regex);
+    self->priv->clip_reply_regex = g_regex_new (CLIP_REPLY_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    g_assert (self->priv->clip_reply_regex);
 }
 
 static void
@@ -3679,6 +4094,10 @@ finalize (GObject *object)
     g_regex_unref (self->priv->esims_regex);
     g_regex_unref (self->priv->sim_urc_regex);
     g_regex_unref (self->priv->sbp_regex);
+    g_regex_unref (self->priv->cusd_regex);
+    g_regex_unref (self->priv->clip_reply_regex);
+    if (self->priv->ussd_timer)
+        g_source_remove (self->priv->ussd_timer);
     g_free (self->priv->ia_apn);
     g_free (self->priv->ia_protocol);
     g_free (self->priv->table_extra);
@@ -3737,6 +4156,19 @@ iface_modem_3gpp_profile_manager_init (MMIfaceModem3gppProfileManagerInterface *
     /* deleting is a +CGDCONT=<cid> write as well */
     iface->delete_profile = NULL;
     iface->delete_profile_finish = NULL;
+}
+
+static void
+iface_modem_3gpp_ussd_init (MMIfaceModem3gppUssdInterface *iface)
+{
+    iface->send = ussd_send;
+    iface->send_finish = ussd_send_finish;
+    iface->cancel = ussd_cancel;
+    iface->cancel_finish = ussd_cancel_finish;
+    iface->setup_unsolicited_events = ussd_setup_unsolicited_events;
+    iface->setup_unsolicited_events_finish = ussd_setup_cleanup_finish;
+    iface->cleanup_unsolicited_events = ussd_cleanup_unsolicited_events;
+    iface->cleanup_unsolicited_events_finish = ussd_setup_cleanup_finish;
 }
 
 static void
