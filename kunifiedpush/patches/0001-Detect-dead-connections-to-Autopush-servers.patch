@@ -1,0 +1,499 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 06:40:00 +0100
+Subject: [PATCH] Detect dead connections to Autopush servers
+Description:
+ Pings were sent, but nobody looked at whether there was an answer. A
+ connection that broke without the network telling us, for example because
+ a NAT gateway forgot about it, was thus only noticed when TCP gave up, which
+ can take a very long time, and no messages were received until then.
+ .
+ The server sends pings as well when there is no other traffic, independently
+ of any ping from our side. So instead of adding our own on top of that, only
+ ping when the ping from the server is overdue, and drop the connection when
+ that remains unanswered.
+ .
+ Also limit the time for establishing and for closing a connection, handle the
+ server refusing the hello message, and don't crash when asked to do something
+ without a connection.
+Forwarded: no
+License: LGPL-2.0-or-later (as the patched files; new files the same)
+Last-Update: 2026-12-25
+---
+ src/distributor/abstractpushprovider.cpp |   9 ++
+ src/distributor/abstractpushprovider.h   |  13 ++
+ src/distributor/autopushprovider.cpp     | 217 +++++++++++++++++++++++++++----
+ src/distributor/autopushprovider.h       |  34 ++++-
+ src/distributor/elapsedtime.h            |  50 +++++++
+ 5 files changed, 295 insertions(+), 28 deletions(-)
+
+diff --git a/src/distributor/abstractpushprovider.cpp b/src/distributor/abstractpushprovider.cpp
+index ffa2f5b..4aeb0b5 100644
+--- a/src/distributor/abstractpushprovider.cpp
++++ b/src/distributor/abstractpushprovider.cpp
+@@ -22,6 +22,15 @@ void AbstractPushProvider::resetSettings([[maybe_unused]] QSettings &settings)
+ {
+ }
+ 
++void AbstractPushProvider::checkConnection([[maybe_unused]] std::chrono::milliseconds maximumSilence)
++{
++}
++
++bool AbstractPushProvider::isCheckingConnection() const
++{
++    return false;
++}
++
+ void AbstractPushProvider::acknowledgeMessage(const Client &client, const QString &messageIdentifier)
+ {
+     Q_EMIT messageAcknowledged(client, messageIdentifier);
+diff --git a/src/distributor/abstractpushprovider.h b/src/distributor/abstractpushprovider.h
+index b0cec12..b9f60be 100644
+--- a/src/distributor/abstractpushprovider.h
++++ b/src/distributor/abstractpushprovider.h
+@@ -10,6 +10,8 @@
+ 
+ #include <QObject>
+ 
++#include <chrono>
++
+ class QNetworkAccessManager;
+ class QSettings;
+ 
+@@ -54,6 +56,17 @@ public:
+     /** Disconnect and existing connection to the push provider. */
+     virtual void disconnectFromProvider() = 0;
+ 
++    /** Verify that an established connection still works.
++     *  disconnected() is emitted if it turns out that it does not.
++     *  The default implementation does nothing.
++     *  @param maximumSilence how long the server may have been silent
++     *  for the connection to be considered working without asking the server.
++     */
++    virtual void checkConnection(std::chrono::milliseconds maximumSilence);
++
++    /** Whether we are currently waiting for the server to confirm that the connection works. */
++    [[nodiscard]] virtual bool isCheckingConnection() const;
++
+     /** Register a new client with the provider. */
+     virtual void registerClient(const Client &client) = 0;
+ 
+diff --git a/src/distributor/autopushprovider.cpp b/src/distributor/autopushprovider.cpp
+index 13ff097..86f3f8b 100644
+--- a/src/distributor/autopushprovider.cpp
++++ b/src/distributor/autopushprovider.cpp
+@@ -11,11 +11,14 @@
+ #include <QJsonArray>
+ #include <QJsonDocument>
+ #include <QJsonObject>
++#include <QNetworkInterface>
+ #include <QNetworkReply>
+ #include <QSettings>
+ #include <QUrlQuery>
+ #include <QWebSocket>
+ 
++#include <algorithm>
++
+ using namespace Qt::Literals;
+ using namespace KUnifiedPush;
+ 
+@@ -24,8 +27,11 @@ AutopushProvider::AutopushProvider(QObject *parent)
+ {
+     qCDebug(Log);
+ 
+-    m_pingTimer.setTimerType(Qt::VeryCoarseTimer);
+-    m_pingTimer.setInterval(std::chrono::minutes(5));
++    m_silenceTimer.setTimerType(Qt::VeryCoarseTimer);
++    m_silenceTimer.setSingleShot(true);
++    connect(&m_silenceTimer, &QTimer::timeout, this, &AutopushProvider::silenceTimeout);
++    m_replyTimer.setSingleShot(true);
++    connect(&m_replyTimer, &QTimer::timeout, this, &AutopushProvider::replyTimeout);
+ }
+ 
+ bool AutopushProvider::loadSettings(const QSettings &settings)
+@@ -43,29 +49,7 @@ bool AutopushProvider::loadSettings(const QSettings &settings)
+ void AutopushProvider::connectToProvider([[maybe_unused]] Urgency urgency)
+ {
+     qCDebug(Log);
+-    m_socket = new QWebSocket();
+-    m_socket->setParent(this);
+-    connect(m_socket, &QWebSocket::stateChanged, this, [this](auto state) {
+-        qCDebug(Log) << m_socket->state();
+-        if (state == QAbstractSocket::ConnectedState) {
+-            QJsonObject msg {{
+-                { "messageType"_L1, "hello"_L1 },
+-            }};
+-            if (!m_uaid.isEmpty()) {
+-                msg.insert("uaid"_L1, m_uaid);
+-            }
+-            sendMessage(msg);
+-            m_pingTimer.start();
+-        } else if (state == QAbstractSocket::UnconnectedState) {
+-            Q_EMIT disconnected(TransientNetworkError, m_socket->errorString());
+-            m_socket->disconnect(); // Prevent StateChanged from being signaled again during the following deleteLater
+-            m_socket->deleteLater();
+-            m_socket = nullptr;
+-            m_pingTimer.stop();
+-        }
+-    });
+-    connect(m_socket, &QWebSocket::textMessageReceived, this, &AutopushProvider::wsMessageReceived);
+-    connect(&m_pingTimer, &QTimer::timeout, m_socket, [this]() { m_socket->ping(); });
++    discardSocket();
+ 
+     auto wsUrl = m_url;
+     if (wsUrl.scheme() == QLatin1String("https")) {
+@@ -78,27 +62,193 @@ void AutopushProvider::connectToProvider([[maybe_unused]] Urgency urgency)
+         return;
+     }
+ 
++    m_socket = new QWebSocket();
++    m_socket->setParent(this);
++    connect(m_socket, &QWebSocket::stateChanged, this, &AutopushProvider::socketStateChanged);
++    connect(m_socket, &QWebSocket::textMessageReceived, this, &AutopushProvider::wsMessageReceived);
++    connect(m_socket, &QWebSocket::pong, this, &AutopushProvider::serverActivity);
++
++    m_state = Handshake;
++    m_replyTime.start();
++    m_replyTimer.start(s_handshakeTimeout);
+     m_socket->open(wsUrl);
+ }
+ 
++void AutopushProvider::socketStateChanged(QAbstractSocket::SocketState state)
++{
++    qCDebug(Log) << state;
++    if (state == QAbstractSocket::ConnectedState) {
++        m_ownBytes = 0;
++        connect(m_socket, &QWebSocket::bytesWritten, this, &AutopushProvider::socketBytesWritten);
++        QJsonObject msg {{
++            { "messageType"_L1, "hello"_L1 },
++        }};
++        if (!m_uaid.isEmpty()) {
++            msg.insert("uaid"_L1, m_uaid);
++        }
++        sendMessage(msg);
++    } else if (state == QAbstractSocket::UnconnectedState) {
++        dropConnection(TransientNetworkError, m_socket->errorString());
++    }
++}
++
++void AutopushProvider::socketBytesWritten(qint64 bytes)
++{
++    // QWebSocket replies to pings from the server without telling us, other than
++    // by having written more than we asked for.
++    const auto own = std::min(bytes, m_ownBytes);
++    m_ownBytes -= own;
++    if (bytes > own) {
++        qCDebug(Log) << "ping from server";
++        serverActivity();
++    }
++}
++
++void AutopushProvider::discardSocket()
++{
++    m_silenceTimer.stop();
++    m_silence.invalidate();
++    m_replyTimer.stop();
++    m_state = NotConnected;
++    if (m_socket) {
++        // this can be called from slots connected to the socket, and must not call those again
++        m_socket->disconnect(this);
++        m_socket->abort();
++        m_socket->deleteLater();
++        m_socket = nullptr;
++    }
++}
++
++void AutopushProvider::dropConnection(Error error, const QString &errorMsg)
++{
++    discardSocket();
++    Q_EMIT disconnected(error, errorMsg);
++}
++
+ void AutopushProvider::disconnectFromProvider()
+ {
++    if (!m_socket) {
++        Q_EMIT disconnected(NoError);
++        return;
++    }
++
++    // closing takes forever if the network is gone already
++    m_silenceTimer.stop();
++    m_state = Closing;
++    m_replyTime.start();
++    m_replyTimer.start(s_closeTimeout);
+     m_socket->close();
+ }
+ 
++bool AutopushProvider::isConnected() const
++{
++    return m_state == Connected || m_state == Checking;
++}
++
++bool AutopushProvider::isCheckingConnection() const
++{
++    return m_state == Checking;
++}
++
++void AutopushProvider::serverActivity()
++{
++    if (!isConnected()) {
++        return;
++    }
++    if (m_state == Checking) {
++        m_state = Connected;
++        m_replyTimer.stop();
++    }
++    m_silence.start();
++    m_silenceTimer.start(s_maximumSilence);
++}
++
++void AutopushProvider::silenceTimeout()
++{
++    checkConnection(s_maximumSilence);
++}
++
++void AutopushProvider::checkConnection(std::chrono::milliseconds maximumSilence)
++{
++    if (!isConnected()) {
++        return;
++    }
++
++    if (!localAddressIsValid()) {
++        dropConnection(TransientNetworkError, u"Network connection changed."_s);
++        return;
++    }
++
++    if (m_state == Checking) {
++        return;
++    }
++
++    if (const auto silence = m_silence.elapsed(); silence < maximumSilence) {
++        // timers stand still while the system is suspended, so adjust to the actual remaining time
++        m_silenceTimer.start(std::max(s_maximumSilence - silence, std::chrono::milliseconds(0)));
++        return;
++    }
++
++    sendPing();
++}
++
++void AutopushProvider::sendPing()
++{
++    qCDebug(Log);
++    m_silenceTimer.stop();
++    m_state = Checking;
++    m_replyTime.start();
++    m_replyTimer.start(s_pongTimeout);
++    m_ownBytes += 6; // frame header and mask, no payload
++    m_socket->ping();
++}
++
++void AutopushProvider::replyTimeout()
++{
++    qCDebug(Log) << m_state;
++    if (m_state == Checking && m_replyTime.elapsed() > 2 * s_pongTimeout) {
++        // the system was suspended meanwhile, so the reply might be waiting to be read
++        sendPing();
++        return;
++    }
++    dropConnection(m_state == Closing ? NoError : TransientNetworkError, u"No reply from push server."_s);
++}
++
++bool AutopushProvider::localAddressIsValid() const
++{
++    auto address = m_socket->localAddress();
++    address.setScopeId({});
++    const auto addresses = QNetworkInterface::allAddresses();
++    return std::ranges::any_of(addresses, [&address](auto a) {
++        a.setScopeId({});
++        return a.isEqual(address, QHostAddress::ConvertV4MappedToIPv4);
++    });
++}
++
+ void AutopushProvider::sendMessage(const QJsonObject &msg)
+ {
+-    m_socket->sendTextMessage(QString::fromUtf8(QJsonDocument(msg).toJson(QJsonDocument::Compact)));
++    const auto payload = m_socket->sendTextMessage(QString::fromUtf8(QJsonDocument(msg).toJson(QJsonDocument::Compact)));
++    // frame header and mask, see RFC 6455 section 5.2
++    m_ownBytes += payload + (payload > 0xffff ? 14 : payload > 125 ? 8 : 6);
+ }
+ 
+ void AutopushProvider::wsMessageReceived(const QString &msg)
+ {
+     qCDebug(Log) << msg;
++    serverActivity();
+     const auto msgObj = QJsonDocument::fromJson(msg.toUtf8()).object();
+     const auto msgType = msgObj.value("messageType"_L1).toString();
+     const auto status = msgObj.value("status"_L1).toInt();
+ 
+-    if (msgType == "hello"_L1 && status == 200) {
++    if (msgType == "hello"_L1) {
++        if (status != 200) {
++            qCWarning(Log) << "Push server refused the connection:" << status;
++            dropConnection(TransientNetworkError, msgObj.value("reason"_L1).toString());
++            return;
++        }
++        m_state = Connected;
++        m_replyTimer.stop();
++        serverActivity();
+         m_uaid = msgObj.value("uaid"_L1).toString();
+         storeState();
+         Q_EMIT connected();
+@@ -145,6 +295,10 @@ void AutopushProvider::wsMessageReceived(const QString &msg)
+ void AutopushProvider::registerClient(const Client &client)
+ {
+     qCDebug(Log) << client.serviceName << client.token;
++    if (!isConnected()) {
++        Q_EMIT clientRegistered(client, TransientNetworkError);
++        return;
++    }
+ 
+     m_currentClient = client;
+     m_currentClient.remoteId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+@@ -163,6 +317,10 @@ void AutopushProvider::registerClient(const Client &client)
+ void AutopushProvider::unregisterClient(const Client &client)
+ {
+     qCDebug(Log) << client.serviceName << client.token << client.remoteId;
++    if (!isConnected()) {
++        Q_EMIT clientUnregistered(client, TransientNetworkError);
++        return;
++    }
+ 
+     m_currentClient = client;
+     QJsonObject msg{{
+@@ -175,6 +333,11 @@ void AutopushProvider::unregisterClient(const Client &client)
+ void AutopushProvider::acknowledgeMessage(const Client &client, const QString &messageIdentifier)
+ {
+     qCDebug(Log) << client.serviceName << client.remoteId << messageIdentifier;
++    if (!isConnected()) {
++        // the server is going to send this again
++        Q_EMIT messageAcknowledged(client, messageIdentifier);
++        return;
++    }
+ 
+     QJsonObject msg{{
+         { "messageType"_L1, "ack"_L1 },
+diff --git a/src/distributor/autopushprovider.h b/src/distributor/autopushprovider.h
+index 40a2328..807e0c9 100644
+--- a/src/distributor/autopushprovider.h
++++ b/src/distributor/autopushprovider.h
+@@ -8,7 +8,9 @@
+ 
+ #include "abstractpushprovider.h"
+ #include "client.h"
++#include "elapsedtime.h"
+ 
++#include <QAbstractSocket>
+ #include <QUrl>
+ #include <QTimer>
+ 
+@@ -28,16 +30,39 @@ public:
+     bool loadSettings(const QSettings &settings) override;
+     void connectToProvider(Urgency urgency) override;
+     void disconnectFromProvider() override;
++    void checkConnection(std::chrono::milliseconds maximumSilence) override;
++    [[nodiscard]] bool isCheckingConnection() const override;
+     void registerClient(const Client &client) override;
+     void unregisterClient(const Client &client) override;
+     void acknowledgeMessage(const Client &client, const QString &messageIdentifier) override;
+ 
+     static constexpr inline auto Id = QLatin1StringView("Autopush");
+ 
++    /** The server pings after 5 minutes without traffic, and does so regardless of any pings
++     *  from our side. So we only need to become active when that is overdue.
++     */
++    static constexpr inline std::chrono::milliseconds MaximumSilence = std::chrono::seconds(330);
++
++    /** Timeouts, only to be changed by unit tests. */
++    static inline std::chrono::milliseconds s_maximumSilence = MaximumSilence;
++    static inline std::chrono::milliseconds s_handshakeTimeout = std::chrono::seconds(30);
++    static inline std::chrono::milliseconds s_pongTimeout = std::chrono::seconds(10);
++    static inline std::chrono::milliseconds s_closeTimeout = std::chrono::seconds(3);
++
+ protected:
+     void doChangeUrgency(Urgency urgency) override;
+ 
+ private:
++    [[nodiscard]] bool isConnected() const;
++    void socketStateChanged(QAbstractSocket::SocketState state);
++    void socketBytesWritten(qint64 bytes);
++    void dropConnection(Error error, const QString &errorMsg);
++    void discardSocket();
++    void serverActivity();
++    void silenceTimeout();
++    void sendPing();
++    void replyTimeout();
++    [[nodiscard]] bool localAddressIsValid() const;
+     void sendMessage(const QJsonObject &msg);
+     void wsMessageReceived(const QString &msg);
+     void storeState();
+@@ -47,7 +72,14 @@ private:
+     QWebSocket *m_socket = nullptr;
+     Client m_currentClient;
+     QString m_currentMessageId;
+-    QTimer m_pingTimer;
++    // fires when we haven't heard from the server for too long
++    QTimer m_silenceTimer;
++    ElapsedTime m_silence;
++    // limits the time for the handshake, the reply to a ping, or closing the connection
++    QTimer m_replyTimer;
++    ElapsedTime m_replyTime;
++    qint64 m_ownBytes = 0; // data we sent that hasn't been written yet
++    enum { NotConnected, Handshake, Connected, Checking, Closing } m_state = NotConnected;
+ };
+ 
+ }
+diff --git a/src/distributor/elapsedtime.h b/src/distributor/elapsedtime.h
+new file mode 100644
+index 0000000..69d8674
+--- /dev/null
++++ b/src/distributor/elapsedtime.h
+@@ -0,0 +1,50 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#ifndef KUNIFIEDPUSH_ELAPSEDTIME_H
++#define KUNIFIEDPUSH_ELAPSEDTIME_H
++
++#include <QtGlobal>
++
++#include <chrono>
++#include <optional>
++
++#ifdef Q_OS_LINUX
++#include <time.h>
++#endif
++
++namespace KUnifiedPush {
++
++/** Like QElapsedTimer, but includes the time the system was suspended. */
++class ElapsedTime
++{
++public:
++    inline void start() { m_start = now(); }
++    inline void invalidate() { m_start.reset(); }
++    [[nodiscard]] inline bool isValid() const { return m_start.has_value(); }
++    /** Time since start(), 0 if not started. */
++    [[nodiscard]] inline std::chrono::milliseconds elapsed() const
++    {
++        return m_start ? now() - *m_start : std::chrono::milliseconds(0);
++    }
++
++private:
++    [[nodiscard]] static inline std::chrono::milliseconds now()
++    {
++#ifdef Q_OS_LINUX
++        timespec ts = {};
++        clock_gettime(CLOCK_BOOTTIME, &ts);
++        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::seconds(ts.tv_sec) + std::chrono::nanoseconds(ts.tv_nsec));
++#else
++        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch());
++#endif
++    }
++
++    std::optional<std::chrono::milliseconds> m_start;
++};
++
++}
++
++#endif // KUNIFIEDPUSH_ELAPSEDTIME_H

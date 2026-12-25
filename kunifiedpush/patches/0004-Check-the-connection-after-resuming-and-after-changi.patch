@@ -1,0 +1,149 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 06:41:52 +0100
+Subject: [PATCH] Check the connection after resuming and after changing the network
+Description:
+ Timers stand still while the system is suspended, so a dead connection as well
+ as a pending connection attempt could take very long to be dealt with, in
+ particular on phones, which are suspended most of the time. Similarly, switching
+ between Wi-Fi and mobile data leaves behind a connection that is dead without
+ there being any time without network, so do the same in that case.
+Forwarded: no
+License: LGPL-2.0-or-later (as the patched files; new files the same)
+Last-Update: 2026-12-25
+---
+ src/distributor/autopushprovider.cpp |  5 ++++
+ src/distributor/distributor.cpp      | 51 +++++++++++++++++++++++++++++++-----
+ src/distributor/distributor.h        |  9 +++++++
+ 3 files changed, 59 insertions(+), 6 deletions(-)
+
+diff --git a/src/distributor/autopushprovider.cpp b/src/distributor/autopushprovider.cpp
+index 9caefe1..112569b 100644
+--- a/src/distributor/autopushprovider.cpp
++++ b/src/distributor/autopushprovider.cpp
+@@ -177,6 +177,11 @@ void AutopushProvider::silenceTimeout()
+ 
+ void AutopushProvider::checkConnection(std::chrono::milliseconds maximumSilence)
+ {
++    if (m_state == Handshake && m_replyTime.elapsed() > s_handshakeTimeout) {
++        // the system was suspended meanwhile
++        replyTimeout();
++        return;
++    }
+     if (!isConnected()) {
+         return;
+     }
+diff --git a/src/distributor/distributor.cpp b/src/distributor/distributor.cpp
+index 6be57b8..a0fcb81 100644
+--- a/src/distributor/distributor.cpp
++++ b/src/distributor/distributor.cpp
+@@ -28,6 +28,7 @@
+ 
+ #include <QNetworkInformation>
+ 
++using namespace Qt::Literals;
+ using namespace KUnifiedPush;
+ 
+ constexpr inline auto RETRY_BACKOFF_FACTOR = 1.5;
+@@ -47,6 +48,17 @@ Distributor::Distributor(QObject *parent)
+         qCWarning(Log) << "No network state information available!" << QNetworkInformation::availableBackends();
+     }
+ 
++    // The connection might not survive changing the network or suspending the system, and there is not
++    // necessarily anything telling us about that. Network changes come in groups, and need a moment to settle.
++    m_networkChangeTimer.setSingleShot(true);
++    m_networkChangeTimer.setInterval(std::chrono::seconds(1));
++    connect(&m_networkChangeTimer, &QTimer::timeout, this, [this]() { checkConnection(std::chrono::milliseconds(0)); });
++    if (QNetworkInformation::instance() && QNetworkInformation::instance()->supports(QNetworkInformation::Feature::TransportMedium)) {
++        connect(QNetworkInformation::instance(), &QNetworkInformation::transportMediumChanged, &m_networkChangeTimer, qOverload<>(&QTimer::start));
++    }
++    QDBusConnection::systemBus().connect(u"org.freedesktop.login1"_s, u"/org/freedesktop/login1"_s, u"org.freedesktop.login1.Manager"_s, u"PrepareForSleep"_s,
++                                         this, SLOT(prepareForSleep(bool)));
++
+     // setup battery monitoring
+     for (const auto &batteryDevice : Solid::Device::listFromType(Solid::DeviceInterface::Battery)) {
+         addBattery(batteryDevice);
+@@ -948,12 +960,8 @@ void Distributor::cancelWait()
+ void Distributor::reachabilityChanged()
+ {
+     qCDebug(Log) << QNetworkInformation::instance()->reachability();
+-    if (isNetworkAvailable() && (!m_clients.empty() || hasQueuedCommand(Command::Connect)) && status() == DistributorStatus::NoNetwork) {
+-        // don't wait any longer, but also don't connect twice
+-        cancelWait();
+-        if (m_currentCommand.type != Command::Connect) {
+-            queueReconnect(Reconnect::Immediately);
+-        }
++    if (status() != DistributorStatus::Connected) {
++        checkConnection(std::chrono::milliseconds(0));
+     }
+     if (!isNetworkAvailable() && m_status == DistributorStatus::Connected) {
+         Command cmd;
+@@ -964,4 +972,35 @@ void Distributor::reachabilityChanged()
+     processNextCommand();
+ }
+ 
++void Distributor::checkConnection(std::chrono::milliseconds maximumSilence)
++{
++    if (!m_pushProvider || !isNetworkAvailable()) {
++        return;
++    }
++
++    if (m_status == DistributorStatus::Connected || m_currentCommand.type == Command::Connect) {
++        m_pushProvider->checkConnection(maximumSilence);
++        return;
++    }
++
++    if (m_status == DistributorStatus::NoNetwork && (!m_clients.empty() || hasQueuedCommand(Command::Connect))) {
++        // don't wait any longer, but also don't connect twice
++        cancelWait();
++        if (m_currentCommand.type != Command::Connect) {
++            queueReconnect(Reconnect::Immediately);
++        }
++        processNextCommand();
++    }
++}
++
++void Distributor::prepareForSleep(bool beforeSleep)
++{
++    qCDebug(Log) << beforeSleep;
++    if (!beforeSleep) {
++        // timers didn't continue while suspended, so everything that depends on those is late by now
++        // but first process what the server might have sent
++        QTimer::singleShot(std::chrono::seconds(1), this, [this]() { checkConnection(std::chrono::minutes(2)); });
++    }
++}
++
+ #include "moc_distributor.cpp"
+diff --git a/src/distributor/distributor.h b/src/distributor/distributor.h
+index d5ffc87..b3fa9ea 100644
+--- a/src/distributor/distributor.h
++++ b/src/distributor/distributor.h
+@@ -59,6 +59,11 @@ public:
+     // internal
+     void messageAcknowledged(const Client &client, const QString &messageIdentifier);
+ 
++    /** Check that the connection to the push provider works, and connect right away if there is none.
++     *  @param maximumSilence see AbstractPushProvider::checkConnection().
++     */
++    void checkConnection(std::chrono::milliseconds maximumSilence);
++
+     /** Reconnection timing, only to be changed by unit tests. */
+     static inline std::chrono::milliseconds s_stableConnectionTime = std::chrono::minutes(1);
+     static inline std::chrono::milliseconds s_retryInitialMin = std::chrono::seconds(15);
+@@ -70,6 +75,9 @@ Q_SIGNALS:
+     void pushProviderChanged();
+     void registeredClientsChanged();
+ 
++private Q_SLOTS:
++    void prepareForSleep(bool beforeSleep);
++
+ private:
+     void messageReceived(const Message &msg);
+     void connectOnDemand();
+@@ -117,6 +125,7 @@ private:
+     QString m_errorMessage;
+     QTimer m_retryTimer;
+     ElapsedTime m_connectionTime;
++    QTimer m_networkChangeTimer;
+ };
+ 
+ }

@@ -1,0 +1,159 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 06:41:24 +0100
+Subject: [PATCH] Register clients again when Autopush assigns a new user agent id
+Description:
+ This happens when the server forgets about us, which it does on purpose for
+ example when there are too many unacknowledged messages. All existing endpoints
+ are invalid then, but the applications never learned about that and would not
+ receive any message again.
+ .
+ Also don't use an id with a different server.
+Forwarded: no
+License: LGPL-2.0-or-later (as the patched files; new files the same)
+Last-Update: 2026-12-25
+---
+ src/distributor/abstractpushprovider.h |  5 +++++
+ src/distributor/autopushprovider.cpp   | 16 ++++++++++++--
+ src/distributor/autopushprovider.h     |  1 +
+ src/distributor/distributor.cpp        | 39 ++++++++++++++++++++++++++++++++++
+ src/distributor/distributor.h          |  1 +
+ 5 files changed, 60 insertions(+), 2 deletions(-)
+
+diff --git a/src/distributor/abstractpushprovider.h b/src/distributor/abstractpushprovider.h
+index b9f60be..b7e99d3 100644
+--- a/src/distributor/abstractpushprovider.h
++++ b/src/distributor/abstractpushprovider.h
+@@ -104,6 +104,11 @@ Q_SIGNALS:
+     /** Emitted after the connection to the push provider has been established successfully. */
+     void connected();
+ 
++    /** Emitted before connected() when the push provider doesn't know our clients (anymore),
++     *  and all of them therefore have to be registered again.
++     */
++    void registrationsLost();
++
+     /** Emitted after the connection to the push provider disconnected or failed to be established. */
+     void disconnected(KUnifiedPush::AbstractPushProvider::Error error, const QString &errorMsg = {});
+ 
+diff --git a/src/distributor/autopushprovider.cpp b/src/distributor/autopushprovider.cpp
+index 86f3f8b..9caefe1 100644
+--- a/src/distributor/autopushprovider.cpp
++++ b/src/distributor/autopushprovider.cpp
+@@ -46,6 +46,13 @@ bool AutopushProvider::loadSettings(const QSettings &settings)
+     return m_url.isValid();
+ }
+ 
++void AutopushProvider::resetSettings([[maybe_unused]] QSettings &settings)
++{
++    // the id is only valid for the server that assigned it
++    m_uaid.clear();
++    storeState();
++}
++
+ void AutopushProvider::connectToProvider([[maybe_unused]] Urgency urgency)
+ {
+     qCDebug(Log);
+@@ -249,8 +256,13 @@ void AutopushProvider::wsMessageReceived(const QString &msg)
+         m_state = Connected;
+         m_replyTimer.stop();
+         serverActivity();
+-        m_uaid = msgObj.value("uaid"_L1).toString();
+-        storeState();
++        // We get a new id if we had none yet, or if the server dropped the old one, e.g. due to too many
++        // unacknowledged messages. The previous endpoints don't work anymore then.
++        if (const auto uaid = msgObj.value("uaid"_L1).toString(); uaid != m_uaid) {
++            m_uaid = uaid;
++            storeState();
++            Q_EMIT registrationsLost();
++        }
+         Q_EMIT connected();
+         return;
+     }
+diff --git a/src/distributor/autopushprovider.h b/src/distributor/autopushprovider.h
+index 807e0c9..09259d0 100644
+--- a/src/distributor/autopushprovider.h
++++ b/src/distributor/autopushprovider.h
+@@ -28,6 +28,7 @@ public:
+     explicit AutopushProvider(QObject *parent = nullptr);
+ 
+     bool loadSettings(const QSettings &settings) override;
++    void resetSettings(QSettings &settings) override;
+     void connectToProvider(Urgency urgency) override;
+     void disconnectFromProvider() override;
+     void checkConnection(std::chrono::milliseconds maximumSilence) override;
+diff --git a/src/distributor/distributor.cpp b/src/distributor/distributor.cpp
+index cc9e647..6be57b8 100644
+--- a/src/distributor/distributor.cpp
++++ b/src/distributor/distributor.cpp
+@@ -96,6 +96,16 @@ Distributor::Distributor(QObject *parent)
+         Command cmd;
+         cmd.type = Command::Connect;
+         m_commandQueue.push_back(std::move(cmd));
++
++        // clients whose registration at the push provider got lost previously
++        for (const auto &client : m_clients) {
++            if (client.endpoint.isEmpty()) {
++                Command cmd;
++                cmd.type = Command::Register;
++                cmd.client = client;
++                m_commandQueue.push_back(std::move(cmd));
++            }
++        }
+     } else {
+         setStatus(DistributorStatus::Idle);
+     }
+@@ -371,6 +381,34 @@ void Distributor::providerConnected()
+     processNextCommand();
+ }
+ 
++void Distributor::providerRegistrationsLost()
++{
++    qCDebug(Log);
++    if (hasQueuedCommand(Command::ChangePushProvider)) {
++        return; // registers all clients again anyway
++    }
++
++    QSettings settings;
++    for (auto &client : m_clients) {
++        // remember that this has to be done, in case we don't get to that right away
++        client.remoteId.clear();
++        client.endpoint.clear();
++        client.store(settings);
++
++        // already queued, e.g. after changing the push provider, or no longer needed
++        if (std::ranges::any_of(m_commandQueue, [&client](const auto &cmd) {
++            return cmd.client.token == client.token && (cmd.type == Command::Register || cmd.type == Command::Unregister || cmd.type == Command::ForceUnregister);
++        })) {
++            continue;
++        }
++
++        Command cmd;
++        cmd.type = Command::Register;
++        cmd.client = client;
++        m_commandQueue.push_back(std::move(cmd));
++    }
++}
++
+ void Distributor::providerDisconnected(AbstractPushProvider::Error error, const QString &errorMsg)
+ {
+     qCDebug(Log) << error << errorMsg << m_connectionTime.elapsed();
+@@ -475,6 +513,7 @@ bool Distributor::setupPushProvider(bool newSetup)
+     connect(m_pushProvider.get(), &AbstractPushProvider::clientRegistered, this, &Distributor::clientRegistered);
+     connect(m_pushProvider.get(), &AbstractPushProvider::clientUnregistered, this, &Distributor::clientUnregistered);
+     connect(m_pushProvider.get(), &AbstractPushProvider::connected, this, &Distributor::providerConnected);
++    connect(m_pushProvider.get(), &AbstractPushProvider::registrationsLost, this, &Distributor::providerRegistrationsLost);
+     connect(m_pushProvider.get(), &AbstractPushProvider::disconnected, this, &Distributor::providerDisconnected);
+     connect(m_pushProvider.get(), &AbstractPushProvider::messageAcknowledged, this, &Distributor::providerMessageAcknowledged);
+     connect(m_pushProvider.get(), &AbstractPushProvider::urgencyChanged, this, &Distributor::providerUrgencyChanged);
+diff --git a/src/distributor/distributor.h b/src/distributor/distributor.h
+index 3a2791a..d5ffc87 100644
+--- a/src/distributor/distributor.h
++++ b/src/distributor/distributor.h
+@@ -76,6 +76,7 @@ private:
+     void clientRegistered(const Client &client, AbstractPushProvider::Error error, const QString &errorMsg);
+     void clientUnregistered(const Client &client, AbstractPushProvider::Error error);
+     void providerConnected();
++    void providerRegistrationsLost();
+     void providerDisconnected(AbstractPushProvider::Error error, const QString &errorMsg);
+     void providerMessageAcknowledged(const Client &client, const QString &messageIdentifier);
+     void providerUrgencyChanged();
