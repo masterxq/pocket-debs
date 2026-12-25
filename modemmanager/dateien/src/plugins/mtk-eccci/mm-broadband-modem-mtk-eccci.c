@@ -126,6 +126,8 @@
 #define CCWA_REGEX "\\r\\n\\+CCWA:[ \\t]*\"[^\"\\r\\n]*\"[ \\t]*,[^\\r\\n]*\\r\\n"
 /* the result codes ModemManager watches during a call: exactly its expression, to take the place of its handler */
 #define CALL_END_REGEX "\\r\\n(NO CARRIER|BUSY|NO ANSWER|NO DIALTONE)(\\r)?\\r\\n$"
+/* The same on the URC channel, where nothing is dialled and more can follow in the same piece */
+#define CALL_END_URC_REGEX "\\r\\n(NO CARRIER|BUSY|NO ANSWER|NO DIALTONE)\\r\\n"
 #define EIF_REGEX "\\r\\n\\+EIF:\\s*(\\d+)\\s*,\\s*(ifup|ifdown|mtu)\\s*(?:,\\s*(\\d+))?[^\\r\\n]*\\r\\n"
 /* SIM slot reports (see "SIM hot swap" below): +ESIMS: <SIM present>,<cause> */
 #define ESIMS_REGEX "\\r\\n\\+ESIMS:\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\r\\n"
@@ -174,6 +176,7 @@ struct _MMBroadbandModemMtkEccciPrivate {
     GRegex *eaic_regex;
     GRegex *ccwa_regex;
     GRegex *call_end_regex;
+    GRegex *call_end_urc_regex;
     GRegex *cmt_regex;
     GRegex *esims_regex;
     /* URC channel kept open for the slot reports while the modem is not enabled */
@@ -3777,6 +3780,7 @@ parent_voice_setup_unsolicited_events_ready (MMIfaceModemVoice *_self,
     g_autoptr(GRegex)         cring = mm_voice_cring_regex_get ();
     g_autoptr(GRegex)         clip = mm_voice_clip_regex_get ();
     g_autoptr(GRegex)         ccwa = mm_voice_ccwa_regex_get ();
+    MMPortSerialAt           *urc_port;
     GError                   *error = NULL;
 
     if (!iface_modem_voice_parent->setup_unsolicited_events_finish (_self, res, &error)) {
@@ -3793,6 +3797,12 @@ parent_voice_setup_unsolicited_events_ready (MMIfaceModemVoice *_self,
      * progress report with the id of the new call, which comes in one piece with +CCWA, was lost. The handler added
      * last is tried first. */
     add_urc_handler (self, self->priv->ccwa_regex, (MMPortSerialAtUnsolicitedMsgFn) call_message_received);
+    /* ModemManager listens for the end only during a call. A service code runs on the URC channel for seconds, and the
+     * end of a call that only rang, or one with a progress report behind it, was taken for the result of the code. */
+    urc_port = mm_base_modem_peek_port_secondary (MM_BASE_MODEM (self));
+    if (urc_port)
+        mm_port_serial_at_add_unsolicited_msg_handler (urc_port, self->priv->call_end_urc_regex,
+                                                       (MMPortSerialAtUnsolicitedMsgFn) call_end_received, self, NULL);
     g_task_return_boolean (task, TRUE);
     g_object_unref (task);
 }
@@ -3814,8 +3824,11 @@ voice_cleanup_unsolicited_events (MMIfaceModemVoice   *_self,
                                   gpointer             user_data)
 {
     MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (_self);
+    MMPortSerialAt           *urc_port = mm_base_modem_peek_port_secondary (MM_BASE_MODEM (self));
 
     add_urc_handler (self, self->priv->ccwa_regex, NULL);
+    if (urc_port)
+        mm_port_serial_at_add_unsolicited_msg_handler (urc_port, self->priv->call_end_urc_regex, NULL, NULL, NULL);
     if (self->priv->call_sync_id) {
         g_source_remove (self->priv->call_sync_id);
         self->priv->call_sync_id = 0;
@@ -4583,6 +4596,8 @@ mm_broadband_modem_mtk_eccci_init (MMBroadbandModemMtkEccci *self)
     self->priv->ccwa_regex = g_regex_new (CCWA_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     g_assert (self->priv->ccwa_regex);
     self->priv->call_end_regex = g_regex_new (CALL_END_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    self->priv->call_end_urc_regex = g_regex_new (CALL_END_URC_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    g_assert (self->priv->call_end_urc_regex);
     g_assert (self->priv->call_end_regex);
     self->priv->cmt_regex = g_regex_new (CMT_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     g_assert (self->priv->cmt_regex);
@@ -4616,6 +4631,7 @@ finalize (GObject *object)
     g_regex_unref (self->priv->eaic_regex);
     g_regex_unref (self->priv->ccwa_regex);
     g_regex_unref (self->priv->call_end_regex);
+    g_regex_unref (self->priv->call_end_urc_regex);
     g_regex_unref (self->priv->cmt_regex);
     g_regex_unref (self->priv->esims_regex);
     g_regex_unref (self->priv->sim_urc_regex);
