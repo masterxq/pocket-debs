@@ -1,0 +1,285 @@
+Description: IPv6 autoconfiguration across system sleep
+ NetworkManager counts the lifetimes of router advertisement data with
+ CLOCK_BOOTTIME, which advances while the system sleeps, but its timers for
+ the next router solicitation and for the expiration used CLOCK_MONOTONIC,
+ which stands still. On a device that keeps its connection across the sleep
+ (keep-connected-on-sleep) the solicitation before the end of the lifetime came
+ too late, and the default route was dropped some time after the resume. With
+ mobile data as second connection IPv6 then went through the modem.
+ .
+ The timers now use a timerfd with CLOCK_BOOTTIME, as the DHCPv4 client does.
+ It does not wake the system; a timer that elapsed in the sleep fires right
+ after the resume.
+ .
+ Data that ran out in the sleep is kept for 10 seconds after the resume, while
+ the router is solicited, instead of being dropped and added again with the
+ answer.
+Author: pocket-debs
+Forwarded: no
+License: GPL-2.0-or-later
+---
+diff --git a/src/core/ndisc/nm-ndisc.c b/src/core/ndisc/nm-ndisc.c
+--- a/src/core/ndisc/nm-ndisc.c
++++ b/src/core/ndisc/nm-ndisc.c
+@@ -9,6 +9,7 @@
+ 
+ #include <arpa/inet.h>
+ #include <stdlib.h>
++#include <sys/timerfd.h>
+ 
+ #include "libnm-glib-aux/nm-random-utils.h"
+ #include "libnm-platform/nm-platform-utils.h"
+@@ -29,6 +30,10 @@
+ #define NM_NDISC_PRE_EXPIRY_TIME_MSEC         60000
+ #define NM_NDISC_PRE_EXPIRY_MIN_LIFETIME_MSEC 120000
+ 
++/* How long data that ran out while the system was suspended is kept after the
++ * resume, for the router to answer a solicitation. */
++#define NM_NDISC_RESUME_GRACE_TIME_MSEC 10000
++
+ #define _SIZE_MAX_GATEWAYS    100u
+ #define _SIZE_MAX_ADDRESSES   100u
+ #define _SIZE_MAX_ROUTES      1000u
+@@ -55,6 +60,9 @@ struct _NMNDiscPrivate {
+     gint32 solicit_retransmit_time_msec;
+     gint64 last_rs_msec;
+ 
++    /* time spent in system suspend since boot, as of the last check_timestamps(). */
++    gint64 suspended_msec;
++
+     GSource *solicit_timer_source;
+ 
+     GSource *timeout_expire_source;
+@@ -95,6 +103,86 @@ static gboolean timeout_expire_cb(gpointer user_data);
+ 
+ /*****************************************************************************/
+ 
++typedef struct {
++    GSourceFunc func;
++    gpointer    user_data;
++    int         fd;
++} BoottimeTimeoutData;
++
++static void
++_boottime_timeout_data_free(gpointer data)
++{
++    BoottimeTimeoutData *d = data;
++
++    nm_close(d->fd);
++    g_slice_free(BoottimeTimeoutData, d);
++}
++
++static gboolean
++_boottime_timeout_cb(int fd, GIOCondition condition, gpointer user_data)
++{
++    BoottimeTimeoutData *d = user_data;
++
++    return d->func(d->user_data);
++}
++
++/* Lifetimes are counted with nm_utils_get_monotonic_timestamp_msec(), which is
++ * CLOCK_BOOTTIME and advances during system suspend. GLib timeouts are based on
++ * CLOCK_MONOTONIC and do not. For a device that stays connected during suspend,
++ * they would fire too late by the time the system was suspended. Use a timerfd
++ * with CLOCK_BOOTTIME instead: it does not wake the system, but a timeout that
++ * elapsed during suspend fires right after the resume.
++ *
++ * @func must destroy or replace the source. */
++static GSource *
++_boottime_timeout_add_source(gint64 timeout_msec, GSourceFunc func, gpointer user_data)
++{
++    BoottimeTimeoutData *d;
++    GSource             *source;
++    struct itimerspec    its = {};
++    int                  fd;
++
++    nm_assert(timeout_msec >= 0);
++
++    its.it_value.tv_sec  = timeout_msec / 1000;
++    its.it_value.tv_nsec = (timeout_msec % 1000) * 1000000;
++    if (timeout_msec <= 0) {
++        /* zero would disarm the timer. */
++        its.it_value.tv_nsec = 1;
++    }
++
++    fd = timerfd_create(CLOCK_BOOTTIME, TFD_CLOEXEC | TFD_NONBLOCK);
++    if (fd < 0 || timerfd_settime(fd, 0, &its, NULL) < 0) {
++        nm_clear_fd(&fd);
++        return nm_g_timeout_add_source(NM_MIN(timeout_msec, (gint64) G_MAXINT32), func, user_data);
++    }
++
++    d  = g_slice_new(BoottimeTimeoutData);
++    *d = (BoottimeTimeoutData) {
++        .func      = func,
++        .user_data = user_data,
++        .fd        = fd,
++    };
++
++    source = nm_g_unix_fd_source_new(fd,
++                                     G_IO_IN,
++                                     G_PRIORITY_DEFAULT,
++                                     _boottime_timeout_cb,
++                                     d,
++                                     _boottime_timeout_data_free);
++    g_source_attach(source, NULL);
++    return source;
++}
++
++static gint64
++_get_suspended_msec(void)
++{
++    return nm_utils_clock_gettime_msec(CLOCK_BOOTTIME)
++           - nm_utils_clock_gettime_msec(CLOCK_MONOTONIC);
++}
++
++/*****************************************************************************/
++
+ NM_UTILS_LOOKUP_STR_DEFINE(nm_ndisc_dhcp_level_to_string,
+                            NMNDiscDHCPLevel,
+                            NM_UTILS_LOOKUP_DEFAULT("INVALID"),
+@@ -947,12 +1035,11 @@ solicit_retransmit_time_jitter(gint32 solicit_retransmit_time_msec)
+ static gboolean
+ solicit_timer_cb(gpointer user_data)
+ {
+-    const gint32                TIMEOUT_APPROX_THRESHOLD_SEC = 10000;
+-    nm_auto_pop_netns NMPNetns *netns                        = NULL;
+-    NMNDisc                    *ndisc                        = user_data;
+-    NMNDiscClass               *klass                        = NM_NDISC_GET_CLASS(ndisc);
+-    NMNDiscPrivate             *priv                         = NM_NDISC_GET_PRIVATE(ndisc);
+-    gs_free_error GError       *error                        = NULL;
++    nm_auto_pop_netns NMPNetns *netns = NULL;
++    NMNDisc                    *ndisc = user_data;
++    NMNDiscClass               *klass = NM_NDISC_GET_CLASS(ndisc);
++    NMNDiscPrivate             *priv  = NM_NDISC_GET_PRIVATE(ndisc);
++    gs_free_error GError       *error = NULL;
+     gint32                      timeout_msec;
+ 
+     if (!nm_ndisc_netns_push(ndisc, &netns)) {
+@@ -994,15 +1081,12 @@ solicit_timer_cb(gpointer user_data)
+         }
+     }
+ 
+-    _LOGD("solicit: schedule sending next solicitation in%s %.3f seconds",
+-          timeout_msec / 1000 >= TIMEOUT_APPROX_THRESHOLD_SEC ? " about" : "",
++    _LOGD("solicit: schedule sending next solicitation in %.3f seconds",
+           ((double) timeout_msec) / 1000);
+ 
+     nm_clear_g_source_inst(&priv->solicit_timer_source);
+-    priv->solicit_timer_source = nm_g_timeout_add_source_approx(timeout_msec,
+-                                                                TIMEOUT_APPROX_THRESHOLD_SEC,
+-                                                                solicit_timer_cb,
+-                                                                ndisc);
++    priv->solicit_timer_source =
++        _boottime_timeout_add_source(timeout_msec, solicit_timer_cb, ndisc);
+     return G_SOURCE_CONTINUE;
+ }
+ 
+@@ -1284,6 +1368,8 @@ nm_ndisc_start(NMNDisc *ndisc)
+     if (!nm_ndisc_netns_push(ndisc, &netns))
+         return;
+ 
++    priv->suspended_msec = _get_suspended_msec();
++
+     NM_NDISC_GET_CLASS(ndisc)->start(ndisc);
+ 
+     if (priv->config.node_type == NM_NDISC_NODE_TYPE_HOST) {
+@@ -1706,6 +1792,61 @@ clean_dns_domains(NMNDisc *ndisc, gint64 now_msec, NMNDiscConfigMap *changed, gi
+         *changed |= NM_NDISC_CONFIG_DNS_DOMAINS;
+ }
+ 
++/* While the system is suspended, router advertisements get lost, also on a device
++ * that stays connected. Data that ran out meanwhile is not necessarily gone. Keep
++ * it for a short time and solicit the router, instead of dropping the default
++ * route right after the resume and adding it again with the answer. */
++static void
++extend_expired_after_suspend(NMNDisc *ndisc, gint64 now_msec)
++{
++    NMNDiscPrivate      *priv           = NM_NDISC_GET_PRIVATE(ndisc);
++    NMNDiscDataInternal *rdata          = &priv->rdata;
++    const gint64         suspended_msec = _get_suspended_msec();
++    const gint64         grace_msec     = now_msec + NM_NDISC_RESUME_GRACE_TIME_MSEC;
++    gboolean             extended       = FALSE;
++    guint                i;
++
++    /* The two clocks are not read at the same time, ignore small differences. */
++    if (suspended_msec - priv->suspended_msec < 500)
++        return;
++
++    priv->suspended_msec = suspended_msec;
++
++#define _extend(array, type, field)                            \
++    G_STMT_START                                               \
++    {                                                          \
++        for (i = 0; i < (array)->len; i++) {                   \
++            type *_item = &nm_g_array_index((array), type, i); \
++                                                               \
++            if (_item->field < grace_msec) {                   \
++                _item->field = grace_msec;                     \
++                extended     = TRUE;                           \
++            }                                                  \
++        }                                                      \
++    }                                                          \
++    G_STMT_END
++
++    _extend(rdata->gateways, NMNDiscGateway, expiry_msec);
++    _extend(rdata->addresses, NMNDiscAddress, expiry_msec);
++    _extend(rdata->routes, NMNDiscRoute, expiry_msec);
++    _extend(rdata->pref64, NMNDiscPref64, expiry_msec);
++    _extend(rdata->pref64, NMNDiscPref64, gateway_expiry_msec);
++    _extend(rdata->dns_servers, NMNDiscDNSServer, expiry_msec);
++    _extend(rdata->dns_domains, NMNDiscDNSDomain, expiry_msec);
++
++#undef _extend
++
++    if (!extended)
++        return;
++
++    _LOGD("router-data: lifetimes ran out during suspend, solicit and keep the data for %d seconds",
++          NM_NDISC_RESUME_GRACE_TIME_MSEC / 1000);
++
++    priv->solicit_retransmit_time_msec = 0;
++    nm_clear_g_source_inst(&priv->solicit_timer_source);
++    priv->solicit_timer_source = _boottime_timeout_add_source(0, solicit_timer_cb, ndisc);
++}
++
+ static void
+ check_timestamps(NMNDisc *ndisc, gint64 now_msec, NMNDiscConfigMap changed)
+ {
+@@ -1714,6 +1855,8 @@ check_timestamps(NMNDisc *ndisc, gint64 now_msec, NMNDiscConfigMap changed)
+ 
+     _LOGT("router-data: check for changed router advertisement data");
+ 
++    extend_expired_after_suspend(ndisc, now_msec);
++
+     clean_gateways(ndisc, now_msec, &changed, &next_msec);
+     clean_addresses(ndisc, now_msec, &changed, &next_msec);
+     clean_routes(ndisc, now_msec, &changed, &next_msec);
+@@ -1729,16 +1872,12 @@ check_timestamps(NMNDisc *ndisc, gint64 now_msec, NMNDiscConfigMap changed)
+         _LOGD("router-data: next lifetime expiration will happen: never");
+     else {
+         const gint64 timeout_msec = NM_MIN(next_msec - now_msec, ((gint64) G_MAXINT32));
+-        const guint  TIMEOUT_APPROX_THRESHOLD_SEC = 10000;
+ 
+-        _LOGD("router-data: next lifetime expiration will happen: in %s%.3f seconds",
+-              (timeout_msec / 1000) >= TIMEOUT_APPROX_THRESHOLD_SEC ? " about" : "",
++        _LOGD("router-data: next lifetime expiration will happen: in %.3f seconds",
+               ((double) timeout_msec) / 1000);
+ 
+-        priv->timeout_expire_source = nm_g_timeout_add_source_approx(timeout_msec,
+-                                                                     TIMEOUT_APPROX_THRESHOLD_SEC,
+-                                                                     timeout_expire_cb,
+-                                                                     ndisc);
++        priv->timeout_expire_source =
++            _boottime_timeout_add_source(timeout_msec, timeout_expire_cb, ndisc);
+     }
+ 
+     if (changed != NM_NDISC_CONFIG_NONE)
+@@ -1857,7 +1996,7 @@ nm_ndisc_ra_received(NMNDisc *ndisc, gint64 now_msec, NMNDiscConfigMap changed)
+     priv->solicit_retransmit_time_msec = 0;
+     nm_clear_g_source_inst(&priv->solicit_timer_source);
+     priv->solicit_timer_source =
+-        nm_g_timeout_add_source_approx(timeout_msec, 0, solicit_timer_cb, ndisc);
++        _boottime_timeout_add_source(timeout_msec, solicit_timer_cb, ndisc);
+ }
+ 
+ void
