@@ -7,9 +7,11 @@ Description: IPv6 autoconfiguration across system sleep
  too late, and the default route was dropped some time after the resume. With
  mobile data as second connection IPv6 then went through the modem.
  .
- The timers now use a timerfd with CLOCK_BOOTTIME, as the DHCPv4 client does.
- It does not wake the system; a timer that elapsed in the sleep fires right
- after the resume.
+ The timers for the expiration and for the solicitation before it now use a
+ timerfd with CLOCK_BOOTTIME, as the DHCPv4 client does. It does not wake the
+ system; a timer that elapsed in the sleep fires right after the resume. The
+ periodic solicitation (every hour) and the retransmissions still count the time
+ awake only, so that they cause no traffic on a modem in the sleep.
  .
  Data that ran out in the sleep is kept for 10 seconds after the resume, while
  the router is solicited, instead of being dropped and added again with the
@@ -137,44 +139,7 @@ diff --git a/src/core/ndisc/nm-ndisc.c b/src/core/ndisc/nm-ndisc.c
  NM_UTILS_LOOKUP_STR_DEFINE(nm_ndisc_dhcp_level_to_string,
                             NMNDiscDHCPLevel,
                             NM_UTILS_LOOKUP_DEFAULT("INVALID"),
-@@ -947,12 +1035,11 @@ solicit_retransmit_time_jitter(gint32 solicit_retransmit_time_msec)
- static gboolean
- solicit_timer_cb(gpointer user_data)
- {
--    const gint32                TIMEOUT_APPROX_THRESHOLD_SEC = 10000;
--    nm_auto_pop_netns NMPNetns *netns                        = NULL;
--    NMNDisc                    *ndisc                        = user_data;
--    NMNDiscClass               *klass                        = NM_NDISC_GET_CLASS(ndisc);
--    NMNDiscPrivate             *priv                         = NM_NDISC_GET_PRIVATE(ndisc);
--    gs_free_error GError       *error                        = NULL;
-+    nm_auto_pop_netns NMPNetns *netns = NULL;
-+    NMNDisc                    *ndisc = user_data;
-+    NMNDiscClass               *klass = NM_NDISC_GET_CLASS(ndisc);
-+    NMNDiscPrivate             *priv  = NM_NDISC_GET_PRIVATE(ndisc);
-+    gs_free_error GError       *error = NULL;
-     gint32                      timeout_msec;
- 
-     if (!nm_ndisc_netns_push(ndisc, &netns)) {
-@@ -994,15 +1081,12 @@ solicit_timer_cb(gpointer user_data)
-         }
-     }
- 
--    _LOGD("solicit: schedule sending next solicitation in%s %.3f seconds",
--          timeout_msec / 1000 >= TIMEOUT_APPROX_THRESHOLD_SEC ? " about" : "",
-+    _LOGD("solicit: schedule sending next solicitation in %.3f seconds",
-           ((double) timeout_msec) / 1000);
- 
-     nm_clear_g_source_inst(&priv->solicit_timer_source);
--    priv->solicit_timer_source = nm_g_timeout_add_source_approx(timeout_msec,
--                                                                TIMEOUT_APPROX_THRESHOLD_SEC,
--                                                                solicit_timer_cb,
--                                                                ndisc);
-+    priv->solicit_timer_source =
-+        _boottime_timeout_add_source(timeout_msec, solicit_timer_cb, ndisc);
-     return G_SOURCE_CONTINUE;
- }
- 
-@@ -1284,6 +1368,8 @@ nm_ndisc_start(NMNDisc *ndisc)
+@@ -1284,6 +1372,8 @@ nm_ndisc_start(NMNDisc *ndisc)
      if (!nm_ndisc_netns_push(ndisc, &netns))
          return;
  
@@ -183,7 +148,7 @@ diff --git a/src/core/ndisc/nm-ndisc.c b/src/core/ndisc/nm-ndisc.c
      NM_NDISC_GET_CLASS(ndisc)->start(ndisc);
  
      if (priv->config.node_type == NM_NDISC_NODE_TYPE_HOST) {
-@@ -1706,6 +1792,61 @@ clean_dns_domains(NMNDisc *ndisc, gint64 now_msec, NMNDiscConfigMap *changed, gi
+@@ -1706,6 +1796,61 @@ clean_dns_domains(NMNDisc *ndisc, gint64 now_msec, NMNDiscConfigMap *changed, gi
          *changed |= NM_NDISC_CONFIG_DNS_DOMAINS;
  }
  
@@ -245,7 +210,7 @@ diff --git a/src/core/ndisc/nm-ndisc.c b/src/core/ndisc/nm-ndisc.c
  static void
  check_timestamps(NMNDisc *ndisc, gint64 now_msec, NMNDiscConfigMap changed)
  {
-@@ -1714,6 +1855,8 @@ check_timestamps(NMNDisc *ndisc, gint64 now_msec, NMNDiscConfigMap changed)
+@@ -1714,6 +1859,8 @@ check_timestamps(NMNDisc *ndisc, gint64 now_msec, NMNDiscConfigMap changed)
  
      _LOGT("router-data: check for changed router advertisement data");
  
@@ -254,7 +219,7 @@ diff --git a/src/core/ndisc/nm-ndisc.c b/src/core/ndisc/nm-ndisc.c
      clean_gateways(ndisc, now_msec, &changed, &next_msec);
      clean_addresses(ndisc, now_msec, &changed, &next_msec);
      clean_routes(ndisc, now_msec, &changed, &next_msec);
-@@ -1729,16 +1872,12 @@ check_timestamps(NMNDisc *ndisc, gint64 now_msec, NMNDiscConfigMap changed)
+@@ -1729,16 +1876,12 @@ check_timestamps(NMNDisc *ndisc, gint64 now_msec, NMNDiscConfigMap changed)
          _LOGD("router-data: next lifetime expiration will happen: never");
      else {
          const gint64 timeout_msec = NM_MIN(next_msec - now_msec, ((gint64) G_MAXINT32));
@@ -274,12 +239,44 @@ diff --git a/src/core/ndisc/nm-ndisc.c b/src/core/ndisc/nm-ndisc.c
      }
  
      if (changed != NM_NDISC_CONFIG_NONE)
-@@ -1857,7 +1996,7 @@ nm_ndisc_ra_received(NMNDisc *ndisc, gint64 now_msec, NMNDiscConfigMap changed)
+@@ -1831,6 +1974,7 @@ nm_ndisc_ra_received(NMNDisc *ndisc, gint64 now_msec, NMNDiscConfigMap changed)
+ {
+     NMNDiscPrivate *priv = NM_NDISC_GET_PRIVATE(ndisc);
+     gint64          pre_expiry_msec;
++    gint64          max_msec;
+     gint32          timeout_msec;
+ 
+     nm_clear_g_source_inst(&priv->ra_timeout_source);
+@@ -1846,18 +1990,26 @@ nm_ndisc_ra_received(NMNDisc *ndisc, gint64 now_msec, NMNDiscConfigMap changed)
+      * But there are routers out in the wild that won't send unsolicited RAs.
+      * So we begin sending out RS again when entities are about to expire.
+      */
+-    pre_expiry_msec = NM_CLAMP(calc_pre_expiry_rs_msec(ndisc),
+-                               priv->last_rs_msec + RFC7559_IRT * 1000,
+-                               priv->last_rs_msec + RFC7559_MRT * 1000);
+-    timeout_msec    = NM_CLAMP(pre_expiry_msec - now_msec, (gint64) 0, (gint64) G_MAXINT32);
++    max_msec = priv->last_rs_msec + RFC7559_MRT * 1000;
++    pre_expiry_msec =
++        NM_CLAMP(calc_pre_expiry_rs_msec(ndisc), priv->last_rs_msec + RFC7559_IRT * 1000, max_msec);
++    timeout_msec = NM_CLAMP(pre_expiry_msec - now_msec, (gint64) 0, (gint64) G_MAXINT32);
+ 
+     _LOGD("solicit: schedule sending next (slow) solicitation in about %.3f seconds",
+           ((double) timeout_msec) / 1000);
+ 
      priv->solicit_retransmit_time_msec = 0;
      nm_clear_g_source_inst(&priv->solicit_timer_source);
-     priv->solicit_timer_source =
+-    priv->solicit_timer_source =
 -        nm_g_timeout_add_source_approx(timeout_msec, 0, solicit_timer_cb, ndisc);
-+        _boottime_timeout_add_source(timeout_msec, solicit_timer_cb, ndisc);
++
++    /* Only a solicitation because of an approaching expiry has to consider the time
++     * in suspend. The periodic one does not, it would cost energy for nothing. */
++    if (pre_expiry_msec < max_msec) {
++        priv->solicit_timer_source =
++            _boottime_timeout_add_source(timeout_msec, solicit_timer_cb, ndisc);
++    } else {
++        priv->solicit_timer_source =
++            nm_g_timeout_add_source_approx(timeout_msec, 0, solicit_timer_cb, ndisc);
++    }
  }
  
  void
