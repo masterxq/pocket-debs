@@ -1,6 +1,6 @@
 From: pocket-debs <masterxq@users.noreply.github.com>
 Date: Fri, 4 Dec 2026 21:40:13 +0100
-Subject: [PATCH] QQuickTextInput/TextEdit: open the input panel only for focus moved by the user
+Subject: [PATCH] QQuickTextInput/TextEdit: open the input panel only when the user did something
 Description:
  A text field asked for the input panel on every focus in event: when the
  application called forceActiveFocus(), when the focus came back to it
@@ -9,18 +9,22 @@ Description:
  field, covers half of the window, and comes back right after the user
  closed it.
  .
- Ask for the input panel only when the focus comes from keyboard navigation
- or from a click or tap on the item or on an item containing it, such as a
- delegate that forwards its focus to an inner text field. An application
- that wants the panel for focus given by code asks for it with
- QInputMethod::show().
+ Ask for the input panel only when the focus moved because of something the
+ user just did in the application: keyboard navigation, a click or tap on
+ the item or on an item containing it, and focus given by code up to one
+ second after a click, tap or swipe ended (a search button that shows its
+ field, a page or dialog that focuses its field after a transition). It
+ stays closed when the focus comes back after a popup closed or the window
+ was activated, for focus given at startup or by a timer, and while a finger
+ is still down. An application that wants the panel at another time asks for
+ it with QInputMethod::show().
  .
  Also let TextEdit honour QStyleHints::setFocusOnTouchRelease() like
  TextInput does, so that a flick starting on a text area does not focus it.
 Author: masterxq <masterxq@users.noreply.github.com>
 Forwarded: no
 License: LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only (as the patched files)
-Last-Update: 2026-12-04
+Last-Update: 2026-12-26
 ---
 diff --git a/src/quick/items/qquicktextedit.cpp b/src/quick/items/qquicktextedit.cpp
 index 53b1a7df..4b48377c 100644
@@ -115,7 +119,7 @@ index b72bb223..737d8219 100644
          q->connect(QGuiApplication::inputMethod(), SIGNAL(inputDirectionChanged(Qt::LayoutDirection)),
                     q, SLOT(q_updateAlignment()));
 diff --git a/src/quick/items/qquicktextutil.cpp b/src/quick/items/qquicktextutil.cpp
-index 14de3285..8e15aa94 100644
+index 14de3285..bc27bc10 100644
 --- a/src/quick/items/qquicktextutil.cpp
 +++ b/src/quick/items/qquicktextutil.cpp
 @@ -9,6 +9,8 @@
@@ -127,16 +131,20 @@ index 14de3285..8e15aa94 100644
  
  QT_BEGIN_NAMESPACE
  
-@@ -80,4 +82,42 @@ qreal QQuickTextUtil::alignedY(const qreal textHeight, const qreal itemHeight, i
+@@ -80,4 +82,57 @@ qreal QQuickTextUtil::alignedY(const qreal textHeight, const qreal itemHeight, i
  
  QT_END_NAMESPACE
  
 +/*
-+    Whether a text item that gets the active focus should ask for the input panel: when the user
-+    moved the focus there by keyboard navigation, or by a click or tap on the item or on an item
-+    containing it (a delegate that forwards its focus to an inner text field). Focus given by code
-+    (forceActiveFocus(), focus coming back after a popup closed or after the window was activated)
-+    does not open the input panel; an application asks for it with QInputMethod::show().
++    Whether a text item that gets the active focus should ask for the input panel: only if the focus
++    moved because of something the user just did in this application. That is keyboard navigation, a
++    click or tap on the item or on an item containing it, and focus given by code (forceActiveFocus())
++    in response to a click, tap or swipe, also a moment later: a search button that shows its field,
++    a page or dialog that focuses its field after a transition.
++
++    The input panel stays closed when the focus comes back on its own, after a popup closed or the
++    window was activated, when an application focuses a field at startup, from a timer or on a
++    network reply, and while a finger is still down.
 +*/
 +bool QQuickTextUtil::focusFromUserInteraction(QQuickItem *item, Qt::FocusReason reason)
 +{
@@ -146,9 +154,20 @@ index 14de3285..8e15aa94 100644
 +    case Qt::BacktabFocusReason:
 +    case Qt::ShortcutFocusReason:
 +        return true;
++    case Qt::ActiveWindowFocusReason:
++    case Qt::PopupFocusReason:
++    case Qt::MenuBarFocusReason:
++        return false;
 +    default:
 +        break;
 +    }
++
++    // Long enough for a page transition, short enough not to take later focus changes for an answer
++    // to the user.
++    constexpr qint64 interval = 1000;
++    const QElapsedTimer &released = QQuickDeliveryAgentPrivate::lastPointerRelease;
++    if (released.isValid() && !released.hasExpired(interval))
++        return true;
 +
 +    QQuickDeliveryAgentPrivate *da = QQuickItemPrivate::get(item)->deliveryAgentPrivate();
 +    if (!da || da->eventsInDelivery.isEmpty())
@@ -183,3 +202,57 @@ index d960a9e5..ae4e5d07 100644
      static qreal alignedX(qreal textWidth, qreal itemWidth, int alignment);
      static qreal alignedY(qreal textHeight, qreal itemHeight, int alignment);
  
+diff --git a/src/quick/util/qquickdeliveryagent.cpp b/src/quick/util/qquickdeliveryagent.cpp
+index 060dfae0..ba08993b 100644
+--- a/src/quick/util/qquickdeliveryagent.cpp
++++ b/src/quick/util/qquickdeliveryagent.cpp
+@@ -45,6 +45,7 @@ extern Q_GUI_EXPORT bool qt_sendShortcutOverrideEvent(QObject *o, ulong timestam
+ 
+ bool QQuickDeliveryAgentPrivate::subsceneAgentsExist(false);
+ QQuickDeliveryAgent *QQuickDeliveryAgentPrivate::currentEventDeliveryAgent(nullptr);
++QElapsedTimer QQuickDeliveryAgentPrivate::lastPointerRelease;
+ 
+ static bool allowSyntheticRightClick()
+ {
+@@ -826,6 +827,20 @@ bool QQuickDeliveryAgent::event(QEvent *ev)
+     d->currentEventDeliveryAgent = this;
+     auto cleanup = qScopeGuard([d] { d->currentEventDeliveryAgent = nullptr; });
+ 
++    switch (ev->type()) {
++    case QEvent::MouseButtonPress:
++    case QEvent::TouchBegin:
++    case QEvent::TouchCancel:
++        d->lastPointerRelease.invalidate();
++        break;
++    case QEvent::MouseButtonRelease:
++    case QEvent::TouchEnd:
++        d->lastPointerRelease.start();
++        break;
++    default:
++        break;
++    }
++
+     switch (ev->type()) {
+     case QEvent::MouseButtonPress:
+     case QEvent::MouseButtonRelease:
+diff --git a/src/quick/util/qquickdeliveryagent_p_p.h b/src/quick/util/qquickdeliveryagent_p_p.h
+index 721864aa..64b4d4b1 100644
+--- a/src/quick/util/qquickdeliveryagent_p_p.h
++++ b/src/quick/util/qquickdeliveryagent_p_p.h
+@@ -18,6 +18,7 @@
+ 
+ #include <QtQuick/private/qquickdeliveryagent_p.h>
+ #include <QtGui/qevent.h>
++#include <QtCore/qelapsedtimer.h>
+ #include <QtCore/qstack.h>
+ #include <QtCore/qxpfunctional.h>
+ 
+@@ -125,6 +126,8 @@ public:
+     // TODO get rid of these
+     const QPointingDevice *touchMouseDevice = nullptr;
+     ulong touchMousePressTimestamp = 0;
++    // when the user last lifted the finger or button in this application, invalid while it is down
++    static QElapsedTimer lastPointerRelease;
+     QPoint touchMousePressPos;      // in screen coordinates
+ 
+     QQuickDeliveryAgent::Transform *sceneTransform = nullptr;
