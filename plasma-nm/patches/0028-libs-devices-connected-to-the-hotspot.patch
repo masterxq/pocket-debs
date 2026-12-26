@@ -4,9 +4,13 @@ Subject: [PATCH] libs: library with the devices connected to the hotspot
 Description:
  NetworkManager does not tell which devices use an access point. The new
  static library reads the stations of an interface from nl80211, reports
- changes through its events, and parses the lease file of dnsmasq and the
+ changes with the address through its events, and parses the lease file of dnsmasq and the
  neighbour table for addresses and names. Names are chosen by the devices:
  control characters are removed and the length is limited.
+ .
+ The stations are read in a thread, one reading at a time: some drivers ask
+ the firmware for every station and answer after seconds. Whether a station is
+ authorized stays unknown when the driver does not report it.
 Forwarded: no
 License: as the patched files, new files as stated in them
 Last-Update: 2026-12-26
@@ -227,10 +231,10 @@ index 000000000..c5168f25c
 +#endif // PLASMA_NM_HOTSPOT_LEASES_H
 diff --git a/libs/hotspot/hotspotstations.cpp b/libs/hotspot/hotspotstations.cpp
 new file mode 100644
-index 000000000..4a5c232b2
+index 000000000..9ff353903
 --- /dev/null
 +++ b/libs/hotspot/hotspotstations.cpp
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,297 @@
 +/*
 +    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
 +
@@ -241,7 +245,10 @@ index 000000000..4a5c232b2
 +#include "plasma_nm_hotspot.h"
 +
 +#include <QFile>
++#include <QFuture>
++#include <QPromise>
 +#include <QSocketNotifier>
++#include <QThreadPool>
 +
 +#include <cstring>
 +#include <linux/nl80211.h>
@@ -251,6 +258,7 @@ index 000000000..4a5c232b2
 +#include <netlink/netlink.h>
 +#include <sys/socket.h>
 +#include <sys/time.h>
++#include <utility>
 +
 +namespace
 +{
@@ -290,7 +298,7 @@ index 000000000..4a5c232b2
 +    if (!socket) {
 +        return false;
 +    }
-+    // the kernel answers at once; the limit only keeps a driver that does not from blocking the caller for good
++    // Only for an answer that never comes: the kernel asks the driver while the request is sent, which has no limit
 +    const timeval timeout{2, 0};
 +    setsockopt(nl_socket_get_fd(socket.get()), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
 +
@@ -333,6 +341,12 @@ index 000000000..4a5c232b2
 +    return true;
 +}
 +
++QString hardwareAddressOf(nlattr *attribute)
++{
++    const QByteArray address(static_cast<const char *>(nla_data(attribute)), 6);
++    return QString::fromLatin1(address.toHex(':').toUpper());
++}
++
 +int onStation(nl_msg *message, void *argument)
 +{
 +    auto stations = static_cast<QList<HotspotStation> *>(argument);
@@ -343,8 +357,7 @@ index 000000000..4a5c232b2
 +    }
 +
 +    HotspotStation station;
-+    const QByteArray address(static_cast<const char *>(nla_data(attributes[NL80211_ATTR_MAC])), 6);
-+    station.hardwareAddress = QString::fromLatin1(address.toHex(':').toUpper());
++    station.hardwareAddress = hardwareAddressOf(attributes[NL80211_ATTR_MAC]);
 +
 +    nlattr *info[NL80211_STA_INFO_MAX + 1];
 +    if (attributes[NL80211_ATTR_STA_INFO] && nla_parse_nested(info, NL80211_STA_INFO_MAX, attributes[NL80211_ATTR_STA_INFO], nullptr) >= 0) {
@@ -361,7 +374,7 @@ index 000000000..4a5c232b2
 +            const auto update = static_cast<const nl80211_sta_flag_update *>(nla_data(flags));
 +            constexpr quint32 authorized = 1U << NL80211_STA_FLAG_AUTHORIZED;
 +            if (update->mask & authorized) {
-+                station.authorized = update->set & authorized;
++                station.authorized = (update->set & authorized) != 0;
 +            }
 +        }
 +    }
@@ -386,8 +399,9 @@ index 000000000..4a5c232b2
 +    nl_socket_free(socket);
 +}
 +
-+HotspotStations::HotspotStations(QObject *parent)
++HotspotStations::HotspotStations(QObject *parent, const Reader &reader)
 +    : QObject(parent)
++    , m_reader(reader)
 +{
 +}
 +
@@ -404,6 +418,35 @@ index 000000000..4a5c232b2
 +        return std::nullopt;
 +    }
 +    return stations;
++}
++
++void HotspotStations::refresh()
++{
++    if (m_reading) {
++        m_readAgain = true;
++        return;
++    }
++    if (m_interfaceName.isEmpty()) {
++        return;
++    }
++
++    m_reading = true;
++    auto promise = std::make_shared<QPromise<HotspotReading>>();
++    promise->future().then(this, [this, interfaceName = m_interfaceName](const HotspotReading &reading) {
++        m_reading = false;
++        if (std::exchange(m_readAgain, false)) {
++            refresh();
++        }
++        if (interfaceName == m_interfaceName) {
++            Q_EMIT finished(reading);
++        }
++    });
++    QThreadPool::globalInstance()->start([promise, reader = m_reader, interfaceName = m_interfaceName]() {
++        promise->start();
++        const auto startedAt = std::chrono::steady_clock::now();
++        promise->addResult(HotspotReading{.stations = reader(interfaceName), .startedAt = startedAt});
++        promise->finish();
++    });
 +}
 +
 +QStringList HotspotStations::accessPointInterfaces()
@@ -426,6 +469,7 @@ index 000000000..4a5c232b2
 +    m_interfaceName = interfaceName;
 +    m_notifier.reset();
 +    m_socket.reset();
++    m_events.clear();
 +    if (interfaceName.isEmpty()) {
 +        return;
 +    }
@@ -453,8 +497,9 @@ index 000000000..4a5c232b2
 +            nlattr *attributes[NL80211_ATTR_MAX + 1];
 +            // the interface may be created again under the same name while the hotspot starts
 +            if ((command == NL80211_CMD_NEW_STATION || command == NL80211_CMD_DEL_STATION) && parse(message, attributes) && attributes[NL80211_ATTR_IFINDEX]
++                && attributes[NL80211_ATTR_MAC] && nla_len(attributes[NL80211_ATTR_MAC]) == 6
 +                && nla_get_u32(attributes[NL80211_ATTR_IFINDEX]) == if_nametoindex(QFile::encodeName(self->m_interfaceName).constData())) {
-+                self->m_changed = true;
++                self->m_events.append({command == NL80211_CMD_NEW_STATION, hardwareAddressOf(attributes[NL80211_ATTR_MAC])});
 +            }
 +            return NL_OK;
 +        },
@@ -466,28 +511,33 @@ index 000000000..4a5c232b2
 +
 +void HotspotStations::onEvents()
 +{
-+    m_changed = false;
 +    int result;
 +    do {
 +        result = nl_recvmsgs_default(m_socket.get());
 +    } while (result >= 0);
-+    if (result != -NLE_AGAIN) {
-+        // events were lost (the receive buffer was full)
-+        qCDebug(PLASMA_NM_HOTSPOT_LOG) << "Receiving events failed:" << nl_geterror(result);
-+        m_changed = true;
++    // The slots may set another interface, which replaces the socket
++    const QList<Event> events = std::exchange(m_events, {});
++    for (const Event &event : events) {
++        if (event.added) {
++            Q_EMIT stationAdded(event.hardwareAddress);
++        } else {
++            Q_EMIT stationRemoved(event.hardwareAddress);
++        }
 +    }
-+    if (m_changed) {
-+        Q_EMIT changed();
++    if (result != -NLE_AGAIN) {
++        // the receive buffer was full
++        qCDebug(PLASMA_NM_HOTSPOT_LOG) << "Receiving events failed:" << nl_geterror(result);
++        Q_EMIT eventsLost();
 +    }
 +}
 +
 +#include "moc_hotspotstations.cpp"
 diff --git a/libs/hotspot/hotspotstations.h b/libs/hotspot/hotspotstations.h
 new file mode 100644
-index 000000000..672d02a5c
+index 000000000..987edbdec
 --- /dev/null
 +++ b/libs/hotspot/hotspotstations.h
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,109 @@
 +/*
 +    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
 +
@@ -501,6 +551,8 @@ index 000000000..672d02a5c
 +#include <QObject>
 +#include <QStringList>
 +
++#include <chrono>
++#include <functional>
 +#include <memory>
 +#include <optional>
 +
@@ -512,8 +564,14 @@ index 000000000..672d02a5c
 +    QString hardwareAddress;
 +    // dBm
 +    std::optional<int> signal;
-+    // false while the key exchange is not finished; true if the driver does not report it
-+    bool authorized = true;
++    // Whether the key exchange is finished; not every driver reports it
++    std::optional<bool> authorized;
++};
++
++struct HotspotReading {
++    // nothing if they cannot be read (no such interface, or a driver without a list of stations)
++    std::optional<QList<HotspotStation>> stations;
++    std::chrono::steady_clock::time_point startedAt;
 +};
 +
 +/**
@@ -524,12 +582,17 @@ index 000000000..672d02a5c
 +    Q_OBJECT
 +
 +public:
-+    explicit HotspotStations(QObject *parent = nullptr);
++    using Reader = std::function<std::optional<QList<HotspotStation>>(const QString &)>;
++
++    /**
++     * reader is called in another thread.
++     */
++    explicit HotspotStations(QObject *parent = nullptr, const Reader &reader = &HotspotStations::read);
 +    ~HotspotStations() override;
 +
 +    /**
 +     * The stations of the interface now, or nothing if they cannot be read (no such interface, or a driver
-+     * without a list of stations).
++     * without a list of stations). Blocks as long as the driver takes, which may be many seconds.
 +     */
 +    static std::optional<QList<HotspotStation>> read(const QString &interfaceName);
 +
@@ -539,16 +602,36 @@ index 000000000..672d02a5c
 +    static QStringList accessPointInterfaces();
 +
 +    /**
-+     * changed() is emitted when a station comes to or leaves this interface; empty: no events.
++     * The interface to watch, empty for none
 +     */
 +    void setInterfaceName(const QString &interfaceName);
 +    QString interfaceName() const;
 +
++    /**
++     * Reads the stations of the interface in the background, one reading at a time. A call during a reading starts
++     * another one after it.
++     */
++    void refresh();
++
 +Q_SIGNALS:
-+    void changed();
++    /**
++     * Events of the kernel. A driver may still list a station for a moment after stationRemoved().
++     */
++    void stationAdded(const QString &hardwareAddress);
++    void stationRemoved(const QString &hardwareAddress);
++    /**
++     * Events were lost
++     */
++    void eventsLost();
++    void finished(const HotspotReading &reading);
 +
 +private:
 +    void onEvents();
++
++    struct Event {
++        bool added;
++        QString hardwareAddress;
++    };
 +
 +    struct SocketDeleter {
 +        void operator()(nl_sock *socket) const;
@@ -557,7 +640,10 @@ index 000000000..672d02a5c
 +    QString m_interfaceName;
 +    std::unique_ptr<nl_sock, SocketDeleter> m_socket;
 +    std::unique_ptr<QSocketNotifier> m_notifier;
-+    bool m_changed = false;
++    QList<Event> m_events;
++    const Reader m_reader;
++    bool m_reading = false;
++    bool m_readAgain = false;
 +};
 +
 +#endif // PLASMA_NM_HOTSPOT_STATIONS_H
