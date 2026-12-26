@@ -1,0 +1,768 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 01:49:19 +0100
+Subject: [PATCH] kcm_hotspot: connected devices, timeout without devices
+Description:
+ While the hotspot runs the page has a row with the number of connected
+ devices. It opens a page with name, address, hardware address and signal of
+ each device; tapping one offers the addresses to copy. The count follows
+ nl80211 events, the details are only read while the page is visible, and
+ reading the stations does not block the page.
+ .
+ NetworkManager keeps the leases readable for the system only. A KAuth helper
+ returns name and address of the devices connected to a hotspot of this
+ system to the active session; it takes no arguments.
+ .
+ The time after which a hotspot without devices turns off can be set to 10 or
+ 30 minutes or never.
+Forwarded: no
+License: as the patched files, new files as stated in them
+Last-Update: 2026-12-26
+---
+diff --git a/kcms/kcm_hotspot/CMakeLists.txt b/kcms/kcm_hotspot/CMakeLists.txt
+index 9647bf020..4ea807247 100644
+--- a/kcms/kcm_hotspot/CMakeLists.txt
++++ b/kcms/kcm_hotspot/CMakeLists.txt
+@@ -1,12 +1,31 @@
+ # SPDX-FileCopyrightText: 2020 Tobias Fella <fella@posteo.de>
+ # SPDX-License-Identifier: LGPL-2.0-or-later
+ 
+-kcmutils_add_qml_kcm(kcm_mobile_hotspot SOURCES hotspotsettings.cpp)
++kcmutils_add_qml_kcm(kcm_mobile_hotspot SOURCES
++    hotspotclientsmodel.cpp
++    hotspotclientsmodel.h
++    hotspotsettings.cpp
++)
+ target_link_libraries(kcm_mobile_hotspot PRIVATE
++    Qt::Gui
+     Qt::Quick
+     Qt::Qml
++    KF6::AuthCore
+     KF6::I18n
+     KF6::CoreAddons
+     KF6::KCMUtilsQuick
++    plasmanm_hotspot
+ )
+ 
++add_executable(plasmanm_hotspot_helper
++    hotspothelper.cpp
++    hotspothelper.h
++)
++target_link_libraries(plasmanm_hotspot_helper PRIVATE
++    Qt::Core
++    KF6::AuthCore
++    plasmanm_hotspot
++)
++install(TARGETS plasmanm_hotspot_helper DESTINATION ${KAUTH_HELPER_INSTALL_DIR})
++kauth_install_helper_files(plasmanm_hotspot_helper org.kde.plasmanetworkmanagement.hotspot root)
++kauth_install_actions(org.kde.plasmanetworkmanagement.hotspot org.kde.plasmanetworkmanagement.hotspot.actions)
+diff --git a/kcms/kcm_hotspot/hotspotclientsmodel.cpp b/kcms/kcm_hotspot/hotspotclientsmodel.cpp
+new file mode 100644
+index 000000000..5e1f58c4f
+--- /dev/null
++++ b/kcms/kcm_hotspot/hotspotclientsmodel.cpp
+@@ -0,0 +1,239 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "hotspotclientsmodel.h"
++
++#include <KAuth/Action>
++#include <KAuth/ExecuteJob>
++
++#include <QFile>
++
++#include <algorithm>
++
++using namespace Qt::StringLiterals;
++using namespace std::chrono_literals;
++
++// Until then a new device should have its address; later only the signal strength is refreshed
++constexpr auto LOOK_UP_PERIOD = 30s;
++// A driver may list a station for a moment after the event that it left
++constexpr auto REFRESH_INTERVAL = 3s;
++
++HotspotClientsModel::HotspotClientsModel(QObject *parent)
++    : QAbstractListModel(parent)
++{
++    connect(&m_stations, &HotspotStations::stationAdded, this, &HotspotClientsModel::onEvent);
++    connect(&m_stations, &HotspotStations::stationRemoved, this, &HotspotClientsModel::onEvent);
++    connect(&m_stations, &HotspotStations::eventsLost, this, &HotspotClientsModel::onEvent);
++    connect(&m_stations, &HotspotStations::finished, this, &HotspotClientsModel::onReading);
++    m_refreshTimer.setSingleShot(true);
++    m_refreshTimer.setInterval(REFRESH_INTERVAL);
++    connect(&m_refreshTimer, &QTimer::timeout, this, &HotspotClientsModel::refresh);
++}
++
++QString HotspotClientsModel::interfaceName() const
++{
++    return m_stations.interfaceName();
++}
++
++void HotspotClientsModel::setInterfaceName(const QString &interfaceName)
++{
++    if (interfaceName == m_stations.interfaceName()) {
++        return;
++    }
++    m_stations.setInterfaceName(interfaceName);
++    m_changeClock.start();
++    Q_EMIT interfaceNameChanged();
++    refresh();
++}
++
++bool HotspotClientsModel::detailed() const
++{
++    return m_detailed;
++}
++
++void HotspotClientsModel::setDetailed(bool detailed)
++{
++    if (detailed == m_detailed) {
++        return;
++    }
++    m_detailed = detailed;
++    Q_EMIT detailedChanged();
++    if (detailed) {
++        m_changeClock.start();
++        refresh();
++    }
++    // otherwise a running timer reads once more, a device may just have left
++}
++
++int HotspotClientsModel::count() const
++{
++    return m_count;
++}
++
++void HotspotClientsModel::setCount(int count)
++{
++    if (count != m_count) {
++        m_count = count;
++        Q_EMIT countChanged();
++    }
++}
++
++void HotspotClientsModel::onEvent()
++{
++    m_changeClock.start();
++    refresh();
++}
++
++void HotspotClientsModel::refresh()
++{
++    m_refreshTimer.stop();
++    if (m_stations.interfaceName().isEmpty()) {
++        setStations({});
++        setCount(0);
++        return;
++    }
++
++    m_stations.refresh();
++}
++
++void HotspotClientsModel::onReading(const HotspotReading &reading)
++{
++    std::optional<QList<HotspotStation>> stations = reading.stations;
++    bool settled = m_changeClock.durationElapsed() >= REFRESH_INTERVAL;
++    if (stations) {
++        // the end of the key exchange comes without an event
++        const auto unauthorized = stations->removeIf([](const HotspotStation &station) {
++            return station.authorized && !*station.authorized;
++        });
++        settled = settled && unauthorized == 0;
++        setStations(*stations);
++        setCount(stations->size());
++    } else {
++        setStations({});
++        setCount(-1);
++    }
++
++    if (m_detailed || !settled) {
++        m_refreshTimer.start();
++    }
++    if (m_detailed) {
++        lookUp();
++    }
++}
++
++void HotspotClientsModel::setStations(const QList<HotspotStation> &stations)
++{
++    for (int row = m_clients.size() - 1; row >= 0; --row) {
++        if (std::ranges::find(stations, m_clients.at(row).hardwareAddress, &HotspotStation::hardwareAddress) == stations.end()) {
++            beginRemoveRows({}, row, row);
++            m_clients.removeAt(row);
++            endRemoveRows();
++        }
++    }
++
++    for (const HotspotStation &station : stations) {
++        // -50 dBm is a full signal, -100 dBm none
++        const int strength = station.signal ? std::clamp(2 * (*station.signal + 100), 0, 100) : -1;
++        const auto known = std::ranges::find(m_clients, station.hardwareAddress, &Client::hardwareAddress);
++        if (known == m_clients.end()) {
++            beginInsertRows({}, m_clients.size(), m_clients.size());
++            m_clients.append({station.hardwareAddress, {}, strength});
++            endInsertRows();
++        } else if (known->signalStrength != strength) {
++            known->signalStrength = strength;
++            const QModelIndex changed = index(std::distance(m_clients.begin(), known));
++            Q_EMIT dataChanged(changed, changed, {SignalStrengthRole});
++        }
++    }
++}
++
++void HotspotClientsModel::lookUp()
++{
++    const bool complete = std::ranges::all_of(m_clients, [](const Client &client) {
++        return !client.lease.address.isEmpty() && !client.lease.name.isEmpty();
++    });
++    if (complete || m_lookingUp || m_changeClock.durationElapsed() > LOOK_UP_PERIOD) {
++        return;
++    }
++
++    // The lease file of NetworkManager is only readable for the system; the helper answers for the devices connected now
++    KAuth::Action action(u"org.kde.plasmanetworkmanagement.hotspot.clients"_s);
++    action.setHelperId(u"org.kde.plasmanetworkmanagement.hotspot"_s);
++    KAuth::ExecuteJob *job = action.execute();
++    m_lookingUp = true;
++    connect(job, &KJob::result, this, [this, job]() {
++        m_lookingUp = false;
++        QHash<QString, HotspotLease> leases;
++        if (!job->error()) {
++            const QVariantList clients = job->data().value(u"clients"_s).toList();
++            for (const QVariant &entry : clients) {
++                const QVariantMap client = entry.toMap();
++                leases.insert(client.value(u"hardwareAddress"_s).toString(),
++                              {.address = client.value(u"address"_s).toString(), .name = client.value(u"name"_s).toString()});
++            }
++        }
++        setLeases(leases);
++    });
++    job->start();
++}
++
++void HotspotClientsModel::setLeases(const QHash<QString, HotspotLease> &leases)
++{
++    QHash<QString, QString> neighbours;
++    QFile file(u"/proc/net/arp"_s);
++    if (file.open(QIODevice::ReadOnly)) {
++        neighbours = HotspotLeases::parseNeighbours(file.readAll(), m_stations.interfaceName());
++    }
++
++    for (int row = 0; row < m_clients.size(); ++row) {
++        Client &client = m_clients[row];
++        HotspotLease lease = leases.value(client.hardwareAddress, client.lease);
++        if (lease.address.isEmpty()) {
++            // a device that chose its address itself
++            lease.address = neighbours.value(client.hardwareAddress);
++        }
++        if (lease.address != client.lease.address || lease.name != client.lease.name) {
++            client.lease = lease;
++            Q_EMIT dataChanged(index(row), index(row), {NameRole, AddressRole});
++        }
++    }
++}
++
++int HotspotClientsModel::rowCount(const QModelIndex &parent) const
++{
++    return parent.isValid() ? 0 : m_clients.size();
++}
++
++QVariant HotspotClientsModel::data(const QModelIndex &index, int role) const
++{
++    if (!checkIndex(index, CheckIndexOption::IndexIsValid | CheckIndexOption::ParentIsInvalid)) {
++        return {};
++    }
++    const Client &client = m_clients.at(index.row());
++    switch (role) {
++    case NameRole:
++        return client.lease.name;
++    case AddressRole:
++        return client.lease.address;
++    case HardwareAddressRole:
++        return client.hardwareAddress;
++    case SignalStrengthRole:
++        return client.signalStrength;
++    }
++    return {};
++}
++
++QHash<int, QByteArray> HotspotClientsModel::roleNames() const
++{
++    return {
++        {NameRole, "name"},
++        {AddressRole, "address"},
++        {HardwareAddressRole, "hardwareAddress"},
++        {SignalStrengthRole, "signalStrength"},
++    };
++}
++
++#include "moc_hotspotclientsmodel.cpp"
+diff --git a/kcms/kcm_hotspot/hotspotclientsmodel.h b/kcms/kcm_hotspot/hotspotclientsmodel.h
+new file mode 100644
+index 000000000..faaa6d316
+--- /dev/null
++++ b/kcms/kcm_hotspot/hotspotclientsmodel.h
+@@ -0,0 +1,81 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#pragma once
++
++#include "hotspotleases.h"
++#include "hotspotstations.h"
++
++#include <QAbstractListModel>
++#include <QElapsedTimer>
++#include <QTimer>
++
++/**
++ * The devices connected to the hotspot. They come and go with the events of the kernel; signal strength, address and
++ * name are only looked up while detailed is set (the list is on screen).
++ */
++class HotspotClientsModel : public QAbstractListModel
++{
++    Q_OBJECT
++    // the interface of the running hotspot, empty without one
++    Q_PROPERTY(QString interfaceName READ interfaceName WRITE setInterfaceName NOTIFY interfaceNameChanged)
++    Q_PROPERTY(bool detailed READ detailed WRITE setDetailed NOTIFY detailedChanged)
++    // -1 if the devices cannot be read
++    Q_PROPERTY(int count READ count NOTIFY countChanged)
++
++public:
++    enum Roles {
++        // empty if the device did not tell its name
++        NameRole = Qt::DisplayRole,
++        // empty as long as it is not known
++        AddressRole = Qt::UserRole + 1,
++        HardwareAddressRole,
++        // percent, -1 if it is not known
++        SignalStrengthRole,
++    };
++    Q_ENUM(Roles)
++
++    explicit HotspotClientsModel(QObject *parent = nullptr);
++
++    QString interfaceName() const;
++    void setInterfaceName(const QString &interfaceName);
++    bool detailed() const;
++    void setDetailed(bool detailed);
++    int count() const;
++
++    int rowCount(const QModelIndex &parent = {}) const override;
++    QVariant data(const QModelIndex &index, int role) const override;
++    QHash<int, QByteArray> roleNames() const override;
++
++Q_SIGNALS:
++    void interfaceNameChanged();
++    void detailedChanged();
++    void countChanged();
++
++private:
++    struct Client {
++        QString hardwareAddress;
++        HotspotLease lease;
++        int signalStrength = -1;
++    };
++
++    void onEvent();
++    void refresh();
++    void onReading(const HotspotReading &reading);
++    void setStations(const QList<HotspotStation> &stations);
++    void lookUp();
++    void setLeases(const QHash<QString, HotspotLease> &leases);
++    void setCount(int count);
++
++    HotspotStations m_stations;
++    QList<Client> m_clients;
++    int m_count = 0;
++    bool m_detailed = false;
++    QTimer m_refreshTimer;
++    // since the devices changed or the list was opened
++    QElapsedTimer m_changeClock;
++    bool m_lookingUp = false;
++};
+diff --git a/kcms/kcm_hotspot/hotspothelper.cpp b/kcms/kcm_hotspot/hotspothelper.cpp
+new file mode 100644
+index 000000000..694e8794c
+--- /dev/null
++++ b/kcms/kcm_hotspot/hotspothelper.cpp
+@@ -0,0 +1,55 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "hotspothelper.h"
++#include "hotspotleases.h"
++#include "hotspotstations.h"
++
++#include <KAuth/HelperSupport>
++
++#include <QDateTime>
++#include <QFile>
++
++using namespace Qt::StringLiterals;
++
++// far more than a full address range of a hotspot needs
++constexpr qint64 MAX_FILE_SIZE = 256 * 1024;
++
++KAuth::ActionReply HotspotHelper::clients(const QVariantMap &arguments)
++{
++    Q_UNUSED(arguments)
++
++    QVariantList clients;
++    for (const QString &interfaceName : HotspotStations::accessPointInterfaces()) {
++        const std::optional<QList<HotspotStation>> stations = HotspotStations::read(interfaceName);
++        if (!stations || stations->isEmpty()) {
++            continue;
++        }
++        QFile file(u"/var/lib/NetworkManager/dnsmasq-%1.leases"_s.arg(interfaceName));
++        if (!file.open(QIODevice::ReadOnly)) {
++            continue;
++        }
++        const QHash<QString, HotspotLease> leases = HotspotLeases::parseLeaseFile(file.read(MAX_FILE_SIZE), QDateTime::currentSecsSinceEpoch());
++        for (const HotspotStation &station : *stations) {
++            const auto lease = leases.constFind(station.hardwareAddress);
++            if (lease != leases.constEnd()) {
++                clients.append(QVariantMap{
++                    {u"hardwareAddress"_s, station.hardwareAddress},
++                    {u"address"_s, lease->address},
++                    {u"name"_s, lease->name},
++                });
++            }
++        }
++    }
++
++    KAuth::ActionReply reply = KAuth::ActionReply::SuccessReply();
++    reply.addData(u"clients"_s, clients);
++    return reply;
++}
++
++KAUTH_HELPER_MAIN("org.kde.plasmanetworkmanagement.hotspot", HotspotHelper)
++
++#include "moc_hotspothelper.cpp"
+diff --git a/kcms/kcm_hotspot/hotspothelper.h b/kcms/kcm_hotspot/hotspothelper.h
+new file mode 100644
+index 000000000..2ed3d74b0
+--- /dev/null
++++ b/kcms/kcm_hotspot/hotspothelper.h
+@@ -0,0 +1,23 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#pragma once
++
++#include <KAuth/ActionReply>
++
++#include <QObject>
++
++class HotspotHelper : public QObject
++{
++    Q_OBJECT
++
++public Q_SLOTS:
++    /**
++     * Addresses and names of the devices connected to a hotspot of NetworkManager now. Takes no arguments; leases of
++     * other devices are not returned.
++     */
++    KAuth::ActionReply clients(const QVariantMap &arguments);
++};
+diff --git a/kcms/kcm_hotspot/hotspotsettings.cpp b/kcms/kcm_hotspot/hotspotsettings.cpp
+index cc0098b02..3c4cf05b4 100644
+--- a/kcms/kcm_hotspot/hotspotsettings.cpp
++++ b/kcms/kcm_hotspot/hotspotsettings.cpp
+@@ -4,20 +4,40 @@
+     SPDX-License-Identifier: LGPL-2.0-or-later
+ */
+ 
++#include "hotspotclientsmodel.h"
++
+ #include <KLocalizedString>
+ #include <KPluginFactory>
+ 
+ #include <KQuickConfigModule>
+ 
++#include <QClipboard>
++#include <QGuiApplication>
++
+ class HotspotSettings : public KQuickConfigModule
+ {
+     Q_OBJECT
++    Q_PROPERTY(HotspotClientsModel *clients READ clients CONSTANT)
+ public:
+     HotspotSettings(QObject *parent, const KPluginMetaData &metaData)
+         : KQuickConfigModule(parent, metaData)
++        , m_clients(new HotspotClientsModel(this))
+     {
+         setButtons({});
+     }
++
++    HotspotClientsModel *clients() const
++    {
++        return m_clients;
++    }
++
++    Q_INVOKABLE void copyText(const QString &text)
++    {
++        QGuiApplication::clipboard()->setText(text);
++    }
++
++private:
++    HotspotClientsModel *const m_clients;
+ };
+ 
+ K_PLUGIN_CLASS_WITH_JSON(HotspotSettings, "kcm_mobile_hotspot.json")
+diff --git a/kcms/kcm_hotspot/org.kde.plasmanetworkmanagement.hotspot.actions b/kcms/kcm_hotspot/org.kde.plasmanetworkmanagement.hotspot.actions
+new file mode 100644
+index 000000000..64e37b42d
+--- /dev/null
++++ b/kcms/kcm_hotspot/org.kde.plasmanetworkmanagement.hotspot.actions
+@@ -0,0 +1,15 @@
++# SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++# SPDX-License-Identifier: LGPL-2.0-or-later
++
++[Domain]
++Name=Plasma Networks
++Name[de]=Plasma-Netzwerke
++Icon=network-wireless-hotspot
++
++[org.kde.plasmanetworkmanagement.hotspot.clients]
++Name=Show the devices connected to the hotspot
++Name[de]=Mit dem Hotspot verbundene Geräte anzeigen
++Description=Authentication is required to show the names and addresses of the devices connected to the hotspot
++Description[de]=Für Namen und Adressen der mit dem Hotspot verbundenen Geräte ist eine Authentifizierung erforderlich
++Policy=yes
++PolicyInactive=no
+diff --git a/kcms/kcm_hotspot/ui/DevicesPage.qml b/kcms/kcm_hotspot/ui/DevicesPage.qml
+new file mode 100644
+index 000000000..2ccf44343
+--- /dev/null
++++ b/kcms/kcm_hotspot/ui/DevicesPage.qml
+@@ -0,0 +1,145 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++// SPDX-License-Identifier: LGPL-2.0-or-later
++
++import QtQuick
++import QtQuick.Layouts
++import QtQuick.Controls as Controls
++
++import org.kde.kirigami as Kirigami
++import org.kde.kcmutils
++import org.kde.kirigamiaddons.formcard as FormCard
++
++FormCard.FormCardPage {
++    id: root
++
++    readonly property bool hotspotActive: kcm.clients.interfaceName.length > 0
++
++    title: i18nc("@title:window", "Connected Devices")
++
++    // signal strength, addresses and names are only read while somebody looks at them
++    Binding {
++        target: kcm.clients
++        property: "detailed"
++        value: true
++        when: root.visible && Qt.application.state === Qt.ApplicationActive
++        restoreMode: Binding.RestoreValue
++    }
++
++    // the names come from the devices: always as plain text
++    component PlainLabel: Controls.Label {
++        Layout.fillWidth: true
++        textFormat: Text.PlainText
++        elide: Text.ElideRight
++        Accessible.ignored: true
++    }
++
++    FormCard.FormCard {
++        Layout.topMargin: Kirigami.Units.gridUnit
++        visible: deviceRepeater.count > 0
++
++        Repeater {
++            id: deviceRepeater
++            model: kcm.clients
++
++            delegate: FormCard.AbstractFormDelegate {
++                id: deviceItem
++
++                required property int index
++                required property string name
++                required property string address
++                required property string hardwareAddress
++                required property int signalStrength
++
++                readonly property string displayName: name.length > 0 ? name : i18n("Unknown device")
++                readonly property string displayAddress: address.length > 0 ? address : i18n("No IP address")
++
++                Accessible.role: Accessible.Button
++                Accessible.name: [displayName, displayAddress, hardwareAddress].join(", ")
++
++                onClicked: copyDialogComponent.createObject(root, {
++                    address: deviceItem.address,
++                    hardwareAddress: deviceItem.hardwareAddress
++                }).open()
++
++                contentItem: RowLayout {
++                    spacing: Kirigami.Units.largeSpacing
++
++                    ColumnLayout {
++                        Layout.fillWidth: true
++                        spacing: 0
++
++                        PlainLabel {
++                            text: deviceItem.displayName
++                        }
++                        PlainLabel {
++                            text: deviceItem.displayAddress
++                            color: Kirigami.Theme.disabledTextColor
++                        }
++                        PlainLabel {
++                            text: deviceItem.hardwareAddress
++                            color: Kirigami.Theme.disabledTextColor
++                        }
++                    }
++
++                    Kirigami.Icon {
++                        visible: deviceItem.signalStrength >= 0
++                        source: "network-wireless-connected-" + ["00", "25", "50", "75", "100"][Math.round(deviceItem.signalStrength / 25)]
++                        implicitWidth: Kirigami.Units.iconSizes.smallMedium
++                        implicitHeight: Kirigami.Units.iconSizes.smallMedium
++                    }
++                    Controls.Label {
++                        visible: deviceItem.signalStrength >= 0
++                        text: i18nc("signal strength in percent", "%1%", deviceItem.signalStrength)
++                        textFormat: Text.PlainText
++                        color: Kirigami.Theme.disabledTextColor
++                    }
++                }
++
++                FormCard.FormDelegateSeparator {
++                    anchors.top: parent.top
++                    anchors.left: parent.left
++                    anchors.right: parent.right
++                    visible: deviceItem.index > 0
++                }
++            }
++        }
++    }
++
++    FormCard.FormCard {
++        Layout.topMargin: Kirigami.Units.gridUnit
++        visible: deviceRepeater.count === 0
++
++        FormCard.FormPlaceholderMessageDelegate {
++            icon.name: "network-wireless-hotspot"
++            text: root.hotspotActive ? i18n("No connected devices") : i18n("The hotspot is off")
++        }
++    }
++
++    Component {
++        id: copyDialogComponent
++
++        Kirigami.MenuDialog {
++            id: copyDialog
++
++            required property string address
++            required property string hardwareAddress
++
++            title: i18nc("@title:window", "Copy")
++            onClosed: destroy()
++
++            actions: [
++                Kirigami.Action {
++                    icon.name: "edit-copy-symbolic"
++                    text: i18n("IP address %1", copyDialog.address)
++                    visible: copyDialog.address.length > 0
++                    onTriggered: kcm.copyText(copyDialog.address)
++                },
++                Kirigami.Action {
++                    icon.name: "edit-copy-symbolic"
++                    text: i18n("MAC address %1", copyDialog.hardwareAddress)
++                    onTriggered: kcm.copyText(copyDialog.hardwareAddress)
++                }
++            ]
++        }
++    }
++}
+diff --git a/kcms/kcm_hotspot/ui/main.qml b/kcms/kcm_hotspot/ui/main.qml
+index d355b999e..c2f8dbf4e 100644
+--- a/kcms/kcm_hotspot/ui/main.qml
++++ b/kcms/kcm_hotspot/ui/main.qml
+@@ -28,6 +28,12 @@ SimpleKCM {
+             id: wirelessStatus
+         },
+ 
++        Binding {
++            target: kcm.clients
++            property: "interfaceName"
++            value: handler.hotspotInterface
++        },
++
+         Kirigami.PromptDialog {
+             id: hotspotDialog
+             title: i18n("Configure Hotspot")
+@@ -89,6 +95,17 @@ SimpleKCM {
+                     }
+                 }
+             }
++
++            FormCard.FormDelegateSeparator {
++                visible: devicesButton.visible
++            }
++
++            FormCard.FormButtonDelegate {
++                id: devicesButton
++                visible: hotspotToggle.checked && kcm.clients.interfaceName.length > 0
++                text: kcm.clients.count >= 0 ? i18n("Connected devices: %1", kcm.clients.count) : i18n("Connected devices")
++                onClicked: kcm.push("DevicesPage.qml")
++            }
+         }
+ 
+         FormCard.FormHeader {
+@@ -119,6 +136,36 @@ SimpleKCM {
+                 text: i18n("Configure")
+                 onClicked: hotspotDialog.open()
+             }
++
++            FormCard.FormDelegateSeparator {}
++
++            FormCard.FormComboBoxDelegate {
++                id: idleTimeoutBox
++
++                readonly property int timeout: PlasmaNM.Configuration.hotspotIdleTimeout
++
++                text: i18n("Turn off without connected devices")
++                description: i18n("Not while the phone is charging.")
++                textRole: "text"
++                valueRole: "value"
++                model: {
++                    const options = [
++                        { value: 600, text: i18np("After %1 minute", "After %1 minutes", 10) },
++                        { value: 1800, text: i18np("After %1 minute", "After %1 minutes", 30) },
++                        { value: 0, text: i18nc("the hotspot never turns off by itself", "Never") }
++                    ];
++                    if (!options.some(option => option.value === timeout)) {
++                        // set in the configuration file
++                        options.push({ value: timeout, text: i18np("After %1 second", "After %1 seconds", timeout) });
++                    }
++                    return options;
++                }
++                currentIndex: model.findIndex(option => option.value === timeout)
++                onActivated: index => {
++                    PlasmaNM.Configuration.hotspotIdleTimeout = model[index].value;
++                    currentIndex = Qt.binding(() => model.findIndex(option => option.value === timeout));
++                }
++            }
+         }
+     }
+ }

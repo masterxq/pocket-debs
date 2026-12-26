@@ -1,0 +1,746 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 01:36:47 +0100
+Subject: [PATCH] libs: library with the devices connected to the hotspot
+Description:
+ NetworkManager does not tell which devices use an access point. The new
+ static library reads the stations of an interface from nl80211, reports
+ changes with the address through its events, and parses the lease file of dnsmasq and the
+ neighbour table for addresses and names. Names are chosen by the devices:
+ control characters are removed and the length is limited.
+ .
+ The stations are read in a thread, one reading at a time: some drivers ask
+ the firmware for every station and answer after seconds. Whether a station is
+ authorized stays unknown when the driver does not report it.
+Forwarded: no
+License: as the patched files, new files as stated in them
+Last-Update: 2026-12-26
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 440980c15..8503c6137 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -57,6 +57,7 @@ if(BUILD_OPENCONNECT)
+ endif()
+ 
+ find_package(KF6 ${KF6_MIN_VERSION} REQUIRED
++    Auth
+     ColorScheme
+     Completion
+     Config
+@@ -102,6 +103,7 @@ set_package_properties(KF6QuickCharts PROPERTIES
+ find_package(OpenSSL REQUIRED)
+ 
+ pkg_check_modules(NETWORKMANAGER IMPORTED_TARGET libnm>1.4.0 REQUIRED)
++pkg_check_modules(LIBNL_GENL IMPORTED_TARGET libnl-genl-3.0 REQUIRED)
+ pkg_check_modules(MOBILEBROADBANDPROVIDERINFO mobile-broadband-provider-info)
+ pkg_get_variable(BROADBANDPROVIDER_DATABASE mobile-broadband-provider-info database)
+ 
+diff --git a/libs/CMakeLists.txt b/libs/CMakeLists.txt
+index c60bd7b0e..4c6540b0a 100644
+--- a/libs/CMakeLists.txt
++++ b/libs/CMakeLists.txt
+@@ -82,3 +82,4 @@ install(TARGETS plasmanm_internal ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
+ 
+ add_subdirectory(editor)
+ add_subdirectory(cellular)
++add_subdirectory(hotspot)
+diff --git a/libs/hotspot/CMakeLists.txt b/libs/hotspot/CMakeLists.txt
+new file mode 100644
+index 000000000..9d74c0754
+--- /dev/null
++++ b/libs/hotspot/CMakeLists.txt
+@@ -0,0 +1,23 @@
++# SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++# SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++
++# The devices connected to the hotspot: shared by the kded module, the settings module and its helper
++add_library(plasmanm_hotspot STATIC
++    hotspotleases.cpp
++    hotspotleases.h
++    hotspotstations.cpp
++    hotspotstations.h
++)
++
++set_target_properties(plasmanm_hotspot PROPERTIES POSITION_INDEPENDENT_CODE ON)
++
++target_include_directories(plasmanm_hotspot PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
++
++target_link_libraries(plasmanm_hotspot
++PUBLIC
++    Qt::Core
++PRIVATE
++    PkgConfig::LIBNL_GENL
++)
++
++ecm_qt_declare_logging_category(plasmanm_hotspot HEADER plasma_nm_hotspot.h IDENTIFIER PLASMA_NM_HOTSPOT_LOG CATEGORY_NAME org.kde.plasma.nm.hotspot DESCRIPTION "Plasma NM (hotspot)" EXPORT PLASMANM)
+diff --git a/libs/hotspot/hotspotleases.cpp b/libs/hotspot/hotspotleases.cpp
+new file mode 100644
+index 000000000..1350ee7b2
+--- /dev/null
++++ b/libs/hotspot/hotspotleases.cpp
+@@ -0,0 +1,102 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#include "hotspotleases.h"
++
++#include <QList>
++
++#include <arpa/inet.h>
++
++constexpr int MAX_NAME_LENGTH = 64;
++
++namespace
++{
++bool isHardwareAddress(const QByteArray &text)
++{
++    return text.size() == 17 && QByteArray::fromHex(text).size() == 6;
++}
++
++bool isAddress(const QByteArray &text)
++{
++    in_addr address;
++    return inet_pton(AF_INET, text.constData(), &address) == 1;
++}
++}
++
++QHash<QString, HotspotLease> HotspotLeases::parseLeaseFile(const QByteArray &content, qint64 now)
++{
++    // <end of the lease> <hardware address> <address> <name or *> <client id or *>
++    QHash<QString, HotspotLease> leases;
++    for (const QByteArray &line : content.split('\n')) {
++        const QList<QByteArray> fields = line.simplified().split(' ');
++        if (fields.size() < 4) {
++            continue;
++        }
++        bool ok = false;
++        const qint64 end = fields.at(0).toLongLong(&ok);
++        // 0: a lease without end
++        if (!ok || (end != 0 && end <= now) || !isHardwareAddress(fields.at(1))) {
++            continue;
++        }
++        if (!isAddress(fields.at(2))) {
++            continue;
++        }
++        HotspotLease lease;
++        lease.address = QString::fromLatin1(fields.at(2));
++        if (fields.at(3) != "*") {
++            lease.name = cleanName(QString::fromUtf8(fields.at(3)));
++        }
++        leases.insert(QString::fromLatin1(fields.at(1).toUpper()), lease);
++    }
++    return leases;
++}
++
++QHash<QString, QString> HotspotLeases::parseNeighbours(const QByteArray &content, const QString &interfaceName)
++{
++    // IP address  HW type  Flags  HW address  Mask  Device
++    constexpr int ATF_COM = 0x2;
++    QHash<QString, QString> neighbours;
++    for (const QByteArray &line : content.split('\n')) {
++        const QList<QByteArray> fields = line.simplified().split(' ');
++        if (fields.size() != 6 || QString::fromLocal8Bit(fields.at(5)) != interfaceName || !isHardwareAddress(fields.at(3)) || !isAddress(fields.at(0))) {
++            continue;
++        }
++        if (!(fields.at(2).toInt(nullptr, 16) & ATF_COM)) {
++            continue;
++        }
++        neighbours.insert(QString::fromLatin1(fields.at(3).toUpper()), QString::fromLatin1(fields.at(0)));
++    }
++    return neighbours;
++}
++
++QString HotspotLeases::cleanName(const QString &name)
++{
++    QString clean;
++    for (const char32_t character : name.toUcs4()) {
++        switch (QChar::category(character)) {
++        case QChar::Other_Control:
++        case QChar::Other_Format:
++        case QChar::Other_Surrogate:
++        case QChar::Other_PrivateUse:
++        case QChar::Other_NotAssigned:
++        case QChar::Separator_Line:
++        case QChar::Separator_Paragraph:
++            clean += u' ';
++            break;
++        default:
++            clean += QChar::fromUcs4(character);
++        }
++    }
++    clean = clean.simplified();
++    if (clean.size() > MAX_NAME_LENGTH) {
++        clean.truncate(MAX_NAME_LENGTH - 1);
++        if (clean.back().isHighSurrogate()) {
++            clean.chop(1);
++        }
++        clean += u'…';
++    }
++    return clean;
++}
+diff --git a/libs/hotspot/hotspotleases.h b/libs/hotspot/hotspotleases.h
+new file mode 100644
+index 000000000..c5168f25c
+--- /dev/null
++++ b/libs/hotspot/hotspotleases.h
+@@ -0,0 +1,42 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#ifndef PLASMA_NM_HOTSPOT_LEASES_H
++#define PLASMA_NM_HOTSPOT_LEASES_H
++
++#include <QByteArray>
++#include <QHash>
++#include <QString>
++
++/**
++ * What is known about a device of the hotspot apart from its connection
++ */
++struct HotspotLease {
++    QString address;
++    // as the device calls itself, empty if it did not tell
++    QString name;
++};
++
++namespace HotspotLeases
++{
++/**
++ * The leases of a lease file of dnsmasq by hardware address (upper case); leases that ended before now (seconds
++ * since the epoch) are left out.
++ */
++QHash<QString, HotspotLease> parseLeaseFile(const QByteArray &content, qint64 now);
++
++/**
++ * The IPv4 addresses of the neighbour table in the format of /proc/net/arp by hardware address (upper case)
++ */
++QHash<QString, QString> parseNeighbours(const QByteArray &content, const QString &interfaceName);
++
++/**
++ * A name a device gave itself as one line of plain text: no control or formatting characters, limited length
++ */
++QString cleanName(const QString &name);
++}
++
++#endif // PLASMA_NM_HOTSPOT_LEASES_H
+diff --git a/libs/hotspot/hotspotstations.cpp b/libs/hotspot/hotspotstations.cpp
+new file mode 100644
+index 000000000..9ff353903
+--- /dev/null
++++ b/libs/hotspot/hotspotstations.cpp
+@@ -0,0 +1,297 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#include "hotspotstations.h"
++#include "plasma_nm_hotspot.h"
++
++#include <QFile>
++#include <QFuture>
++#include <QPromise>
++#include <QSocketNotifier>
++#include <QThreadPool>
++
++#include <cstring>
++#include <linux/nl80211.h>
++#include <net/if.h>
++#include <netlink/genl/ctrl.h>
++#include <netlink/genl/genl.h>
++#include <netlink/netlink.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <utility>
++
++namespace
++{
++struct MessageDeleter {
++    void operator()(nl_msg *message) const
++    {
++        nlmsg_free(message);
++    }
++};
++
++nl_sock *openSocket()
++{
++    nl_sock *socket = nl_socket_alloc();
++    if (!socket) {
++        return nullptr;
++    }
++    if (genl_connect(socket) < 0) {
++        nl_socket_free(socket);
++        return nullptr;
++    }
++    return socket;
++}
++
++bool parse(nl_msg *message, nlattr **attributes)
++{
++    auto header = static_cast<genlmsghdr *>(nlmsg_data(nlmsg_hdr(message)));
++    return nla_parse(attributes, NL80211_ATTR_MAX, genlmsg_attrdata(header, 0), genlmsg_attrlen(header, 0), nullptr) >= 0;
++}
++
++/**
++ * Sends a dump request and calls valid for every message of the answer; false on any error, also one the kernel
++ * reports.
++ */
++bool dump(quint8 command, unsigned int interfaceIndex, nl_recvmsg_msg_cb_t valid, void *argument)
++{
++    std::unique_ptr<nl_sock, void (*)(nl_sock *)> socket(openSocket(), &nl_socket_free);
++    if (!socket) {
++        return false;
++    }
++    // Only for an answer that never comes: the kernel asks the driver while the request is sent, which has no limit
++    const timeval timeout{2, 0};
++    setsockopt(nl_socket_get_fd(socket.get()), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
++
++    const int family = genl_ctrl_resolve(socket.get(), NL80211_GENL_NAME);
++    if (family < 0) {
++        return false;
++    }
++
++    std::unique_ptr<nl_msg, MessageDeleter> message(nlmsg_alloc());
++    if (!message || !genlmsg_put(message.get(), NL_AUTO_PORT, NL_AUTO_SEQ, family, 0, NLM_F_DUMP, command, 0)) {
++        return false;
++    }
++    if (interfaceIndex != 0 && nla_put_u32(message.get(), NL80211_ATTR_IFINDEX, interfaceIndex) < 0) {
++        return false;
++    }
++
++    // a failed dump ends like a complete one, only with the error as payload of the last message
++    int error = 0;
++    nl_socket_modify_cb(
++        socket.get(),
++        NL_CB_FINISH,
++        NL_CB_CUSTOM,
++        [](nl_msg *message, void *argument) -> int {
++            if (nlmsg_datalen(nlmsg_hdr(message)) >= int(sizeof(int))) {
++                *static_cast<int *>(argument) = *static_cast<int *>(nlmsg_data(nlmsg_hdr(message)));
++            }
++            return NL_STOP;
++        },
++        &error);
++    nl_socket_modify_cb(socket.get(), NL_CB_VALID, NL_CB_CUSTOM, valid, argument);
++    if (nl_send_auto(socket.get(), message.get()) < 0) {
++        return false;
++    }
++    // returns after the end of the dump
++    const int result = nl_recvmsgs_default(socket.get());
++    if (result < 0 || error < 0) {
++        qCDebug(PLASMA_NM_HOTSPOT_LOG) << "nl80211 command" << command << "failed:" << (result < 0 ? nl_geterror(result) : strerror(-error));
++        return false;
++    }
++    return true;
++}
++
++QString hardwareAddressOf(nlattr *attribute)
++{
++    const QByteArray address(static_cast<const char *>(nla_data(attribute)), 6);
++    return QString::fromLatin1(address.toHex(':').toUpper());
++}
++
++int onStation(nl_msg *message, void *argument)
++{
++    auto stations = static_cast<QList<HotspotStation> *>(argument);
++
++    nlattr *attributes[NL80211_ATTR_MAX + 1];
++    if (!parse(message, attributes) || !attributes[NL80211_ATTR_MAC] || nla_len(attributes[NL80211_ATTR_MAC]) != 6) {
++        return NL_SKIP;
++    }
++
++    HotspotStation station;
++    station.hardwareAddress = hardwareAddressOf(attributes[NL80211_ATTR_MAC]);
++
++    nlattr *info[NL80211_STA_INFO_MAX + 1];
++    if (attributes[NL80211_ATTR_STA_INFO] && nla_parse_nested(info, NL80211_STA_INFO_MAX, attributes[NL80211_ATTR_STA_INFO], nullptr) >= 0) {
++        nlattr *signal = info[NL80211_STA_INFO_SIGNAL_AVG] ? info[NL80211_STA_INFO_SIGNAL_AVG] : info[NL80211_STA_INFO_SIGNAL];
++        if (signal && nla_len(signal) >= 1) {
++            const int dBm = static_cast<qint8>(nla_get_u8(signal));
++            // 0 is a missing value of the driver
++            if (dBm < 0) {
++                station.signal = dBm;
++            }
++        }
++        nlattr *flags = info[NL80211_STA_INFO_STA_FLAGS];
++        if (flags && nla_len(flags) >= int(sizeof(nl80211_sta_flag_update))) {
++            const auto update = static_cast<const nl80211_sta_flag_update *>(nla_data(flags));
++            constexpr quint32 authorized = 1U << NL80211_STA_FLAG_AUTHORIZED;
++            if (update->mask & authorized) {
++                station.authorized = (update->set & authorized) != 0;
++            }
++        }
++    }
++
++    stations->append(station);
++    return NL_OK;
++}
++
++int onInterface(nl_msg *message, void *argument)
++{
++    nlattr *attributes[NL80211_ATTR_MAX + 1];
++    if (parse(message, attributes) && attributes[NL80211_ATTR_IFNAME] && attributes[NL80211_ATTR_IFTYPE]
++        && nla_get_u32(attributes[NL80211_ATTR_IFTYPE]) == NL80211_IFTYPE_AP) {
++        static_cast<QStringList *>(argument)->append(QString::fromLocal8Bit(nla_get_string(attributes[NL80211_ATTR_IFNAME])));
++    }
++    return NL_OK;
++}
++}
++
++void HotspotStations::SocketDeleter::operator()(nl_sock *socket) const
++{
++    nl_socket_free(socket);
++}
++
++HotspotStations::HotspotStations(QObject *parent, const Reader &reader)
++    : QObject(parent)
++    , m_reader(reader)
++{
++}
++
++HotspotStations::~HotspotStations() = default;
++
++std::optional<QList<HotspotStation>> HotspotStations::read(const QString &interfaceName)
++{
++    const unsigned int index = if_nametoindex(QFile::encodeName(interfaceName).constData());
++    if (index == 0) {
++        return std::nullopt;
++    }
++    QList<HotspotStation> stations;
++    if (!dump(NL80211_CMD_GET_STATION, index, &onStation, &stations)) {
++        return std::nullopt;
++    }
++    return stations;
++}
++
++void HotspotStations::refresh()
++{
++    if (m_reading) {
++        m_readAgain = true;
++        return;
++    }
++    if (m_interfaceName.isEmpty()) {
++        return;
++    }
++
++    m_reading = true;
++    auto promise = std::make_shared<QPromise<HotspotReading>>();
++    promise->future().then(this, [this, interfaceName = m_interfaceName](const HotspotReading &reading) {
++        m_reading = false;
++        if (std::exchange(m_readAgain, false)) {
++            refresh();
++        }
++        if (interfaceName == m_interfaceName) {
++            Q_EMIT finished(reading);
++        }
++    });
++    QThreadPool::globalInstance()->start([promise, reader = m_reader, interfaceName = m_interfaceName]() {
++        promise->start();
++        const auto startedAt = std::chrono::steady_clock::now();
++        promise->addResult(HotspotReading{.stations = reader(interfaceName), .startedAt = startedAt});
++        promise->finish();
++    });
++}
++
++QStringList HotspotStations::accessPointInterfaces()
++{
++    QStringList interfaces;
++    dump(NL80211_CMD_GET_INTERFACE, 0, &onInterface, &interfaces);
++    return interfaces;
++}
++
++QString HotspotStations::interfaceName() const
++{
++    return m_interfaceName;
++}
++
++void HotspotStations::setInterfaceName(const QString &interfaceName)
++{
++    if (m_interfaceName == interfaceName) {
++        return;
++    }
++    m_interfaceName = interfaceName;
++    m_notifier.reset();
++    m_socket.reset();
++    m_events.clear();
++    if (interfaceName.isEmpty()) {
++        return;
++    }
++
++    m_socket.reset(openSocket());
++    if (!m_socket) {
++        qCWarning(PLASMA_NM_HOTSPOT_LOG) << "No netlink socket for the devices of the hotspot";
++        return;
++    }
++    const int group = genl_ctrl_resolve_grp(m_socket.get(), NL80211_GENL_NAME, NL80211_MULTICAST_GROUP_MLME);
++    if (group < 0 || nl_socket_add_membership(m_socket.get(), group) < 0) {
++        qCWarning(PLASMA_NM_HOTSPOT_LOG) << "No events for the devices of the hotspot";
++        m_socket.reset();
++        return;
++    }
++
++    nl_socket_disable_seq_check(m_socket.get());
++    nl_socket_modify_cb(
++        m_socket.get(),
++        NL_CB_VALID,
++        NL_CB_CUSTOM,
++        [](nl_msg *message, void *argument) -> int {
++            auto self = static_cast<HotspotStations *>(argument);
++            const quint8 command = static_cast<genlmsghdr *>(nlmsg_data(nlmsg_hdr(message)))->cmd;
++            nlattr *attributes[NL80211_ATTR_MAX + 1];
++            // the interface may be created again under the same name while the hotspot starts
++            if ((command == NL80211_CMD_NEW_STATION || command == NL80211_CMD_DEL_STATION) && parse(message, attributes) && attributes[NL80211_ATTR_IFINDEX]
++                && attributes[NL80211_ATTR_MAC] && nla_len(attributes[NL80211_ATTR_MAC]) == 6
++                && nla_get_u32(attributes[NL80211_ATTR_IFINDEX]) == if_nametoindex(QFile::encodeName(self->m_interfaceName).constData())) {
++                self->m_events.append({command == NL80211_CMD_NEW_STATION, hardwareAddressOf(attributes[NL80211_ATTR_MAC])});
++            }
++            return NL_OK;
++        },
++        this);
++    nl_socket_set_nonblocking(m_socket.get());
++    m_notifier = std::make_unique<QSocketNotifier>(nl_socket_get_fd(m_socket.get()), QSocketNotifier::Read);
++    connect(m_notifier.get(), &QSocketNotifier::activated, this, &HotspotStations::onEvents);
++}
++
++void HotspotStations::onEvents()
++{
++    int result;
++    do {
++        result = nl_recvmsgs_default(m_socket.get());
++    } while (result >= 0);
++    // The slots may set another interface, which replaces the socket
++    const QList<Event> events = std::exchange(m_events, {});
++    for (const Event &event : events) {
++        if (event.added) {
++            Q_EMIT stationAdded(event.hardwareAddress);
++        } else {
++            Q_EMIT stationRemoved(event.hardwareAddress);
++        }
++    }
++    if (result != -NLE_AGAIN) {
++        // the receive buffer was full
++        qCDebug(PLASMA_NM_HOTSPOT_LOG) << "Receiving events failed:" << nl_geterror(result);
++        Q_EMIT eventsLost();
++    }
++}
++
++#include "moc_hotspotstations.cpp"
+diff --git a/libs/hotspot/hotspotstations.h b/libs/hotspot/hotspotstations.h
+new file mode 100644
+index 000000000..987edbdec
+--- /dev/null
++++ b/libs/hotspot/hotspotstations.h
+@@ -0,0 +1,109 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#ifndef PLASMA_NM_HOTSPOT_STATIONS_H
++#define PLASMA_NM_HOTSPOT_STATIONS_H
++
++#include <QList>
++#include <QObject>
++#include <QStringList>
++
++#include <chrono>
++#include <functional>
++#include <memory>
++#include <optional>
++
++struct nl_sock;
++class QSocketNotifier;
++
++struct HotspotStation {
++    // upper case, separated by colons
++    QString hardwareAddress;
++    // dBm
++    std::optional<int> signal;
++    // Whether the key exchange is finished; not every driver reports it
++    std::optional<bool> authorized;
++};
++
++struct HotspotReading {
++    // nothing if they cannot be read (no such interface, or a driver without a list of stations)
++    std::optional<QList<HotspotStation>> stations;
++    std::chrono::steady_clock::time_point startedAt;
++};
++
++/**
++ * The stations of an access point interface, from nl80211. Reading needs no privileges.
++ */
++class HotspotStations : public QObject
++{
++    Q_OBJECT
++
++public:
++    using Reader = std::function<std::optional<QList<HotspotStation>>(const QString &)>;
++
++    /**
++     * reader is called in another thread.
++     */
++    explicit HotspotStations(QObject *parent = nullptr, const Reader &reader = &HotspotStations::read);
++    ~HotspotStations() override;
++
++    /**
++     * The stations of the interface now, or nothing if they cannot be read (no such interface, or a driver
++     * without a list of stations). Blocks as long as the driver takes, which may be many seconds.
++     */
++    static std::optional<QList<HotspotStation>> read(const QString &interfaceName);
++
++    /**
++     * The interfaces that are access points now
++     */
++    static QStringList accessPointInterfaces();
++
++    /**
++     * The interface to watch, empty for none
++     */
++    void setInterfaceName(const QString &interfaceName);
++    QString interfaceName() const;
++
++    /**
++     * Reads the stations of the interface in the background, one reading at a time. A call during a reading starts
++     * another one after it.
++     */
++    void refresh();
++
++Q_SIGNALS:
++    /**
++     * Events of the kernel. A driver may still list a station for a moment after stationRemoved().
++     */
++    void stationAdded(const QString &hardwareAddress);
++    void stationRemoved(const QString &hardwareAddress);
++    /**
++     * Events were lost
++     */
++    void eventsLost();
++    void finished(const HotspotReading &reading);
++
++private:
++    void onEvents();
++
++    struct Event {
++        bool added;
++        QString hardwareAddress;
++    };
++
++    struct SocketDeleter {
++        void operator()(nl_sock *socket) const;
++    };
++
++    QString m_interfaceName;
++    std::unique_ptr<nl_sock, SocketDeleter> m_socket;
++    std::unique_ptr<QSocketNotifier> m_notifier;
++    QList<Event> m_events;
++    const Reader m_reader;
++    bool m_reading = false;
++    bool m_readAgain = false;
++};
++
++#endif // PLASMA_NM_HOTSPOT_STATIONS_H
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 29c729d78..d4af53e85 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -23,6 +23,11 @@ ecm_add_test(
+     LINK_LIBRARIES Qt::Test plasmanm_editor
+ )
+ 
++ecm_add_test(
++    hotspotleasestest.cpp
++    LINK_LIBRARIES Qt::Test plasmanm_hotspot
++)
++
+ add_test(NAME kcm_cellular_network_smoketest COMMAND kcmshell6 --smoke-test kcm_cellular_network)
+ set_tests_properties(kcm_cellular_network_smoketest PROPERTIES
+     ENVIRONMENT_MODIFICATION QT_PLUGIN_PATH=path_list_prepend:${CMAKE_BINARY_DIR}/bin
+diff --git a/tests/hotspotleasestest.cpp b/tests/hotspotleasestest.cpp
+new file mode 100644
+index 000000000..9b520c934
+--- /dev/null
++++ b/tests/hotspotleasestest.cpp
+@@ -0,0 +1,75 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++#include "hotspotleases.h"
++
++#include <QTest>
++
++using namespace Qt::StringLiterals;
++
++class HotspotLeasesTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void leaseFile()
++    {
++        const QByteArray content =
++            "2000 02:00:00:00:00:aa 10.42.0.10 notebook 01:02:00:00:00:00:aa\n"
++            "2000 02:00:00:00:00:0b 10.42.0.11 * *\n"
++            "1000 02:00:00:00:00:0c 10.42.0.12 ended *\n"
++            "0 02:00:00:00:00:0d 10.42.0.13 forever *\n"
++            "2000 nonsense 10.42.0.14 name *\n"
++            "2000 02:00:00:00:00:0e nonsense name *\n"
++            "duid 00:01:00:01\n"
++            "\n"
++            "2000 02:00:00";
++        const auto leases = HotspotLeases::parseLeaseFile(content, 1500);
++        QCOMPARE(leases.size(), 3);
++        QCOMPARE(leases.value(u"02:00:00:00:00:AA"_s).address, u"10.42.0.10"_s);
++        QCOMPARE(leases.value(u"02:00:00:00:00:AA"_s).name, u"notebook"_s);
++        QCOMPARE(leases.value(u"02:00:00:00:00:0B"_s).address, u"10.42.0.11"_s);
++        QVERIFY(leases.value(u"02:00:00:00:00:0B"_s).name.isEmpty());
++        QCOMPARE(leases.value(u"02:00:00:00:00:0D"_s).name, u"forever"_s);
++    }
++
++    void neighbours()
++    {
++        const QByteArray content =
++            "IP address       HW type     Flags       HW address            Mask     Device\n"
++            "10.42.0.20       0x1         0x2         02:00:00:00:00:aa     *        ap0\n"
++            "10.42.0.21       0x1         0x0         02:00:00:00:00:bb     *        ap0\n"
++            "192.168.1.1      0x1         0x2         02:00:00:00:00:cc     *        wlan0\n";
++        const auto neighbours = HotspotLeases::parseNeighbours(content, u"ap0"_s);
++        QCOMPARE(neighbours.size(), 1);
++        QCOMPARE(neighbours.value(u"02:00:00:00:00:AA"_s), u"10.42.0.20"_s);
++    }
++
++    void cleanName_data()
++    {
++        QTest::addColumn<QString>("name");
++        QTest::addColumn<QString>("expected");
++        QTest::newRow("plain") << u"Max' Phone"_s << u"Max' Phone"_s;
++        QTest::newRow("controls") << u"a\nb\tc\u0007"_s << u"a b c"_s;
++        QTest::newRow("direction") << u"a\u202egnp.exe"_s << u"a gnp.exe"_s;
++        QTest::newRow("only controls") << u"\n\u200b"_s << QString();
++        // markup stays as it is, the views show plain text
++        QTest::newRow("markup") << u"<b>x</b>"_s << u"<b>x</b>"_s;
++        QTest::newRow("long") << QString(200, u'a') << QString(63, u'a') + u'…';
++        QTest::newRow("long, pair at the end") << QString(62, u'a') + u"\U0001F600\U0001F600"_s << QString(62, u'a') + u'…';
++    }
++
++    void cleanName()
++    {
++        QFETCH(QString, name);
++        QFETCH(QString, expected);
++        QCOMPARE(HotspotLeases::cleanName(name), expected);
++    }
++};
++
++QTEST_GUILESS_MAIN(HotspotLeasesTest)
++
++#include "hotspotleasestest.moc"
