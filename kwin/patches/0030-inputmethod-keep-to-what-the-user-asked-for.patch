@@ -1,0 +1,570 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 01:46:18 +0100
+Subject: [PATCH] inputmethod: keep to what the user asked for when text input changes
+Description:
+ - A panel request for the next text field survives when the client enables
+   text input later than the input method stays active, for up to a second.
+ - Text and keys that the input method sends after its text field lost the
+   focus no longer reach the application as key presses.
+ - A panel closed by the user stays closed, also if the input method keeps
+   it mapped over several activations. Closing is told from the late answer
+   to a deactivation by the time the panel was visible.
+ - Another window that has text input enabled does not inherit the panel.
+ - text-input-v2 clients no longer learn of a visible panel that was never
+   shown.
+Author: masterxq
+Forwarded: no
+License: GPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-26
+---
+diff --git a/autotests/integration/inputmethod_test.cpp b/autotests/integration/inputmethod_test.cpp
+index c5b3b097c..e706491d4 100644
+--- a/autotests/integration/inputmethod_test.cpp
++++ b/autotests/integration/inputmethod_test.cpp
+@@ -82,6 +82,12 @@ private Q_SLOTS:
+     void testSwitchTextFieldV2();
+     void testPanelHiddenByInputMethod();
+     void testShowBeforeEnableWithMappedPanel();
++    void testShowBeforeLateEnable_data();
++    void testShowBeforeLateEnable();
++    void testCommitAfterDisable();
++    void testCloseMappedPanel();
++    void testSwitchToWindowWithEnabledTextInput();
++    void testPanelStateWithoutShow();
+     void testModifierForwarding();
+     void testFakeEventFallback();
+     void testOverlayPositioning_data();
+@@ -100,6 +106,22 @@ private:
+     }
+ };
+ 
++// The Wayland connections are flushed when the event loop blocks, which QTRY_* does not do.
++static bool waitUntil(const auto &condition, int timeout = 5000)
++{
++    QElapsedTimer timer;
++    timer.start();
++    while (!condition()) {
++        if (timer.hasExpired(timeout)) {
++            return false;
++        }
++        QEventLoop loop;
++        QTimer::singleShot(10, &loop, &QEventLoop::quit);
++        loop.exec();
++    }
++    return true;
++}
++
+ void InputMethodTest::initTestCase()
+ {
+     QDBusConnection::sessionBus().registerService(QStringLiteral("org.kde.kwin.testvirtualkeyboard"));
+@@ -265,21 +287,6 @@ void InputMethodTest::testRotateWhileOpen()
+     // rotated back after the keyboard was hidden.
+     QFETCH(bool, hideWhileRotated);
+ 
+-    // The Wayland connections are flushed when the event loop blocks, which QTRY_* does not do.
+-    const auto waitUntil = [](const auto &condition, int timeout = 5000) {
+-        QElapsedTimer timer;
+-        timer.start();
+-        while (!condition()) {
+-            if (timer.hasExpired(timeout)) {
+-                return false;
+-            }
+-            QEventLoop loop;
+-            QTimer::singleShot(10, &loop, &QEventLoop::quit);
+-            loop.exec();
+-        }
+-        return true;
+-    };
+-
+     LogicalOutput *output = workspace()->outputs().front();
+     const auto rotate = [output](OutputTransform::Kind transform) {
+         OutputConfiguration config;
+@@ -966,7 +973,8 @@ void InputMethodTest::testPanelHiddenByInputMethod()
+     QVERIFY(panelChangedSpy.wait());
+     QTRY_VERIFY(kwinApp()->inputMethod()->isVisible());
+ 
+-    // The input method unmaps its panel, the text input stays enabled.
++    // The user looks at the panel and closes it: the input method unmaps it, the text input stays enabled.
++    QTest::qWait(600);
+     auto panelSurface = Test::inputPanelSurface();
+     QVERIFY(panelSurface);
+     panelSurface->attachBuffer((wl_buffer *)nullptr);
+@@ -1046,6 +1054,224 @@ void InputMethodTest::testShowBeforeEnableWithMappedPanel()
+     QVERIFY(Test::waitForWindowClosed(window));
+ }
+ 
++void InputMethodTest::testShowBeforeLateEnable_data()
++{
++    QTest::addColumn<int>("delay");
++    QTest::addColumn<bool>("shown");
++    QTest::addRow("slow client") << 150 << true;
++    QTest::addRow("unrelated enable") << 1300 << false;
++}
++
++void InputMethodTest::testShowBeforeLateEnable()
++{
++    // This test verifies that a panel request for the next text field survives when the client takes
++    // longer to enable text input than the input method stays active, but does not wait forever.
++    QFETCH(int, delay);
++    QFETCH(bool, shown);
++    touchNow();
++    QVERIFY(!kwinApp()->inputMethod()->isActive());
++
++    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
++    std::unique_ptr<Test::XdgToplevel> shellSurface(Test::createXdgToplevelSurface(surface.get()));
++    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(1280, 1024), Qt::red);
++    QVERIFY(window);
++    QVERIFY(window->isActive());
++    std::unique_ptr<KWayland::Client::TextInput> textInput(Test::waylandTextInputManager()->createTextInput(Test::waylandSeat()));
++    textInput->showInputPanel();
++    textInput->enable(surface.get());
++    QVERIFY(waitUntil([&]() {
++        return kwinApp()->inputMethod()->isVisible();
++    }));
++    QTest::qWait(200);
++
++    QSignalSpy activeSpy(kwinApp()->inputMethod(), &InputMethod::activeChanged);
++    textInput->showInputPanel();
++    textInput->disable(surface.get());
++    QVERIFY(activeSpy.wait());
++    QVERIFY(!kwinApp()->inputMethod()->isActive());
++    QVERIFY(!kwinApp()->inputMethod()->isVisible());
++    QTest::qWait(delay);
++    textInput->enable(surface.get());
++    QVERIFY(activeSpy.wait());
++    QVERIFY(kwinApp()->inputMethod()->isActive());
++    if (shown) {
++        QVERIFY(waitUntil([&]() {
++        return kwinApp()->inputMethod()->isVisible();
++    }));
++    } else {
++        QTest::qWait(200);
++        QVERIFY(!kwinApp()->inputMethod()->isVisible());
++    }
++
++    shellSurface.reset();
++    QVERIFY(Test::waitForWindowClosed(window));
++}
++
++void InputMethodTest::testCommitAfterDisable()
++{
++    // This test verifies that text the input method commits right after the text field lost the focus
++    // does not reach the application as key presses.
++    touchNow();
++    QVERIFY(!kwinApp()->inputMethod()->isActive());
++
++    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
++    std::unique_ptr<Test::XdgToplevel> shellSurface(Test::createXdgToplevelSurface(surface.get()));
++    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(1280, 1024), Qt::red);
++    QVERIFY(window);
++    QVERIFY(window->isActive());
++    std::unique_ptr<KWayland::Client::TextInput> textInput(Test::waylandTextInputManager()->createTextInput(Test::waylandSeat()));
++    textInput->showInputPanel();
++    textInput->enable(surface.get());
++    QVERIFY(waitUntil([&]() {
++        return kwinApp()->inputMethod()->isVisible();
++    }));
++    QVERIFY(Test::inputMethod()->context());
++
++    auto keyboard = new Test::SimpleKeyboard(window);
++    textInput->disable(surface.get());
++    zwp_input_method_context_v1_commit_string(Test::inputMethod()->context(), 0, "abc");
++    zwp_input_method_context_v1_keysym(Test::inputMethod()->context(), 0, 0, XKB_KEY_d, WL_KEYBOARD_KEY_STATE_PRESSED, 0);
++    QVERIFY(Test::waylandSync());
++    // still waiting for the next text field
++    QVERIFY(kwinApp()->inputMethod()->isActive());
++    QVERIFY(waitUntil([&]() {
++        return !kwinApp()->inputMethod()->isActive();
++    }));
++    QVERIFY(Test::waylandSync());
++    QCOMPARE(keyboard->receviedText(), QString());
++
++    shellSurface.reset();
++    QVERIFY(Test::waitForWindowClosed(window));
++}
++
++void InputMethodTest::testCloseMappedPanel()
++{
++    // This test verifies that a panel the input method keeps mapped over several activations stays
++    // closed when the user closes it, also if the input method maps it again on its own.
++    touchNow();
++    QVERIFY(!kwinApp()->inputMethod()->isActive());
++
++    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
++    std::unique_ptr<Test::XdgToplevel> shellSurface(Test::createXdgToplevelSurface(surface.get()));
++    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(1280, 1024), Qt::red);
++    QVERIFY(window);
++    QVERIFY(window->isActive());
++    std::unique_ptr<KWayland::Client::TextInput> textInput(Test::waylandTextInputManager()->createTextInput(Test::waylandSeat()));
++    Test::inputMethod()->setKeepPanelOnDeactivate(true);
++    QSignalSpy activeSpy(kwinApp()->inputMethod(), &InputMethod::activeChanged);
++    textInput->enable(surface.get());
++    QVERIFY(waitUntil([&]() {
++        return kwinApp()->inputMethod()->panel() && kwinApp()->inputMethod()->panel()->surface()->isMapped();
++    }));
++    activeSpy.clear();
++    textInput->disable(surface.get());
++    QVERIFY(activeSpy.wait());
++    textInput->showInputPanel();
++    textInput->enable(surface.get());
++    QVERIFY(waitUntil([&]() {
++        return kwinApp()->inputMethod()->isVisible();
++    }));
++
++    // The user looks at the panel and closes it.
++    QTest::qWait(600);
++    auto panelSurface = Test::inputPanelSurface();
++    panelSurface->attachBuffer((wl_buffer *)nullptr);
++    panelSurface->commit();
++    QVERIFY(waitUntil([&]() {
++        return !kwinApp()->inputMethod()->isVisible();
++    }));
++    QVERIFY(kwinApp()->inputMethod()->isActive());
++    Test::render(panelSurface, QSize(1280, 400), Qt::blue);
++    QVERIFY(Test::waylandSync());
++    QTest::qWait(100);
++    QVERIFY(!kwinApp()->inputMethod()->isVisible());
++
++    textInput->showInputPanel();
++    QVERIFY(waitUntil([&]() {
++        return kwinApp()->inputMethod()->isVisible();
++    }));
++    Test::inputMethod()->setKeepPanelOnDeactivate(false);
++
++    shellSurface.reset();
++    QVERIFY(Test::waitForWindowClosed(window));
++}
++
++void InputMethodTest::testSwitchToWindowWithEnabledTextInput()
++{
++    // This test verifies that the panel does not stay for another window that has text input enabled
++    // but did not ask for the panel.
++    touchNow();
++    QVERIFY(!kwinApp()->inputMethod()->isActive());
++
++    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
++    std::unique_ptr<Test::XdgToplevel> shellSurface(Test::createXdgToplevelSurface(surface.get()));
++    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(1280, 1024), Qt::red);
++    QVERIFY(window);
++    QVERIFY(window->isActive());
++    std::unique_ptr<KWayland::Client::TextInput> textInput(Test::waylandTextInputManager()->createTextInput(Test::waylandSeat()));
++    std::unique_ptr<KWayland::Client::Surface> otherSurface(Test::createSurface());
++    std::unique_ptr<Test::XdgToplevel> otherShellSurface(Test::createXdgToplevelSurface(otherSurface.get()));
++    Window *other = Test::renderAndWaitForShown(otherSurface.get(), QSize(1280, 1024), Qt::green);
++    QVERIFY(other);
++    textInput->enable(otherSurface.get());
++    textInput->enable(surface.get());
++    QVERIFY(Test::waylandSync());
++
++    workspace()->activateWindow(window);
++    QVERIFY(waitUntil([&]() {
++        return kwinApp()->inputMethod()->isActive();
++    }));
++    textInput->showInputPanel();
++    QVERIFY(waitUntil([&]() {
++        return kwinApp()->inputMethod()->isVisible();
++    }));
++
++    QSignalSpy activateSpy(Test::inputMethod(), &Test::MockInputMethod::activate);
++    workspace()->activateWindow(other);
++    QCOMPARE(kwinApp()->inputMethod()->activeWindow(), other);
++    QVERIFY(kwinApp()->inputMethod()->isActive());
++    QVERIFY(!kwinApp()->inputMethod()->isVisible());
++    QVERIFY(activateSpy.wait());
++    QTest::qWait(100);
++    QVERIFY(!kwinApp()->inputMethod()->isVisible());
++
++    otherShellSurface.reset();
++    QVERIFY(Test::waitForWindowClosed(other));
++
++    shellSurface.reset();
++    QVERIFY(Test::waitForWindowClosed(window));
++}
++
++void InputMethodTest::testPanelStateWithoutShow()
++{
++    // This test verifies that the client does not learn of a visible panel that was never shown.
++    touchNow();
++    QVERIFY(!kwinApp()->inputMethod()->isActive());
++
++    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
++    std::unique_ptr<Test::XdgToplevel> shellSurface(Test::createXdgToplevelSurface(surface.get()));
++    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(1280, 1024), Qt::red);
++    QVERIFY(window);
++    QVERIFY(window->isActive());
++    std::unique_ptr<KWayland::Client::TextInput> textInput(Test::waylandTextInputManager()->createTextInput(Test::waylandSeat()));
++    textInput->enable(surface.get());
++    QVERIFY(waitUntil([&]() {
++        return kwinApp()->inputMethod()->panel() && kwinApp()->inputMethod()->panel()->surface()->isMapped();
++    }));
++    QVERIFY(Test::waylandSync());
++    QTest::qWait(100);
++    QVERIFY(!kwinApp()->inputMethod()->isVisible());
++    QVERIFY(!textInput->isInputPanelVisible());
++
++    textInput->showInputPanel();
++    QVERIFY(waitUntil([&]() {
++        return textInput->isInputPanelVisible();
++    }));
++
++    shellSurface.reset();
++    QVERIFY(Test::waitForWindowClosed(window));
++}
++
+ void InputMethodTest::testModifierForwarding()
+ {
+     QVERIFY(Test::waitForWaylandKeyboard());
+diff --git a/src/inputmethod.cpp b/src/inputmethod.cpp
+index 8ce2adfe1..536e0bdac 100644
+--- a/src/inputmethod.cpp
++++ b/src/inputmethod.cpp
+@@ -52,9 +52,18 @@
+ #include <unistd.h>
+ #include <xkbcommon/xkbcommon-keysyms.h>
+ 
++using namespace std::chrono_literals;
++
+ namespace KWin
+ {
+ 
++// How long a disabled text input stays active, waiting for the client to enable it for another field.
++static constexpr auto s_deactivateDelay = 50ms;
++// How long a request for the panel that came without an input method context waits for one.
++static constexpr auto s_showRequestLifetime = 1s;
++// A panel that goes away sooner after it was shown was not closed by the user.
++static constexpr auto s_minimumVisibleDuration = 500ms;
++
+ InputMethod::InputMethod()
+ {
+     m_internalContext = new InternalInputMethodContext(this);
+@@ -99,7 +108,7 @@ void InputMethod::init()
+     qCDebug(KWIN_VIRTUALKEYBOARD) << "Registering the DBus interface";
+ 
+     m_deactivateTimer.setSingleShot(true);
+-    m_deactivateTimer.setInterval(50);
++    m_deactivateTimer.setInterval(s_deactivateDelay);
+     connect(&m_deactivateTimer, &QTimer::timeout, this, &InputMethod::deactivateIfStillDisabled);
+ 
+     connect(input()->touch(), &TouchInputRedirection::sequenceEnded, this, [this]() {
+@@ -147,7 +156,17 @@ void InputMethod::init()
+ void InputMethod::show()
+ {
+     m_shouldShowPanel = true;
++    m_showRequested.start();
++    showPanel();
++}
+ 
++bool InputMethod::showRequestedWithin(std::chrono::milliseconds interval) const
++{
++    return m_showRequested.isValid() && !m_showRequested.hasExpired(interval.count());
++}
++
++void InputMethod::showPanel()
++{
+     if (!isActive()) {
+         refreshActive();
+         if (!isActive()) {
+@@ -274,7 +293,10 @@ void InputMethod::setActive(bool active)
+     if (active) {
+         if (!wasActive) {
+             waylandServer()->inputMethod()->sendActivate();
+-            ++m_activation;
++            if (!showRequestedWithin(s_showRequestLifetime)) {
++                // The request belongs to something the user did a while ago.
++                m_shouldShowPanel = false;
++            }
+         }
+         adoptInputMethodContext();
+         if (!wasActive && m_shouldShowPanel && m_panel && !m_panel->wasUnmapped()) {
+@@ -309,7 +331,6 @@ void InputMethod::setPanel(InputPanelV1Window *panel)
+     }
+ 
+     m_panel = panel;
+-    m_panelActivation = m_activation;
+     connect(m_panel, &Window::closed, this, [this]() {
+         handlePanelHiddenByInputMethod();
+         m_panel.clear();
+@@ -318,15 +339,31 @@ void InputMethod::setPanel(InputPanelV1Window *panel)
+     });
+     connect(m_panel->surface(), &SurfaceInterface::unmapped, this, &InputMethod::handlePanelHiddenByInputMethod);
+     connect(m_panel, &Window::frameGeometryChanged, this, &InputMethod::updateInputPanelState);
++    connect(m_panel, &Window::hiddenChanged, this, &InputMethod::updatePanelVisibleDuration);
++    connect(m_panel, &Window::readyForPaintingChanged, this, &InputMethod::updatePanelVisibleDuration);
++    updatePanelVisibleDuration();
+     connect(m_panel, &Window::hiddenChanged, this, &InputMethod::updateInputPanelState);
+     connect(m_panel, &Window::hiddenChanged, this, &InputMethod::visibleChanged);
++    connect(m_panel, &Window::readyForPaintingChanged, this, &InputMethod::updateInputPanelState);
+     connect(m_panel, &Window::readyForPaintingChanged, this, &InputMethod::visibleChanged);
+     Q_EMIT visibleChanged();
+     updateInputPanelState();
+     Q_EMIT panelChanged();
+ 
+     if (m_shouldShowPanel) {
+-        show();
++        showPanel();
++    }
++}
++
++void InputMethod::updatePanelVisibleDuration()
++{
++    if (isVisible()) {
++        if (!m_visibleSince.isValid()) {
++            m_visibleSince.start();
++        }
++    } else if (m_visibleSince.isValid()) {
++        m_visibleDuration = std::chrono::milliseconds(m_visibleSince.elapsed());
++        m_visibleSince.invalidate();
+     }
+ }
+ 
+@@ -343,8 +380,15 @@ void InputMethod::handlePanelHiddenByInputMethod()
+         // never shown, e.g. the input method replaced the surface while starting up
+         return;
+     }
+-    if (!isActive() || m_panelActivation != m_activation) {
+-        // hidden in response to a deactivation, or a panel of an earlier activation
++    if (!isActive()) {
++        // hidden in response to a deactivation
++        return;
++    }
++    updatePanelVisibleDuration();
++    const auto visibleDuration = m_visibleSince.isValid() ? std::chrono::milliseconds(m_visibleSince.elapsed()) : m_visibleDuration;
++    if (visibleDuration < s_minimumVisibleDuration) {
++        // Probably the late response to a deactivation: the input method was activated again before it
++        // took away its panel. It maps the panel for the new activation next.
+         return;
+     }
+     m_shouldShowPanel = false;
+@@ -474,6 +518,7 @@ void InputMethod::deactivateAfterBatch()
+     // requests: a client may flush its connection between the two (Qt Quick when a delegate passes
+     // the focus on to an inner text field).
+     m_disablePending = true;
++    m_disabledWindow = waylandServer()->findWindow(waylandServer()->seat()->focusedTextInputSurface());
+     m_deactivateTimer.start();
+ }
+ 
+@@ -483,17 +528,29 @@ void InputMethod::deactivateIfStillDisabled()
+         return;
+     }
+     m_disablePending = false;
++    // A client asks for the panel, disables the old field and enables the new one. If the enable takes
++    // longer the input method is deactivated in between, but the request belongs to the new field: it
++    // came shortly before the disable or after it.
++    const bool keepRequest = m_shouldShowPanel && showRequestedWithin(2 * s_deactivateDelay);
+     refreshActive();
++    if (keepRequest && !isActive()) {
++        m_shouldShowPanel = true;
++    }
+     updateInputPanelState();
+ }
+ 
+ bool InputMethod::takeFieldChange()
+ {
+-    // Text input enabled again in the batch that disabled it: the focus moved to another text field
+-    // of the same client. The input method stays active, but its state belongs to the old field.
++    // Text input enabled again shortly after it was disabled: the focus moved to another text field
++    // of the same window. The input method stays active, but its state belongs to the old field.
+     const bool fieldChange = m_disablePending && isActive();
+     m_disablePending = false;
+     m_deactivateTimer.stop();
++    if (fieldChange && m_disabledWindow != waylandServer()->findWindow(waylandServer()->seat()->focusedTextInputSurface())) {
++        // Another window whose text input was still enabled got the focus: it did not ask for the panel.
++        setActive(false);
++        return false;
++    }
+     return fieldChange;
+ }
+ 
+@@ -593,6 +650,11 @@ void InputMethod::keysymReceived(quint32 serial, quint32 time, quint32 sym, Keyb
+         return;
+     }
+ 
++    if (m_disablePending) {
++        // meant for the text field that just lost the focus
++        return;
++    }
++
+     if (state == KeyboardKeyState::Pressed) {
+         forwardKeySym(sym);
+         // reset any modifiers to the actual state
+@@ -622,6 +684,10 @@ void InputMethod::commitString(quint32 serial, const QString &text)
+     } else if (m_internalContext->isEnabled()) {
+         m_internalContext->handlePreeditText({}, 0, 0);
+         m_internalContext->handleCommitString(text);
++    } else if (m_disablePending) {
++        // The text was meant for the field that just lost the focus. The application does support text
++        // input, it must not get the text as key presses for whatever has the focus now.
++        return;
+     } else {
+         // The application has no way of communicating with the input method.
+         // So instead, try to convert what we get from the input method into
+@@ -930,7 +996,7 @@ void InputMethod::updateInputPanelState()
+     if (!t) {
+         return;
+     }
+-    t->setInputPanelState(m_panel && m_panel->isShown(), overlap.toRect());
++    t->setInputPanelState(isVisible(), overlap.toRect());
+ }
+ 
+ void InputMethod::setInputMethodCommand(const QString &command)
+@@ -1083,6 +1149,8 @@ bool InputMethod::activeClientSupportsTextInput() const
+ 
+ void InputMethod::forceActivate()
+ {
++    m_disablePending = false;
++    m_deactivateTimer.stop();
+     setActive(true);
+     show();
+ }
+diff --git a/src/inputmethod.h b/src/inputmethod.h
+index b834d9a47..e77735297 100644
+--- a/src/inputmethod.h
++++ b/src/inputmethod.h
+@@ -12,10 +12,12 @@
+ #include "wayland/textinput_v2.h"
+ 
+ #include <QObject>
++#include <QElapsedTimer>
+ #include <QPointer>
+ #include <QTimer>
+ 
+ #include <utility>
++#include <chrono>
+ #include <vector>
+ 
+ class QProcess;
+@@ -131,7 +133,10 @@ private:
+     void startInputMethod();
+     void stopInputMethod();
+     void setTrackedWindow(Window *trackedWindow);
++    void showPanel();
++    bool showRequestedWithin(std::chrono::milliseconds interval) const;
+     void handlePanelHiddenByInputMethod();
++    void updatePanelVisibleDuration();
+     void installKeyboardGrab(InputMethodGrabV1 *keyboardGrab);
+     void updateModifiersMap(const QByteArray &modifiers);
+ 
+@@ -159,6 +164,8 @@ private:
+     // text input was disabled in the current batch of client requests, the deactivation is still pending
+     bool m_disablePending = false;
+     QTimer m_deactivateTimer;
++    // the window whose text input was disabled
++    QPointer<Window> m_disabledWindow;
+ 
+     VirtualKeyboardVisibility m_virtualKeyboardVisibility = VirtualKeyboardVisibility::NonMouseInput;
+     quint32 m_serial = 0;
+@@ -175,9 +182,11 @@ private:
+     bool m_hasPendingModifiers = false;
+     bool m_activeClientSupportsTextInput = false;
+     bool m_shouldShowPanel = false;
+-    // counts activations of the input method; the panel remembers the activation it was created in
+-    quint32 m_activation = 0;
+-    quint32 m_panelActivation = 0;
++    // when text input last asked for the panel
++    QElapsedTimer m_showRequested;
++    // how long the panel is visible, or was before it was hidden
++    QElapsedTimer m_visibleSince;
++    std::chrono::milliseconds m_visibleDuration = std::chrono::milliseconds::zero();
+     // the tracked window keeps the area of a hidden panel until the touch sequence on it ends
+     bool m_keyboardGeometryHeld = false;
+ };
