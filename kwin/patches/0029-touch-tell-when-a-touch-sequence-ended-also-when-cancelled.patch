@@ -1,0 +1,210 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 01:46:18 +0100
+Subject: [PATCH] touch: tell when a touch sequence ended, also when it was cancelled
+Description:
+ The input method kept the keyboard geometry while a finger was down and
+ released it on the last touch up it saw through an event spy. A cancelled
+ touch does not reach the spies, so the window kept the size next to a
+ keyboard that was already closed.
+Author: masterxq
+Forwarded: no
+License: GPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-26
+---
+diff --git a/autotests/integration/inputmethod_test.cpp b/autotests/integration/inputmethod_test.cpp
+index b6b2558cf..c5b3b097c 100644
+--- a/autotests/integration/inputmethod_test.cpp
++++ b/autotests/integration/inputmethod_test.cpp
+@@ -64,6 +64,8 @@ private Q_SLOTS:
+     void cleanup();
+ 
+     void testOpenClose();
++    void testHideWhileTouching_data();
++    void testHideWhileTouching();
+     void testRotateWhileOpen_data();
+     void testRotateWhileOpen();
+     void testEnableDisableV3();
+@@ -198,6 +200,57 @@ void InputMethodTest::testOpenClose()
+     QVERIFY(Test::waitForWindowClosed(window));
+ }
+ 
++void InputMethodTest::testHideWhileTouching_data()
++{
++    QTest::addColumn<bool>("cancel");
++
++    QTest::addRow("released") << false;
++    QTest::addRow("cancelled") << true;
++}
++
++void InputMethodTest::testHideWhileTouching()
++{
++    // The window gets the area of a hidden keyboard back at the end of the touch sequence.
++    QFETCH(bool, cancel);
++
++    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
++    std::unique_ptr<Test::XdgToplevel> shellSurface(Test::createXdgToplevelSurface(surface.get()));
++    Window *window = Test::renderAndWaitForShown(surface.get(), QSize(1280, 1024), Qt::red);
++    QVERIFY(window);
++    QSignalSpy toplevelConfigureRequestedSpy(shellSurface.get(), &Test::XdgToplevel::configureRequested);
++    QSignalSpy surfaceConfigureRequestedSpy(shellSurface->xdgSurface(), &Test::XdgSurface::configureRequested);
++    QVERIFY(surfaceConfigureRequestedSpy.wait());
++
++    std::unique_ptr<KWayland::Client::TextInput> textInput(Test::waylandTextInputManager()->createTextInput(Test::waylandSeat()));
++    touchNow();
++    textInput->enable(surface.get());
++    textInput->showInputPanel();
++    QVERIFY(surfaceConfigureRequestedSpy.wait());
++    QVERIFY(kwinApp()->inputMethod()->isVisible());
++    QVERIFY(toplevelConfigureRequestedSpy.last().first().value<QSize>().height() < 1024);
++    QSignalSpy frameGeometryChangedSpy(window, &Window::frameGeometryChanged);
++    shellSurface->xdgSurface()->ack_configure(surfaceConfigureRequestedSpy.last().first().value<quint32>());
++    Test::render(surface.get(), toplevelConfigureRequestedSpy.last().first().value<QSize>(), Qt::red);
++    QVERIFY(frameGeometryChangedSpy.wait());
++
++    Test::touchDown(1, QPointF(100, 100), 100000);
++    QSignalSpy visibleChangedSpy(kwinApp()->inputMethod(), &InputMethod::visibleChanged);
++    textInput->hideInputPanel();
++    QVERIFY(visibleChangedSpy.wait());
++    QVERIFY(!kwinApp()->inputMethod()->isVisible());
++    QVERIFY(window->moveResizeGeometry().height() < 1024);
++
++    if (cancel) {
++        Test::touchCancel();
++    } else {
++        Test::touchUp(1, 100001);
++    }
++    QCOMPARE(window->moveResizeGeometry().height(), 1024);
++
++    shellSurface.reset();
++    QVERIFY(Test::waitForWindowClosed(window));
++}
++
+ void InputMethodTest::testRotateWhileOpen_data()
+ {
+     QTest::addColumn<bool>("hideWhileRotated");
+diff --git a/src/inputmethod.cpp b/src/inputmethod.cpp
+index 99aa7a396..8ce2adfe1 100644
+--- a/src/inputmethod.cpp
++++ b/src/inputmethod.cpp
+@@ -12,7 +12,6 @@
+ 
+ #include "effect/effecthandler.h"
+ #include "input.h"
+-#include "input_event_spy.h"
+ #include "inputpanelv1window.h"
+ #include "keyboard_input.h"
+ #include "utils/common.h"
+@@ -79,31 +78,8 @@ InputMethod::InputMethod()
+     }
+ }
+ 
+-class InputMethodTouchSpy : public InputEventSpy
+-{
+-public:
+-    explicit InputMethodTouchSpy(InputMethod *inputMethod)
+-        : m_inputMethod(inputMethod)
+-    {
+-    }
+-
+-    void touchUp(TouchUpEvent *event) override
+-    {
+-        if (m_inputMethod->m_keyboardGeometryHeld && input()->touch()->touchPointCount() == 0) {
+-            // after the client got the touch up
+-            QMetaObject::invokeMethod(m_inputMethod, &InputMethod::updateInputPanelState, Qt::QueuedConnection);
+-        }
+-    }
+-
+-private:
+-    InputMethod *const m_inputMethod;
+-};
+-
+ InputMethod::~InputMethod()
+ {
+-    if (m_touchSpy) {
+-        input()->uninstallInputEventSpy(m_touchSpy.get());
+-    }
+     stopInputMethod();
+ }
+ 
+@@ -126,8 +102,11 @@ void InputMethod::init()
+     m_deactivateTimer.setInterval(50);
+     connect(&m_deactivateTimer, &QTimer::timeout, this, &InputMethod::deactivateIfStillDisabled);
+ 
+-    m_touchSpy = std::make_unique<InputMethodTouchSpy>(this);
+-    input()->installInputEventSpy(m_touchSpy.get());
++    connect(input()->touch(), &TouchInputRedirection::sequenceEnded, this, [this]() {
++        if (m_keyboardGeometryHeld) {
++            updateInputPanelState();
++        }
++    });
+ 
+     new TextInputManagerV2Interface(waylandServer()->display(), this);
+     new TextInputManagerV3Interface(waylandServer()->display(), this);
+diff --git a/src/inputmethod.h b/src/inputmethod.h
+index 88a6c5412..b834d9a47 100644
+--- a/src/inputmethod.h
++++ b/src/inputmethod.h
+@@ -15,7 +15,6 @@
+ #include <QPointer>
+ #include <QTimer>
+ 
+-#include <memory>
+ #include <utility>
+ #include <vector>
+ 
+@@ -28,7 +27,6 @@ class Window;
+ class InputPanelV1Window;
+ class InputMethodGrabV1;
+ class InternalInputMethodContext;
+-class InputMethodTouchSpy;
+ 
+ /**
+  * This class implements the zwp_input_method_unstable_v1, which is currently used to provide
+@@ -182,9 +180,6 @@ private:
+     quint32 m_panelActivation = 0;
+     // the tracked window keeps the area of a hidden panel until the touch sequence on it ends
+     bool m_keyboardGeometryHeld = false;
+-    std::unique_ptr<InputMethodTouchSpy> m_touchSpy;
+-
+-    friend class InputMethodTouchSpy;
+ };
+ 
+ }
+diff --git a/src/touch_input.cpp b/src/touch_input.cpp
+index fd40250cf..41f254c23 100644
+--- a/src/touch_input.cpp
++++ b/src/touch_input.cpp
+@@ -160,6 +160,7 @@ void TouchInputRedirection::processUp(qint32 id, std::chrono::microseconds time,
+     m_windowUpdatedInCycle = false;
+     if (m_activeTouchPoints.count() == 0) {
+         update();
++        Q_EMIT sequenceEnded();
+     }
+ }
+ 
+@@ -198,6 +199,7 @@ void TouchInputRedirection::cancel()
+     if (!m_activeTouchPoints.isEmpty()) {
+         m_activeTouchPoints.clear();
+         input()->processFilters(&InputEventFilter::touchCancel);
++        Q_EMIT sequenceEnded();
+     }
+ }
+ 
+diff --git a/src/touch_input.h b/src/touch_input.h
+index c13c420cf..b57ab9b1d 100644
+--- a/src/touch_input.h
++++ b/src/touch_input.h
+@@ -66,6 +66,13 @@ public:
+         return m_activeTouchPoints.count();
+     }
+ 
++Q_SIGNALS:
++    /**
++     * The last touch point was released or the touch sequence was cancelled. The clients have been
++     * told about it already.
++     */
++    void sequenceEnded();
++
+ private:
+     void cleanupDecoration(Decoration::DecoratedWindowImpl *old, Decoration::DecoratedWindowImpl *now) override;
+ 
