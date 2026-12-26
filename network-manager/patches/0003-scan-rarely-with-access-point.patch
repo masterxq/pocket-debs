@@ -1,0 +1,133 @@
+Description: Search rarely for WLANs while an access point runs
+ A disconnected WLAN device searches periodically: every few seconds at first,
+ every two minutes later on. Often another device of the same radio runs an
+ access point at that time (a phone's hotspot on its own interface next to the
+ client interface). Each search leaves the channel of the access point; its
+ clients see latency spikes of up to 200 ms and lose up to half of the
+ throughput.
+ .
+ While another WLAN device is active in access point mode, the periodic
+ interval now starts at 30 seconds and grows quickly to 5 minutes. The first
+ search after losing a connection still starts at once, and known networks are
+ still joined automatically when a search finds them. Requested searches (e.g.
+ an open list of networks) are not affected. When the access point stops, the
+ device searches at once and returns to the normal intervals.
+Author: pocket-debs
+Forwarded: no
+License: GPL-2.0-or-later
+---
+diff --git a/src/core/devices/wifi/nm-device-wifi.c b/src/core/devices/wifi/nm-device-wifi.c
+index b836c1e..5891ccc 100644
+--- a/src/core/devices/wifi/nm-device-wifi.c
++++ b/src/core/devices/wifi/nm-device-wifi.c
+@@ -41,6 +41,7 @@
+ #include "nm-wifi-common.h"
+ #include "libnm-core-intern/nm-core-internal.h"
+ #include "nm-config.h"
++#include "nm-manager.h"
+ 
+ #define _NMLOG_DEVICE_TYPE NMDeviceWifi
+ #include "devices/nm-device-logging.h"
+@@ -49,6 +50,10 @@
+ #define SCAN_INTERVAL_SEC_STEP 20
+ #define SCAN_INTERVAL_SEC_MAX  120
+ 
++/* While another device runs an access point. */
++#define SCAN_INTERVAL_AP_SEC_MIN 30
++#define SCAN_INTERVAL_AP_SEC_MAX 300
++
+ #define SCAN_EXTRA_DELAY_MSEC 500
+ 
+ #define SCAN_RAND_MAC_ADDRESS_EXPIRE_SEC (5 * 60)
+@@ -126,7 +131,7 @@ typedef struct {
+ 
+     guint32 rate;
+ 
+-    guint8 scan_periodic_interval_sec;
++    guint16 scan_periodic_interval_sec;
+ 
+     bool enabled : 1; /* rfkilled or not */
+     bool scan_is_scanning : 1;
+@@ -499,6 +504,49 @@ _scan_notify_is_scanning(NMDeviceWifi *self)
+     return TRUE;
+ }
+ 
++/* A scan leaves the channel, and usually the radio is shared with the access
++ * point of the other device: its clients see latency spikes and lost throughput. */
++static gboolean
++_scan_disturbs_ap(NMDeviceWifi *self)
++{
++    NMDevice    *candidate;
++    const CList *tmp_lst;
++
++    nm_manager_for_each_device (NM_MANAGER_GET, candidate, tmp_lst) {
++        if (candidate == NM_DEVICE(self) || !NM_IS_DEVICE_WIFI(candidate))
++            continue;
++        if (nm_device_get_state(candidate) == NM_DEVICE_STATE_ACTIVATED
++            && NM_DEVICE_WIFI_GET_PRIVATE(candidate)->mode == _NM_802_11_MODE_AP)
++            return TRUE;
++    }
++    return FALSE;
++}
++
++/* The access point on this device is gone: the others need not wait for the
++ * end of their long scan interval. */
++static void
++_scan_restart_others(NMDeviceWifi *self)
++{
++    NMDevice    *candidate;
++    const CList *tmp_lst;
++
++    nm_manager_for_each_device (NM_MANAGER_GET, candidate, tmp_lst) {
++        NMDeviceWifiPrivate *priv;
++
++        if (candidate == NM_DEVICE(self) || !NM_IS_DEVICE_WIFI(candidate))
++            continue;
++
++        priv = NM_DEVICE_WIFI_GET_PRIVATE(candidate);
++        if (!priv->scan_periodic_allowed)
++            continue;
++
++        priv->scan_periodic_interval_sec = 0;
++        priv->scan_periodic_next_msec    = 0;
++        nm_clear_g_source_inst(&priv->scan_kickoff_timeout_source);
++        _scan_kickoff(NM_DEVICE_WIFI(candidate));
++    }
++}
++
+ static gboolean
+ _scan_notify_allowed(NMDeviceWifi *self, NMTernary do_kickoff)
+ {
+@@ -1857,10 +1905,17 @@ _scan_kickoff(NMDeviceWifi *self)
+             return;
+         }
+ 
+-        priv->scan_periodic_interval_sec =
+-            NM_CLAMP(((int) priv->scan_periodic_interval_sec) * 3 / 2,
+-                     SCAN_INTERVAL_SEC_MIN,
+-                     SCAN_INTERVAL_SEC_MAX);
++        if (_scan_disturbs_ap(self)) {
++            priv->scan_periodic_interval_sec =
++                NM_CLAMP(((int) priv->scan_periodic_interval_sec) * 3,
++                         SCAN_INTERVAL_AP_SEC_MIN,
++                         SCAN_INTERVAL_AP_SEC_MAX);
++        } else {
++            priv->scan_periodic_interval_sec =
++                NM_CLAMP(((int) priv->scan_periodic_interval_sec) * 3 / 2,
++                         SCAN_INTERVAL_SEC_MIN,
++                         SCAN_INTERVAL_SEC_MAX);
++        }
+         priv->scan_periodic_next_msec = now_msec + 1000 * priv->scan_periodic_interval_sec;
+     }
+ 
+@@ -3679,6 +3734,10 @@ device_state_changed(NMDevice           *device,
+     if (new_state > NM_DEVICE_STATE_ACTIVATED)
+         wifi_secrets_cancel(self);
+ 
++    if (old_state == NM_DEVICE_STATE_ACTIVATED && new_state != NM_DEVICE_STATE_ACTIVATED
++        && priv->mode == _NM_802_11_MODE_AP)
++        _scan_restart_others(self);
++
+     if (new_state <= NM_DEVICE_STATE_UNAVAILABLE) {
+         /* Clean up the supplicant interface because in these states the
+          * device cannot be used.
