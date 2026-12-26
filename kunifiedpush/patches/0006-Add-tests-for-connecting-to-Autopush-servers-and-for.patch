@@ -1,0 +1,673 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 16:15:12 +0100
+Subject: [PATCH] Add tests for connecting to Autopush servers and for reconnecting
+Description:
+ .
+Forwarded: no
+License: LGPL-2.0-or-later (as the patched files; new files the same)
+Last-Update: 2026-12-25
+---
+ autotests/CMakeLists.txt       |   2 +
+ autotests/autopushtest.cpp     | 396 +++++++++++++++++++++++++++++++++++++++++
+ autotests/mockautopushserver.h | 238 +++++++++++++++++++++++++
+ 3 files changed, 636 insertions(+)
+
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index 1e35f7b..e07d75e 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -12,6 +12,8 @@ if (NOT KUNIFIEDPUSH_CLIENT_ONLY)
+     ecm_add_test(connectortest.cpp ${dbus_srcs} TEST_NAME connectortest LINK_LIBRARIES Qt::Test KUnifiedPush KUnifiedPushDistributor)
+     ecm_add_test(serversenteventsstreamtest.cpp LINK_LIBRARIES Qt::Test KUnifiedPushDistributor)
+ 
++    ecm_add_test(autopushtest.cpp mockautopushserver.h TEST_NAME autopushtest LINK_LIBRARIES Qt::Test KUnifiedPushDistributor)
++
+     ecm_add_test(contentencryptortest.cpp LINK_LIBRARIES Qt::Test KUnifiedPushNotifier KUnifiedPush)
+     ecm_add_test(vapidtest.cpp LINK_LIBRARIES Qt::Test KUnifiedPushNotifier)
+ 
+diff --git a/autotests/autopushtest.cpp b/autotests/autopushtest.cpp
+new file mode 100644
+index 0000000..932bef0
+--- /dev/null
++++ b/autotests/autopushtest.cpp
+@@ -0,0 +1,396 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "mockautopushserver.h"
++
++#include "../src/distributor/autopushprovider.h"
++#include "../src/distributor/distributor.h"
++
++#include <QNetworkInformation>
++#include <QSettings>
++#include <QSignalSpy>
++#include <QTemporaryDir>
++#include <QTest>
++
++using namespace Qt::Literals;
++using namespace std::chrono_literals;
++using namespace KUnifiedPush;
++
++class AutopushTest : public QObject
++{
++    Q_OBJECT
++private:
++    QTemporaryDir m_config;
++
++    static std::unique_ptr<AutopushProvider> provider(const MockAutopushServer &server)
++    {
++        QSettings settings;
++        settings.beginGroup("Autopush"_L1);
++        settings.setValue("Url"_L1, server.url());
++        auto p = std::make_unique<AutopushProvider>();
++        if (!p->loadSettings(settings)) {
++            qFatal("invalid settings");
++        }
++        return p;
++    }
++
++    static std::unique_ptr<Distributor> distributor(const MockAutopushServer &server)
++    {
++        QSettings settings;
++        settings.setValue("PushProvider/Type"_L1, "Autopush"_L1);
++        settings.setValue("Autopush/Url"_L1, server.url());
++        settings.sync();
++        return std::make_unique<Distributor>();
++    }
++
++private Q_SLOTS:
++    void initTestCase()
++    {
++        // before anything uses QSettings
++        qputenv("XDG_CONFIG_HOME", m_config.path().toUtf8());
++        QCoreApplication::setOrganizationName(u"KDE"_s);
++        AutopushProvider::s_maximumSilence = 1000ms;
++        AutopushProvider::s_handshakeTimeout = 500ms;
++        AutopushProvider::s_pongTimeout = 300ms;
++        AutopushProvider::s_closeTimeout = 300ms;
++        Distributor::s_stableConnectionTime = 500ms;
++        // the timer for this has a resolution of one second
++        Distributor::s_retryInitialMin = 2000ms;
++        Distributor::s_retryInitialMax = 2100ms;
++
++        // don't depend on the network of the system running this, everything is local
++        QVERIFY(QNetworkInformation::loadBackendByName(u"dummy"));
++    }
++
++    void init()
++    {
++        QSettings settings;
++        settings.clear();
++        settings.sync();
++    }
++
++    void testHello()
++    {
++        MockAutopushServer server;
++        auto p = provider(server);
++        QSignalSpy connectedSpy(p.get(), &AbstractPushProvider::connected);
++        QSignalSpy lostSpy(p.get(), &AbstractPushProvider::registrationsLost);
++        p->connectToProvider(AllUrgencies);
++        QVERIFY(connectedSpy.wait());
++        QCOMPARE(lostSpy.size(), 1);
++
++        // known id
++        p = provider(server);
++        QSignalSpy connectedSpy2(p.get(), &AbstractPushProvider::connected);
++        QSignalSpy lostSpy2(p.get(), &AbstractPushProvider::registrationsLost);
++        p->connectToProvider(AllUrgencies);
++        QVERIFY(connectedSpy2.wait());
++        QCOMPARE(lostSpy2.size(), 0);
++
++        // forgotten id
++        server.reset();
++        p->connectToProvider(AllUrgencies);
++        QVERIFY(connectedSpy2.wait());
++        QCOMPARE(lostSpy2.size(), 1);
++        QTRY_COMPARE(server.openConnections, 1);
++    }
++
++    void testServerPings()
++    {
++        MockAutopushServer server;
++        auto p = provider(server);
++        QSignalSpy connectedSpy(p.get(), &AbstractPushProvider::connected);
++        QSignalSpy disconnectedSpy(p.get(), &AbstractPushProvider::disconnected);
++        p->connectToProvider(AllUrgencies);
++        QVERIFY(connectedSpy.wait());
++
++        // the server pings in time, so there is no need for us to do that as well
++        server.startPings(200);
++        QTest::qWait(1500);
++        QVERIFY(server.clientPongs > 4);
++        QCOMPARE(server.clientPings, 0);
++
++        // nor when asked to check
++        p->checkConnection(400ms);
++        QVERIFY(!p->isCheckingConnection());
++
++        // unless there might have been something in between
++        p->checkConnection(0ms);
++        QVERIFY(p->isCheckingConnection());
++        QTRY_VERIFY(!p->isCheckingConnection());
++        QCOMPARE(server.clientPings, 1);
++        QCOMPARE(disconnectedSpy.size(), 0);
++    }
++
++    void testSilentServer()
++    {
++        MockAutopushServer server;
++        auto p = provider(server);
++        QSignalSpy connectedSpy(p.get(), &AbstractPushProvider::connected);
++        QSignalSpy disconnectedSpy(p.get(), &AbstractPushProvider::disconnected);
++        p->connectToProvider(AllUrgencies);
++        QVERIFY(connectedSpy.wait());
++
++        // no pings from the server, but it does answer ours
++        QTest::qWait(2800);
++        QCOMPARE(server.clientPings, 2);
++        QCOMPARE(disconnectedSpy.size(), 0);
++
++        // broken connection
++        server.stalled = true;
++        QVERIFY(disconnectedSpy.wait(2500));
++        QCOMPARE(disconnectedSpy.at(0).at(0).value<AbstractPushProvider::Error>(), AbstractPushProvider::TransientNetworkError);
++        QTest::qWait(500);
++        QCOMPARE(disconnectedSpy.size(), 1);
++        QCOMPARE(server.openConnections, 0);
++    }
++
++    void testConnectFailure()
++    {
++        MockAutopushServer server;
++        server.stalled = true;
++        auto p = provider(server);
++        QSignalSpy disconnectedSpy(p.get(), &AbstractPushProvider::disconnected);
++        p->connectToProvider(AllUrgencies);
++        QVERIFY(disconnectedSpy.wait(1000));
++        QCOMPARE(disconnectedSpy.size(), 1);
++
++        server.stalled = false;
++        server.helloStatus = 503;
++        p->connectToProvider(AllUrgencies);
++        QVERIFY(disconnectedSpy.wait(1000));
++        QCOMPARE(server.hellos, 1);
++
++        server.refuse = true;
++        p->connectToProvider(AllUrgencies);
++        QVERIFY(disconnectedSpy.wait(1000));
++        QTest::qWait(600);
++        QCOMPARE(disconnectedSpy.size(), 3);
++        for (const auto &args : disconnectedSpy) {
++            QCOMPARE(args.at(0).value<AbstractPushProvider::Error>(), AbstractPushProvider::TransientNetworkError);
++        }
++    }
++
++    void testDisconnect()
++    {
++        MockAutopushServer server;
++        auto p = provider(server);
++        QSignalSpy connectedSpy(p.get(), &AbstractPushProvider::connected);
++        QSignalSpy disconnectedSpy(p.get(), &AbstractPushProvider::disconnected);
++        p->connectToProvider(AllUrgencies);
++        QVERIFY(connectedSpy.wait());
++        p->disconnectFromProvider();
++        QTRY_COMPARE(disconnectedSpy.size(), 1);
++
++        p->connectToProvider(AllUrgencies);
++        QVERIFY(connectedSpy.wait());
++        server.stalled = true;
++        p->disconnectFromProvider();
++        QTRY_COMPARE_WITH_TIMEOUT(disconnectedSpy.size(), 2, 1000);
++
++        // not connected
++        p->disconnectFromProvider();
++        QCOMPARE(disconnectedSpy.size(), 3);
++        QSignalSpy registeredSpy(p.get(), &AbstractPushProvider::clientRegistered);
++        p->registerClient({});
++        QCOMPARE(registeredSpy.size(), 1);
++        QCOMPARE(registeredSpy.at(0).at(1).value<AbstractPushProvider::Error>(), AbstractPushProvider::TransientNetworkError);
++    }
++
++    void testReconnect()
++    {
++        MockAutopushServer server;
++        server.startPings(200);
++        MockApplication app(u"org.kde.autopushtest.reconnect"_s);
++        auto dist = distributor(server);
++        app.registerClient();
++        QTRY_COMPARE(app.endpoints.size(), 1);
++        QCOMPARE(dist->status(), int(DistributorStatus::Connected));
++        QCOMPARE(server.connections, 1);
++
++        // immediately after a working connection got closed, any number of times
++        for (int i = 2; i < 5; ++i) {
++            QTest::qWait(600);
++            server.closeConnection();
++            QTRY_COMPARE_WITH_TIMEOUT(server.connections, i, 400);
++            QTRY_COMPARE(dist->status(), int(DistributorStatus::Connected));
++        }
++
++        // not when it didn't last
++        server.closeConnection();
++        QTRY_COMPARE(dist->status(), int(DistributorStatus::NoNetwork));
++        QTest::qWait(700);
++        QCOMPARE(server.connections, 4);
++        QTRY_COMPARE_WITH_TIMEOUT(dist->status(), int(DistributorStatus::Connected), 3000);
++        QCOMPARE(server.connections, 5);
++
++        // the first attempt after that is immediate, with growing delays from there on
++        QTest::qWait(600);
++        server.refuse = true;
++        server.closeConnection();
++        QTRY_COMPARE_WITH_TIMEOUT(server.connections, 6, 400);
++        QTest::qWait(700);
++        QCOMPARE(server.connections, 6);
++        QTRY_COMPARE_WITH_TIMEOUT(server.connections, 7, 3000);
++        QTest::qWait(1700);
++        QCOMPARE(server.connections, 7);
++
++        // except when there is a reason to try right now, and never twice
++        server.refuse = false;
++        dist->checkConnection(0ms);
++        dist->checkConnection(0ms);
++        QTRY_COMPARE_WITH_TIMEOUT(dist->status(), int(DistributorStatus::Connected), 400);
++        dist->checkConnection(0ms);
++        QTest::qWait(1000);
++        QCOMPARE(server.connections, 8);
++        QCOMPARE(server.openConnections, 1);
++        QCOMPARE(app.endpoints.size(), 1);
++
++        // the delay starts over after that
++        server.refuse = true;
++        server.closeConnection();
++        QTRY_COMPARE_WITH_TIMEOUT(server.connections, 9, 400);
++        QTRY_COMPARE_WITH_TIMEOUT(server.connections, 10, 3200);
++    }
++
++    void testFirstConnectFails()
++    {
++        MockAutopushServer server;
++        server.refuse = true;
++        MockApplication app(u"org.kde.autopushtest.first"_s);
++        MockApplication app2(u"org.kde.autopushtest.second"_s);
++        auto dist = distributor(server);
++        app.registerClient();
++        app2.registerClient();
++        QTRY_COMPARE(server.connections, 1);
++        QTest::qWait(200);
++        server.refuse = false;
++        QTRY_COMPARE_WITH_TIMEOUT(app.endpoints.size(), 1, 5000);
++        QTRY_COMPARE_WITH_TIMEOUT(app2.endpoints.size(), 1, 5000);
++        QCOMPARE(server.connections, 2);
++        QCOMPARE(dist->registeredClients().size(), 2);
++    }
++
++    void testRegistrationsLost()
++    {
++        MockAutopushServer server;
++        MockApplication app(u"org.kde.autopushtest.lost"_s);
++        auto dist = distributor(server);
++        app.registerClient();
++        QTRY_COMPARE(app.endpoints.size(), 1);
++
++        QTest::qWait(600);
++        server.reset();
++        server.closeConnection();
++        QTRY_COMPARE(app.endpoints.size(), 2);
++        QVERIFY(!app.endpoints.at(1).isEmpty());
++        QVERIFY(app.endpoints.at(0) != app.endpoints.at(1));
++        QCOMPARE(server.channels.size(), 1);
++
++        server.sendNotification(server.channels.at(0), u"new"_s);
++        QTRY_COMPARE(app.messages, QStringList(u"new"_s));
++        QCOMPARE(dist->registeredClients().size(), 1);
++    }
++
++    void testChangeServer_data()
++    {
++        QTest::addColumn<bool>("available");
++        QTest::newRow("available") << true;
++        QTest::newRow("unavailable") << false;
++    }
++
++    void testChangeServer()
++    {
++        QFETCH(bool, available);
++        MockAutopushServer server;
++        MockAutopushServer newServer;
++        MockApplication app(u"org.kde.autopushtest.change"_s);
++        auto dist = distributor(server);
++        app.registerClient();
++        QTRY_COMPARE(app.endpoints.size(), 1);
++        if (!available) {
++            server.refuse = true;
++            server.closeConnection();
++            QTRY_COMPARE(dist->status(), int(DistributorStatus::NoNetwork));
++            QTest::qWait(100);
++        }
++
++        dist->setPushProvider(u"Autopush"_s, {{u"Url"_s, newServer.url()}});
++        QTRY_COMPARE(newServer.channels.size(), 1);
++        QTRY_VERIFY(app.endpoints.last().endsWith(newServer.channels.at(0)));
++        QCOMPARE(dist->status(), int(DistributorStatus::Connected));
++        QTest::qWait(300);
++        QCOMPARE(newServer.channels.size(), 1);
++        QCOMPARE(newServer.connections, 1);
++        QCOMPARE(server.openConnections, 0);
++    }
++
++    void testDefaultChanged()
++    {
++        // there are applications, but those are registered elsewhere
++        QSettings settings;
++        settings.setValue("Clients/Tokens"_L1, QStringList(u"token-org.freedesktop.DBus"_s));
++        settings.beginGroup("token-org.freedesktop.DBus"_L1);
++        settings.setValue("ServiceName"_L1, u"org.freedesktop.DBus"_s);
++        settings.setValue("RemoteId"_L1, u"elsewhere"_s);
++        settings.setValue("Endpoint"_L1, u"https://localhost/elsewhere"_s);
++        settings.setValue("Version"_L1, 2);
++        settings.endGroup();
++
++        MockAutopushServer server;
++        auto dist = distributor(server);
++        QTRY_COMPARE(server.channels.size(), 1);
++        QTRY_COMPARE(settings.value("token-org.freedesktop.DBus/RemoteId"_L1).toString(), server.channels.at(0));
++        QCOMPARE(dist->registeredClients().size(), 1);
++
++        // and only once
++        dist = distributor(server);
++        QTRY_COMPARE(server.hellos, 2);
++        QTest::qWait(200);
++        QCOMPARE(server.channels.size(), 1);
++    }
++
++    void testMessages()
++    {
++        MockAutopushServer server;
++        MockApplication app(u"org.kde.autopushtest.messages"_s);
++        auto dist = distributor(server);
++        app.registerClient();
++        QTRY_COMPARE(app.endpoints.size(), 1);
++
++        server.sendNotification(server.channels.at(0), u"v1"_s);
++        QTRY_COMPARE(server.acknowledged, QStringList(u"v1"_s));
++
++        // the application needs longer than the connection lasts
++        app.reply = false;
++        server.sendNotification(server.channels.at(0), u"v2"_s);
++        QTRY_COMPARE(app.messages, QStringList({u"v1"_s, u"v2"_s}));
++        QTest::qWait(600);
++        server.closeConnection();
++        QTRY_COMPARE(server.hellos, 2);
++        QTest::qWait(200);
++        QCOMPARE(app.messages.size(), 2);
++        QCOMPARE(server.acknowledged.size(), 1);
++        app.replyToAll();
++        QTRY_COMPARE(server.acknowledged, QStringList({u"v1"_s, u"v2"_s}));
++
++        // the reply arrives while not connected
++        server.sendNotification(server.channels.at(0), u"v3"_s);
++        QTRY_COMPARE(app.messages.size(), 3);
++        QTest::qWait(600);
++        server.refuse = true;
++        server.closeConnection();
++        QTRY_COMPARE(dist->status(), int(DistributorStatus::NoNetwork));
++        app.replyToAll();
++        QTest::qWait(100);
++        server.refuse = false;
++        QTRY_COMPARE(server.acknowledged.size(), 3);
++        QCOMPARE(app.messages.size(), 3);
++    }
++};
++
++QTEST_GUILESS_MAIN(AutopushTest)
++
++#include "autopushtest.moc"
+diff --git a/autotests/mockautopushserver.h b/autotests/mockautopushserver.h
+new file mode 100644
+index 0000000..2020f3d
+--- /dev/null
++++ b/autotests/mockautopushserver.h
+@@ -0,0 +1,238 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#ifndef MOCKAUTOPUSHSERVER_H
++#define MOCKAUTOPUSHSERVER_H
++
++#include <QDBusConnection>
++#include <QDBusArgument>
++#include <QDBusMessage>
++#include <QDBusPendingCall>
++#include <QJsonArray>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QObject>
++#include <QPointer>
++#include <QTcpServer>
++#include <QTcpSocket>
++#include <QTimer>
++#include <QVariantMap>
++#include <QWebSocket>
++#include <QWebSocketServer>
++
++/** Autopush server behind a proxy that can break the connection in unusual ways. */
++class MockAutopushServer : public QObject
++{
++    Q_OBJECT
++public:
++    MockAutopushServer()
++        : m_server(QStringLiteral("mock"), QWebSocketServer::NonSecureMode)
++    {
++        m_server.listen(QHostAddress::LocalHost);
++        connect(&m_server, &QWebSocketServer::newConnection, this, &MockAutopushServer::newConnection);
++        m_proxy.listen(QHostAddress::LocalHost);
++        connect(&m_proxy, &QTcpServer::newConnection, this, &MockAutopushServer::newProxyConnection);
++        connect(&m_pingTimer, &QTimer::timeout, this, [this]() {
++            if (m_socket) {
++                m_socket->ping();
++            }
++        });
++    }
++
++    QString url() const { return QStringLiteral("http://127.0.0.1:%1/").arg(m_proxy.serverPort()); }
++
++    /** Close the connection as the server does that after some time. */
++    void closeConnection() { m_socket->close(QWebSocketProtocol::CloseCodeNormal); }
++    /** Forget the device. */
++    void reset()
++    {
++        ++m_device;
++        channels.clear();
++        unacknowledged.clear();
++    }
++    void sendNotification(const QString &channel, const QString &version)
++    {
++        const QJsonObject msg{{
++            {QStringLiteral("messageType"), QStringLiteral("notification")},
++            {QStringLiteral("channelID"), channel},
++            {QStringLiteral("version"), version},
++            {QStringLiteral("data"), QStringLiteral("aGVsbG8")},
++        }};
++        unacknowledged.insert(version, msg);
++        if (m_socket) {
++            send(msg);
++        }
++    }
++    void startPings(int ms) { m_pingTimer.start(ms); }
++
++    // behavior
++    bool refuse = false; ///< close connections right away
++    bool stalled = false; ///< the network is gone, without anyone noticing
++    int helloStatus = 200;
++
++    // what happened
++    int connections = 0; ///< attempts
++    int openConnections = 0;
++    int hellos = 0;
++    int clientPings = 0;
++    int clientPongs = 0;
++    QStringList channels;
++    QStringList acknowledged;
++    QMap<QString, QJsonObject> unacknowledged;
++
++private:
++    void newProxyConnection()
++    {
++        while (auto client = m_proxy.nextPendingConnection()) {
++            ++connections;
++            if (refuse) {
++                client->abort();
++                client->deleteLater();
++                continue;
++            }
++            ++openConnections;
++            auto server = new QTcpSocket(client);
++            server->connectToHost(QHostAddress::LocalHost, m_server.serverPort());
++            connect(client, &QTcpSocket::readyRead, server, [this, client, server]() {
++                const auto data = client->readAll();
++                if (stalled) {
++                    return;
++                }
++                clientPings += data.startsWith(char(0x89));
++                clientPongs += data.startsWith(char(0x8a));
++                server->write(data);
++            });
++            connect(server, &QTcpSocket::readyRead, client, [this, client, server]() {
++                const auto data = server->readAll();
++                if (!stalled) {
++                    client->write(data);
++                }
++            });
++            connect(server, &QTcpSocket::disconnected, client, [this, client]() {
++                if (!stalled) {
++                    client->disconnectFromHost();
++                }
++            });
++            connect(client, &QTcpSocket::disconnected, this, [this, client, server]() {
++                --openConnections;
++                server->disconnect();
++                server->abort();
++                client->deleteLater();
++            });
++        }
++    }
++
++    void newConnection()
++    {
++        auto socket = m_server.nextPendingConnection();
++        m_socket = socket;
++        connect(socket, &QWebSocket::disconnected, socket, &QObject::deleteLater);
++        connect(socket, &QWebSocket::textMessageReceived, this, [this](const auto &msg) {
++            process(QJsonDocument::fromJson(msg.toUtf8()).object());
++        });
++    }
++
++    void process(QJsonObject msg)
++    {
++        const auto type = msg.value(QLatin1StringView("messageType")).toString();
++        if (type == QLatin1StringView("hello")) {
++            ++hellos;
++            msg.insert(QStringLiteral("status"), helloStatus);
++            msg.insert(QStringLiteral("uaid"), QStringLiteral("device-%1").arg(m_device));
++            send(msg);
++            if (helloStatus == 200) {
++                for (const auto &notification : std::as_const(unacknowledged)) {
++                    send(notification);
++                }
++            }
++        } else if (type == QLatin1StringView("register")) {
++            const auto channel = msg.value(QLatin1StringView("channelID")).toString();
++            channels.push_back(channel);
++            msg.insert(QStringLiteral("status"), 200);
++            msg.insert(QStringLiteral("pushEndpoint"), QString(QLatin1StringView("https://localhost/") + channel));
++            send(msg);
++        } else if (type == QLatin1StringView("unregister")) {
++            msg.insert(QStringLiteral("status"), 200);
++            send(msg);
++        } else if (type == QLatin1StringView("ack")) {
++            const auto updates = msg.value(QLatin1StringView("updates")).toArray();
++            for (const auto &update : updates) {
++                const auto version = update.toObject().value(QLatin1StringView("version")).toString();
++                acknowledged.push_back(version);
++                unacknowledged.remove(version);
++            }
++        }
++    }
++
++    void send(const QJsonObject &msg) { m_socket->sendTextMessage(QString::fromUtf8(QJsonDocument(msg).toJson(QJsonDocument::Compact))); }
++
++    QWebSocketServer m_server;
++    QTcpServer m_proxy;
++    QPointer<QWebSocket> m_socket;
++    QTimer m_pingTimer;
++    int m_device = 1;
++};
++
++/** Application using UnifiedPush, on its own D-Bus connection. */
++class MockApplication : public QObject
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.unifiedpush.Connector2")
++public:
++    explicit MockApplication(const QString &service)
++        : m_service(service)
++        , m_bus(QDBusConnection::connectToBus(QDBusConnection::SessionBus, service))
++    {
++        m_bus.registerObject(QStringLiteral("/org/unifiedpush/Connector"), this, QDBusConnection::ExportAllSlots);
++        m_bus.registerService(service);
++    }
++    ~MockApplication() override { QDBusConnection::disconnectFromBus(m_service); }
++
++    /** Register at the distributor in this process. */
++    void registerClient()
++    {
++        auto msg = QDBusMessage::createMethodCall(QDBusConnection::sessionBus().baseService(), QStringLiteral("/org/unifiedpush/Distributor"),
++                                                  QStringLiteral("org.unifiedpush.Distributor2"), QStringLiteral("Register"));
++        msg << QVariantMap{{QStringLiteral("service"), m_service}, {QStringLiteral("token"), QString(QLatin1StringView("token-") + m_service)}};
++        m_bus.asyncCall(msg);
++    }
++
++    void replyToAll()
++    {
++        for (const auto &call : std::exchange(m_calls, {})) {
++            const auto args = qdbus_cast<QVariantMap>(call.arguments().at(0));
++            m_bus.send(call.createReply(QVariantMap{{QStringLiteral("id"), args.value(QStringLiteral("id"))}}));
++        }
++    }
++
++    bool reply = true; ///< answer to messages right away
++    QStringList messages;
++    QStringList endpoints;
++
++public Q_SLOTS:
++    QVariantMap Message(const QVariantMap &args, const QDBusMessage &call)
++    {
++        messages.push_back(args.value(QStringLiteral("id")).toString());
++        call.setDelayedReply(true);
++        m_calls.push_back(call);
++        if (reply) {
++            replyToAll();
++        }
++        return {};
++    }
++    QVariantMap NewEndpoint(const QVariantMap &args)
++    {
++        endpoints.push_back(args.value(QStringLiteral("endpoint")).toString());
++        return {};
++    }
++    QVariantMap Unregistered(const QVariantMap &) { return {}; }
++
++private:
++    QString m_service;
++    QDBusConnection m_bus;
++    QList<QDBusMessage> m_calls;
++};
++
++#endif // MOCKAUTOPUSHSERVER_H

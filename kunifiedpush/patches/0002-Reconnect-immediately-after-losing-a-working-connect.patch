@@ -1,0 +1,268 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 06:41:04 +0100
+Subject: [PATCH] Reconnect immediately after losing a working connection
+Description:
+ Push servers close connections after some time as part of their normal
+ operation, Mozilla's Autopush for example does that every 20 minutes. Every
+ time we then waited for up to 40 seconds before connecting again. Only do that
+ when connecting fails or when a new connection doesn't last, and actually let
+ the delay grow in the latter case, rather than starting over as soon as the
+ connection had been established for a moment. Limit the delay to 30 minutes.
+ .
+ Also make sure that
+ - there is never more than one attempt to connect. The network coming back
+   added another one, resulting in two connections with some providers.
+ - the network coming back ends the delay.
+ - we do connect again when the network comes back while still disconnecting.
+ - registration commands that fail due to not being connected cause a
+   connection attempt, instead of being retried without any.
+Forwarded: no
+License: LGPL-2.0-or-later (as the patched files; new files the same)
+Last-Update: 2026-12-25
+---
+ src/distributor/distributor.cpp | 112 +++++++++++++++++++++++++++++-----------
+ src/distributor/distributor.h   |  13 +++++
+ 2 files changed, 96 insertions(+), 29 deletions(-)
+
+diff --git a/src/distributor/distributor.cpp b/src/distributor/distributor.cpp
+index 85a7183..cc9e647 100644
+--- a/src/distributor/distributor.cpp
++++ b/src/distributor/distributor.cpp
+@@ -31,8 +31,7 @@
+ using namespace KUnifiedPush;
+ 
+ constexpr inline auto RETRY_BACKOFF_FACTOR = 1.5;
+-constexpr inline auto RETRY_INITIAL_MIN = 15;
+-constexpr inline auto RETRY_INITIAL_MAX = 40;
++constexpr inline std::chrono::milliseconds RETRY_MAX = std::chrono::minutes(30);
+ 
+ Distributor::Distributor(QObject *parent)
+     : QObject(parent)
+@@ -179,7 +178,9 @@ void Distributor::connectOnDemand()
+ {
+     // if this is the first client, connect to the push provider first
+     // this can involve first-time device registration that is a prerequisite for registering clients
+-    if (m_clients.empty()) {
++    const auto isDisconnecting = m_currentCommand.type == Command::Disconnect || hasQueuedCommand(Command::Disconnect);
++    const auto isConnecting = m_status == DistributorStatus::Connected || m_currentCommand.type == Command::Connect || hasQueuedCommand(Command::Connect);
++    if (m_clients.empty() && (!isConnecting || isDisconnecting)) {
+         Command cmd;
+         cmd.type = Command::Connect;
+         m_commandQueue.push_back(std::move(cmd));
+@@ -272,10 +273,7 @@ void Distributor::clientRegistered(const Client &client, AbstractPushProvider::E
+     }
+     case AbstractPushProvider::TransientNetworkError:
+     {
+-        m_commandQueue.push_front(std::move(m_currentCommand));
+-        Command cmd;
+-        cmd.type = Command::Wait;
+-        m_commandQueue.push_front(std::move(cmd));
++        retryCurrentCommand();
+         break;
+     }
+     case AbstractPushProvider::ProviderRejected:
+@@ -343,8 +341,7 @@ void Distributor::clientUnregistered(const Client &client, AbstractPushProvider:
+         }
+         break;
+     case AbstractPushProvider::TransientNetworkError:
+-        // retry
+-        m_commandQueue.push_front(std::move(m_currentCommand));
++        retryCurrentCommand();
+         break;
+     }
+ 
+@@ -359,7 +356,7 @@ void Distributor::providerConnected()
+     setErrorMessage({});
+     if (m_currentCommand.type == Command::Connect) {
+         m_currentCommand = {};
+-        m_retryTimer.setInterval(0); // reset retry backoff timer
++        m_connectionTime.start();
+ 
+         // provider needs separate command to change urgency
+         if (m_urgency != m_pushProvider->urgency()) {
+@@ -376,11 +373,25 @@ void Distributor::providerConnected()
+ 
+ void Distributor::providerDisconnected(AbstractPushProvider::Error error, const QString &errorMsg)
+ {
+-    qCDebug(Log) << error << errorMsg;
++    qCDebug(Log) << error << errorMsg << m_connectionTime.elapsed();
++
++    // Servers closing a connection after some time is normal, and so is losing one when the network changes.
++    // Only repeated failures to get a working connection should slow us down.
++    const auto wasStable = m_connectionTime.isValid() && m_connectionTime.elapsed() >= s_stableConnectionTime;
++    m_connectionTime.invalidate();
++    if (wasStable) {
++        m_retryTimer.setInterval(0);
++    }
++
+     if (m_currentCommand.type == Command::Disconnect) {
+         m_currentCommand = {};
+         setStatus(m_clients.empty() ? DistributorStatus::Idle : DistributorStatus::NoNetwork);
+         setErrorMessage({});
++
++        // the network might have come back meanwhile
++        if (!m_clients.empty() && isNetworkAvailable()) {
++            queueReconnect(Reconnect::Immediately);
++        }
+     } else {
+         setStatus(DistributorStatus::NoNetwork);
+         setErrorMessage(errorMsg);
+@@ -394,12 +405,7 @@ void Distributor::providerDisconnected(AbstractPushProvider::Error error, const
+         // attempt to reconnect when we have active clients and didn't ask for the disconnect
+         if (!m_clients.empty()) {
+             if (error == AbstractPushProvider::TransientNetworkError) {
+-                Command cmd;
+-                cmd.type = Command::Connect;
+-                m_commandQueue.push_front(std::move(cmd));
+-
+-                cmd.type = Command::Wait;
+-                m_commandQueue.push_front(std::move(cmd));
++                queueReconnect(wasStable ? Reconnect::Immediately : Reconnect::WithDelay);
+             }
+         }
+     }
+@@ -568,7 +574,7 @@ void Distributor::doProcessNextCommand()
+             break;
+         case Command::Wait:
+             if (m_retryTimer.interval() == 0) {
+-                m_retryTimer.setInterval(std::chrono::seconds(QRandomGenerator::global()->bounded(RETRY_INITIAL_MIN, RETRY_INITIAL_MAX)));
++                m_retryTimer.setInterval(std::chrono::milliseconds(QRandomGenerator::global()->bounded(qint64(s_retryInitialMin.count()), qint64(s_retryInitialMax.count()))));
+             }
+             qCDebug(Log) << "retry backoff time:" << m_retryTimer.interval();
+             m_retryTimer.start();
+@@ -650,12 +656,8 @@ void Distributor::setPushProvider(const QString &pushProviderId, const QVariantM
+     }
+ 
+     // stop retry timer if active
+-    if (m_currentCommand.type == Command::Wait) {
+-        qCDebug(Log) << "stopping retry timer";
+-        m_currentCommand = {};
+-        m_retryTimer.stop();
+-        m_retryTimer.setInterval(0);
+-    }
++    cancelWait();
++    m_retryTimer.setInterval(0);
+ 
+     // if push provider or config changed: unregister all clients, create new push provider backend, re-register all clients
+     if (m_status != DistributorStatus::NoSetup) {
+@@ -849,18 +851,70 @@ void Distributor::retryTimeout()
+ {
+     if (m_currentCommand.type == Command::Wait) {
+         m_currentCommand = {};
+-        m_retryTimer.setInterval(m_retryTimer.interval() * RETRY_BACKOFF_FACTOR);
++        m_retryTimer.setInterval(std::min(std::chrono::duration_cast<std::chrono::milliseconds>(m_retryTimer.intervalAsDuration() * RETRY_BACKOFF_FACTOR), RETRY_MAX));
+     }
+     processNextCommand();
+ }
+ 
++void Distributor::queueReconnect(Reconnect mode)
++{
++    if (hasQueuedCommand(Command::ChangePushProvider)) {
++        return; // this will connect to the new push provider
++    }
++
++    std::erase_if(m_commandQueue, [](const auto &cmd) { return cmd.type == Command::Connect || cmd.type == Command::Wait; });
++
++    Command cmd;
++    cmd.type = Command::Connect;
++    m_commandQueue.push_front(std::move(cmd));
++    if (mode == Reconnect::WithDelay) {
++        Command cmd;
++        cmd.type = Command::Wait;
++        m_commandQueue.push_front(std::move(cmd));
++    }
++}
++
++void Distributor::retryCurrentCommand()
++{
++    if (m_status == DistributorStatus::Connected) {
++        m_commandQueue.push_front(std::move(m_currentCommand));
++        Command cmd;
++        cmd.type = Command::Wait;
++        m_commandQueue.push_front(std::move(cmd));
++    } else if (hasQueuedCommand(Command::ChangePushProvider)) {
++        // we aren't going to connect to this push provider again, so either do this with the new one or not at all
++        if (m_currentCommand.type != Command::SilentUnregister) {
++            m_commandQueue.push_back(std::move(m_currentCommand));
++        }
++    } else {
++        m_commandQueue.push_front(std::move(m_currentCommand));
++        queueReconnect(Reconnect::WithDelay);
++    }
++}
++
++bool Distributor::hasQueuedCommand(Command::Type type) const
++{
++    return std::ranges::any_of(m_commandQueue, [type](const auto &cmd) { return cmd.type == type; });
++}
++
++void Distributor::cancelWait()
++{
++    if (m_currentCommand.type == Command::Wait) {
++        qCDebug(Log) << "stopping retry timer";
++        m_currentCommand = {};
++        m_retryTimer.stop();
++    }
++}
++
+ void Distributor::reachabilityChanged()
+ {
+     qCDebug(Log) << QNetworkInformation::instance()->reachability();
+-    if (isNetworkAvailable() && !m_clients.empty() && status() != DistributorStatus::Connected) {
+-        Command cmd;
+-        cmd.type = Command::Connect;
+-        m_commandQueue.push_back(std::move(cmd));
++    if (isNetworkAvailable() && (!m_clients.empty() || hasQueuedCommand(Command::Connect)) && status() == DistributorStatus::NoNetwork) {
++        // don't wait any longer, but also don't connect twice
++        cancelWait();
++        if (m_currentCommand.type != Command::Connect) {
++            queueReconnect(Reconnect::Immediately);
++        }
+     }
+     if (!isNetworkAvailable() && m_status == DistributorStatus::Connected) {
+         Command cmd;
+diff --git a/src/distributor/distributor.h b/src/distributor/distributor.h
+index df17a58..3a2791a 100644
+--- a/src/distributor/distributor.h
++++ b/src/distributor/distributor.h
+@@ -8,6 +8,7 @@
+ 
+ #include "abstractpushprovider.h"
+ #include "command.h"
++#include "elapsedtime.h"
+ 
+ #include "../shared/clientinfo_p.h"
+ #include "../shared/distributorstatus_p.h"
+@@ -58,6 +59,11 @@ public:
+     // internal
+     void messageAcknowledged(const Client &client, const QString &messageIdentifier);
+ 
++    /** Reconnection timing, only to be changed by unit tests. */
++    static inline std::chrono::milliseconds s_stableConnectionTime = std::chrono::minutes(1);
++    static inline std::chrono::milliseconds s_retryInitialMin = std::chrono::seconds(15);
++    static inline std::chrono::milliseconds s_retryInitialMax = std::chrono::seconds(40);
++
+ Q_SIGNALS:
+     void statusChanged();
+     void errorMessageChanged();
+@@ -76,6 +82,12 @@ private:
+     void retryTimeout();
+     void reachabilityChanged();
+ 
++    enum class Reconnect { Immediately, WithDelay };
++    void queueReconnect(Reconnect mode);
++    [[nodiscard]] bool hasQueuedCommand(Command::Type type) const;
++    void retryCurrentCommand();
++    void cancelWait();
++
+     [[nodiscard]] QStringList clientTokens() const;
+ 
+     [[nodiscard]] bool setupPushProvider(bool newSetup = false);
+@@ -103,6 +115,7 @@ private:
+     Urgency m_urgency = AllUrgencies;
+     QString m_errorMessage;
+     QTimer m_retryTimer;
++    ElapsedTime m_connectionTime;
+ };
+ 
+ }

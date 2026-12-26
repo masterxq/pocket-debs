@@ -1,0 +1,1061 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 06:44:01 +0100
+Subject: [PATCH] Work with lull while the system sleeps
+Description:
+ This is enabled with the TUXLING build option, and does nothing when lull isn't
+ running.
+ .
+ Register for being woken up by data from the push server, and for a check every
+ 15 minutes that the connection still works, or more often for a while when it
+ does not. The system stays awake until we have reconnected and until applications
+ have replied to the messages passed to them. As those are frozen while the system
+ sleeps, ask lull to let them run when there is a message for them.
+Forwarded: no
+License: LGPL-2.0-or-later (as the patched files; new files the same)
+Last-Update: 2026-12-25
+---
+ CMakeLists.txt                     |   5 +
+ autotests/CMakeLists.txt           |   3 +
+ autotests/backgroundrunstest.cpp   | 369 +++++++++++++++++++++++++++++++++++++
+ src/distributor/CMakeLists.txt     |   5 +
+ src/distributor/backgroundruns.cpp | 319 ++++++++++++++++++++++++++++++++
+ src/distributor/backgroundruns.h   |  99 ++++++++++
+ src/distributor/client.cpp         |   3 +
+ src/distributor/distributor.cpp    |  60 ++++++
+ src/distributor/distributor.h      |  17 +-
+ 9 files changed, 878 insertions(+), 2 deletions(-)
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 8254b88..e340867 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -12,6 +12,8 @@ project(KUnifiedPush VERSION ${RELEASE_SERVICE_VERSION})
+ 
+ option(KUNIFIEDPUSH_CLIENT_ONLY "Build only the application client library." FALSE)
+ 
++option(TUXLING "Features for phones that are suspended most of the time (requires lull)." OFF)
++
+ set(CMAKE_CXX_STANDARD 20)
+ set(KF_MIN_VERSION 6.3.0)
+ set(QT_MIN_VERSION 6.5)
+@@ -45,6 +47,9 @@ if (NOT ANDROID)
+     # for the KCM
+     if (NOT KUNIFIEDPUSH_CLIENT_ONLY)
+         find_package(Qt6 ${QT_MIN_VERSION} REQUIRED COMPONENTS WebSockets)
++        if (TUXLING)
++            find_package(LullClient REQUIRED)
++        endif()
+         find_package(KF6 ${KF_MIN_VERSION} REQUIRED COMPONENTS CoreAddons I18n Solid Service KCMUtils Crash)
+     endif()
+ else()
+diff --git a/autotests/CMakeLists.txt b/autotests/CMakeLists.txt
+index e07d75e..702e25f 100644
+--- a/autotests/CMakeLists.txt
++++ b/autotests/CMakeLists.txt
+@@ -13,6 +13,9 @@ if (NOT KUNIFIEDPUSH_CLIENT_ONLY)
+     ecm_add_test(serversenteventsstreamtest.cpp LINK_LIBRARIES Qt::Test KUnifiedPushDistributor)
+ 
+     ecm_add_test(autopushtest.cpp mockautopushserver.h TEST_NAME autopushtest LINK_LIBRARIES Qt::Test KUnifiedPushDistributor)
++    if (TUXLING)
++        ecm_add_test(backgroundrunstest.cpp mockautopushserver.h TEST_NAME backgroundrunstest LINK_LIBRARIES Qt::Test KUnifiedPushDistributor)
++    endif()
+ 
+     ecm_add_test(contentencryptortest.cpp LINK_LIBRARIES Qt::Test KUnifiedPushNotifier KUnifiedPush)
+     ecm_add_test(vapidtest.cpp LINK_LIBRARIES Qt::Test KUnifiedPushNotifier)
+diff --git a/autotests/backgroundrunstest.cpp b/autotests/backgroundrunstest.cpp
+new file mode 100644
+index 0000000..809b3f8
+--- /dev/null
++++ b/autotests/backgroundrunstest.cpp
+@@ -0,0 +1,369 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "mockautopushserver.h"
++
++#include "../src/distributor/autopushprovider.h"
++#include "../src/distributor/distributor.h"
++
++#include <QDBusObjectPath>
++#include <QMutex>
++#include <QNetworkInformation>
++#include <QSettings>
++#include <QTemporaryDir>
++#include <QTest>
++#include <QThread>
++
++using namespace Qt::Literals;
++using namespace std::chrono_literals;
++using namespace KUnifiedPush;
++
++/** The registration of the distributor at lull. */
++class MockRegistration : public QObject
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "io.github.masterxq.Lull1.Registration")
++    Q_PROPERTY(QVariantMap Grant READ grant)
++public:
++    QVariantMap grant() const { return {{u"interval-s"_s, options.value(u"interval-s"_s)}, {u"packets"_s, true}, {u"exact"_s, true}}; }
++
++    mutable QMutex mutex;
++    QVariantMap options;
++    QList<uint> done;
++    QList<uint> extended;
++    QList<qulonglong> exact;
++    int cancelled = 0;
++
++public Q_SLOTS:
++    void Update(const QVariantMap &o)
++    {
++        QMutexLocker lock(&mutex);
++        options = o;
++    }
++    void Done(uint id, const QVariantMap &)
++    {
++        QMutexLocker lock(&mutex);
++        done.push_back(id);
++    }
++    uint Extend(uint id, uint ms)
++    {
++        QMutexLocker lock(&mutex);
++        extended.push_back(id);
++        return ms;
++    }
++    uint ScheduleExact(qulonglong time, const QVariantMap &)
++    {
++        QMutexLocker lock(&mutex);
++        exact.push_back(time);
++        return 40 + exact.size();
++    }
++    void CancelExact(uint)
++    {
++        QMutexLocker lock(&mutex);
++        ++cancelled;
++    }
++    void Unregister() {}
++};
++
++/** lull, in its own thread as the client makes blocking calls. */
++class MockLull : public QObject
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "io.github.masterxq.Lull1.Windows")
++public:
++    MockLull()
++        : m_bus(QDBusConnection::connectToBus(QDBusConnection::SessionBus, u"mocklull"_s))
++    {
++        m_bus.registerObject(u"/io/github/masterxq/Lull1"_s, this, QDBusConnection::ExportAllSlots);
++        m_bus.registerObject(u"/registration"_s, &registration, QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllProperties);
++        registration.moveToThread(&m_thread);
++        moveToThread(&m_thread);
++        m_thread.start();
++        m_bus.registerService(u"io.github.masterxq.Lull1"_s);
++    }
++    ~MockLull() override
++    {
++        QDBusConnection::disconnectFromBus(u"mocklull"_s);
++        m_thread.quit();
++        m_thread.wait();
++    }
++
++    uint run(const QString &reason, uint budgetMs = 15000, uint exactId = 0)
++    {
++        QVariantMap info{{u"reason"_s, reason}, {u"budget-ms"_s, budgetMs}};
++        if (exactId) {
++            info.insert(u"exact-id"_s, exactId);
++        }
++        auto msg = QDBusMessage::createSignal(u"/registration"_s, u"io.github.masterxq.Lull1.Registration"_s, u"Run"_s);
++        msg << ++m_runId << info;
++        m_bus.send(msg);
++        return m_runId;
++    }
++
++    template<typename T> T get(T MockRegistration::*member) const
++    {
++        QMutexLocker lock(&registration.mutex);
++        return registration.*member;
++    }
++    QStringList triggered() const
++    {
++        QMutexLocker lock(&registration.mutex);
++        return m_triggered;
++    }
++    int interval() const { return get(&MockRegistration::options).value(u"interval-s"_s).toInt(); }
++    /** Applications having a registration and no open run. */
++    void setRunnable(const QStringList &apps)
++    {
++        QMutexLocker lock(&registration.mutex);
++        m_runnable = apps;
++    }
++
++    MockRegistration registration;
++
++public Q_SLOTS:
++    QDBusObjectPath Register(const QVariantMap &options)
++    {
++        registration.Update(options);
++        return QDBusObjectPath(u"/registration"_s);
++    }
++    uint Trigger(const QString &app, const QString &reason)
++    {
++        QMutexLocker lock(&registration.mutex);
++        m_triggered.push_back(app + u' ' + reason);
++        return m_runnable.removeAll(app);
++    }
++
++private:
++    QDBusConnection m_bus;
++    QThread m_thread;
++    QStringList m_triggered;
++    QStringList m_runnable;
++    uint m_runId = 0;
++};
++
++class BackgroundRunsTest : public QObject
++{
++    Q_OBJECT
++private:
++    const QString m_service = u"org.kde.backgroundrunstest.app"_s;
++    QTemporaryDir m_config;
++    std::unique_ptr<MockLull> m_lull;
++    std::unique_ptr<MockAutopushServer> m_server;
++    std::unique_ptr<MockApplication> m_app;
++    std::unique_ptr<Distributor> m_dist;
++
++    void setSleeping(bool sleeping) { QMetaObject::invokeMethod(m_dist.get(), "prepareForSleep", Q_ARG(bool, sleeping)); }
++    void notify(const QString &version) { m_server->sendNotification(m_server->channels.at(0), version); }
++    QList<uint> done() const { return m_lull->get(&MockRegistration::done); }
++
++    void start()
++    {
++        m_dist = std::make_unique<Distributor>();
++        m_app->registerClient();
++        QTRY_COMPARE(m_app->endpoints.size(), 1);
++        if (m_lull) {
++            QTRY_VERIFY(m_lull->interval() > 0);
++            QTest::qWait(100);
++        }
++    }
++
++private Q_SLOTS:
++    void initTestCase()
++    {
++        // before anything uses QSettings
++        qputenv("XDG_CONFIG_HOME", m_config.path().toUtf8());
++        QCoreApplication::setOrganizationName(u"KDE"_s);
++        AutopushProvider::s_pongTimeout = 300ms;
++        Distributor::s_stableConnectionTime = 500ms;
++
++        // don't depend on the network of the system running this, everything is local
++        QVERIFY(QNetworkInformation::loadBackendByName(u"dummy"));
++    }
++
++    void init()
++    {
++        m_lull = std::make_unique<MockLull>();
++        m_server = std::make_unique<MockAutopushServer>();
++        m_app = std::make_unique<MockApplication>(m_service);
++        QSettings settings;
++        settings.clear();
++        settings.setValue("PushProvider/Type"_L1, "Autopush"_L1);
++        settings.setValue("Autopush/Url"_L1, m_server->url());
++        settings.sync();
++    }
++
++    void cleanup()
++    {
++        m_dist.reset();
++        m_app.reset();
++        m_server.reset();
++        m_lull.reset();
++    }
++
++    void testRegistration()
++    {
++        m_dist = std::make_unique<Distributor>();
++        QTest::qWait(300);
++        // nothing to do without applications
++        QCOMPARE(m_lull->interval(), 0);
++
++        m_app->registerClient();
++        QTRY_COMPARE(m_lull->interval(), 900);
++        const auto options = m_lull->get(&MockRegistration::options);
++        QCOMPARE(options.value(u"packets"_s).toBool(), true);
++        QCOMPARE(options.value(u"network"_s).toString(), u"required"_s);
++
++        // everything is fine, so no traffic for that
++        QTest::qWait(100);
++        const auto id = m_lull->run(u"window"_s);
++        QTRY_COMPARE_WITH_TIMEOUT(done(), QList<uint>{id}, 1500);
++        QCOMPARE(m_server->clientPings, 0);
++
++        // that does need a check
++        const auto id2 = m_lull->run(u"network-change"_s);
++        QTRY_COMPARE_WITH_TIMEOUT(done(), QList<uint>({id, id2}), 1500);
++        QCOMPARE(m_server->clientPings, 1);
++        QCOMPARE(m_server->connections, 1);
++    }
++
++    void testBrokenConnection()
++    {
++        start();
++        // stays awake until there is a new connection
++        m_server->stalled = true;
++        const auto id = m_lull->run(u"network-change"_s);
++        QTRY_COMPARE_WITH_TIMEOUT(m_dist->status(), int(DistributorStatus::NoNetwork), 1000);
++        m_server->stalled = false;
++        QVERIFY(done().isEmpty());
++        QTRY_COMPARE_WITH_TIMEOUT(done(), QList<uint>{id}, 5000);
++        QCOMPARE(m_dist->status(), int(DistributorStatus::Connected));
++        QCOMPARE(m_server->connections, 2);
++        QCOMPARE(m_lull->interval(), 900);
++    }
++
++    void testServerClosesConnection()
++    {
++        start();
++        QTest::qWait(600);
++        m_server->closeConnection();
++        const auto id = m_lull->run(u"packet"_s);
++        QTRY_COMPARE_WITH_TIMEOUT(done(), QList<uint>{id}, 1500);
++        QCOMPARE(m_dist->status(), int(DistributorStatus::Connected));
++        QCOMPARE(m_server->connections, 2);
++    }
++
++    void testServerUnavailable()
++    {
++        start();
++        QTest::qWait(600);
++        m_server->refuse = true;
++        m_server->closeConnection();
++        const auto id = m_lull->run(u"packet"_s);
++        // a limited number of attempts, and then more often than usual
++        QTRY_COMPARE_WITH_TIMEOUT(done(), QList<uint>{id}, 8000);
++        QCOMPARE(m_server->connections, 4);
++        QTRY_COMPARE(m_lull->interval(), 60);
++
++        m_server->refuse = false;
++        const auto id2 = m_lull->run(u"window"_s);
++        QTRY_COMPARE_WITH_TIMEOUT(done(), QList<uint>({id, id2}), 1500);
++        QCOMPARE(m_dist->status(), int(DistributorStatus::Connected));
++        QTRY_COMPARE(m_lull->interval(), 900);
++    }
++
++    void testMessage()
++    {
++        start();
++        // frozen until lull lets it run, and slow then
++        m_app->reply = false;
++        m_lull->setRunnable({m_service});
++        const auto id = m_lull->run(u"packet"_s, 4000);
++        notify(u"v1"_s);
++        QTRY_COMPARE(m_lull->triggered(), QStringList(m_service + " push"_L1));
++
++        // another one meanwhile, lull won't start another run for that
++        QTest::qWait(1000);
++        notify(u"v2"_s);
++        QTRY_COMPARE(m_lull->triggered().size(), 2);
++
++        // takes longer than one run
++        QTest::qWait(7000);
++        QVERIFY(done().isEmpty());
++        QCOMPARE(m_lull->get(&MockRegistration::extended), QList<uint>{id});
++        m_app->replyToAll();
++        QTRY_COMPARE_WITH_TIMEOUT(done(), QList<uint>{id}, 1500);
++        QCOMPARE(m_server->acknowledged, QStringList({u"v1"_s, u"v2"_s}));
++    }
++
++    void testMessageWithoutReply()
++    {
++        start();
++        m_app->reply = false;
++        // does not use lull, or is busy already
++        const auto id = m_lull->run(u"packet"_s);
++        notify(u"v1"_s);
++        QTest::qWait(3000);
++        QVERIFY(done().isEmpty());
++        QTRY_COMPARE_WITH_TIMEOUT(done(), QList<uint>{id}, 4000);
++
++        // which doesn't influence later runs
++        const auto id2 = m_lull->run(u"window"_s);
++        QTRY_COMPARE_WITH_TIMEOUT(done(), QList<uint>({id, id2}), 1500);
++        m_app->replyToAll();
++        QTRY_COMPARE(m_server->acknowledged, QStringList{u"v1"_s});
++    }
++
++    void testMessageWhileFallingAsleep()
++    {
++        start();
++        m_app->reply = false;
++        m_lull->setRunnable({m_service});
++        setSleeping(true);
++        notify(u"v1"_s);
++        QTRY_COMPARE(m_app->messages.size(), 1);
++        QTRY_COMPARE(m_lull->get(&MockRegistration::exact).size(), 1);
++        QTest::qWait(200);
++        QCOMPARE(m_lull->triggered().size(), 0);
++
++        const auto id = m_lull->run(u"exact"_s, 15000, 41);
++        QTRY_COMPARE(m_lull->triggered(), QStringList(m_service + " push"_L1));
++        setSleeping(false);
++        QTest::qWait(1000);
++        QVERIFY(done().isEmpty());
++        m_app->replyToAll();
++        QTRY_COMPARE_WITH_TIMEOUT(done(), QList<uint>{id}, 1500);
++        QCOMPARE(m_lull->triggered().size(), 1);
++
++        // woken up by something else before that
++        m_lull->setRunnable({m_service});
++        setSleeping(true);
++        notify(u"v2"_s);
++        QTRY_COMPARE(m_lull->get(&MockRegistration::exact).size(), 2);
++        QTest::qWait(100);
++        setSleeping(false);
++        QTRY_COMPARE(m_lull->triggered().size(), 2);
++        QTRY_COMPARE(m_lull->get(&MockRegistration::cancelled), 1);
++    }
++
++    void testWithoutLull()
++    {
++        m_lull.reset();
++        start();
++        notify(u"v1"_s);
++        QTRY_COMPARE(m_server->acknowledged, QStringList{u"v1"_s});
++
++        // lull being started later
++        m_lull = std::make_unique<MockLull>();
++        QTRY_COMPARE(m_lull->interval(), 900);
++        m_lull->setRunnable({m_service});
++        QTest::qWait(100);
++        notify(u"v2"_s);
++        QTRY_COMPARE(m_lull->triggered().size(), 1);
++    }
++};
++
++QTEST_GUILESS_MAIN(BackgroundRunsTest)
++
++#include "backgroundrunstest.moc"
+diff --git a/src/distributor/CMakeLists.txt b/src/distributor/CMakeLists.txt
+index 0a0d1e4..8266cf4 100644
+--- a/src/distributor/CMakeLists.txt
++++ b/src/distributor/CMakeLists.txt
+@@ -46,6 +46,11 @@ target_link_libraries(KUnifiedPushDistributor PUBLIC
+     Qt::DBus
+     Qt::WebSockets
+ )
++if (TUXLING)
++    target_sources(KUnifiedPushDistributor PRIVATE backgroundruns.cpp backgroundruns.h)
++    target_link_libraries(KUnifiedPushDistributor PUBLIC Lull::Client)
++    target_compile_definitions(KUnifiedPushDistributor PUBLIC TUXLING)
++endif()
+ 
+ add_executable(kunifiedpush-distributor)
+ target_sources(kunifiedpush-distributor PRIVATE
+diff --git a/src/distributor/backgroundruns.cpp b/src/distributor/backgroundruns.cpp
+new file mode 100644
+index 0000000..8119d35
+--- /dev/null
++++ b/src/distributor/backgroundruns.cpp
+@@ -0,0 +1,319 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "backgroundruns.h"
++#include "autopushprovider.h"
++#include "distributor.h"
++#include "logging.h"
++
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++#include <QDateTime>
++
++#include <algorithm>
++
++using namespace Qt::Literals;
++using namespace std::chrono_literals;
++using namespace KUnifiedPush;
++
++// Between checks that the connection works. The connection waking us is what usually happens,
++// this is only for noticing when it no longer does that.
++constexpr inline auto CHECK_INTERVAL = 15min;
++// While we should be connected but aren't nothing can wake us, so try more often at first.
++constexpr inline auto DISCONNECTED_INTERVAL = 1min;
++constexpr inline auto DISCONNECTED_INTERVAL_TIME = 5min;
++constexpr inline auto LONG_DISCONNECTED_INTERVAL = 5min;
++constexpr inline auto LONG_DISCONNECTED_INTERVAL_TIME = 30min;
++
++constexpr inline auto DEFAULT_BUDGET = 15s;
++// finish that much earlier than we have to
++constexpr inline auto BUDGET_MARGIN = 1s;
++constexpr inline auto POLL_INTERVAL = 250ms;
++// nothing happening for that long means that we are done
++constexpr inline auto QUIET_TIME = 500ms;
++// connection attempts in a single run
++constexpr inline auto MAX_RETRIES = 2;
++constexpr inline auto RETRY_DELAY = 2s;
++// lull has network when a run starts, learning about that ourselves can take a moment longer
++constexpr inline auto NETWORK_DELAY = 3s;
++// for applications to process a message, longer when they have to be started for that
++constexpr inline auto DELIVERY_TIME = 25s;
++constexpr inline auto STARTUP_TIME = 8s;
++constexpr inline auto UNMANAGED_DELIVERY_TIME = 5s;
++
++BackgroundRuns::BackgroundRuns(Distributor *distributor)
++    : QObject(distributor)
++    , m_distributor(distributor)
++{
++    m_pollTimer.setInterval(POLL_INTERVAL);
++    connect(&m_pollTimer, &QTimer::timeout, this, &BackgroundRuns::poll);
++
++    // don't bother lull with interruptions that are over right away
++    m_disconnectedTimer.setSingleShot(true);
++    m_disconnectedTimer.setInterval(15s);
++    connect(&m_disconnectedTimer, &QTimer::timeout, this, &BackgroundRuns::updateInterval);
++
++    connect(m_distributor, &Distributor::registeredClientsChanged, this, &BackgroundRuns::clientsChanged);
++    connect(m_distributor, &Distributor::statusChanged, this, &BackgroundRuns::statusChanged);
++    clientsChanged();
++    statusChanged();
++}
++
++BackgroundRuns::~BackgroundRuns() = default;
++
++bool BackgroundRuns::isManaged() const
++{
++    return m_client && m_client->managed();
++}
++
++void BackgroundRuns::clientsChanged()
++{
++    if (m_distributor->registeredClients().isEmpty()) {
++        // nothing to wake up for
++        m_client.reset();
++        m_runs.clear();
++        m_pollTimer.stop();
++        m_deferredRun.reset();
++        m_deferred.clear();
++        return;
++    }
++    if (m_client) {
++        return;
++    }
++
++    Lull::Options options;
++    options.intervalS = std::chrono::seconds(CHECK_INTERVAL).count();
++    options.network = Lull::Options::Network::Required;
++    options.packets = true;
++    options.workMs = 1000;
++    options.name = u"kunifiedpush"_s;
++    m_client = std::make_unique<Lull::Client>(options);
++    connect(m_client.get(), &Lull::Client::run, this, &BackgroundRuns::runStarted);
++    connect(m_client.get(), &Lull::Client::managedChanged, this, [this]() {
++        qCDebug(Log) << "managed by lull:" << isManaged();
++        // open runs are gone with the service
++        m_runs.clear();
++        m_pollTimer.stop();
++        updateInterval();
++    });
++}
++
++void BackgroundRuns::statusChanged()
++{
++    if (m_distributor->status() == DistributorStatus::NoNetwork) {
++        if (!m_disconnected.isValid()) {
++            m_disconnected.start();
++            m_disconnectedTimer.start();
++        }
++    } else {
++        m_disconnected.invalidate();
++        m_disconnectedTimer.stop();
++        updateInterval();
++    }
++}
++
++void BackgroundRuns::updateInterval()
++{
++    if (!m_client) {
++        return;
++    }
++
++    std::chrono::seconds interval = CHECK_INTERVAL;
++    // without network there won't be any runs, and we get one when that changes
++    if (m_disconnected.isValid() && m_distributor->isNetworkAvailable()) {
++        const auto time = m_disconnected.elapsed();
++        if (time < DISCONNECTED_INTERVAL_TIME) {
++            interval = DISCONNECTED_INTERVAL;
++        } else if (time < LONG_DISCONNECTED_INTERVAL_TIME) {
++            interval = LONG_DISCONNECTED_INTERVAL;
++        }
++    }
++
++    auto options = m_client->options();
++    if (options.intervalS != quint64(interval.count())) {
++        qCDebug(Log) << interval;
++        options.intervalS = interval.count();
++        m_client->setOptions(options);
++    }
++}
++
++void BackgroundRuns::runStarted(const Lull::Run &run)
++{
++    if (!isManaged()) {
++        return; // just a timer, we have our own
++    }
++
++    qCDebug(Log) << run.id << run.reason << run.budgetMs << run.fallback;
++    if (m_runs.empty()) {
++        m_runTime.start();
++        m_budget = run.budgetMs ? std::chrono::milliseconds(run.budgetMs) : DEFAULT_BUDGET;
++        m_extended = false;
++        m_retries = 0;
++        m_retryDelay.invalidate();
++    }
++    m_runs.push_back(run);
++    m_quiet.start();
++    m_pollTimer.start();
++
++    if (run.exactId && m_deferredRun == run.exactId) {
++        m_deferredRun.reset();
++        triggerDeferred();
++    }
++
++    // The server is overdue if it has been silent for longer than this, so this costs nothing
++    // while everything is fine. Changing the network breaks the connection without either side noticing.
++    m_distributor->checkConnection(run.reason == "network-change"_L1 ? 0ms : AutopushProvider::MaximumSilence);
++}
++
++bool BackgroundRuns::isBusy()
++{
++    if (m_distributor->isBusy()) {
++        return true;
++    }
++
++    if (m_disconnected.isValid() && !m_distributor->isNetworkAvailable() && m_runTime.elapsed() < NETWORK_DELAY) {
++        return true;
++    }
++
++    if (m_distributor->isWaitingToRetry() && m_retries < MAX_RETRIES) {
++        if (!m_retryDelay.isValid()) {
++            m_retryDelay.start();
++        } else if (m_retryDelay.elapsed() >= RETRY_DELAY) {
++            ++m_retries;
++            m_retryDelay.invalidate();
++            m_distributor->checkConnection(AutopushProvider::MaximumSilence);
++        }
++        return true;
++    }
++
++    return std::ranges::any_of(m_deliveries, [](const auto &delivery) { return delivery.time.elapsed() < delivery.limit; });
++}
++
++void BackgroundRuns::poll()
++{
++    if (isBusy()) {
++        m_quiet.start();
++    } else if (m_quiet.elapsed() >= QUIET_TIME) {
++        finishRuns();
++        return;
++    }
++
++    if (m_runTime.elapsed() < m_budget - BUDGET_MARGIN) {
++        return;
++    }
++    if (!m_extended) {
++        m_extended = true;
++        if (const auto ms = m_client->extend(m_runs.front(), std::chrono::milliseconds(DEFAULT_BUDGET).count()); ms > 0) {
++            m_budget += std::chrono::milliseconds(ms);
++            return;
++        }
++    }
++    finishRuns();
++}
++
++void BackgroundRuns::finishRuns()
++{
++    qCDebug(Log) << m_runTime.elapsed() << m_distributor->status();
++    m_pollTimer.stop();
++    // before giving up being awake, as this decides about the next time
++    updateInterval();
++    for (const auto &run : std::exchange(m_runs, {})) {
++        m_client->done(run);
++    }
++}
++
++void BackgroundRuns::prepareForSleep(bool beforeSleep)
++{
++    m_sleeping = beforeSleep;
++    if (!beforeSleep) {
++        if (m_deferredRun) {
++            m_client->cancelExact(*m_deferredRun);
++            m_deferredRun.reset();
++        }
++        triggerDeferred();
++    }
++}
++
++void BackgroundRuns::messageForwarded(const QString &serviceName, bool wasRunning, bool expectsReply)
++{
++    if (!isManaged()) {
++        return;
++    }
++
++    // there might be earlier messages it is still busy with, or it is just starting because of those
++    auto it = std::ranges::find(m_deliveries, serviceName, &Delivery::serviceName);
++    if (it != m_deliveries.end() && (*it).time.elapsed() >= (*it).limit) {
++        m_deliveries.erase(it);
++        it = m_deliveries.end();
++    }
++    if (it == m_deliveries.end()) {
++        Delivery delivery;
++        delivery.serviceName = serviceName;
++        delivery.wasRunning = wasRunning;
++        it = m_deliveries.insert(it, std::move(delivery));
++    }
++    auto &delivery = *it;
++    delivery.limit = expectsReply ? DELIVERY_TIME : delivery.wasRunning ? UNMANAGED_DELIVERY_TIME : STARTUP_TIME;
++    delivery.time.start();
++
++    if (!m_sleeping) {
++        trigger(serviceName);
++        return;
++    }
++
++    // Too late, the application is about to be frozen again. So get woken up for that.
++    if (!m_deferred.contains(serviceName)) {
++        m_deferred.push_back(serviceName);
++    }
++    if (!m_deferredRun) {
++        m_deferredRun = m_client->scheduleExact(QDateTime::currentDateTime().addSecs(3));
++    }
++}
++
++void BackgroundRuns::messagesFinished(const QString &serviceName)
++{
++    std::erase_if(m_deliveries, [&serviceName](const auto &delivery) { return delivery.serviceName == serviceName; });
++    m_deferred.removeAll(serviceName);
++}
++
++void BackgroundRuns::triggerDeferred()
++{
++    for (const auto &serviceName : std::exchange(m_deferred, {})) {
++        const auto it = std::ranges::find(m_deliveries, serviceName, &Delivery::serviceName);
++        if (it != m_deliveries.end()) {
++            (*it).time.start();
++        }
++        trigger(serviceName);
++    }
++}
++
++void BackgroundRuns::trigger(const QString &serviceName)
++{
++    auto msg = QDBusMessage::createMethodCall(u"io.github.masterxq.Lull1"_s, u"/io/github/masterxq/Lull1"_s, u"io.github.masterxq.Lull1.Windows"_s, u"Trigger"_s);
++    msg << serviceName << u"push"_s;
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(msg), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, serviceName](auto *watcher) {
++        watcher->deleteLater();
++        const QDBusPendingReply<uint> reply = *watcher;
++        qCDebug(Log) << "triggered" << serviceName << (reply.isError() ? reply.error().message() : QString::number(reply.value()));
++        const auto it = std::ranges::find(m_deliveries, serviceName, &Delivery::serviceName);
++        if (it == m_deliveries.end()) {
++            return;
++        }
++        if (!reply.isError() && reply.value() > 0) {
++            (*it).triggered = true;
++            return;
++        }
++        // Either the application has an open run already, or it doesn't use lull and is probably frozen, so there is
++        // no point in waiting for long. Unless we know that this run is ours, or the application is just being started.
++        if ((*it).wasRunning && !(*it).triggered) {
++            (*it).limit = std::min<std::chrono::milliseconds>((*it).limit, UNMANAGED_DELIVERY_TIME);
++        }
++    });
++}
++
++#include "moc_backgroundruns.cpp"
+diff --git a/src/distributor/backgroundruns.h b/src/distributor/backgroundruns.h
+new file mode 100644
+index 0000000..a10ed6c
+--- /dev/null
++++ b/src/distributor/backgroundruns.h
+@@ -0,0 +1,99 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#ifndef KUNIFIEDPUSH_BACKGROUNDRUNS_H
++#define KUNIFIEDPUSH_BACKGROUNDRUNS_H
++
++#include "elapsedtime.h"
++
++#include <lullclient.h>
++
++#include <QObject>
++#include <QStringList>
++#include <QTimer>
++
++#include <memory>
++#include <optional>
++#include <vector>
++
++namespace KUnifiedPush {
++
++class Distributor;
++
++/** Work while the system sleeps, coordinated by lull.
++ *
++ *  lull wakes us when data from the push server arrives, and every now and then to check that
++ *  the connection still works. It keeps the system awake until we are done.
++ *  Applications are frozen while the system sleeps, so ask lull to let them process
++ *  the messages we got for them.
++ *
++ *  This does nothing at all when lull isn't running.
++ */
++class BackgroundRuns : public QObject
++{
++    Q_OBJECT
++public:
++    explicit BackgroundRuns(Distributor *distributor);
++    ~BackgroundRuns() override;
++
++    /** lull takes care of waking us. */
++    [[nodiscard]] bool isManaged() const;
++
++    void prepareForSleep(bool beforeSleep);
++
++    /** A message has been passed to @p serviceName.
++     *  @param wasRunning that application was running already before that.
++     *  @param expectsReply messagesFinished() will be called when the application replied.
++     */
++    void messageForwarded(const QString &serviceName, bool wasRunning, bool expectsReply);
++    /** There are no more messages @p serviceName has yet to reply to. */
++    void messagesFinished(const QString &serviceName);
++
++private:
++    void clientsChanged();
++    void statusChanged();
++    void updateInterval();
++    void runStarted(const Lull::Run &run);
++    void poll();
++    void finishRuns();
++    void trigger(const QString &serviceName);
++    void triggerDeferred();
++    [[nodiscard]] bool isBusy();
++
++    struct Delivery {
++        QString serviceName;
++        ElapsedTime time;
++        bool wasRunning = false;
++        // got a run for this
++        bool triggered = false;
++        // how long to wait for the application
++        std::chrono::milliseconds limit;
++    };
++
++    Distributor *const m_distributor;
++    std::unique_ptr<Lull::Client> m_client;
++    std::vector<Lull::Run> m_runs;
++    // of the longest open run
++    ElapsedTime m_runTime;
++    std::chrono::milliseconds m_budget{0};
++    bool m_extended = false;
++    int m_retries = 0;
++    ElapsedTime m_retryDelay;
++    ElapsedTime m_quiet;
++    QTimer m_pollTimer;
++
++    std::vector<Delivery> m_deliveries;
++    bool m_sleeping = false;
++    // applications to trigger after waking up again
++    QStringList m_deferred;
++    std::optional<uint> m_deferredRun;
++
++    ElapsedTime m_disconnected;
++    QTimer m_disconnectedTimer;
++};
++
++}
++
++#endif // KUNIFIEDPUSH_BACKGROUNDRUNS_H
+diff --git a/src/distributor/client.cpp b/src/distributor/client.cpp
+index f4bb4bc..492610b 100644
+--- a/src/distributor/client.cpp
++++ b/src/distributor/client.cpp
+@@ -69,6 +69,9 @@ void Client::message(Distributor *distributor, const QByteArray &message, const
+         case UnifiedPushVersion::v2:
+         {
+             OrgUnifiedpushConnector2Interface iface(serviceName, UP_CONNECTOR_PATH, QDBusConnection::sessionBus());
++#ifdef TUXLING
++            iface.setTimeout(distributor->messageTimeout());
++#endif
+             QVariantMap args;
+             args.insert(UP_ARG_TOKEN, token);
+             args.insert(UP_ARG_MESSAGE, message);
+diff --git a/src/distributor/distributor.cpp b/src/distributor/distributor.cpp
+index 83f6ab5..3dec7c3 100644
+--- a/src/distributor/distributor.cpp
++++ b/src/distributor/distributor.cpp
+@@ -9,6 +9,9 @@
+ #include "managementadaptor.h"
+ 
+ #include "autopushprovider.h"
++#ifdef TUXLING
++#include "backgroundruns.h"
++#endif
+ #include "client.h"
+ #include "gotifypushprovider.h"
+ #include "logging.h"
+@@ -83,6 +86,11 @@ Distributor::Distributor(QObject *parent)
+     new ManagementAdaptor(this);
+     QDBusConnection::sessionBus().registerObject(KDE_DISTRIBUTOR_MANAGEMENT_PATH, this);
+ 
++#ifdef TUXLING
++    // has to see all client and status changes
++    m_backgroundRuns = new BackgroundRuns(this);
++#endif
++
+     // create and set up push provider
+     if (!setupPushProvider()) {
+         return;
+@@ -100,6 +108,9 @@ Distributor::Distributor(QObject *parent)
+         }
+     }
+     qCDebug(Log) << m_clients.size() << "registered clients loaded";
++#ifdef TUXLING
++    Q_EMIT registeredClientsChanged();
++#endif
+ 
+     // connect to push provider if necessary
+     if (!m_clients.empty())
+@@ -263,8 +274,17 @@ void Distributor::messageReceived(const Message &msg)
+     }
+     m_pendingMessages.push_back(pending);
+ 
++#ifdef TUXLING
++    const auto serviceName = (*it).serviceName;
++    const auto wasRunning = m_backgroundRuns->isManaged() && QDBusConnection::sessionBus().interface()->isServiceRegistered(serviceName);
++#endif
+     (*it).activate();
+     (*it).message(this, msg.content, msg.messageId);
++#ifdef TUXLING
++    // there is no reply with version 1 of the protocol
++    const auto expectsReply = std::ranges::find(m_pendingMessages, pending) != m_pendingMessages.end();
++    m_backgroundRuns->messageForwarded(serviceName, wasRunning, expectsReply);
++#endif
+ }
+ 
+ void Distributor::messageFinished(const Client &client, const QString &messageIdentifier)
+@@ -273,6 +293,11 @@ void Distributor::messageFinished(const Client &client, const QString &messageId
+     if (it != m_pendingMessages.end()) {
+         m_pendingMessages.erase(it);
+     }
++#ifdef TUXLING
++    if (std::ranges::none_of(m_pendingMessages, [&client](const auto &pending) { return pending.token == client.token; })) {
++        m_backgroundRuns->messagesFinished(client.serviceName);
++    }
++#endif
+ }
+ 
+ void Distributor::clientRegistered(const Client &client, AbstractPushProvider::Error error, const QString &errorMsg)
+@@ -1016,6 +1041,17 @@ void Distributor::checkConnection(std::chrono::milliseconds maximumSilence)
+ void Distributor::prepareForSleep(bool beforeSleep)
+ {
+     qCDebug(Log) << beforeSleep;
++#ifdef TUXLING
++    m_backgroundRuns->prepareForSleep(beforeSleep);
++    if (m_backgroundRuns->isManaged()) {
++        // We might be suspended again any moment. Waking up every few minutes is normal,
++        // so be careful with additional traffic, and rely on lull for regular checks.
++        if (!beforeSleep) {
++            checkConnection(AutopushProvider::MaximumSilence);
++        }
++        return;
++    }
++#endif
+     if (!beforeSleep) {
+         // timers didn't continue while suspended, so everything that depends on those is late by now
+         // but first process what the server might have sent
+@@ -1023,4 +1059,28 @@ void Distributor::prepareForSleep(bool beforeSleep)
+     }
+ }
+ 
++#ifdef TUXLING
++bool Distributor::isBusy() const
++{
++    if (!m_pushProvider || !isNetworkAvailable()) {
++        return false;
++    }
++    if (hasCurrentCommand()) {
++        return m_currentCommand.type != Command::Wait;
++    }
++    return !m_commandQueue.empty() || m_pushProvider->isCheckingConnection();
++}
++
++bool Distributor::isWaitingToRetry() const
++{
++    return m_currentCommand.type == Command::Wait && isNetworkAvailable();
++}
++
++int Distributor::messageTimeout() const
++{
++    // applications can be frozen for a long time while the system sleeps
++    return m_backgroundRuns->isManaged() ? 60 * 60 * 1000 : -1;
++}
++#endif
++
+ #include "moc_distributor.cpp"
+diff --git a/src/distributor/distributor.h b/src/distributor/distributor.h
+index a0dcb46..57a2512 100644
+--- a/src/distributor/distributor.h
++++ b/src/distributor/distributor.h
+@@ -28,6 +28,7 @@ class Device;
+ 
+ namespace KUnifiedPush {
+ 
++class BackgroundRuns;
+ class Client;
+ class Message;
+ 
+@@ -66,6 +67,16 @@ public:
+      */
+     void checkConnection(std::chrono::milliseconds maximumSilence);
+ 
++#ifdef TUXLING
++    /** Whether there is anything in progress that will finish soon. */
++    [[nodiscard]] bool isBusy() const;
++    /** Whether the last connection attempt failed and the next one is delayed. */
++    [[nodiscard]] bool isWaitingToRetry() const;
++    /** How long applications may take to reply to a message, in milliseconds. */
++    [[nodiscard]] int messageTimeout() const;
++#endif
++    [[nodiscard]] bool isNetworkAvailable() const;
++
+     /** Reconnection timing, only to be changed by unit tests. */
+     static inline std::chrono::milliseconds s_stableConnectionTime = std::chrono::minutes(1);
+     static inline std::chrono::milliseconds s_retryInitialMin = std::chrono::seconds(15);
+@@ -111,8 +122,6 @@ private:
+     void setStatus(DistributorStatus::Status status);
+     void setErrorMessage(const QString &errMsg);
+ 
+-    [[nodiscard]] bool isNetworkAvailable() const;
+-
+     // determine current urgency level based on network and batter state as per RFC 8030
+     [[nodiscard]] Urgency determineUrgency() const;
+     void setUrgency(Urgency urgency);
+@@ -137,6 +146,10 @@ private:
+     QTimer m_retryTimer;
+     ElapsedTime m_connectionTime;
+     QTimer m_networkChangeTimer;
++
++#ifdef TUXLING
++    BackgroundRuns *m_backgroundRuns = nullptr;
++#endif
+ };
+ 
+ }

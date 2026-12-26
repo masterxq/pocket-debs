@@ -1,0 +1,107 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 06:43:11 +0100
+Subject: [PATCH] Don't pass on messages again that are still being processed
+Description:
+ Push servers repeat messages without acknowledgement whenever we reconnect.
+Forwarded: no
+License: LGPL-2.0-or-later (as the patched files; new files the same)
+Last-Update: 2026-12-25
+---
+ src/distributor/client.cpp      |  4 +++-
+ src/distributor/distributor.cpp | 20 ++++++++++++++++++++
+ src/distributor/distributor.h   | 11 +++++++++++
+ 3 files changed, 34 insertions(+), 1 deletion(-)
+
+diff --git a/src/distributor/client.cpp b/src/distributor/client.cpp
+index 7412d89..f4bb4bc 100644
+--- a/src/distributor/client.cpp
++++ b/src/distributor/client.cpp
+@@ -63,6 +63,7 @@ void Client::message(Distributor *distributor, const QByteArray &message, const
+             OrgUnifiedpushConnector1Interface iface(serviceName, UP_CONNECTOR_PATH, QDBusConnection::sessionBus());
+             iface.Message(token, message, messageIdentifier);
+             distributor->messageAcknowledged(*this, messageIdentifier);
++            distributor->messageFinished(*this, messageIdentifier);
+             break;
+         }
+         case UnifiedPushVersion::v2:
+@@ -77,7 +78,7 @@ void Client::message(Distributor *distributor, const QByteArray &message, const
+             const auto reply = iface.Message(args);
+ 
+             auto watcher = new QDBusPendingCallWatcher(reply, distributor);
+-            QObject::connect(watcher, &QDBusPendingCallWatcher::finished, distributor, [distributor, client = *this](auto *watcher) {
++            QObject::connect(watcher, &QDBusPendingCallWatcher::finished, distributor, [distributor, client = *this, messageIdentifier](auto *watcher) {
+                 QDBusPendingReply<QVariantMap> reply = *watcher;
+                 if (reply.isError()) {
+                     qCWarning(Log) << reply.error();
+@@ -87,6 +88,7 @@ void Client::message(Distributor *distributor, const QByteArray &message, const
+                     const auto messageId = response.value(UP_ARG_MESSAGE_IDENTIFIER).toString();
+                     distributor->messageAcknowledged(client, messageId);
+                 }
++                distributor->messageFinished(client, messageIdentifier);
+                 watcher->deleteLater();
+             });
+ 
+diff --git a/src/distributor/distributor.cpp b/src/distributor/distributor.cpp
+index a0fcb81..83f6ab5 100644
+--- a/src/distributor/distributor.cpp
++++ b/src/distributor/distributor.cpp
+@@ -251,10 +251,30 @@ void Distributor::messageReceived(const Message &msg)
+         return;
+     }
+ 
++    // Push servers send everything that has not been acknowledged again after reconnecting, which can easily
++    // be while the application is still busy with it, or before we got to sending the acknowledgement.
++    const auto isAcknowledging = [&](const auto &cmd) {
++        return cmd.type == Command::MessageAck && cmd.client.token == (*it).token && cmd.value == msg.messageId;
++    };
++    const PendingMessage pending{(*it).token, msg.messageId};
++    if (!msg.messageId.isEmpty() && (std::ranges::find(m_pendingMessages, pending) != m_pendingMessages.end() || std::ranges::any_of(m_commandQueue, isAcknowledging))) {
++        qCDebug(Log) << "Message is already being processed";
++        return;
++    }
++    m_pendingMessages.push_back(pending);
++
+     (*it).activate();
+     (*it).message(this, msg.content, msg.messageId);
+ }
+ 
++void Distributor::messageFinished(const Client &client, const QString &messageIdentifier)
++{
++    const auto it = std::ranges::find(m_pendingMessages, PendingMessage{client.token, messageIdentifier});
++    if (it != m_pendingMessages.end()) {
++        m_pendingMessages.erase(it);
++    }
++}
++
+ void Distributor::clientRegistered(const Client &client, AbstractPushProvider::Error error, const QString &errorMsg)
+ {
+     qCDebug(Log) << client.token << client.remoteId << client.serviceName << error << errorMsg;
+diff --git a/src/distributor/distributor.h b/src/distributor/distributor.h
+index b3fa9ea..a0dcb46 100644
+--- a/src/distributor/distributor.h
++++ b/src/distributor/distributor.h
+@@ -58,6 +58,8 @@ public:
+ 
+     // internal
+     void messageAcknowledged(const Client &client, const QString &messageIdentifier);
++    /** The client application replied to a message, or failed to do so. */
++    void messageFinished(const Client &client, const QString &messageIdentifier);
+ 
+     /** Check that the connection to the push provider works, and connect right away if there is none.
+      *  @param maximumSilence see AbstractPushProvider::checkConnection().
+@@ -120,6 +122,15 @@ private:
+     std::vector<Client> m_clients;
+     Command m_currentCommand;
+     std::deque<Command> m_commandQueue;
++
++    // messages passed on to applications that have not replied yet
++    struct PendingMessage {
++        QString token;
++        QString messageId;
++        bool operator==(const PendingMessage&) const = default;
++    };
++    std::vector<PendingMessage> m_pendingMessages;
++
+     DistributorStatus::Status m_status = DistributorStatus::Unknown;
+     Urgency m_urgency = AllUrgencies;
+     QString m_errorMessage;
