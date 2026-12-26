@@ -1,0 +1,179 @@
+Description: mobileshellstate: the screen counts as locked until the locker answered
+ The shell asked the screen locker once for its state and took no answer
+ (a timeout while the compositor was busy) for "not locked" until the next
+ change: the drawer then showed notifications and offered its actions above
+ the lock screen. The state is locked until the first answer now, and a
+ failed request is made again.
+ .
+ The end of the lock was only known from one signal. If it was missed, the
+ navigation panel stayed away and the drawer restricted until the next lock.
+ The state is asked for again when a window gets the focus while the screen
+ counts as locked.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: no
+License: GPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-26
+---
+diff --git a/components/mobileshellstate/lockscreendbusclient.cpp b/components/mobileshellstate/lockscreendbusclient.cpp
+index 0377993..e0a7810 100644
+--- a/components/mobileshellstate/lockscreendbusclient.cpp
++++ b/components/mobileshellstate/lockscreendbusclient.cpp
+@@ -5,25 +5,42 @@
+ 
+ #include <QDBusConnection>
+ #include <QDBusMessage>
+-#include <QDBusReply>
+-#include <QTimer>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++
++#include <algorithm>
++
++#include "windowlistener.h"
++
++using namespace std::chrono_literals;
++
++static constexpr std::chrono::milliseconds s_firstRetry = 500ms;
++static constexpr std::chrono::milliseconds s_longestRetry = 30s;
+ 
+ LockscreenDBusClient::LockscreenDBusClient(QObject *parent)
+     : QObject{parent}
++    , m_retryInterval{s_firstRetry}
+ {
+-    QDBusMessage request = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.ScreenSaver"),
+-                                                          QStringLiteral("/ScreenSaver"),
+-                                                          QStringLiteral("org.freedesktop.ScreenSaver"),
+-                                                          QStringLiteral("GetActive"));
+-
+-    QDBusConnection::sessionBus().callWithCallback(request, this, SLOT(slotLockscreenActiveChanged(bool)), SLOT(dbusError(QDBusError)));
+-
++    // before the state is asked for, so that no change is missed in between
+     QDBusConnection::sessionBus().connect(QStringLiteral("org.freedesktop.ScreenSaver"),
+                                           QStringLiteral("/ScreenSaver"),
+                                           QStringLiteral("org.freedesktop.ScreenSaver"),
+                                           QStringLiteral("ActiveChanged"),
+                                           this,
+                                           SLOT(slotLockscreenActiveChanged(bool)));
++
++    m_retryTimer.setSingleShot(true);
++    connect(&m_retryTimer, &QTimer::timeout, this, &LockscreenDBusClient::fetchState);
++
++    // The shell offers next to nothing while the screen is locked. A window that gets the focus meanwhile is one shown
++    // above the lock screen, or the end of the lock was missed: ask, or the panels would stay away until the next lock.
++    connect(WindowListener::instance(), &WindowListener::activeWindowChanged, this, [this](KWayland::Client::PlasmaWindow *window) {
++        if (window && m_lockscreenActive) {
++            fetchState();
++        }
++    });
++
++    fetchState();
+ }
+ 
+ bool LockscreenDBusClient::lockscreenActive() const
+@@ -40,23 +57,52 @@ void LockscreenDBusClient::lockScreen()
+     QDBusConnection::sessionBus().asyncCall(request);
+ }
+ 
+-void LockscreenDBusClient::slotLockscreenActiveChanged(bool active)
++void LockscreenDBusClient::fetchState()
+ {
+-    if (active != m_lockscreenActive) {
+-        m_lockscreenActive = active;
+-
+-        Q_EMIT lockscreenActiveChanged();
+-
+-        // we don't want to trigger a lockscreen changing signal for the first property fetch (in constructor),
+-        // since it's just getting the current state
+-        if (m_firstPropertySet) {
+-            m_lockscreenActive ? Q_EMIT lockscreenLocked() : Q_EMIT lockscreenUnlocked();
++    m_retryTimer.stop();
++    const quint64 request = ++m_request;
++    const QDBusMessage message = QDBusMessage::createMethodCall(QStringLiteral("org.freedesktop.ScreenSaver"),
++                                                                QStringLiteral("/ScreenSaver"),
++                                                                QStringLiteral("org.freedesktop.ScreenSaver"),
++                                                                QStringLiteral("GetActive"));
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, request](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        if (request != m_request) {
++            // a newer request, or a change was reported meanwhile
++            return;
+         }
+-        m_firstPropertySet = true;
+-    }
++        const QDBusPendingReply<bool> reply = *watcher;
++        if (reply.isError()) {
++            qWarning() << "The state of the lock screen is unknown, asking again in" << m_retryInterval << reply.error().message();
++            m_retryTimer.start(m_retryInterval);
++            m_retryInterval = std::min(m_retryInterval * 2, s_longestRetry);
++            return;
++        }
++        setLockscreenActive(reply.value());
++    });
++}
++
++void LockscreenDBusClient::slotLockscreenActiveChanged(bool active)
++{
++    ++m_request;
++    m_retryTimer.stop();
++    setLockscreenActive(active);
+ }
+ 
+-void LockscreenDBusClient::dbusError(QDBusError error)
++void LockscreenDBusClient::setLockscreenActive(bool active)
+ {
+-    qDebug() << "Error fetching lockscreen state using DBus:" << error.message();
++    m_retryInterval = s_firstRetry;
++    const bool wasKnown = m_known;
++    m_known = true;
++    if (active == m_lockscreenActive) {
++        return;
++    }
++    m_lockscreenActive = active;
++    Q_EMIT lockscreenActiveChanged();
++
++    // the first state is no change of it
++    if (wasKnown) {
++        active ? Q_EMIT lockscreenLocked() : Q_EMIT lockscreenUnlocked();
++    }
+ }
+diff --git a/components/mobileshellstate/lockscreendbusclient.h b/components/mobileshellstate/lockscreendbusclient.h
+index 233b7ff..21d9736 100644
+--- a/components/mobileshellstate/lockscreendbusclient.h
++++ b/components/mobileshellstate/lockscreendbusclient.h
+@@ -3,12 +3,12 @@
+ 
+ #pragma once
+ 
+-#include <QDBusError>
+-#include <QDBusServiceWatcher>
+ #include <QObject>
+-#include <QString>
++#include <QTimer>
+ #include <qqmlregistration.h>
+ 
++#include <chrono>
++
+ class LockscreenDBusClient : public QObject
+ {
+     Q_OBJECT
+@@ -29,9 +29,16 @@ Q_SIGNALS:
+ 
+ public Q_SLOTS:
+     void slotLockscreenActiveChanged(bool active);
+-    void dbusError(QDBusError error);
+ 
+ private:
+-    bool m_lockscreenActive = false;
+-    bool m_firstPropertySet = false;
++    void fetchState();
++    void setLockscreenActive(bool active);
++
++    // until the screen locker answered, the screen counts as locked: the shell must not show notifications or offer
++    // actions on a guess
++    bool m_lockscreenActive = true;
++    bool m_known = false;
++    quint64 m_request = 0;
++    QTimer m_retryTimer;
++    std::chrono::milliseconds m_retryInterval;
+ };
