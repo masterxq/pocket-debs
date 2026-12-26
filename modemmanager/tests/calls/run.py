@@ -587,6 +587,19 @@ def one_noecpi_out(b):
     b.steady()
 
 
+def one_noecpi_out_refused(b):
+    """The result code of ATD on the command channel."""
+    b.modem.progress = False
+    b.modem.fail["D+%s;" % B] = "BUSY"
+    result = b.dial("+" + B)
+    b.expect()
+    pause(0.5)
+    if not result:
+        raise Failed("Start still waits for ATD")
+    b.modem.call_in(A)      # the command channel is free again
+    b.expect(1.5, call2="ringing-in")
+
+
 def one_service_query(b):
     """The reply to the query of the call waiting service looks like the report of a waiting call."""
     result = b.request(b.path, MM + ".Modem.Voice", "CallWaitingQuery")
@@ -896,47 +909,37 @@ def two_caller_gone_before_accept(b):
     b.steady(call1="active")
 
 
-def two_outdated_list(b):
+def two_outdated_list(b, together=False):
     """AT+CLCC was answered before the second call, the answer is read after its progress report."""
     m = b.modem
     held(b)
     m.hold.add("+CLCC")
     b.wait(lambda: m.held, "call list asked")
-    m.call_in(B)
+    m.call_in(B, together)
     b.expect(call1="held", call2="waiting")
     m.release()
     b.steady(call1="held", call2="waiting")
 
 
-LATER = {
-    "two_same_number": "the same number in two calls",
-    "two_reports_apart": "the same number in two calls",
-    "two_hold_and_swap": "the same number in two calls",
-    "two_hangup_and_accept": "the same number in two calls",
-    "two_hangup_all": "the same number in two calls",
-    "two_restart": "the same number in two calls",
-    "two_reject": "the same number in two calls",
-    "two_list_before_progress": "the same number in two calls",
-    "two_active_ends_there": "the same number in two calls",
-    "one_end_during_answer": "a terminated call comes back",
-    "two_late_ok_after_end": "a terminated call comes back",
-    "two_outdated_list": "outdated AT+CLCC answer",
-    "one_noecpi_out": "messages without index",
-    "one_ring_after_accept": "messages without index",
-    "one_clip_after_accept": "messages without index",
-    "one_no_carrier_next_answered": "messages without index",
-    "two_reject_at_once": "messages without index",
-    "two_noecpi": "messages without index",
-    "two_first_ends": "messages without index",
-    "two_held_ends_there": "messages without index",
-    "two_late_no_carrier": "messages without index",
-    "two_first_ends_withheld": "messages without index",
-    "two_reject_refused": "commands for two calls",
-    "two_accept_twice": "commands for two calls",
-    "two_accept_after_first_ended": "commands for two calls",
-    "two_and_a_third": "commands for two calls",
-    "two_caller_gone_before_accept": "commands for two calls",
-}
+def two_outdated_list_together(b):
+    two_outdated_list(b, together=True)
+
+
+def two_outdated_end(b):
+    """AT+CLCC still lists the second call, the answer is read after the report of its end."""
+    m = b.modem
+    waiting(b)
+    b.voice("HoldAndAccept")
+    b.steady(call1="held", call2="active")
+    m.hold.add("+CLCC")
+    b.wait(lambda: m.held, "call list asked")
+    m.gone(m.calls[1])
+    b.expect(call1="held")
+    m.release()
+    b.steady(call1="held")
+
+
+LATER = {}
 
 
 def run_one(build, name, verbose, keep):

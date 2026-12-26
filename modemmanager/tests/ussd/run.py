@@ -211,6 +211,89 @@ def service_during_call(b):
     b.steady(call1="active")
 
 
+def meanwhile(b, delay=5):
+    """The modem works on a code until this is called: the result must be that of the code, not of a call."""
+    b.modem.delay = delay
+    r = b.ussd("Initiate", "*#43#")
+    pause(0.2)
+
+    def finished():
+        if r:
+            raise Failed("the result came too early: %r" % (r[0],))
+        if b.result(r, delay + 2) != "Call waiting: disabled":
+            raise Failed("wrong result %r" % (r[0],))
+        b.modem.delay = 0.3
+        b.ask("*#31#", "Own number: shown")     # the channel is in step
+    return finished
+
+
+def two(b):
+    c1 = calls.talking(b)
+    c2 = b.modem.call_in(A)
+    b.expect(call1="active", call2="waiting")
+    return c1, c2
+
+
+def service_two_calls(b):
+    """A second call comes, is accepted, swapped and hung up while the modem works on the code."""
+    calls.talking(b)
+    finished = meanwhile(b, 7)
+    b.modem.call_in(A)
+    b.expect(call1="active", call2="waiting")
+    b.voice("HoldAndAccept")
+    b.expect(call1="held", call2="active")
+    pause(0.7)
+    b.voice("HoldAndAccept")
+    b.expect(call1="active", call2="held")
+    pause(0.7)
+    b.call("call2", "Hangup")
+    b.expect(call1="active")
+    pause(0.7)
+    b.modem.call_in(A)
+    b.expect(call1="active", call3="waiting")
+    b.call("call3", "Hangup")
+    b.expect(call1="active")
+    finished()
+    b.steady(call1="active")
+    if any("%s -> AT+CHLD" % b.modem.urc_channel() in x for x in b.lines):
+        raise Failed("command for the calls on the channel of the code")
+
+
+def service_two_calls_first_ends(b):
+    """NO CARRIER, RING and +CLIP on the channel of the code; the second call goes on ringing and is answered."""
+    c1, _ = two(b)
+    finished = meanwhile(b)
+    b.modem.end(c1, 16)
+    b.expect(call2="ringing-in")
+    b.voice("HoldAndAccept")
+    b.expect(call2="active")
+    finished()
+    b.steady(call2="active")
+
+
+def service_two_calls_end_in_one_piece(b):
+    """NO CARRIER read together with the progress report behind it."""
+    c1, _ = two(b)
+    b.voice("HoldAndAccept")
+    b.expect(call1="held", call2="active")
+    finished = meanwhile(b)
+    b.modem.calls.remove(c1)
+    b.modem.urc(b.modem.ecpi(c1, 1, 16), "NO CARRIER", b.modem.ecpi(c1, 133, 16))
+    b.expect(call2="active")
+    finished()
+    b.steady(call2="active")
+
+
+def service_caller_gives_up(b):
+    """NO CARRIER while a call only rings: ModemManager listens for it only after the answer."""
+    finished = meanwhile(b, 3)
+    c = b.modem.call_in(A)
+    b.expect(call1="ringing-in")
+    b.modem.end(c, 16)
+    b.expect()
+    finished()
+
+
 def service_cancel(b):
     b.modem.delay = 1.5
     r = b.ussd("Initiate", "*#43#")

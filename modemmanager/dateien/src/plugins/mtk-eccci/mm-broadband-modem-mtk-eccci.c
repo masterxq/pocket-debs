@@ -121,6 +121,13 @@
 /* Hanging up one call: the modem answers AT+CHLD=1<id> only once the call is released, which takes
  * longer than ModemManager's 2 s while the call is still being set up after the fallback to 2G */
 #define HANGUP_TIMEOUT 60 /* seconds */
+/* Waiting call: +CCWA: "<number>",<type>,<class> (see "Voice: messages without the call id" below). The number is
+ * quoted, unlike the first field in the reply to the query of the service */
+#define CCWA_REGEX "\\r\\n\\+CCWA:[ \\t]*\"[^\"\\r\\n]*\"[ \\t]*,[^\\r\\n]*\\r\\n"
+/* the result codes ModemManager watches during a call: exactly its expression, to take the place of its handler */
+#define CALL_END_REGEX "\\r\\n(NO CARRIER|BUSY|NO ANSWER|NO DIALTONE)(\\r)?\\r\\n$"
+/* The same on the URC channel, where nothing is dialled and more can follow in the same piece */
+#define CALL_END_URC_REGEX "\\r\\n(NO CARRIER|BUSY|NO ANSWER|NO DIALTONE)\\r\\n"
 #define EIF_REGEX "\\r\\n\\+EIF:\\s*(\\d+)\\s*,\\s*(ifup|ifdown|mtu)\\s*(?:,\\s*(\\d+))?[^\\r\\n]*\\r\\n"
 /* SIM slot reports (see "SIM hot swap" below): +ESIMS: <SIM present>,<cause> */
 #define ESIMS_REGEX "\\r\\n\\+ESIMS:\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\r\\n"
@@ -167,6 +174,9 @@ struct _MMBroadbandModemMtkEccciPrivate {
     GRegex *ignored_urc_regex;
     GRegex *ecpi_regex;
     GRegex *eaic_regex;
+    GRegex *ccwa_regex;
+    GRegex *call_end_regex;
+    GRegex *call_end_urc_regex;
     GRegex *cmt_regex;
     GRegex *esims_regex;
     /* URC channel kept open for the slot reports while the modem is not enabled */
@@ -182,6 +192,12 @@ struct _MMBroadbandModemMtkEccciPrivate {
     gint    eif_id;
     /* outgoing calls (bit = call id) the network plays in-band tones for */
     guint   inband_calls;
+    /* counts the progress reports that change the call list, see "Voice: call list" */
+    guint   call_changes;
+    /* a command for two calls (AT+CHLD=1/2) is under way */
+    gboolean call_command_busy;
+    /* pending comparison of the calls with the modem */
+    guint   call_sync_id;
     guint   eif_type;
     guint   eif_mtu;
 
@@ -652,6 +668,10 @@ ecpi_received (MMPortSerialAt           *port,
     if (id < 32 && type != ECPI_PROGRESS)
         self->priv->inband_calls &= ~(1u << id);
 
+    if (type == ECPI_SETUP || type == ECPI_ALERT || type == ECPI_CONNECTED ||
+        (type >= ECPI_ID_ASSIGNED && type <= ECPI_DISCONNECTED))
+        self->priv->call_changes++;
+
     g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
     if (!list)
         return;
@@ -780,7 +800,36 @@ eaic_received (MMPortSerialAt           *port,
  * release: the late answer went to AT+CHUP, one answer was missing, and the
  * next ATD of the same modem start got no answer at all. Here AT+CHLD=1<id>
  * gets HANGUP_TIMEOUT; AT+CHUP is only the fallback when the modem refuses
- * AT+CHLD (or the call has no id yet), not when it is slow. */
+ * AT+CHLD (or the call has no id yet), not when it is slow. With a second
+ * call AT+CHUP is never sent, it says not which one it ends: a call without
+ * id gets it from the call list, and a refusal is an error. ModemManager
+ * takes the call as ended then; the calls are compared with the modem, which
+ * brings it back when it still exists. */
+
+static void call_sync_schedule (MMBroadbandModemMtkEccci *self);
+
+static void
+call_count_cb (MMBaseCall *call,
+               guint      *n)
+{
+    MMCallState state = mm_base_call_get_state (call);
+
+    /* unknown: created, but not dialed yet */
+    if (state != MM_CALL_STATE_TERMINATED && state != MM_CALL_STATE_UNKNOWN)
+        (*n)++;
+}
+
+static guint
+call_count (MMBroadbandModemMtkEccci *self)
+{
+    g_autoptr(MMCallList) list = NULL;
+    guint                 n = 0;
+
+    g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
+    if (list)
+        mm_call_list_foreach (list, (MMCallListForeachFunc) call_count_cb, &n);
+    return n;
+}
 
 #define MM_TYPE_CALL_MTK_ECCCI (mm_call_mtk_eccci_get_type ())
 
@@ -843,6 +892,14 @@ call_chld_ready (MMBaseModem  *modem,
         /* no second command while the first one is still pending in the modem */
         mm_obj_warn (self, "no answer to hanging up call %u within %u s", mm_base_call_get_index (self),
                      HANGUP_TIMEOUT);
+        call_sync_schedule (MM_BROADBAND_MODEM_MTK_ECCCI (modem));
+        g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+    if (call_count (MM_BROADBAND_MODEM_MTK_ECCCI (modem)) > 1) {
+        mm_obj_warn (self, "hanging up call %u refused: %s", mm_base_call_get_index (self), error->message);
+        call_sync_schedule (MM_BROADBAND_MODEM_MTK_ECCCI (modem));
         g_task_return_error (task, error);
         g_object_unref (task);
         return;
@@ -854,24 +911,54 @@ call_chld_ready (MMBaseModem  *modem,
 }
 
 static void
+call_hangup_chld (GTask *task)
+{
+    MMBaseCall             *self = g_task_get_source_object (task);
+    g_autoptr(MMBaseModem)  modem = NULL;
+    g_autofree gchar       *cmd = NULL;
+
+    g_object_get (self, MM_BASE_CALL_MODEM, &modem, NULL);
+    cmd = g_strdup_printf ("+CHLD=1%u", mm_base_call_get_index (self));
+    mm_base_modem_at_command (modem, cmd, HANGUP_TIMEOUT, FALSE, (GAsyncReadyCallback) call_chld_ready, task);
+}
+
+static void
+call_index_ready (MMIfaceModemVoice *modem,
+                  GAsyncResult      *res,
+                  GTask             *task)
+{
+    MMBaseCall *self = g_task_get_source_object (task);
+
+    mm_iface_modem_voice_reload_all_calls_finish (modem, res, NULL);
+    if (mm_base_call_get_state (self) == MM_CALL_STATE_TERMINATED)
+        g_task_return_boolean (task, TRUE);
+    else if (mm_base_call_get_index (self)) {
+        call_hangup_chld (task);
+        return;
+    } else
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
+                                 "the modem has not told the id of this call yet");
+    g_object_unref (task);
+}
+
+static void
 call_hangup (MMBaseCall          *self,
              GAsyncReadyCallback  callback,
              gpointer             user_data)
 {
     g_autoptr(MMBaseModem)  modem = NULL;
-    g_autofree gchar       *cmd = NULL;
     GTask                  *task;
-    guint                   index;
 
     task = g_task_new (self, NULL, callback, user_data);
-    index = mm_base_call_get_index (self);
-    if (!index) {
-        call_chup (task);
+    if (mm_base_call_get_index (self)) {
+        call_hangup_chld (task);
         return;
     }
     g_object_get (self, MM_BASE_CALL_MODEM, &modem, NULL);
-    cmd = g_strdup_printf ("+CHLD=1%u", index);
-    mm_base_modem_at_command (modem, cmd, HANGUP_TIMEOUT, FALSE, (GAsyncReadyCallback) call_chld_ready, task);
+    if (call_count (MM_BROADBAND_MODEM_MTK_ECCCI (modem)) > 1)
+        mm_iface_modem_voice_reload_all_calls (MM_IFACE_MODEM_VOICE (modem), (GAsyncReadyCallback) call_index_ready, task);
+    else
+        call_chup (task);
 }
 
 static void
@@ -3423,7 +3510,23 @@ messaging_enable_unsolicited_events (MMIfaceModemMessaging *self,
 }
 
 /*****************************************************************************/
-/* Voice: call list (+CLCC) with the in-band ringing of "Call progress" */
+/* Voice: call list (+CLCC) with the in-band ringing of "Call progress"
+ *
+ * The reply comes on another channel than the progress reports (+ECPI). When
+ * a call changed between the command and its reply, the list may be older
+ * than the report: a new call missing in it would be taken as ended, a call
+ * that just ended would come back. Such a list is thrown away and read anew.
+ * When the calls keep changing the reading fails: ModemManager has the state
+ * of the calls from the reports then. */
+
+#define CALL_LIST_ATTEMPTS 3
+
+typedef struct {
+    guint changes;  /* call_changes when the list was asked for */
+    guint attempts;
+} CallListContext;
+
+static void call_list_read (GTask *task);
 
 static gboolean
 voice_load_call_list_finish (MMIfaceModemVoice  *self,
@@ -3447,6 +3550,20 @@ voice_load_call_list_finish (MMIfaceModemVoice  *self,
  * started (a restart during the call). The generic call list handling only
  * takes new incoming calls (ringing or waiting); these get a call object too,
  * so that they can be hung up and their audio is followed. */
+typedef struct {
+    MMCallDirection  direction;
+    MMBaseCall      *call;
+} NoIndexContext;
+
+static void
+call_find_no_index (MMBaseCall     *call,
+                    NoIndexContext *ctx)
+{
+    if (!mm_base_call_get_index (call) && mm_base_call_get_direction (call) == ctx->direction &&
+        mm_base_call_get_state (call) != MM_CALL_STATE_TERMINATED && mm_base_call_get_state (call) != MM_CALL_STATE_UNKNOWN)
+        ctx->call = call;
+}
+
 static void
 voice_adopt_running_calls (MMBroadbandModemMtkEccci *self,
                            GList                    *call_info_list)
@@ -3458,13 +3575,20 @@ voice_adopt_running_calls (MMBroadbandModemMtkEccci *self,
     if (!calls)
         return;
     for (l = call_info_list; l; l = g_list_next (l)) {
-        MMCallInfo *info = l->data;
-        MMBaseCall *call;
+        MMCallInfo     *info = l->data;
+        NoIndexContext  no_index = { info->direction, NULL };
+        MMBaseCall     *call;
 
         if ((info->state != MM_CALL_STATE_ACTIVE && info->state != MM_CALL_STATE_HELD) ||
             info->direction == MM_CALL_DIRECTION_UNKNOWN ||
             mm_call_list_get_call_by_index (calls, info->index))
             continue;
+        /* answered before its id was known (no +ECPI): not a new one */
+        mm_call_list_foreach (calls, (MMCallListForeachFunc) call_find_no_index, &no_index);
+        if (no_index.call) {
+            mm_base_call_set_index (no_index.call, info->index);
+            continue;
+        }
         mm_obj_msg (self, "call %u was set up before: %s, %s", info->index,
                     mm_call_direction_get_string (info->direction),
                     mm_call_state_get_string (info->state));
@@ -3483,12 +3607,25 @@ parent_voice_load_call_list_ready (MMIfaceModemVoice *_self,
                                    GTask             *task)
 {
     MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (_self);
+    CallListContext          *ctx = g_task_get_task_data (task);
     GError                   *error = NULL;
     GList                    *list = NULL;
     GList                    *l;
 
     if (!iface_modem_voice_parent->load_call_list_finish (_self, res, &list, &error)) {
         g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+    if (ctx->changes != self->priv->call_changes) {
+        mm_3gpp_call_info_list_free (list);
+        if (ctx->attempts < CALL_LIST_ATTEMPTS) {
+            mm_obj_dbg (self, "a call changed while the call list was read: reading it again");
+            call_list_read (task);
+            return;
+        }
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
+                                 "the calls changed while the call list was read");
         g_object_unref (task);
         return;
     }
@@ -3518,13 +3655,407 @@ parent_voice_load_call_list_ready (MMIfaceModemVoice *_self,
 }
 
 static void
+call_list_read (GTask *task)
+{
+    MMBroadbandModemMtkEccci *self = g_task_get_source_object (task);
+    CallListContext          *ctx = g_task_get_task_data (task);
+
+    ctx->changes = self->priv->call_changes;
+    ctx->attempts++;
+    iface_modem_voice_parent->load_call_list (MM_IFACE_MODEM_VOICE (self),
+                                              (GAsyncReadyCallback) parent_voice_load_call_list_ready,
+                                              task);
+}
+
+static void
 voice_load_call_list (MMIfaceModemVoice   *self,
                       GAsyncReadyCallback  callback,
                       gpointer             user_data)
 {
-    iface_modem_voice_parent->load_call_list (self,
-                                              (GAsyncReadyCallback) parent_voice_load_call_list_ready,
-                                              g_task_new (self, NULL, callback, user_data));
+    GTask *task;
+
+    task = g_task_new (self, NULL, callback, user_data);
+    g_task_set_task_data (task, g_new0 (CallListContext, 1), g_free);
+    call_list_read (task);
+}
+
+/*****************************************************************************/
+/* Voice: messages without the call id
+ *
+ * +CCWA, RING, +CRING, +CLIP and NO CARRIER/BUSY do not say which call they
+ * mean. ModemManager takes them for the newest call or the one with the same
+ * number; with two calls, or when one is read late, that is the wrong one.
+ * Every one of these messages goes with progress reports (+ECPI), which have
+ * the id. Here the messages change no call by themselves, they only have the
+ * calls compared with the modem (+CLCC) a moment later, in case the progress
+ * reports did not come. */
+
+#define CALL_SYNC_DELAY 500 /* ms; the progress report of the end comes up to 0.3 s after NO CARRIER */
+
+static void
+call_sync_ready (MMIfaceModemVoice *self,
+                 GAsyncResult      *res)
+{
+    g_autoptr(GError) error = NULL;
+
+    if (!mm_iface_modem_voice_reload_all_calls_finish (self, res, &error) &&
+        g_error_matches (error, MM_CORE_ERROR, MM_CORE_ERROR_RETRY))
+        call_sync_schedule (MM_BROADBAND_MODEM_MTK_ECCCI (self));
+}
+
+static gboolean
+call_sync_cb (MMBroadbandModemMtkEccci *self)
+{
+    self->priv->call_sync_id = 0;
+    mm_iface_modem_voice_reload_all_calls (MM_IFACE_MODEM_VOICE (self), (GAsyncReadyCallback) call_sync_ready, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+static void
+call_sync_schedule (MMBroadbandModemMtkEccci *self)
+{
+    if (!self->priv->call_sync_id)
+        self->priv->call_sync_id = g_timeout_add (CALL_SYNC_DELAY, (GSourceFunc) call_sync_cb, self);
+}
+
+static void
+call_message_received (MMPortSerialAt           *port,
+                       GMatchInfo               *match_info,
+                       MMBroadbandModemMtkEccci *self)
+{
+    mm_obj_dbg (self, "message about a call without its id: comparing the calls");
+    call_sync_schedule (self);
+}
+
+static void
+call_find_dialing (MMBaseCall  *call,
+                   MMBaseCall **dialing)
+{
+    if (mm_base_call_get_state (call) == MM_CALL_STATE_DIALING)
+        *dialing = call;
+}
+
+static void
+call_end_received (MMPortSerialAt           *port,
+                   GMatchInfo               *match_info,
+                   MMBroadbandModemMtkEccci *self)
+{
+    g_autoptr(MMCallList)  list = NULL;
+    g_autofree gchar      *code = NULL;
+    MMBaseCall            *dialing = NULL;
+
+    code = g_match_info_fetch (match_info, 1);
+    /* on the command channel it is the result of ATD: that call failed, and ModemManager has to stop waiting for the
+     * reply before anything else can be asked there */
+    if (port == mm_base_modem_peek_port_primary (MM_BASE_MODEM (self))) {
+        g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
+        if (list)
+            mm_call_list_foreach (list, (MMCallListForeachFunc) call_find_dialing, &dialing);
+        if (dialing) {
+            mm_obj_info (self, "dialing failed: %s", code);
+            mm_base_call_change_state (dialing, MM_CALL_STATE_TERMINATED,
+                                       g_str_equal (code, "BUSY") ? MM_CALL_STATE_REASON_REFUSED_OR_BUSY :
+                                                                    MM_CALL_STATE_REASON_UNKNOWN);
+        }
+    }
+    mm_obj_dbg (self, "a call ended (%s): comparing the calls", code);
+    call_sync_schedule (self);
+}
+
+static gboolean
+voice_task_finish (MMIfaceModemVoice  *self,
+                     GAsyncResult       *res,
+                     GError            **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+parent_voice_setup_unsolicited_events_ready (MMIfaceModemVoice *_self,
+                                             GAsyncResult      *res,
+                                             GTask             *task)
+{
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (_self);
+    g_autoptr(GRegex)         ring = mm_voice_ring_regex_get ();
+    g_autoptr(GRegex)         cring = mm_voice_cring_regex_get ();
+    g_autoptr(GRegex)         clip = mm_voice_clip_regex_get ();
+    g_autoptr(GRegex)         ccwa = mm_voice_ccwa_regex_get ();
+    MMPortSerialAt           *urc_port;
+    GError                   *error = NULL;
+
+    if (!iface_modem_voice_parent->setup_unsolicited_events_finish (_self, res, &error)) {
+        g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+    /* the same expressions: these take the place of the handlers set by ModemManager */
+    add_urc_handler (self, ring, (MMPortSerialAtUnsolicitedMsgFn) call_message_received);
+    add_urc_handler (self, cring, (MMPortSerialAtUnsolicitedMsgFn) call_message_received);
+    add_urc_handler (self, clip, (MMPortSerialAtUnsolicitedMsgFn) call_message_received);
+    add_urc_handler (self, ccwa, (MMPortSerialAtUnsolicitedMsgFn) call_message_received);
+    /* The expression of ModemManager for +CCWA reads on into the next line when nothing follows the class: the
+     * progress report with the id of the new call, which comes in one piece with +CCWA, was lost. The handler added
+     * last is tried first. */
+    add_urc_handler (self, self->priv->ccwa_regex, (MMPortSerialAtUnsolicitedMsgFn) call_message_received);
+    /* ModemManager listens for the end only during a call. A service code runs on the URC channel for seconds, and the
+     * end of a call that only rang, or one with a progress report behind it, was taken for the result of the code. */
+    urc_port = mm_base_modem_peek_port_secondary (MM_BASE_MODEM (self));
+    if (urc_port)
+        mm_port_serial_at_add_unsolicited_msg_handler (urc_port, self->priv->call_end_urc_regex,
+                                                       (MMPortSerialAtUnsolicitedMsgFn) call_end_received, self, NULL);
+    g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+voice_setup_unsolicited_events (MMIfaceModemVoice   *self,
+                                GAsyncReadyCallback  callback,
+                                gpointer             user_data)
+{
+    iface_modem_voice_parent->setup_unsolicited_events (
+        self,
+        (GAsyncReadyCallback) parent_voice_setup_unsolicited_events_ready,
+        g_task_new (self, NULL, callback, user_data));
+}
+
+static void
+voice_cleanup_unsolicited_events (MMIfaceModemVoice   *_self,
+                                  GAsyncReadyCallback  callback,
+                                  gpointer             user_data)
+{
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (_self);
+    MMPortSerialAt           *urc_port = mm_base_modem_peek_port_secondary (MM_BASE_MODEM (self));
+
+    add_urc_handler (self, self->priv->ccwa_regex, NULL);
+    if (urc_port)
+        mm_port_serial_at_add_unsolicited_msg_handler (urc_port, self->priv->call_end_urc_regex, NULL, NULL, NULL);
+    if (self->priv->call_sync_id) {
+        g_source_remove (self->priv->call_sync_id);
+        self->priv->call_sync_id = 0;
+    }
+    iface_modem_voice_parent->cleanup_unsolicited_events (_self, callback, user_data);
+}
+
+static void
+parent_voice_setup_in_call_unsolicited_events_ready (MMIfaceModemVoice *_self,
+                                                     GAsyncResult      *res,
+                                                     GTask             *task)
+{
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (_self);
+    GError                   *error = NULL;
+
+    if (!iface_modem_voice_parent->setup_in_call_unsolicited_events_finish (_self, res, &error)) {
+        g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+    add_urc_handler (self, self->priv->call_end_regex, (MMPortSerialAtUnsolicitedMsgFn) call_end_received);
+    g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+voice_setup_in_call_unsolicited_events (MMIfaceModemVoice   *self,
+                                        GAsyncReadyCallback  callback,
+                                        gpointer             user_data)
+{
+    iface_modem_voice_parent->setup_in_call_unsolicited_events (
+        self,
+        (GAsyncReadyCallback) parent_voice_setup_in_call_unsolicited_events_ready,
+        g_task_new (self, NULL, callback, user_data));
+}
+
+/*****************************************************************************/
+/* Voice: commands for two calls (AT+CHLD=2, AT+CHLD=1)
+ *
+ * They name no call: AT+CHLD=2 holds the active call and accepts the waiting
+ * or held one, AT+CHLD=1 ends the active one instead. When the caller of the
+ * waiting call has hung up just before, AT+CHLD=1 only ends the running call.
+ * So the calls are compared with the modem first (+CLCC), and the command
+ * goes out only when the second call still exists. When the first call is
+ * gone meanwhile, the second one is an ordinary ringing call and gets ATA.
+ * What is left is the time between the reply to +CLCC and the command.
+ *
+ * Only one of these at a time: a second tap would swap the calls again. The
+ * long timeout is that of hanging up: a late reply must not be taken for the
+ * reply to the next command. Afterwards the calls are compared once more. */
+
+typedef struct {
+    guint active;
+    guint held;
+    guint waiting;
+    guint ringing;
+} CallCounts;
+
+typedef struct {
+    gboolean hangup;    /* AT+CHLD=1, else AT+CHLD=2 */
+    gboolean second;    /* a second call was known at the request */
+} CallCommand;
+
+static void
+call_counts_cb (MMBaseCall *call,
+                CallCounts *n)
+{
+    switch (mm_base_call_get_state (call)) {
+    case MM_CALL_STATE_ACTIVE:
+        n->active++;
+        break;
+    case MM_CALL_STATE_HELD:
+        n->held++;
+        break;
+    case MM_CALL_STATE_WAITING:
+        n->waiting++;
+        break;
+    case MM_CALL_STATE_RINGING_IN:
+        n->ringing++;
+        break;
+    case MM_CALL_STATE_UNKNOWN:
+    case MM_CALL_STATE_DIALING:
+    case MM_CALL_STATE_RINGING_OUT:
+    case MM_CALL_STATE_TERMINATED:
+    default:
+        break;
+    }
+}
+
+static void
+call_counts (MMBroadbandModemMtkEccci *self,
+             CallCounts               *n)
+{
+    g_autoptr(MMCallList) list = NULL;
+
+    memset (n, 0, sizeof (*n));
+    g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
+    if (list)
+        mm_call_list_foreach (list, (MMCallListForeachFunc) call_counts_cb, n);
+}
+
+static void
+call_command_done (GTask  *task,
+                   GError *error)
+{
+    MMBroadbandModemMtkEccci *self = g_task_get_source_object (task);
+
+    self->priv->call_command_busy = FALSE;
+    call_sync_schedule (self);
+    if (error)
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+call_command_ready (MMBaseModem  *self,
+                    GAsyncResult *res,
+                    GTask        *task)
+{
+    GError *error = NULL;
+
+    mm_base_modem_at_command_finish (self, res, &error);
+    call_command_done (task, error);
+}
+
+static void
+call_command_checked (MMIfaceModemVoice *_self,
+                      GAsyncResult      *res,
+                      GTask             *task)
+{
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (_self);
+    CallCommand              *ctx = g_task_get_task_data (task);
+    CallCounts                n;
+    GError                   *error = NULL;
+    const gchar              *cmd;
+
+    if (!mm_iface_modem_voice_reload_all_calls_finish (_self, res, &error)) {
+        call_command_done (task, error);
+        return;
+    }
+    call_counts (self, &n);
+    if (n.ringing && !n.active)
+        cmd = "ATA";
+    else if (ctx->second && !n.waiting && !n.held && !n.ringing) {
+        call_command_done (task, g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                                      "the other call has ended"));
+        return;
+    } else if (!ctx->hangup && n.active && n.held && n.waiting) {
+        call_command_done (task, g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                                      "there is a held call already"));
+        return;
+    } else
+        cmd = ctx->hangup ? "+CHLD=1" : "+CHLD=2";
+    mm_base_modem_at_command (MM_BASE_MODEM (self), cmd, HANGUP_TIMEOUT, FALSE,
+                              (GAsyncReadyCallback) call_command_ready, task);
+}
+
+static void
+call_command (MMIfaceModemVoice   *_self,
+              gboolean             hangup,
+              GAsyncReadyCallback  callback,
+              gpointer             user_data)
+{
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (_self);
+    CallCommand              *ctx;
+    CallCounts                n;
+    GTask                    *task;
+
+    task = g_task_new (self, NULL, callback, user_data);
+    if (self->priv->call_command_busy) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_IN_PROGRESS,
+                                 "another command for the calls is under way");
+        g_object_unref (task);
+        return;
+    }
+    self->priv->call_command_busy = TRUE;
+    call_counts (self, &n);
+    ctx = g_new0 (CallCommand, 1);
+    ctx->hangup = hangup;
+    ctx->second = n.waiting || n.held || n.ringing;
+    g_task_set_task_data (task, ctx, g_free);
+    mm_iface_modem_voice_reload_all_calls (_self, (GAsyncReadyCallback) call_command_checked, task);
+}
+
+static void
+voice_hold_and_accept (MMIfaceModemVoice   *self,
+                       GAsyncReadyCallback  callback,
+                       gpointer             user_data)
+{
+    call_command (self, FALSE, callback, user_data);
+}
+
+static void
+voice_hangup_and_accept (MMIfaceModemVoice   *self,
+                         GAsyncReadyCallback  callback,
+                         gpointer             user_data)
+{
+    call_command (self, TRUE, callback, user_data);
+}
+
+static void
+hangup_all_ready (MMBaseModem  *self,
+                  GAsyncResult *res,
+                  GTask        *task)
+{
+    GError *error = NULL;
+
+    if (!mm_base_modem_at_command_finish (self, res, &error)) {
+        call_sync_schedule (MM_BROADBAND_MODEM_MTK_ECCCI (self));
+        g_task_return_error (task, error);
+    } else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+voice_hangup_all (MMIfaceModemVoice   *self,
+                  GAsyncReadyCallback  callback,
+                  gpointer             user_data)
+{
+    /* AT+CHUP for a single call, as before; with several calls it is not known which ones it ends */
+    mm_base_modem_at_command (MM_BASE_MODEM (self),
+                              call_count (MM_BROADBAND_MODEM_MTK_ECCCI (self)) > 1 ? "+CHLD=6" : "+CHUP",
+                              HANGUP_TIMEOUT, FALSE, (GAsyncReadyCallback) hangup_all_ready,
+                              g_task_new (self, NULL, callback, user_data));
 }
 
 /*****************************************************************************/
@@ -4062,6 +4593,12 @@ mm_broadband_modem_mtk_eccci_init (MMBroadbandModemMtkEccci *self)
     g_assert (self->priv->ecpi_regex);
     self->priv->eaic_regex = g_regex_new (EAIC_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     g_assert (self->priv->eaic_regex);
+    self->priv->ccwa_regex = g_regex_new (CCWA_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    g_assert (self->priv->ccwa_regex);
+    self->priv->call_end_regex = g_regex_new (CALL_END_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    self->priv->call_end_urc_regex = g_regex_new (CALL_END_URC_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    g_assert (self->priv->call_end_urc_regex);
+    g_assert (self->priv->call_end_regex);
     self->priv->cmt_regex = g_regex_new (CMT_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     g_assert (self->priv->cmt_regex);
     self->priv->esims_regex = g_regex_new (ESIMS_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
@@ -4085,11 +4622,16 @@ finalize (GObject *object)
         mm_port_serial_close (MM_PORT_SERIAL (self->priv->esims_port));
         g_clear_object (&self->priv->esims_port);
     }
+    if (self->priv->call_sync_id)
+        g_source_remove (self->priv->call_sync_id);
     g_regex_unref (self->priv->pdn_act_regex);
     g_regex_unref (self->priv->eif_regex);
     g_regex_unref (self->priv->ignored_urc_regex);
     g_regex_unref (self->priv->ecpi_regex);
     g_regex_unref (self->priv->eaic_regex);
+    g_regex_unref (self->priv->ccwa_regex);
+    g_regex_unref (self->priv->call_end_regex);
+    g_regex_unref (self->priv->call_end_urc_regex);
     g_regex_unref (self->priv->cmt_regex);
     g_regex_unref (self->priv->esims_regex);
     g_regex_unref (self->priv->sim_urc_regex);
@@ -4197,8 +4739,19 @@ iface_modem_voice_init (MMIfaceModemVoiceInterface *iface)
 
     iface->check_support = voice_check_support;
     iface->check_support_finish = voice_check_support_finish;
+    iface->setup_unsolicited_events = voice_setup_unsolicited_events;
+    iface->setup_unsolicited_events_finish = voice_task_finish;
+    iface->cleanup_unsolicited_events = voice_cleanup_unsolicited_events;
+    iface->setup_in_call_unsolicited_events = voice_setup_in_call_unsolicited_events;
+    iface->setup_in_call_unsolicited_events_finish = voice_task_finish;
     iface->enable_unsolicited_events = voice_enable_unsolicited_events;
     iface->enable_unsolicited_events_finish = voice_enable_unsolicited_events_finish;
+    iface->hold_and_accept = voice_hold_and_accept;
+    iface->hold_and_accept_finish = voice_task_finish;
+    iface->hangup_and_accept = voice_hangup_and_accept;
+    iface->hangup_and_accept_finish = voice_task_finish;
+    iface->hangup_all = voice_hangup_all;
+    iface->hangup_all_finish = voice_task_finish;
     iface->create_call = voice_create_call;
     iface->load_call_list = voice_load_call_list;
     iface->load_call_list_finish = voice_load_call_list_finish;

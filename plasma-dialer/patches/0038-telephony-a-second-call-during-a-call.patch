@@ -1,0 +1,2034 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 02:55:00 +0100
+Subject: [PATCH] telephony: a second call during a call
+Description:
+ - the call screen shows a waiting call: hold or end the running call and accept it, reject it, or silence it without
+   telling the caller; calls can be swapped, a held call can be taken up again
+ - two beeps in the call tell about it, and a notification while the call screen is not in front
+ - the modem daemon accepts a waiting or held call with the commands for two calls, without blocking, and keeps the
+   phone awake until the second call rings on its own
+Forwarded: no
+License: LGPL-2.0-or-later AND LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-26
+---
+diff --git a/kde-telephony-daemon/src/CMakeLists.txt b/kde-telephony-daemon/src/CMakeLists.txt
+index e76b5de..b4d500a 100644
+--- a/kde-telephony-daemon/src/CMakeLists.txt
++++ b/kde-telephony-daemon/src/CMakeLists.txt
+@@ -6,7 +6,7 @@ set(ktelephonyd_SRCS
+     main.cpp
+     dialer-utils.cpp
+     call-audio-routes.cpp
+-    call-end-tone.cpp
++    call-tone.cpp
+     contact-utils.cpp
+     dialer-manager.cpp
+     notification-manager.cpp
+@@ -90,7 +90,7 @@ if (TUXLING)
+ else()
+     pkg_check_modules(WIREPLUMBER wireplumber-0.5 IMPORTED_TARGET)
+ endif()
+-# the tone at the end of a call
++# the tones of a call
+ if (TUXLING)
+     pkg_check_modules(PIPEWIRE libpipewire-0.3 REQUIRED IMPORTED_TARGET)
+ else()
+diff --git a/kde-telephony-daemon/src/call-end-tone.cpp b/kde-telephony-daemon/src/call-end-tone.cpp
+deleted file mode 100644
+index 08b7220..0000000
+--- a/kde-telephony-daemon/src/call-end-tone.cpp
++++ /dev/null
+@@ -1,187 +0,0 @@
+-// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
+-//
+-// SPDX-License-Identifier: LGPL-2.1-or-later
+-
+-#include "call-end-tone.h"
+-
+-#include <QDebug>
+-
+-#ifdef HAVE_PIPEWIRE
+-#include <pipewire/pipewire.h>
+-#include <spa/param/audio/format-utils.h>
+-
+-#include <algorithm>
+-#include <chrono>
+-#include <cmath>
+-#include <numbers>
+-
+-using namespace std::chrono_literals;
+-
+-static constexpr int Rate = 48000;
+-// from the end of the call: the tone and the time the stream needs to start; shorter than the time the session
+-// manager keeps the audio path
+-static constexpr auto Duration = 800ms;
+-
+-// two soft falling notes, within the band of a narrow band headset
+-static QList<float> endTone()
+-{
+-    struct Note {
+-        double frequency;
+-        double seconds;
+-    };
+-    static constexpr Note notes[] = {{660, 0.14}, {0, 0.05}, {440, 0.2}};
+-    static constexpr double Level = 0.12;
+-    static constexpr double Ramp = 0.012;
+-
+-    QList<float> samples;
+-    for (const Note &note : notes) {
+-        const int count = int(note.seconds * Rate);
+-        for (int i = 0; i < count; ++i) {
+-            const double t = double(i) / Rate;
+-            const double envelope = std::min({1.0, t / Ramp, (note.seconds - t) / Ramp});
+-            samples.append(float(Level * envelope * std::sin(2 * std::numbers::pi * note.frequency * t)));
+-        }
+-    }
+-    return samples;
+-}
+-
+-static const pw_stream_events streamEvents = [] {
+-    pw_stream_events events = {};
+-    events.version = PW_VERSION_STREAM_EVENTS;
+-    events.process = [](void *data) {
+-        static_cast<CallEndTone *>(data)->process();
+-    };
+-    return events;
+-}();
+-#endif
+-
+-CallEndTone::CallEndTone(QObject *parent)
+-    : QObject(parent)
+-{
+-    m_timer.setSingleShot(true);
+-    connect(&m_timer, &QTimer::timeout, this, [this] {
+-        closeStream();
+-        Q_EMIT finished();
+-    });
+-#ifdef HAVE_PIPEWIRE
+-    m_timer.setInterval(Duration);
+-    pw_init(nullptr, nullptr);
+-#endif
+-}
+-
+-CallEndTone::~CallEndTone()
+-{
+-    closeStream();
+-}
+-
+-void CallEndTone::play()
+-{
+-    closeStream();
+-    openStream();
+-    m_timer.start();
+-}
+-
+-void CallEndTone::stop()
+-{
+-    m_timer.stop();
+-    closeStream();
+-}
+-
+-bool CallEndTone::isPlaying() const
+-{
+-    return m_timer.isActive();
+-}
+-
+-#ifdef HAVE_PIPEWIRE
+-void CallEndTone::openStream()
+-{
+-    if (m_samples.isEmpty()) {
+-        m_samples = endTone();
+-    }
+-    m_position = 0;
+-
+-    m_loop = pw_thread_loop_new("call-end-tone", nullptr);
+-    if (!m_loop) {
+-        return;
+-    }
+-    // The volume of the output applies, not one stored for this application.
+-    pw_properties *properties = pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio",
+-                                                  PW_KEY_MEDIA_CATEGORY, "Playback",
+-                                                  PW_KEY_NODE_NAME, "call-end-tone",
+-                                                  PW_KEY_NODE_LATENCY, "1024/48000",
+-                                                  "state.restore-props", "false",
+-                                                  "state.restore-target", "false",
+-                                                  nullptr);
+-    m_stream = pw_stream_new_simple(pw_thread_loop_get_loop(m_loop), "call-end-tone", properties, &streamEvents, this);
+-    if (!m_stream) {
+-        qWarning() << "No tone for the end of the call: no connection to PipeWire";
+-        closeStream();
+-        return;
+-    }
+-
+-    uint8_t buffer[1024];
+-    spa_pod_builder builder;
+-    spa_pod_builder_init(&builder, buffer, sizeof(buffer));
+-    spa_audio_info_raw info = {};
+-    info.format = SPA_AUDIO_FORMAT_F32;
+-    info.rate = Rate;
+-    info.channels = 1;
+-    info.position[0] = SPA_AUDIO_CHANNEL_MONO;
+-    const spa_pod *params[] = {spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info)};
+-    const auto flags = pw_stream_flags(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS);
+-    if (pw_stream_connect(m_stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, flags, params, 1) < 0 || pw_thread_loop_start(m_loop) < 0) {
+-        qWarning() << "No tone for the end of the call";
+-        closeStream();
+-    }
+-}
+-
+-void CallEndTone::closeStream()
+-{
+-    if (m_loop) {
+-        pw_thread_loop_stop(m_loop);
+-    }
+-    if (m_stream) {
+-        pw_stream_destroy(m_stream);
+-        m_stream = nullptr;
+-    }
+-    if (m_loop) {
+-        pw_thread_loop_destroy(m_loop);
+-        m_loop = nullptr;
+-    }
+-}
+-
+-void CallEndTone::process()
+-{
+-    pw_buffer *buffer = pw_stream_dequeue_buffer(m_stream);
+-    if (!buffer) {
+-        return;
+-    }
+-    spa_data &data = buffer->buffer->datas[0];
+-    if (auto *out = static_cast<float *>(data.data)) {
+-        qsizetype frames = data.maxsize / sizeof(float);
+-        if (buffer->requested) {
+-            frames = std::min(frames, qsizetype(buffer->requested));
+-        }
+-        const qsizetype left = std::min(frames, m_samples.size() - m_position);
+-        std::copy_n(m_samples.constData() + m_position, left, out);
+-        std::fill(out + left, out + frames, 0.0F);
+-        m_position += left;
+-        data.chunk->offset = 0;
+-        data.chunk->stride = sizeof(float);
+-        data.chunk->size = frames * sizeof(float);
+-    }
+-    pw_stream_queue_buffer(m_stream, buffer);
+-}
+-#else
+-void CallEndTone::openStream()
+-{
+-}
+-
+-void CallEndTone::closeStream()
+-{
+-}
+-
+-void CallEndTone::process()
+-{
+-}
+-#endif
+diff --git a/kde-telephony-daemon/src/call-end-tone.h b/kde-telephony-daemon/src/call-end-tone.h
+deleted file mode 100644
+index 0fad657..0000000
+--- a/kde-telephony-daemon/src/call-end-tone.h
++++ /dev/null
+@@ -1,49 +0,0 @@
+-// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
+-//
+-// SPDX-License-Identifier: LGPL-2.1-or-later
+-
+-#pragma once
+-
+-#include <QList>
+-#include <QObject>
+-#include <QTimer>
+-
+-struct pw_thread_loop;
+-struct pw_stream;
+-
+-/**
+- * @brief The short tone that tells that a call is over
+- *
+- * It is played on the default output, which is the output of the call: the
+- * session manager keeps the audio path of a call open for a moment after its
+- * end (tuxling: the modem-manager plugin of WirePlumber).
+- */
+-class CallEndTone : public QObject
+-{
+-    Q_OBJECT
+-public:
+-    explicit CallEndTone(QObject *parent = nullptr);
+-    ~CallEndTone() override;
+-
+-    /// finished() follows in any case, also without a sound server
+-    void play();
+-    /// ends it at once, without finished()
+-    void stop();
+-    bool isPlaying() const;
+-
+-    /// called from the thread of the sound server
+-    void process();
+-
+-Q_SIGNALS:
+-    void finished();
+-
+-private:
+-    void openStream();
+-    void closeStream();
+-
+-    QTimer m_timer;
+-    QList<float> m_samples;
+-    qsizetype m_position = 0;
+-    pw_thread_loop *m_loop = nullptr;
+-    pw_stream *m_stream = nullptr;
+-};
+diff --git a/kde-telephony-daemon/src/call-tone.cpp b/kde-telephony-daemon/src/call-tone.cpp
+new file mode 100644
+index 0000000..f01bbb0
+--- /dev/null
++++ b/kde-telephony-daemon/src/call-tone.cpp
+@@ -0,0 +1,192 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++//
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#include "call-tone.h"
++
++#include <QDebug>
++
++#ifdef HAVE_PIPEWIRE
++#include <pipewire/pipewire.h>
++#include <spa/param/audio/format-utils.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <numbers>
++
++using namespace std::chrono_literals;
++
++static constexpr int Rate = 48000;
++// from the end of the call: the tone and the time the stream needs to start; shorter than the time the session
++// manager keeps the audio path
++static constexpr auto Duration = 800ms;
++static constexpr auto WaitingDuration = 1000ms;
++
++// within the band of a narrow band headset
++static QList<float> samplesFor(CallTone::Kind kind)
++{
++    struct Note {
++        double frequency;
++        double seconds;
++    };
++    // two soft falling notes; two short beeps as the networks play them
++    static const QList<Note> endNotes = {{660, 0.14}, {0, 0.05}, {440, 0.2}};
++    static const QList<Note> waitingNotes = {{425, 0.2}, {0, 0.2}, {425, 0.2}};
++    const QList<Note> &notes = kind == CallTone::Kind::End ? endNotes : waitingNotes;
++    static constexpr double Level = 0.12;
++    static constexpr double Ramp = 0.012;
++
++    QList<float> samples;
++    for (const Note &note : notes) {
++        const int count = int(note.seconds * Rate);
++        for (int i = 0; i < count; ++i) {
++            const double t = double(i) / Rate;
++            const double envelope = std::min({1.0, t / Ramp, (note.seconds - t) / Ramp});
++            samples.append(float(Level * envelope * std::sin(2 * std::numbers::pi * note.frequency * t)));
++        }
++    }
++    return samples;
++}
++
++static const pw_stream_events streamEvents = [] {
++    pw_stream_events events = {};
++    events.version = PW_VERSION_STREAM_EVENTS;
++    events.process = [](void *data) {
++        static_cast<CallTone *>(data)->process();
++    };
++    return events;
++}();
++#endif
++
++CallTone::CallTone(Kind kind, QObject *parent)
++    : QObject(parent)
++    , m_kind(kind)
++{
++    m_timer.setSingleShot(true);
++    connect(&m_timer, &QTimer::timeout, this, [this] {
++        closeStream();
++        Q_EMIT finished();
++    });
++#ifdef HAVE_PIPEWIRE
++    m_timer.setInterval(kind == Kind::End ? Duration : WaitingDuration);
++    pw_init(nullptr, nullptr);
++#endif
++}
++
++CallTone::~CallTone()
++{
++    closeStream();
++}
++
++void CallTone::play()
++{
++    closeStream();
++    openStream();
++    m_timer.start();
++}
++
++void CallTone::stop()
++{
++    m_timer.stop();
++    closeStream();
++}
++
++bool CallTone::isPlaying() const
++{
++    return m_timer.isActive();
++}
++
++#ifdef HAVE_PIPEWIRE
++void CallTone::openStream()
++{
++    if (m_samples.isEmpty()) {
++        m_samples = samplesFor(m_kind);
++    }
++    m_position = 0;
++
++    m_loop = pw_thread_loop_new("call-tone", nullptr);
++    if (!m_loop) {
++        return;
++    }
++    // The volume of the output applies, not one stored for this application.
++    pw_properties *properties = pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio",
++                                                  PW_KEY_MEDIA_CATEGORY, "Playback",
++                                                  PW_KEY_NODE_NAME, "call-tone",
++                                                  PW_KEY_NODE_LATENCY, "1024/48000",
++                                                  "state.restore-props", "false",
++                                                  "state.restore-target", "false",
++                                                  nullptr);
++    m_stream = pw_stream_new_simple(pw_thread_loop_get_loop(m_loop), "call-tone", properties, &streamEvents, this);
++    if (!m_stream) {
++        qWarning() << "No tone for the call: no connection to PipeWire";
++        closeStream();
++        return;
++    }
++
++    uint8_t buffer[1024];
++    spa_pod_builder builder;
++    spa_pod_builder_init(&builder, buffer, sizeof(buffer));
++    spa_audio_info_raw info = {};
++    info.format = SPA_AUDIO_FORMAT_F32;
++    info.rate = Rate;
++    info.channels = 1;
++    info.position[0] = SPA_AUDIO_CHANNEL_MONO;
++    const spa_pod *params[] = {spa_format_audio_raw_build(&builder, SPA_PARAM_EnumFormat, &info)};
++    const auto flags = pw_stream_flags(PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS);
++    if (pw_stream_connect(m_stream, PW_DIRECTION_OUTPUT, PW_ID_ANY, flags, params, 1) < 0 || pw_thread_loop_start(m_loop) < 0) {
++        qWarning() << "No tone for the call";
++        closeStream();
++    }
++}
++
++void CallTone::closeStream()
++{
++    if (m_loop) {
++        pw_thread_loop_stop(m_loop);
++    }
++    if (m_stream) {
++        pw_stream_destroy(m_stream);
++        m_stream = nullptr;
++    }
++    if (m_loop) {
++        pw_thread_loop_destroy(m_loop);
++        m_loop = nullptr;
++    }
++}
++
++void CallTone::process()
++{
++    pw_buffer *buffer = pw_stream_dequeue_buffer(m_stream);
++    if (!buffer) {
++        return;
++    }
++    spa_data &data = buffer->buffer->datas[0];
++    if (auto *out = static_cast<float *>(data.data)) {
++        qsizetype frames = data.maxsize / sizeof(float);
++        if (buffer->requested) {
++            frames = std::min(frames, qsizetype(buffer->requested));
++        }
++        const qsizetype left = std::min(frames, m_samples.size() - m_position);
++        std::copy_n(m_samples.constData() + m_position, left, out);
++        std::fill(out + left, out + frames, 0.0F);
++        m_position += left;
++        data.chunk->offset = 0;
++        data.chunk->stride = sizeof(float);
++        data.chunk->size = frames * sizeof(float);
++    }
++    pw_stream_queue_buffer(m_stream, buffer);
++}
++#else
++void CallTone::openStream()
++{
++}
++
++void CallTone::closeStream()
++{
++}
++
++void CallTone::process()
++{
++}
++#endif
+diff --git a/kde-telephony-daemon/src/call-tone.h b/kde-telephony-daemon/src/call-tone.h
+new file mode 100644
+index 0000000..11f2242
+--- /dev/null
++++ b/kde-telephony-daemon/src/call-tone.h
+@@ -0,0 +1,55 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++//
++// SPDX-License-Identifier: LGPL-2.1-or-later
++
++#pragma once
++
++#include <QList>
++#include <QObject>
++#include <QTimer>
++
++struct pw_thread_loop;
++struct pw_stream;
++
++/**
++ * @brief The short tones that tell that a call is over or that another one waits
++ *
++ * They are played on the default output, which is the output of the call: the
++ * session manager keeps the audio path of a call open for a moment after its
++ * end (tuxling: the modem-manager plugin of WirePlumber).
++ */
++class CallTone : public QObject
++{
++    Q_OBJECT
++public:
++    enum class Kind {
++        End,
++        Waiting,
++    };
++
++    explicit CallTone(Kind kind, QObject *parent = nullptr);
++    ~CallTone() override;
++
++    /// finished() follows in any case, also without a sound server
++    void play();
++    /// ends it at once, without finished()
++    void stop();
++    bool isPlaying() const;
++
++    /// called from the thread of the sound server
++    void process();
++
++Q_SIGNALS:
++    void finished();
++
++private:
++    void openStream();
++    void closeStream();
++
++    const Kind m_kind;
++    QTimer m_timer;
++    QList<float> m_samples;
++    qsizetype m_position = 0;
++    pw_thread_loop *m_loop = nullptr;
++    pw_stream *m_stream = nullptr;
++};
+diff --git a/kde-telephony-daemon/src/dialer-manager.cpp b/kde-telephony-daemon/src/dialer-manager.cpp
+index 724a2dd..4a31b03 100644
+--- a/kde-telephony-daemon/src/dialer-manager.cpp
++++ b/kde-telephony-daemon/src/dialer-manager.cpp
+@@ -101,7 +101,7 @@ DialerManager::DialerManager(QObject *parent)
+     if (!call_audio_init(&err)) {
+         qWarning() << "Failed to init callaudio" << err->message;
+     }
+-    connect(&m_endTone, &CallEndTone::finished, this, &DialerManager::onEndToneFinished);
++    connect(&m_endTone, &CallTone::finished, this, &DialerManager::onEndToneFinished);
+ }
+ 
+ DialerManager::~DialerManager()
+diff --git a/kde-telephony-daemon/src/dialer-manager.h b/kde-telephony-daemon/src/dialer-manager.h
+index fcee77a..6501ff4 100644
+--- a/kde-telephony-daemon/src/dialer-manager.h
++++ b/kde-telephony-daemon/src/dialer-manager.h
+@@ -12,7 +12,7 @@
+ #include "callutilsinterface.h"
+ 
+ #include "call-audio-routes.h"
+-#include "call-end-tone.h"
++#include "call-tone.h"
+ #include "dialer-utils.h"
+ 
+ class DialerManager : public QObject
+@@ -59,7 +59,7 @@ private:
+     DialerUtils *m_dialerUtils;
+     QSet<QString> m_pausedSources;
+     CallAudioRoutes m_audioRoutes;
+-    CallEndTone m_endTone;
++    CallTone m_endTone{CallTone::Kind::End};
+ 
+     // the calls and their states; callaudiod is in call mode while one of them needs the call audio
+     QHash<QString, DialerTypes::CallState> m_callStates;
+diff --git a/kde-telephony-daemon/src/dialer-utils.cpp b/kde-telephony-daemon/src/dialer-utils.cpp
+index d72ec2d..406cba4 100644
+--- a/kde-telephony-daemon/src/dialer-utils.cpp
++++ b/kde-telephony-daemon/src/dialer-utils.cpp
+@@ -44,6 +44,26 @@ void DialerUtils::setCallScreenShown(bool shown)
+     }
+ }
+ 
++QStringList DialerUtils::silencedCalls()
++{
++    return m_silencedCalls;
++}
++
++void DialerUtils::silenceCall(const QString &callUni)
++{
++    if (!callUni.isEmpty() && !m_silencedCalls.contains(callUni)) {
++        m_silencedCalls.append(callUni);
++        Q_EMIT silencedCallsChanged(m_silencedCalls);
++    }
++}
++
++void DialerUtils::forgetCall(const QString &callUni)
++{
++    if (m_silencedCalls.removeAll(callUni) > 0) {
++        Q_EMIT silencedCallsChanged(m_silencedCalls);
++    }
++}
++
+ bool DialerUtils::mute()
+ {
+     return m_mute;
+diff --git a/kde-telephony-daemon/src/dialer-utils.h b/kde-telephony-daemon/src/dialer-utils.h
+index 34100f2..b0afda2 100644
+--- a/kde-telephony-daemon/src/dialer-utils.h
++++ b/kde-telephony-daemon/src/dialer-utils.h
+@@ -32,8 +32,13 @@ public Q_SLOTS:
+     void syncSettings();
+     // The dialer reports whether its call screen is in front. It counts as gone when the dialer leaves the bus.
+     void setCallScreenShown(bool shown);
++    // Waiting calls the user does not want to hear about. The caller is not told and hears it ring on.
++    QStringList silencedCalls();
++    void silenceCall(const QString &callUni);
+ 
+ public:
++    // the call is over
++    void forgetCall(const QString &callUni);
+     bool callScreenShown() const;
+     void showAudioRoutes(const QStringList &ids, const QStringList &names, const QString &current);
+ 
+@@ -45,6 +50,7 @@ Q_SIGNALS:
+     void muteRequested();
+     void speakerModeRequested();
+     void callScreenShownChanged();
++    void silencedCallsChanged(const QStringList &callUnis);
+ 
+ private:
+     void updateRingtoneConfig();
+@@ -52,6 +58,7 @@ private:
+     bool m_mute = false;
+     bool m_speakerMode = false;
+     bool m_callScreenShown = false;
++    QStringList m_silencedCalls;
+     QStringList m_audioRoutes;
+     QStringList m_audioRouteNames;
+     QString m_audioRoute;
+diff --git a/kde-telephony-daemon/src/notification-manager.cpp b/kde-telephony-daemon/src/notification-manager.cpp
+index 564df62..a1980aa 100644
+--- a/kde-telephony-daemon/src/notification-manager.cpp
++++ b/kde-telephony-daemon/src/notification-manager.cpp
+@@ -15,6 +15,7 @@
+ #include <qdbusmessage.h>
+ 
+ #include <algorithm>
++#include <utility>
+ 
+ static void launchPlasmaDialerDesktopFile()
+ {
+@@ -74,7 +75,15 @@ void NotificationManager::setCallUtils(org::kde::telephony::CallUtils *callUtils
+     // hung up here, on the call screen or in the notification: not a missed call
+     connect(m_callUtils, &org::kde::telephony::CallUtils::hungUp, this, [this](const QString &, const QString &callUni) {
+         m_unansweredCalls.remove(callUni);
++        m_hungUpCalls.insert(callUni);
++        if (callUni == m_waitingCall) {
++            handleCallInteraction(callUni);
++        }
+     });
++
++    // two beeps now and then, like the networks do it
++    m_waitingToneTimer.setInterval(5000);
++    connect(&m_waitingToneTimer, &QTimer::timeout, &m_waitingTone, &CallTone::play);
+ }
+ 
+ void NotificationManager::setContactUtils(ContactUtils *contactUtils)
+@@ -86,6 +95,13 @@ void NotificationManager::setDialerUtils(DialerUtils *dialerUtils)
+ {
+     m_dialerUtils = dialerUtils;
+     connect(m_dialerUtils, &DialerUtils::callScreenShownChanged, this, &NotificationManager::updateOngoingCallNotification);
++    connect(m_dialerUtils, &DialerUtils::callScreenShownChanged, this, &NotificationManager::updateWaitingCall);
++    connect(m_dialerUtils, &DialerUtils::silencedCallsChanged, this, [this](const QStringList &callUnis) {
++        const QString waitingCall = m_waitingCall;
++        if (callUnis.contains(waitingCall)) {
++            handleCallInteraction(waitingCall);
++        }
++    });
+ }
+ 
+ void NotificationManager::setCallHistoryDatabase(CallHistoryDatabase *callHistoryDatabase)
+@@ -111,6 +127,8 @@ void NotificationManager::onCallAdded(const QString &deviceUni,
+         if (callState == DialerTypes::CallState::RingingIn) {
+             handleIncomingCall(deviceUni, callUni, communicationWith);
+             m_callStarted = false;
++        } else if (callState == DialerTypes::CallState::Waiting) {
++            handleWaitingCall(deviceUni, callUni, communicationWith);
+         }
+     }
+ }
+@@ -119,6 +137,8 @@ void NotificationManager::onCallDeleted(const QString &deviceUni, const QString
+ {
+     qDebug() << Q_FUNC_INFO << "call deleted" << deviceUni << callUni;
+     handleCallInteraction(callUni);
++    m_hungUpCalls.remove(callUni);
++    m_dialerUtils->forgetCall(callUni);
+     m_calls.removeIf([&callUni](const Call &call) {
+         return call.callUni == callUni;
+     });
+@@ -132,6 +152,8 @@ void NotificationManager::onCallStateChanged(const DialerTypes::CallData &callDa
+     auto call = std::find_if(m_calls.begin(), m_calls.end(), [&callData](const Call &call) {
+         return call.callUni == callData.id;
+     });
++    const auto oldState = call != m_calls.end() ? call->state : DialerTypes::CallState::Unknown;
++    const QString deviceUni = call != m_calls.end() ? call->deviceUni : QString();
+     if (callData.state == DialerTypes::CallState::Terminated) {
+         if (call != m_calls.end()) {
+             m_calls.erase(call);
+@@ -145,27 +167,27 @@ void NotificationManager::onCallStateChanged(const DialerTypes::CallData &callDa
+     }
+     updateOngoingCallNotification();
+ 
+-    const QString contactName = m_contactUtils->displayString(callData.communicationWith);
+-    QString callerDisplay = (contactName == callData.communicationWith)
+-        ? callData.communicationWith
+-        : callData.communicationWith + QStringLiteral("<br>") + QStringLiteral("<b>%1</b>").arg(contactName);
+-    if (callerDisplay.isEmpty()) {
+-        callerDisplay = i18n("No Caller ID");
+-    }
+-
+     if (callData.direction == DialerTypes::CallDirection::Incoming) {
+         if (callData.state == DialerTypes::CallState::Terminated) {
+             handleCallInteraction(callData.id);
++            m_hungUpCalls.remove(callData.id);
++            m_dialerUtils->forgetCall(callData.id);
+ 
+             // It rang here and ended without being answered or hung up here. The reason tells nothing: a caller
+             // who gives up ends the call like any other.
+             if (m_unansweredCalls.remove(callData.id)) {
+-                openMissedCallNotification(callData.communicationWith, callerDisplay);
++                openMissedCallNotification(callData.communicationWith, callerDisplay(callData.communicationWith));
+             }
+         }
+-        // a waiting call rings once the other call is over
+-        if (callData.state == DialerTypes::CallState::RingingIn && !m_unansweredCalls.contains(callData.id)) {
+-            handleIncomingCall(QString(), callData.id, callData.communicationWith);
++        if (callData.state != oldState && !m_hungUpCalls.contains(callData.id)) {
++            if (callData.state == DialerTypes::CallState::RingingIn) {
++                // a waiting call rings once the other call is over
++                handleCallInteraction(callData.id);
++                handleIncomingCall(deviceUni, callData.id, callData.communicationWith);
++            } else if (callData.state == DialerTypes::CallState::Waiting) {
++                handleCallInteraction(callData.id);
++                handleWaitingCall(deviceUni, callData.id, callData.communicationWith);
++            }
+         }
+         if (callData.state == DialerTypes::CallState::Active) {
+             handleCallInteraction(callData.id);
+@@ -391,7 +413,16 @@ void NotificationManager::hangUp(const QString &deviceUni, const QString &callUn
+     handleCallInteraction(callUni);
+ }
+ 
+-void NotificationManager::handleIncomingCall(const QString &deviceUni, const QString &callUni, const QString &communicationWith)
++QString NotificationManager::callerDisplay(const QString &communicationWith) const
++{
++    if (communicationWith.isEmpty()) {
++        return i18n("No Caller ID");
++    }
++    const QString contactName = m_contactUtils->displayString(communicationWith);
++    return contactName == communicationWith ? communicationWith : communicationWith + QStringLiteral("<br>") + QStringLiteral("<b>%1</b>").arg(contactName);
++}
++
++bool NotificationManager::callerAllowed(const QString &communicationWith) const
+ {
+     const QString contactName = m_contactUtils->displayString(communicationWith);
+ 
+@@ -429,7 +460,12 @@ void NotificationManager::handleIncomingCall(const QString &deviceUni, const QSt
+             }
+         }
+     }
++    return allowed;
++}
+ 
++void NotificationManager::handleIncomingCall(const QString &deviceUni, const QString &callUni, const QString &communicationWith)
++{
++    const bool allowed = callerAllowed(communicationWith);
+     QString notificationEvent = QStringLiteral("ringing");
+ 
+     if (!allowed) {
+@@ -443,29 +479,141 @@ void NotificationManager::handleIncomingCall(const QString &deviceUni, const QSt
+         notificationEvent = QStringLiteral("ringing-silent");
+     }
+ 
+-
+-    if (allowed) {
++    // silenced while it waited for the end of the other call
++    if (m_dialerUtils->silencedCalls().contains(callUni)) {
++        notificationEvent = QStringLiteral("ringing-silent");
++    } else if (allowed) {
+         startHapticsFeedback();
+     }
+ 
+-    QString callerDisplay =
+-        (contactName == communicationWith) ? communicationWith : communicationWith + QStringLiteral("<br>") + QStringLiteral("<b>%1</b>").arg(contactName);
+-
+-    if (callerDisplay.isEmpty()) {
+-        callerDisplay = i18n("No Caller ID");
+-    }
+-
+     // The shell presents it: feedback, display on, and while the screen is locked the call screen over the lock
+     // screen through the default action. In do not disturb mode it does none of that and the call rings out.
+     m_ringingCall = callUni;
+-    openRingingNotification(deviceUni, callUni, callerDisplay, notificationEvent);
++    openRingingNotification(deviceUni, callUni, callerDisplay(communicationWith), notificationEvent);
+     m_unansweredCalls.insert(callUni);
++}
+ 
++void NotificationManager::handleWaitingCall(const QString &deviceUni, const QString &callUni, const QString &communicationWith)
++{
++    if (!callerAllowed(communicationWith)) {
++        if (Config::self()->ringOption() == 0) {
++            qDebug() << "Blocking waiting call, hanging up";
++            hangUp(deviceUni, callUni);
++            return;
++        }
++        // only the call screen shows it, in one line
++        m_dialerUtils->silenceCall(callUni);
++        if (Config::self()->ringOption() != 1) {
++            m_unansweredCalls.insert(callUni);
++        }
++        return;
++    }
++    m_unansweredCalls.insert(callUni);
++    m_waitingCall = callUni;
++    updateWaitingCall();
++}
++
++void NotificationManager::updateWaitingCall()
++{
++    if (m_waitingCall.isEmpty()) {
++        m_waitingToneTimer.stop();
++        m_waitingTone.stop();
++        closeWaitingNotification();
++        return;
++    }
++    if (!m_waitingToneTimer.isActive()) {
++        m_waitingTone.play();
++        m_waitingToneTimer.start();
++    }
++    if (m_dialerUtils->callScreenShown()) {
++        closeWaitingNotification();
++    } else if (!m_waitingNotification && m_waitingDismissed != m_waitingCall) {
++        sendWaitingNotification();
++    }
++}
++
++void NotificationManager::sendWaitingNotification()
++{
++    const auto isWaiting = [this](const Call &call) {
++        return call.callUni == m_waitingCall;
++    };
++    const auto waiting = std::find_if(m_calls.cbegin(), m_calls.cend(), isWaiting);
++    if (waiting == m_calls.cend()) {
++        return;
++    }
++    const QString deviceUni = waiting->deviceUni;
++    const QString callUni = waiting->callUni;
++
++    auto *notification = new KNotification(QStringLiteral("callWaiting"), KNotification::Persistent, this);
++    notification->setComponentName(QStringLiteral("plasma-dialer"));
++    notification->setTitle(i18n("Another call"));
++    notification->setText(callerDisplay(waiting->communicationWith));
++    notification->setIconName(QStringLiteral("call-start"));
++    notification->setUrgency(KNotification::CriticalUrgency);
++    notification->setHint(QStringLiteral("category"), QStringLiteral("call"));
++    // stays until the call is dealt with, not only until the first action
++    notification->setHint(QStringLiteral("resident"), true);
++    // the tone in the call tells about it: no sound and no vibration while the user talks
++    notification->setHint(QStringLiteral("x-kde-user-action-feedback"), true);
++
++    auto *showAction = notification->addDefaultAction(i18nc("@action:button", "Show"));
++    connect(showAction, &KNotificationAction::activated, this, [notification] {
++        launchPlasmaDialer(QStringLiteral("--call"), notification->xdgActivationToken());
++    });
++
++    // the network holds one call only
++    const auto isInState = [this](DialerTypes::CallState state) {
++        return std::any_of(m_calls.cbegin(), m_calls.cend(), [state](const Call &call) {
++            return call.state == state;
++        });
++    };
++    const bool canHold = !isInState(DialerTypes::CallState::Active) || !isInState(DialerTypes::CallState::Held);
++    auto *acceptAction = notification->addAction(canHold ? i18nc("@action:button answer the waiting call", "Hold and Accept")
++                                                         : i18nc("@action:button answer the waiting call", "End and Accept"));
++    connect(acceptAction, &KNotificationAction::activated, this, [this, notification, deviceUni, callUni, canHold] {
++        if (canHold) {
++            m_callUtils->accept(deviceUni, callUni);
++        } else {
++            m_callUtils->hangUpAndAccept(deviceUni, callUni);
++        }
++        launchPlasmaDialer(QStringLiteral("--call"), notification->xdgActivationToken());
++        handleCallInteraction(callUni);
++    });
++    auto *rejectAction = notification->addAction(i18n("Reject"));
++    connect(rejectAction, &KNotificationAction::activated, this, [this, deviceUni, callUni] {
++        hangUp(deviceUni, callUni);
++    });
++    auto *silenceAction = notification->addAction(i18nc("@action:button no sound for this call, the caller is not told", "Silence"));
++    connect(silenceAction, &KNotificationAction::activated, this, [this, callUni] {
++        m_dialerUtils->silenceCall(callUni);
++    });
++
++    connect(notification, &KNotification::closed, this, [this, notification, callUni] {
++        // Swiped away, or notifications are turned off: not again for this call. The tone goes on, only the user
++        // silences a call.
++        if (m_waitingNotification == notification) {
++            m_waitingNotification = nullptr;
++            m_waitingDismissed = callUni;
++        }
++    });
++    m_waitingNotification = notification;
++    notification->sendEvent();
++}
++
++void NotificationManager::closeWaitingNotification()
++{
++    if (KNotification *notification = std::exchange(m_waitingNotification, nullptr)) {
++        notification->close();
++    }
+ }
+ 
+ // The call was answered or is over: it rings no more. Another call may still ring.
+ void NotificationManager::handleCallInteraction(const QString &callUni)
+ {
++    if (callUni == m_waitingCall) {
++        m_waitingCall.clear();
++        updateWaitingCall();
++    }
+     if (callUni != m_ringingCall) {
+         return;
+     }
+diff --git a/kde-telephony-daemon/src/notification-manager.h b/kde-telephony-daemon/src/notification-manager.h
+index bbb5033..410210a 100644
+--- a/kde-telephony-daemon/src/notification-manager.h
++++ b/kde-telephony-daemon/src/notification-manager.h
+@@ -10,6 +10,7 @@
+ #endif // HAVE_K_TACTILE_FEEDBACK
+ 
+ #include "call-history-database.h"
++#include "call-tone.h"
+ #include "callutilsinterface.h"
+ #include "contact-utils.h"
+ #include "dialer-utils.h"
+@@ -76,6 +77,26 @@ private:
+ 
+     void handleIncomingCall(const QString &deviceUni, const QString &callUni, const QString &communicationWith);
+     void handleCallInteraction(const QString &callUni);
++    // whether the caller passes the settings for blocking calls
++    bool callerAllowed(const QString &communicationWith) const;
++    QString callerDisplay(const QString &communicationWith) const;
++
++    // A second call during a call: a tone in the call, and a notification while the call screen, which shows the
++    // call itself, is not in front.
++    void handleWaitingCall(const QString &deviceUni, const QString &callUni, const QString &communicationWith);
++    void updateWaitingCall();
++    void sendWaitingNotification();
++    void closeWaitingNotification();
++    // the waiting call that is told about, not answered, rejected or silenced yet
++    QString m_waitingCall;
++    // its notification was closed by the user
++    QString m_waitingDismissed;
++    KNotification *m_waitingNotification = nullptr;
++    CallTone m_waitingTone{CallTone::Kind::Waiting};
++    QTimer m_waitingToneTimer;
++    // rejected here, but not over yet
++    QSet<QString> m_hungUpCalls;
++
+     // the call the ringing notification is about
+     QString m_ringingCall;
+ 
+diff --git a/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallUtils.xml b/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallUtils.xml
+index 19c4d16..70aa1fb 100644
+--- a/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallUtils.xml
++++ b/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallUtils.xml
+@@ -42,6 +42,11 @@
+       <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="DialerTypes::CallData"/>
+       <arg name="callData" type="(sssss(i)(i)(i)ixi)" direction="out"/>
+     </signal>
++    <!-- accept or hangUpAndAccept is done; error is empty when it worked -->
++    <signal name="acceptFinished">
++      <arg name="callUni" type="s" direction="out"/>
++      <arg name="error" type="s" direction="out"/>
++    </signal>
+     <method name="formatNumber">
+       <arg type="s" direction="out"/>
+       <arg name="number" type="s" direction="in"/>
+@@ -50,10 +55,16 @@
+       <arg name="deviceUni" type="s" direction="in"/>
+       <arg name="number" type="s" direction="in"/>
+     </method>
++    <!-- Talk to this call: answers a ringing one. For a waiting or held one the active call is put on hold. -->
+     <method name="accept">
+       <arg name="deviceUni" type="s" direction="in"/>
+       <arg name="callUni" type="s" direction="in"/>
+     </method>
++    <!-- The same for a waiting or held call, but the active call is ended -->
++    <method name="hangUpAndAccept">
++      <arg name="deviceUni" type="s" direction="in"/>
++      <arg name="callUni" type="s" direction="in"/>
++    </method>
+     <method name="hangUp">
+       <arg name="deviceUni" type="s" direction="in"/>
+       <arg name="callUni" type="s" direction="in"/>
+diff --git a/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.DialerUtils.xml b/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.DialerUtils.xml
+index badb405..6dcf900 100644
+--- a/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.DialerUtils.xml
++++ b/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.DialerUtils.xml
+@@ -29,6 +29,16 @@
+     <method name="setCallScreenShown">
+       <arg name="shown" type="b" direction="in"/>
+     </method>
++    <!-- Waiting calls the user does not want to hear about: no tone and no notification, the caller is not told -->
++    <method name="silencedCalls">
++      <arg name="callUnis" type="as" direction="out"/>
++    </method>
++    <method name="silenceCall">
++      <arg name="callUni" type="s" direction="in"/>
++    </method>
++    <signal name="silencedCallsChanged">
++      <arg name="callUnis" type="as" direction="out"/>
++    </signal>
+     <signal name="muteChanged">
+       <arg name="muted" type="b" direction="out"/>
+     </signal>
+diff --git a/kde-telephony-plugin-declarative/src/active-call-model.cpp b/kde-telephony-plugin-declarative/src/active-call-model.cpp
+index 0ccf939..f4b43cb 100644
+--- a/kde-telephony-plugin-declarative/src/active-call-model.cpp
++++ b/kde-telephony-plugin-declarative/src/active-call-model.cpp
+@@ -5,10 +5,61 @@
+ #include "active-call-model.h"
+ 
+ constexpr int CALL_DURATION_UPDATE_DELAY = 1000;
++// longer than the modem daemon waits for the modem, in case it is gone
++constexpr int SWITCHING_TIMEOUT = 95 * 1000;
+ 
+ ActiveCallModel::ActiveCallModel(QObject *parent)
+     : CallModel(parent)
+ {
++    m_switchingTimer.setSingleShot(true);
++    m_switchingTimer.setInterval(SWITCHING_TIMEOUT);
++    connect(&m_switchingTimer, &QTimer::timeout, this, &ActiveCallModel::switchingChanged);
++}
++
++void ActiveCallModel::switchTo(const QString &callUni, bool endActive)
++{
++    if (switching() || callUni.isEmpty()) {
++        return;
++    }
++    setSwitching(true);
++    if (endActive) {
++        m_callUtils->hangUpAndAccept(QString(), callUni);
++    } else {
++        m_callUtils->accept(QString(), callUni);
++    }
++}
++
++bool ActiveCallModel::switching() const
++{
++    return m_switchingTimer.isActive();
++}
++
++void ActiveCallModel::setSwitching(bool newSwitching)
++{
++    if (switching() == newSwitching) {
++        return;
++    }
++    if (newSwitching) {
++        m_switchingTimer.start();
++    } else {
++        m_switchingTimer.stop();
++    }
++    Q_EMIT switchingChanged();
++}
++
++bool ActiveCallModel::onHold() const
++{
++    return m_onHold;
++}
++
++QVariantMap ActiveCallModel::waitingCall() const
++{
++    return m_waitingCall;
++}
++
++QVariantMap ActiveCallModel::heldCall() const
++{
++    return m_heldCall;
+ }
+ 
+ void ActiveCallModel::sendDtmf(const QString &tones)
+@@ -234,6 +285,16 @@ void ActiveCallModel::setCallUtils(org::kde::telephony::CallUtils *callUtils)
+     connect(m_callUtils, &org::kde::telephony::CallUtils::callDeleted, this, &ActiveCallModel::onUtilsCallDeleted);
+     connect(m_callUtils, &org::kde::telephony::CallUtils::callsChanged, this, &ActiveCallModel::onUtilsCallsChanged);
+ 
++    connect(m_callUtils, &org::kde::telephony::CallUtils::acceptFinished, this, [this](const QString &, const QString &error) {
++        if (switching()) {
++            setSwitching(false);
++            if (!error.isEmpty()) {
++                qWarning() << "switching between the calls failed:" << error;
++                Q_EMIT switchFailed();
++            }
++        }
++    });
++
+     m_callsTimer.setInterval(CALL_DURATION_UPDATE_DELAY);
+     connect(&m_callsTimer, &QTimer::timeout, this, [this]() {
+         // minimize the number of method calls by incrementing the duration on the client side too
+@@ -256,6 +317,10 @@ void ActiveCallModel::updateTimers()
+             call.callAttemptDuration++;
+             Q_EMIT dataChanged(index(i), index(i), {CallAttemptDurationRole});
+         }
++        if (callState == DialerTypes::CallState::Held) {
++            m_calls[i].duration++;
++            Q_EMIT dataChanged(index(i), index(i), {DurationRole});
++        }
+         if (callState == DialerTypes::CallState::Active) {
+             call.duration++;
+             m_calls[i].duration = call.duration;
+@@ -274,15 +339,47 @@ DialerTypes::CallData ActiveCallModel::findActiveCall()
+             return call;
+         }
+     }
+-    // only a held call is left: it can still be hung up
+-    for (const auto &call : std::as_const(m_calls)) {
+-        if (call.state == DialerTypes::CallState::Held) {
+-            return call;
++    // only a held call is left: it can be taken up again or hung up; then one that does not ring yet
++    for (const auto state : {DialerTypes::CallState::Held, DialerTypes::CallState::Waiting}) {
++        for (const auto &call : std::as_const(m_calls)) {
++            if (call.state == state) {
++                return call;
++            }
+         }
+     }
+     return {};
+ }
+ 
++void ActiveCallModel::updateOtherCalls(const DialerTypes::CallData &shownCall)
++{
++    const bool onHold = shownCall.state == DialerTypes::CallState::Held;
++    if (m_onHold != onHold) {
++        m_onHold = onHold;
++        Q_EMIT onHoldChanged();
++    }
++
++    const auto otherCall = [this, &shownCall](DialerTypes::CallState state) -> QVariantMap {
++        for (const auto &call : std::as_const(m_calls)) {
++            if (call.state == state && call.id != shownCall.id) {
++                return {{QStringLiteral("id"), call.id},
++                        {QStringLiteral("communicationWith"), call.communicationWith},
++                        {QStringLiteral("account"), call.account}};
++            }
++        }
++        return {};
++    };
++    const QVariantMap waitingCall = otherCall(DialerTypes::CallState::Waiting);
++    if (m_waitingCall != waitingCall) {
++        m_waitingCall = waitingCall;
++        Q_EMIT waitingCallChanged();
++    }
++    const QVariantMap heldCall = otherCall(DialerTypes::CallState::Held);
++    if (m_heldCall != heldCall) {
++        m_heldCall = heldCall;
++        Q_EMIT heldCallChanged();
++    }
++}
++
+ void ActiveCallModel::updateActiveCallProps()
+ {
+     if (m_calls.size() == 0) {
+@@ -291,6 +388,7 @@ void ActiveCallModel::updateActiveCallProps()
+         setIncoming(false);
+         setDuration(0);
+         setAccount(QString());
++        updateOtherCalls({});
+         return;
+     }
+ 
+@@ -301,6 +399,7 @@ void ActiveCallModel::updateActiveCallProps()
+     setInCall(call.state == DialerTypes::CallState::Active || call.state == DialerTypes::CallState::Held);
+     setIncoming(call.direction == DialerTypes::CallDirection::Incoming);
+     setDuration(call.duration);
++    updateOtherCalls(call);
+ 
+     if (m_inCall) {
+         if (!m_callsTimer.isActive()) {
+diff --git a/kde-telephony-plugin-declarative/src/active-call-model.h b/kde-telephony-plugin-declarative/src/active-call-model.h
+index 5468cfe..9b914b7 100644
+--- a/kde-telephony-plugin-declarative/src/active-call-model.h
++++ b/kde-telephony-plugin-declarative/src/active-call-model.h
+@@ -18,6 +18,14 @@ class ActiveCallModel : public CallModel
+     Q_PROPERTY(qulonglong duration READ duration NOTIFY durationChanged)
+     // account of the active call; for a call through a modem the identifier (ICCID) of its SIM
+     Q_PROPERTY(QString account READ account NOTIFY accountChanged)
++    // the call the properties above are about is on hold, there is no active one
++    Q_PROPERTY(bool onHold READ onHold NOTIFY onHoldChanged)
++    // The other calls: one that waits to be answered, and one on hold. Each with id, communicationWith and account,
++    // empty without such a call.
++    Q_PROPERTY(QVariantMap waitingCall READ waitingCall NOTIFY waitingCallChanged)
++    Q_PROPERTY(QVariantMap heldCall READ heldCall NOTIFY heldCallChanged)
++    // from switchTo until the modem has done it
++    Q_PROPERTY(bool switching READ switching NOTIFY switchingChanged)
+ 
+ public:
+     ActiveCallModel(QObject *parent = nullptr);
+@@ -42,12 +50,19 @@ public:
+     QString account() const;
+     void setAccount(const QString &account);
+ 
++    bool onHold() const;
++    QVariantMap waitingCall() const;
++    QVariantMap heldCall() const;
++    bool switching() const;
++
+     void setCallUtils(org::kde::telephony::CallUtils *callUtils);
+ 
+ public Q_SLOTS:
+     Q_INVOKABLE void sendDtmf(const QString &tones);
+     Q_INVOKABLE void dial(const QString &deviceUni, const QString &number);
+     Q_INVOKABLE QString activeCallUni();
++    // talk to a waiting or held call; the active call is put on hold, or ended
++    Q_INVOKABLE void switchTo(const QString &callUni, bool endActive = false);
+ 
+     QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
+     int rowCount(const QModelIndex &parent = QModelIndex()) const override;
+@@ -59,6 +74,11 @@ Q_SIGNALS:
+     void communicationWithChanged();
+     void durationChanged();
+     void accountChanged();
++    void onHoldChanged();
++    void waitingCallChanged();
++    void heldCallChanged();
++    void switchingChanged();
++    void switchFailed();
+ 
+ private Q_SLOTS:
+     void onUtilsCallAdded(const QString &deviceUni,
+@@ -74,6 +94,8 @@ private Q_SLOTS:
+ private:
+     DialerTypes::CallData findActiveCall();
+     void updateActiveCallProps();
++    void updateOtherCalls(const DialerTypes::CallData &shownCall);
++    void setSwitching(bool switching);
+ 
+     org::kde::telephony::CallUtils *m_callUtils;
+     DialerTypes::CallDataVector m_calls;
+@@ -84,6 +106,10 @@ private:
+     QString m_communicationWith;
+     qulonglong m_duration = 0;
+     QString m_account;
++    bool m_onHold = false;
++    QVariantMap m_waitingCall;
++    QVariantMap m_heldCall;
++    QTimer m_switchingTimer;
+ 
+     void updateTimers();
+ };
+diff --git a/kde-telephony-plugin-declarative/src/declarative-call-utils.cpp b/kde-telephony-plugin-declarative/src/declarative-call-utils.cpp
+index 653b76d..ffdada3 100644
+--- a/kde-telephony-plugin-declarative/src/declarative-call-utils.cpp
++++ b/kde-telephony-plugin-declarative/src/declarative-call-utils.cpp
+@@ -25,6 +25,15 @@ void DeclarativeCallUtils::accept(const QString &deviceUni, const QString &callU
+     org::kde::telephony::CallUtils::accept(deviceUni, callUni);
+ }
+ 
++void DeclarativeCallUtils::hangUpAndAccept(const QString &deviceUni, const QString &callUni)
++{
++    if (!isValid()) {
++        qDebug() << Q_FUNC_INFO << "CallUtils is not initiated";
++        return;
++    }
++    org::kde::telephony::CallUtils::hangUpAndAccept(deviceUni, callUni);
++}
++
+ void DeclarativeCallUtils::dial(const QString &deviceUni, const QString &number)
+ {
+     if (!isValid()) {
+diff --git a/kde-telephony-plugin-declarative/src/declarative-call-utils.h b/kde-telephony-plugin-declarative/src/declarative-call-utils.h
+index e4ff2b1..70d8a55 100644
+--- a/kde-telephony-plugin-declarative/src/declarative-call-utils.h
++++ b/kde-telephony-plugin-declarative/src/declarative-call-utils.h
+@@ -15,6 +15,7 @@ public:
+     DeclarativeCallUtils(QObject *parent = nullptr);
+ 
+     Q_INVOKABLE void accept(const QString &deviceUni, const QString &callUni);
++    Q_INVOKABLE void hangUpAndAccept(const QString &deviceUni, const QString &callUni);
+     Q_INVOKABLE void dial(const QString &deviceUni, const QString &number);
+     Q_INVOKABLE QString formatNumber(const QString &number);
+     Q_INVOKABLE void hangUp(const QString &deviceUni, const QString &callUni);
+diff --git a/kde-telephony-plugin-declarative/src/declarative-dialer-utils.cpp b/kde-telephony-plugin-declarative/src/declarative-dialer-utils.cpp
+index 5b275f6..a290943 100644
+--- a/kde-telephony-plugin-declarative/src/declarative-dialer-utils.cpp
++++ b/kde-telephony-plugin-declarative/src/declarative-dialer-utils.cpp
+@@ -19,7 +19,13 @@ DeclarativeDialerUtils::DeclarativeDialerUtils(QObject *parent)
+     connect(m_interface, &org::kde::telephony::DialerUtils::speakerModeChanged, this, &DeclarativeDialerUtils::updateSpeakerMode);
+     connect(m_interface, &org::kde::telephony::DialerUtils::audioRoutesChanged, this, &DeclarativeDialerUtils::updateAudioRoutes);
+ 
++    connect(m_interface, &org::kde::telephony::DialerUtils::silencedCallsChanged, this, [this](const QStringList &callUnis) {
++        m_silencedCalls = callUnis;
++        Q_EMIT silencedCallsChanged();
++    });
++
+     m_mute = m_interface->mute();
++    m_silencedCalls = m_interface->silencedCalls();
+     m_speakerMode = m_interface->speakerMode();
+     QStringList names;
+     QString current;
+@@ -49,6 +55,11 @@ QString DeclarativeDialerUtils::audioRoute() const
+     return m_audioRoute;
+ }
+ 
++QStringList DeclarativeDialerUtils::silencedCalls() const
++{
++    return m_silencedCalls;
++}
++
+ bool DeclarativeDialerUtils::isValid() const
+ {
+     return m_interface->isValid();
+@@ -69,6 +80,11 @@ void DeclarativeDialerUtils::setAudioRoute(const QString &id)
+     m_interface->setAudioRoute(id);
+ }
+ 
++void DeclarativeDialerUtils::silenceCall(const QString &callUni)
++{
++    m_interface->silenceCall(callUni);
++}
++
+ void DeclarativeDialerUtils::setCallScreenShown(bool shown)
+ {
+     m_interface->setCallScreenShown(shown);
+diff --git a/kde-telephony-plugin-declarative/src/declarative-dialer-utils.h b/kde-telephony-plugin-declarative/src/declarative-dialer-utils.h
+index 89c28b4..ec9cb05 100644
+--- a/kde-telephony-plugin-declarative/src/declarative-dialer-utils.h
++++ b/kde-telephony-plugin-declarative/src/declarative-dialer-utils.h
+@@ -20,6 +20,8 @@ class DeclarativeDialerUtils : public QObject
+     Q_PROPERTY(QVariantList audioRoutes READ audioRoutes NOTIFY audioRoutesChanged)
+     // id of the one in use
+     Q_PROPERTY(QString audioRoute READ audioRoute NOTIFY audioRouteChanged)
++    // waiting calls without tone and notification
++    Q_PROPERTY(QStringList silencedCalls READ silencedCalls NOTIFY silencedCallsChanged)
+     Q_PROPERTY(bool isValid READ isValid CONSTANT)
+ 
+ public:
+@@ -29,12 +31,14 @@ public:
+     bool speakerMode() const;
+     QVariantList audioRoutes() const;
+     QString audioRoute() const;
++    QStringList silencedCalls() const;
+     bool isValid() const;
+ 
+     // requests; the properties follow the state the daemon reports
+     Q_INVOKABLE void setMute(bool muted);
+     Q_INVOKABLE void setSpeakerMode(bool enabled);
+     Q_INVOKABLE void setAudioRoute(const QString &id);
++    Q_INVOKABLE void silenceCall(const QString &callUni);
+     Q_INVOKABLE void setCallScreenShown(bool shown);
+     Q_INVOKABLE void syncSettings();
+ 
+@@ -43,6 +47,7 @@ Q_SIGNALS:
+     void speakerModeChanged();
+     void audioRoutesChanged();
+     void audioRouteChanged();
++    void silencedCallsChanged();
+ 
+ private:
+     void updateMute(bool muted);
+@@ -54,4 +59,5 @@ private:
+     bool m_speakerMode = false;
+     QVariantList m_audioRoutes;
+     QString m_audioRoute;
++    QStringList m_silencedCalls;
+ };
+diff --git a/modem-daemon/src/call-manager.cpp b/modem-daemon/src/call-manager.cpp
+index 1ce48fe..a0c5f8d 100644
+--- a/modem-daemon/src/call-manager.cpp
++++ b/modem-daemon/src/call-manager.cpp
+@@ -29,6 +29,8 @@ CallManager::CallManager(ModemController *modemController, CallUtils *callUtils,
+ 
+     connect(m_callUtils, &CallUtils::dialed, this, &CallManager::onUtilsCreatedCall);
+     connect(m_callUtils, &CallUtils::accepted, this, &CallManager::onUtilsAccepted);
++    connect(m_callUtils, &CallUtils::hangUpAndAcceptRequested, this, &CallManager::onUtilsHangUpAndAcceptRequested);
++    connect(m_modemController, &ModemController::acceptFinished, m_callUtils, &CallUtils::acceptFinished);
+     connect(m_callUtils, &CallUtils::hungUp, this, &CallManager::onUtilsHungUp);
+     connect(m_callUtils, &CallUtils::sentDtmf, this, &CallManager::onUtilsSentDtmf);
+ 
+@@ -81,9 +83,13 @@ void CallManager::onCallStateChanged(const DialerTypes::CallData &callData)
+ void CallManager::updateSleepInhibitor()
+ {
+     const DialerTypes::CallDataVector calls = m_modemController->fetchCalls();
+-    const bool wanted = std::any_of(calls.cbegin(), calls.cend(), [](const DialerTypes::CallData &call) {
++    const bool wanted = std::any_of(calls.cbegin(), calls.cend(), [this](const DialerTypes::CallData &call) {
++        // a call that waited rings on its own when the other one ends: no suspend in between
++        if (call.state == DialerTypes::CallState::RingingIn) {
++            return m_inhibitSleepFd.has_value();
++        }
+         return call.state == DialerTypes::CallState::Dialing || call.state == DialerTypes::CallState::RingingOut
+-            || call.state == DialerTypes::CallState::Active || call.state == DialerTypes::CallState::Held;
++            || call.state == DialerTypes::CallState::Active || call.state == DialerTypes::CallState::Held || call.state == DialerTypes::CallState::Waiting;
+     });
+     if (wanted == m_inhibitSleepFd.has_value()) {
+         return;
+@@ -125,6 +131,11 @@ void CallManager::onUtilsAccepted(const QString &deviceUni, const QString &callU
+     m_modemController->acceptCall(deviceUni, callUni);
+ }
+ 
++void CallManager::onUtilsHangUpAndAcceptRequested(const QString &deviceUni, const QString &callUni)
++{
++    m_modemController->hangUpAndAcceptCall(deviceUni, callUni);
++}
++
+ void CallManager::onUtilsHungUp(const QString &deviceUni, const QString &callUni)
+ {
+     m_modemController->hangUp(deviceUni, callUni);
+diff --git a/modem-daemon/src/call-manager.h b/modem-daemon/src/call-manager.h
+index b64b0b8..f6783c3 100644
+--- a/modem-daemon/src/call-manager.h
++++ b/modem-daemon/src/call-manager.h
+@@ -31,6 +31,7 @@ private Q_SLOTS:
+     void onCallStateChanged(const DialerTypes::CallData &callData);
+     void onUtilsCreatedCall(const QString &deviceUni, const QString &callUni);
+     void onUtilsAccepted(const QString &deviceUni, const QString &callUni);
++    void onUtilsHangUpAndAcceptRequested(const QString &deviceUni, const QString &callUni);
+     void onUtilsHungUp(const QString &deviceUni, const QString &callUni);
+     void onUtilsSentDtmf(const QString &deviceUni, const QString &callUni, const QString &tones);
+     void onUtilsCallsRequested();
+diff --git a/modem-daemon/src/call-utils.cpp b/modem-daemon/src/call-utils.cpp
+index 6405c07..16d6f84 100644
+--- a/modem-daemon/src/call-utils.cpp
++++ b/modem-daemon/src/call-utils.cpp
+@@ -55,6 +55,11 @@ void CallUtils::accept(const QString &deviceUni, const QString &callUni)
+     Q_EMIT accepted(deviceUni, callUni);
+ }
+ 
++void CallUtils::hangUpAndAccept(const QString &deviceUni, const QString &callUni)
++{
++    Q_EMIT hangUpAndAcceptRequested(deviceUni, callUni);
++}
++
+ void CallUtils::hangUp(const QString &deviceUni, const QString &callUni)
+ {
+     Q_EMIT hungUp(deviceUni, callUni);
+diff --git a/modem-daemon/src/call-utils.h b/modem-daemon/src/call-utils.h
+index 2819aec..a030977 100644
+--- a/modem-daemon/src/call-utils.h
++++ b/modem-daemon/src/call-utils.h
+@@ -23,6 +23,7 @@ public Q_SLOTS:
+     QString formatNumber(const QString &number);
+     void dial(const QString &deviceUni, const QString &number);
+     void accept(const QString &deviceUni, const QString &callUni);
++    void hangUpAndAccept(const QString &deviceUni, const QString &callUni);
+     void hangUp(const QString &deviceUni, const QString &callUni);
+     void sendDtmf(const QString &deviceUni, const QString &callUni, const QString &tones);
+     void fetchCalls();
+@@ -39,6 +40,8 @@ public Q_SLOTS:
+ Q_SIGNALS:
+     void dialed(const QString &deviceUni, const QString &number);
+     void accepted(const QString &deviceUni, const QString &callUni);
++    void hangUpAndAcceptRequested(const QString &deviceUni, const QString &callUni);
++    void acceptFinished(const QString &callUni, const QString &error);
+     void hungUp(const QString &deviceUni, const QString &callUni);
+     void sentDtmf(const QString &deviceUni, const QString &callUni, const QString &tones);
+     void callsRequested();
+diff --git a/modem-daemon/src/mm-modem-controller.cpp b/modem-daemon/src/mm-modem-controller.cpp
+index 828cec7..85575ed 100644
+--- a/modem-daemon/src/mm-modem-controller.cpp
++++ b/modem-daemon/src/mm-modem-controller.cpp
+@@ -148,12 +148,59 @@ void ModemManagerController::createCall(const QString &deviceUni, const QString
+ 
+ void ModemManagerController::acceptCall(const QString &deviceUni, const QString &callUni)
+ {
+-    const auto call = findVoiceCall(deviceUni, callUni);
++    Q_UNUSED(deviceUni);
++    talkTo(callUni, false);
++}
++
++void ModemManagerController::hangUpAndAcceptCall(const QString &deviceUni, const QString &callUni)
++{
++    Q_UNUSED(deviceUni);
++    talkTo(callUni, true);
++}
++
++void ModemManagerController::talkTo(const QString &callUni, bool endActive)
++{
++    QString modemUni;
++    ModemManager::Call::Ptr call;
++    for (const auto &device : ModemManager::modemDevices()) {
++        const auto voiceInterface = this->voiceInterface(device);
++        if (voiceInterface.isNull()) {
++            continue;
++        }
++        call = voiceInterface->findCall(callUni);
++        if (!call.isNull()) {
++            modemUni = device->uni();
++            break;
++        }
++    }
+     if (call.isNull()) {
+         qDebug() << Q_FUNC_INFO << "call not found" << callUni;
++        Q_EMIT acceptFinished(callUni, tr("The call is over"));
+         return;
+     }
+-    call->accept();
++
++    // Accept is for a ringing call only. The commands for two calls name none: ModemManager and the modem take the
++    // waiting call, else the held one.
++    QDBusMessage message;
++    if (call->state() == MM_CALL_STATE_WAITING || call->state() == MM_CALL_STATE_HELD) {
++        message = QDBusMessage::createMethodCall(QStringLiteral(MM_DBUS_SERVICE),
++                                                 modemUni,
++                                                 QStringLiteral(MM_DBUS_INTERFACE_MODEM_VOICE),
++                                                 endActive ? QStringLiteral("HangupAndAccept") : QStringLiteral("HoldAndAccept"));
++    } else {
++        message = QDBusMessage::createMethodCall(QStringLiteral(MM_DBUS_SERVICE), callUni, QStringLiteral(MM_DBUS_INTERFACE_CALL), QStringLiteral("Accept"));
++    }
++    // The network may take longer than the 25 s of D-Bus. Never blocking: the calls change meanwhile.
++    constexpr int timeout = 90 * 1000;
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message, timeout), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, callUni](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        const QDBusPendingReply<> reply = *watcher;
++        if (reply.isError()) {
++            qWarning() << "accepting" << callUni << "failed:" << reply.error();
++        }
++        Q_EMIT acceptFinished(callUni, reply.isError() ? reply.error().message() : QString());
++    });
+ }
+ 
+ void ModemManagerController::hangUp(const QString &deviceUni, const QString &callUni)
+diff --git a/modem-daemon/src/mm-modem-controller.h b/modem-daemon/src/mm-modem-controller.h
+index ac1a6ac..bb680b9 100644
+--- a/modem-daemon/src/mm-modem-controller.h
++++ b/modem-daemon/src/mm-modem-controller.h
+@@ -38,6 +38,7 @@ public Q_SLOTS:
+     QString callNumber(const QString &deviceUni, const QString &callUni) override;
+     void createCall(const QString &deviceUni, const QString &callUni) override;
+     void acceptCall(const QString &deviceUni, const QString &callUni) override;
++    void hangUpAndAcceptCall(const QString &deviceUni, const QString &callUni) override;
+     void hangUp(const QString &deviceUni, const QString &callUni) override;
+     void sendDtmf(const QString &deviceUni, const QString &callUni, const QString &tones) override;
+     DialerTypes::CallDataVector fetchCalls() override;
+@@ -80,6 +81,8 @@ private:
+     DialerTypes::CallData voiceCallData(CallObject *callObject);
+ 
+     CallObject *getVoiceCallObject(const QString &deviceUni, const QString &callUni);
++    // answers a ringing call; for a waiting or held one the active call is held or ended
++    void talkTo(const QString &callUni, bool endActive);
+     // the call on the given modem, else on the modem that has it
+     QSharedPointer<ModemManager::Call> findVoiceCall(const QString &deviceUni, const QString &callUni);
+     void initAddedCall(const QSharedPointer<ModemManager::ModemDevice> &device, const QSharedPointer<ModemManager::Call> &call);
+diff --git a/modem-daemon/src/modem-controller.cpp b/modem-daemon/src/modem-controller.cpp
+index 553bcdd..fcd2cd8 100644
+--- a/modem-daemon/src/modem-controller.cpp
++++ b/modem-daemon/src/modem-controller.cpp
+@@ -97,6 +97,12 @@ void ModemController::acceptCall(const QString &deviceUni, const QString &callUn
+     Q_UNUSED(callUni);
+ }
+ 
++void ModemController::hangUpAndAcceptCall(const QString &deviceUni, const QString &callUni)
++{
++    Q_UNUSED(deviceUni);
++    Q_UNUSED(callUni);
++}
++
+ void ModemController::hangUp(const QString &deviceUni, const QString &callUni)
+ {
+     Q_UNUSED(deviceUni);
+diff --git a/modem-daemon/src/modem-controller.h b/modem-daemon/src/modem-controller.h
+index bbec434..bd668f1 100644
+--- a/modem-daemon/src/modem-controller.h
++++ b/modem-daemon/src/modem-controller.h
+@@ -36,6 +36,7 @@ Q_SIGNALS:
+                    const QString communicationWith);
+     void callDeleted(const QString &deviceUni, const QString &callUni);
+     void callStateChanged(const DialerTypes::CallData &callData);
++    void acceptFinished(const QString &callUni, const QString &error);
+ 
+ public Q_SLOTS:
+     // Device
+@@ -52,6 +53,7 @@ public Q_SLOTS:
+     virtual QString callNumber(const QString &deviceUni, const QString &callUni);
+     virtual void createCall(const QString &deviceUni, const QString &callUni);
+     virtual void acceptCall(const QString &deviceUni, const QString &callUni);
++    virtual void hangUpAndAcceptCall(const QString &deviceUni, const QString &callUni);
+     virtual void hangUp(const QString &deviceUni, const QString &callUni);
+     virtual void sendDtmf(const QString &deviceUni, const QString &callUni, const QString &tones);
+     virtual DialerTypes::CallDataVector fetchCalls();
+diff --git a/plasma-dialer/src/CMakeLists.txt b/plasma-dialer/src/CMakeLists.txt
+index 5fa9e38..4df458c 100644
+--- a/plasma-dialer/src/CMakeLists.txt
++++ b/plasma-dialer/src/CMakeLists.txt
+@@ -38,6 +38,7 @@ qt_target_qml_sources(plasma-dialer QML_FILES
+     qml/call/Avatar.qml
+     qml/call/ActiveCallView.qml
+     qml/call/CallPageButton.qml
++    qml/call/OtherCallPanel.qml
+     qml/call/AudioRouteButton.qml
+     qml/history/HistoryDelegate.qml
+     qml/dialpad/Dialpad.qml
+diff --git a/plasma-dialer/src/plasma-dialer.notifyrc.in b/plasma-dialer/src/plasma-dialer.notifyrc.in
+index 1b109bf..3c61a2f 100644
+--- a/plasma-dialer/src/plasma-dialer.notifyrc.in
++++ b/plasma-dialer/src/plasma-dialer.notifyrc.in
+@@ -133,6 +133,13 @@ Comment=A call goes on while the call screen is not shown
+ Comment[de]=Ein Gespräch läuft, während die Anrufansicht nicht zu sehen ist
+ Action=Popup
+ 
++[Event/callWaiting]
++Name=Call Waiting
++Name[de]=Anklopfen
++Comment=Another call comes in during a call
++Comment[de]=Während eines Gesprächs kommt ein weiterer Anruf
++Action=Popup
++
+ [Event/ringing]
+ Name=Ringing
+ Name[ar]=الجرس يرن
+diff --git a/plasma-dialer/src/qml/call/ActiveCallView.qml b/plasma-dialer/src/qml/call/ActiveCallView.qml
+index d18d352..53b7b47 100644
+--- a/plasma-dialer/src/qml/call/ActiveCallView.qml
++++ b/plasma-dialer/src/qml/call/ActiveCallView.qml
+@@ -50,6 +50,9 @@ Item {
+             verticalAlignment: Qt.AlignVCenter
+             font.bold: true
+             text: {
++                if (ActiveCallModel.onHold)
++                    return i18nc("@info state of a call", "On hold");
++
+                 if (ActiveCallModel.inCall)
+                     return secondsToTimeString(ActiveCallModel.duration);
+ 
+diff --git a/plasma-dialer/src/qml/call/CallPage.qml b/plasma-dialer/src/qml/call/CallPage.qml
+index 894ee41..fdd9d29 100644
+--- a/plasma-dialer/src/qml/call/CallPage.qml
++++ b/plasma-dialer/src/qml/call/CallPage.qml
+@@ -69,6 +69,17 @@ Kirigami.Page {
+     // the controls beside the caller when the page is wide
+     readonly property bool sideBySide: width > height && width >= Kirigami.Units.gridUnit * 28
+ 
++    OtherCallPanel {
++        id: otherCallPanel
++
++        anchors {
++            top: parent.top
++            left: parent.left
++            right: parent.right
++            margins: Kirigami.Units.largeSpacing
++        }
++    }
++
+     GridLayout {
+         id: activeCallUi
+ 
+@@ -77,7 +88,10 @@ Kirigami.Page {
+         rowSpacing: Kirigami.Units.largeSpacing
+ 
+         anchors {
+-            fill: parent
++            top: otherCallPanel.visible ? otherCallPanel.bottom : parent.top
++            left: parent.left
++            right: parent.right
++            bottom: parent.bottom
+             margins: Kirigami.Units.largeSpacing
+         }
+ 
+diff --git a/plasma-dialer/src/qml/call/OtherCallPanel.qml b/plasma-dialer/src/qml/call/OtherCallPanel.qml
+new file mode 100644
+index 0000000..4e73b1e
+--- /dev/null
++++ b/plasma-dialer/src/qml/call/OtherCallPanel.qml
+@@ -0,0 +1,243 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++// SPDX-License-Identifier: LGPL-2.0-or-later
++
++import QtQuick
++import QtQuick.Controls as Controls
++import QtQuick.Layouts
++import org.kde.kirigami as Kirigami
++import org.kde.telephony
++import org.kde.plasma.dialer
++
++// The calls beside the one the page shows: one that waits to be answered, one on hold. It comes and goes at the
++// top of the page, so that nothing else moves away from under a finger.
++ColumnLayout {
++    id: root
++
++    readonly property var waitingCall: ActiveCallModel.waitingCall
++    readonly property var heldCall: ActiveCallModel.heldCall
++    readonly property bool waiting: waitingCall.id !== undefined
++    readonly property bool held: heldCall.id !== undefined
++    readonly property bool silenced: waiting && DialerUtils.silencedCalls.includes(waitingCall.id)
++    // a silenced call opened again to answer it
++    property bool opened: false
++    // the network holds one call only
++    readonly property bool canHold: !held || ActiveCallModel.onHold
++
++    readonly property color baseColor: Kirigami.ColorUtils.linearInterpolation(Kirigami.Theme.backgroundColor, Kirigami.Theme.textColor, 0.14)
++
++    function simOf(call) {
++        return SimUtils.sims.length > 1 ? SimUtils.sims.find(sim => sim.simIdentifier !== "" && sim.simIdentifier === call.account) : undefined;
++    }
++
++    function nameOf(call) {
++        const name = ContactUtils.revision >= 0 ? ContactUtils.displayString(call.communicationWith || "") : "";
++        return name !== "" ? name : i18n("No Caller ID");
++    }
++
++    visible: waiting || held || ActiveCallModel.onHold
++    spacing: Kirigami.Units.smallSpacing
++
++    onWaitingCallChanged: {
++        opened = false;
++        failure.visible = false;
++        if (waiting)
++            tapGuard.restart();
++    }
++
++    // a tap that was on its way when the call came in
++    Timer {
++        id: tapGuard
++
++        interval: 500
++    }
++
++    Connections {
++        target: ActiveCallModel
++
++        function onSwitchingChanged() {
++            if (ActiveCallModel.switching)
++                failure.visible = false;
++        }
++
++        function onSwitchFailed() {
++            failure.visible = true;
++        }
++    }
++
++    component CallBar: Controls.AbstractButton {
++        id: bar
++
++        property string status
++        property string name
++        // empty: it only tells about the call
++        property string actionText
++        signal triggered()
++        property var sim
++
++        Layout.fillWidth: true
++        padding: Kirigami.Units.largeSpacing
++        Accessible.name: status + " " + name + " " + actionText
++        onClicked: {
++            if (actionText !== "" && !ActiveCallModel.switching)
++                triggered();
++        }
++
++        background: Rectangle {
++            radius: Kirigami.Units.largeSpacing
++            color: root.baseColor
++            opacity: bar.pressed && bar.actionText !== "" ? 0.6 : 1
++        }
++
++        contentItem: RowLayout {
++            spacing: Kirigami.Units.largeSpacing
++
++            ColumnLayout {
++                Layout.fillWidth: true
++                spacing: 0
++
++                Controls.Label {
++                    Layout.fillWidth: true
++                    elide: Text.ElideRight
++                    text: bar.sim ? i18nc("@info state of a call, SIM", "%1 · %2", bar.status, bar.sim.name) : bar.status
++                    font: Kirigami.Theme.smallFont
++                    opacity: 0.8
++                }
++                Controls.Label {
++                    Layout.fillWidth: true
++                    visible: text !== ""
++                    elide: Text.ElideRight
++                    text: bar.name
++                    font.bold: true
++                    font.pointSize: Kirigami.Theme.defaultFont.pointSize * 1.2
++                }
++            }
++            Controls.Label {
++                visible: text !== ""
++                text: bar.actionText
++                opacity: ActiveCallModel.switching ? 0.4 : 1
++                color: Kirigami.Theme.highlightColor
++                font.bold: true
++            }
++        }
++    }
++
++    component ChoiceButton: Controls.AbstractButton {
++        id: choice
++
++        property color fill
++        property color ink: "white"
++
++        Layout.fillWidth: true
++        // equal columns
++        Layout.preferredWidth: 1
++        implicitHeight: Kirigami.Units.gridUnit * 3
++        leftPadding: Kirigami.Units.largeSpacing
++        rightPadding: Kirigami.Units.largeSpacing
++        enabled: !ActiveCallModel.switching && !tapGuard.running
++        opacity: ActiveCallModel.switching ? 0.4 : 1
++
++        background: Rectangle {
++            radius: Kirigami.Units.largeSpacing
++            color: choice.fill
++            opacity: choice.pressed ? 0.6 : 1
++        }
++
++        contentItem: Controls.Label {
++            horizontalAlignment: Text.AlignHCenter
++            verticalAlignment: Text.AlignVCenter
++            wrapMode: Text.WordWrap
++            maximumLineCount: 2
++            elide: Text.ElideRight
++            lineHeight: 0.9
++            text: choice.text
++            color: choice.ink
++        }
++    }
++
++    CallBar {
++        id: waitingBar
++
++        readonly property bool folded: root.silenced && !root.opened
++
++        visible: root.waiting
++        status: folded ? i18nc("@info a second call comes in during a call, its sound is off", "Call waiting, silenced") : i18nc("@info a second call comes in during a call", "Another call")
++        name: root.waiting ? root.nameOf(root.waitingCall) : ""
++        sim: root.waiting ? root.simOf(root.waitingCall) : undefined
++        actionText: folded ? i18nc("@action:button show the choices for the waiting call", "Show") : ""
++        onTriggered: {
++            root.opened = true;
++            tapGuard.restart();
++        }
++    }
++
++    GridLayout {
++        id: choices
++
++        Layout.fillWidth: true
++        visible: root.waiting && !waitingBar.folded
++        columns: root.width > Kirigami.Units.gridUnit * 28 ? 4 : 2
++        columnSpacing: Kirigami.Units.smallSpacing
++        rowSpacing: Kirigami.Units.smallSpacing
++
++        ChoiceButton {
++            visible: root.canHold
++            text: i18nc("@action:button answer the waiting call, the other one is put on hold", "Hold and accept")
++            fill: "#1f8a4c"
++            onClicked: ActiveCallModel.switchTo(root.waitingCall.id)
++        }
++        ChoiceButton {
++            text: i18nc("@action:button answer the waiting call, the other one ends", "End and accept")
++            fill: "#1f8a4c"
++            onClicked: ActiveCallModel.switchTo(root.waitingCall.id, true)
++        }
++        ChoiceButton {
++            text: i18n("Reject")
++            fill: "#c0392b"
++            onClicked: CallUtils.hangUp("", root.waitingCall.id)
++        }
++        ChoiceButton {
++            text: i18nc("@action:button no sound for the waiting call, the caller is not told", "Silence")
++            fill: root.baseColor
++            ink: Kirigami.Theme.textColor
++            visible: !root.silenced
++            Layout.columnSpan: choices.columns === 2 && !root.canHold ? 2 : 1
++            onClicked: DialerUtils.silenceCall(root.waitingCall.id)
++        }
++    }
++
++    // while a call waits the modem would take that one
++    CallBar {
++        visible: root.held
++        status: i18nc("@info state of a call", "On hold")
++        name: root.held ? root.nameOf(root.heldCall) : ""
++        sim: root.held ? root.simOf(root.heldCall) : undefined
++        actionText: root.waiting ? "" : i18nc("@action:button talk to the call on hold, the other one is put on hold", "Swap")
++        onTriggered: ActiveCallModel.switchTo(root.heldCall.id)
++    }
++
++    // the call of the page itself
++    CallBar {
++        visible: ActiveCallModel.onHold && !root.waiting
++        status: i18nc("@info the call of the page", "This call is on hold")
++        actionText: i18nc("@action:button talk to the call on hold again", "Resume")
++        onTriggered: ActiveCallModel.switchTo(ActiveCallModel.activeCallUni())
++    }
++
++    Controls.BusyIndicator {
++        Layout.alignment: Qt.AlignHCenter
++        Layout.preferredHeight: Kirigami.Units.iconSizes.medium
++        Layout.preferredWidth: Layout.preferredHeight
++        visible: ActiveCallModel.switching
++    }
++
++    Controls.Label {
++        id: failure
++
++        Layout.fillWidth: true
++        visible: false
++        horizontalAlignment: Text.AlignHCenter
++        wrapMode: Text.WordWrap
++        color: Kirigami.Theme.negativeTextColor
++        text: i18n("That did not work. Please try again.")
++    }
++}
+diff --git a/po/de/kde-telephony-daemon.po b/po/de/kde-telephony-daemon.po
+index 5777a23..995f76e 100644
+--- a/po/de/kde-telephony-daemon.po
++++ b/po/de/kde-telephony-daemon.po
+@@ -66,3 +66,27 @@ msgstr "Zurück zum Gespräch"
+ msgctxt "@action:button end the call"
+ msgid "Hang Up"
+ msgstr "Auflegen"
++
++#, kde-format
++msgid "Another call"
++msgstr "Weiterer Anruf"
++
++#, kde-format
++msgctxt "@action:button"
++msgid "Show"
++msgstr "Anzeigen"
++
++#, kde-format
++msgctxt "@action:button answer the waiting call"
++msgid "Hold and Accept"
++msgstr "Halten und annehmen"
++
++#, kde-format
++msgctxt "@action:button answer the waiting call"
++msgid "End and Accept"
++msgstr "Beenden und annehmen"
++
++#, kde-format
++msgctxt "@action:button no sound for this call, the caller is not told"
++msgid "Silence"
++msgstr "Stumm"
+diff --git a/po/de/plasma-dialer.po b/po/de/plasma-dialer.po
+index 158dab6..f6d6fed 100644
+--- a/po/de/plasma-dialer.po
++++ b/po/de/plasma-dialer.po
+@@ -451,9 +451,6 @@ msgstr "Der Kontakt konnte nicht gespeichert werden."
+ #~ msgid "Accept"
+ #~ msgstr "Annehmen"
+ 
+-#~ msgid "Reject"
+-#~ msgstr "Ablehnen"
+-
+ #~ msgid "Voicemail"
+ #~ msgstr "Voicemail"
+ 
+@@ -872,3 +869,70 @@ msgstr "%1: vom Netz abgelehnt"
+ #, kde-format
+ msgid "An earlier session with the network is still open."
+ msgstr "Eine frühere Sitzung mit dem Netz ist noch offen."
++
++#, kde-format
++msgid "No Caller ID"
++msgstr "Unbekannte Nummer"
++
++#, kde-format
++msgctxt "@info state of a call, SIM"
++msgid "%1 · %2"
++msgstr "%1 · %2"
++
++#, kde-format
++msgctxt "@info a second call comes in during a call, its sound is off"
++msgid "Call waiting, silenced"
++msgstr "Anruf wartet, stumm"
++
++#, kde-format
++msgctxt "@info a second call comes in during a call"
++msgid "Another call"
++msgstr "Weiterer Anruf"
++
++#, kde-format
++msgctxt "@action:button show the choices for the waiting call"
++msgid "Show"
++msgstr "Anzeigen"
++
++#, kde-format
++msgctxt "@action:button answer the waiting call, the other one is put on hold"
++msgid "Hold and accept"
++msgstr "Halten und annehmen"
++
++#, kde-format
++msgctxt "@action:button answer the waiting call, the other one ends"
++msgid "End and accept"
++msgstr "Beenden und annehmen"
++
++#, kde-format
++msgctxt "@action:button no sound for the waiting call, the caller is not told"
++msgid "Silence"
++msgstr "Stumm"
++
++#, kde-format
++msgctxt "@info state of a call"
++msgid "On hold"
++msgstr "Gehalten"
++
++#, kde-format
++msgctxt "@action:button talk to the call on hold, the other one is put on hold"
++msgid "Swap"
++msgstr "Wechseln"
++
++#, kde-format
++msgctxt "@info the call of the page"
++msgid "This call is on hold"
++msgstr "Dieses Gespräch wird gehalten"
++
++#, kde-format
++msgctxt "@action:button talk to the call on hold again"
++msgid "Resume"
++msgstr "Fortsetzen"
++
++#, kde-format
++msgid "That did not work. Please try again."
++msgstr "Das hat nicht geklappt. Bitte noch einmal versuchen."
++
++#, kde-format
++msgid "Reject"
++msgstr "Ablehnen"
