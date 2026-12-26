@@ -1,0 +1,686 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 01:36:47 +0100
+Subject: [PATCH] kded: keep the system awake for the hotspot, turn it off without devices
+Description:
+ System sleep ends the hotspot for its devices. Where the platform says so,
+ the kded module inhibits the automatic sleep in PowerDevil while a hotspot
+ runs, whoever started it; the display may turn off and sleep on request or
+ for a critical battery stays possible. The inhibition ends with the hotspot
+ or with kded.
+ .
+ A hotspot without connected devices turns off after the configured time.
+ The time starts when the hotspot starts and when the last device leaves, and
+ only runs on battery. A notification says so and can turn the hotspot on
+ again.
+Forwarded: no
+License: as the patched files, new files as stated in them
+Last-Update: 2026-12-26
+---
+diff --git a/kded/CMakeLists.txt b/kded/CMakeLists.txt
+index a3911a755..b42a9c033 100644
+--- a/kded/CMakeLists.txt
++++ b/kded/CMakeLists.txt
+@@ -6,6 +6,8 @@ target_sources(kded_networkmanagement PRIVATE
+     bluetoothmonitor.cpp
+     cellularmonitor.cpp
+     connectivitymonitor.cpp
++    hotspotidletimer.cpp
++    hotspotmonitor.cpp
+     notification.cpp
+     monitor.cpp
+     passworddialog.cpp
+@@ -14,6 +16,8 @@ target_sources(kded_networkmanagement PRIVATE
+     bluetoothmonitor.h
+     cellularmonitor.h
+     connectivitymonitor.h
++    hotspotidletimer.h
++    hotspotmonitor.h
+     notification.h
+     monitor.h
+     passworddialog.h
+@@ -38,6 +42,7 @@ set_target_properties(kded_networkmanagement PROPERTIES OUTPUT_NAME networkmanag
+ target_link_libraries(kded_networkmanagement
+     plasmanm_internal
+     plasmanm_editor
++    plasmanm_hotspot
+     KF6::ConfigCore
+     KF6::CoreAddons
+     KF6::DBusAddons
+@@ -48,6 +53,7 @@ target_link_libraries(kded_networkmanagement
+     KF6::WindowSystem
+     KF6::KIOGui
+     KF6::ModemManagerQt
++    Qt6::Qml
+     Qt6Keychain::Qt6Keychain
+     QCoro::DBus
+ )
+diff --git a/kded/hotspotidletimer.cpp b/kded/hotspotidletimer.cpp
+new file mode 100644
+index 000000000..99fdabc72
+--- /dev/null
++++ b/kded/hotspotidletimer.cpp
+@@ -0,0 +1,60 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++#include "hotspotidletimer.h"
++
++using namespace std::chrono_literals;
++
++HotspotIdleTimer::HotspotIdleTimer(QObject *parent)
++    : QObject(parent)
++{
++    m_timer.setSingleShot(true);
++    connect(&m_timer, &QTimer::timeout, this, &HotspotIdleTimer::timeout);
++}
++
++void HotspotIdleTimer::setHotspotActive(bool active)
++{
++    m_active = active;
++    update();
++}
++
++void HotspotIdleTimer::setDevicesConnected(bool connected)
++{
++    m_devicesConnected = connected;
++    update();
++}
++
++void HotspotIdleTimer::setOnBattery(bool onBattery)
++{
++    m_onBattery = onBattery;
++    update();
++}
++
++void HotspotIdleTimer::setTimeout(std::chrono::milliseconds timeout)
++{
++    if (timeout == m_timeout) {
++        return;
++    }
++    m_timeout = timeout;
++    m_timer.stop();
++    update();
++}
++
++bool HotspotIdleTimer::isRunning() const
++{
++    return m_timer.isActive();
++}
++
++void HotspotIdleTimer::update()
++{
++    if (!m_active || m_devicesConnected || !m_onBattery || m_timeout <= 0ms) {
++        m_timer.stop();
++    } else if (!m_timer.isActive()) {
++        m_timer.start(m_timeout);
++    }
++}
++
++#include "moc_hotspotidletimer.cpp"
+diff --git a/kded/hotspotidletimer.h b/kded/hotspotidletimer.h
+new file mode 100644
+index 000000000..f9844eaa7
+--- /dev/null
++++ b/kded/hotspotidletimer.h
+@@ -0,0 +1,49 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++#ifndef PLASMA_NM_HOTSPOT_IDLE_TIMER_H
++#define PLASMA_NM_HOTSPOT_IDLE_TIMER_H
++
++#include <QObject>
++#include <QTimer>
++
++#include <chrono>
++
++/**
++ * Tells when a hotspot has been without devices for too long. The time runs while the hotspot is on, no device is
++ * connected and the system runs on battery, and starts again whenever one of these becomes true.
++ */
++class HotspotIdleTimer : public QObject
++{
++    Q_OBJECT
++
++public:
++    explicit HotspotIdleTimer(QObject *parent = nullptr);
++
++    void setHotspotActive(bool active);
++    void setDevicesConnected(bool connected);
++    void setOnBattery(bool onBattery);
++    /**
++     * Zero: never. A new timeout counts from now on.
++     */
++    void setTimeout(std::chrono::milliseconds timeout);
++
++    bool isRunning() const;
++
++Q_SIGNALS:
++    void timeout();
++
++private:
++    void update();
++
++    bool m_active = false;
++    bool m_devicesConnected = false;
++    bool m_onBattery = true;
++    std::chrono::milliseconds m_timeout{0};
++    QTimer m_timer;
++};
++
++#endif // PLASMA_NM_HOTSPOT_IDLE_TIMER_H
+diff --git a/kded/hotspotmonitor.cpp b/kded/hotspotmonitor.cpp
+new file mode 100644
+index 000000000..024891901
+--- /dev/null
++++ b/kded/hotspotmonitor.cpp
+@@ -0,0 +1,286 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++#include "hotspotmonitor.h"
++#include "configuration.h"
++#include "handler.h"
++#include "plasma_nm_kded.h"
++
++#include <NetworkManagerQt/ActiveConnection>
++#include <NetworkManagerQt/Manager>
++
++#include <KIO/CommandLauncherJob>
++#include <KLocalizedString>
++#include <KNotification>
++
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++#include <QDBusServiceWatcher>
++
++#include <algorithm>
++
++using namespace Qt::StringLiterals;
++using namespace std::chrono_literals;
++
++static const QString s_policyAgent = u"org.kde.Solid.PowerManagement.PolicyAgent"_s;
++static const QString s_upower = u"org.freedesktop.UPower"_s;
++
++static QDBusMessage policyAgentCall(const QString &method)
++{
++    return QDBusMessage::createMethodCall(s_policyAgent, u"/org/kde/Solid/PowerManagement/PolicyAgent"_s, s_policyAgent, method);
++}
++
++HotspotMonitor::HotspotMonitor(QObject *parent)
++    : QObject(parent)
++{
++    connect(&m_stations, &HotspotStations::changed, this, &HotspotMonitor::updateStations);
++    m_stationsTimer.setSingleShot(true);
++    connect(&m_stationsTimer, &QTimer::timeout, this, &HotspotMonitor::updateStations);
++
++    connect(&m_idleTimer, &HotspotIdleTimer::timeout, this, &HotspotMonitor::onIdleTimeout);
++    connect(&Configuration::self(), &Configuration::hotspotIdleTimeoutChanged, this, &HotspotMonitor::updateTimeout);
++    updateTimeout();
++
++    QDBusConnection::systemBus().connect(s_upower,
++                                         u"/org/freedesktop/UPower"_s,
++                                         u"org.freedesktop.DBus.Properties"_s,
++                                         u"PropertiesChanged"_s,
++                                         this,
++                                         SLOT(upowerPropertiesChanged(QString, QVariantMap, QStringList)));
++    readPowerSource();
++
++    // The inhibitions end with the service that keeps them, and it may start later than this module
++    auto policyAgentWatcher = new QDBusServiceWatcher(s_policyAgent, QDBusConnection::sessionBus(), QDBusServiceWatcher::WatchForOwnerChange, this);
++    connect(policyAgentWatcher, &QDBusServiceWatcher::serviceOwnerChanged, this, [this]() {
++        ++m_inhibitionGeneration;
++        m_inhibitionCookie = 0;
++        m_inhibitionRequested = false;
++        updateInhibition();
++    });
++
++    // Used for a moment only: a Handler reacts to wrong passwords of all connections, as those of the shell and the
++    // settings already do
++    m_handlerTimer.setSingleShot(true);
++    m_handlerTimer.setInterval(1min);
++    connect(&m_handlerTimer, &QTimer::timeout, this, [this]() {
++        delete m_handler;
++    });
++
++    connect(NetworkManager::notifier(), &NetworkManager::Notifier::activeConnectionsChanged, this, [this]() {
++        followActiveConnections();
++        updateHotspot();
++    });
++    followActiveConnections();
++    updateHotspot();
++}
++
++HotspotMonitor::~HotspotMonitor()
++{
++    if (m_inhibitionCookie != 0) {
++        releaseInhibition(m_inhibitionCookie);
++    }
++}
++
++void HotspotMonitor::followActiveConnections()
++{
++    for (const NetworkManager::ActiveConnection::Ptr &active : NetworkManager::activeConnections()) {
++        connect(active.data(), &NetworkManager::ActiveConnection::stateChanged, this, &HotspotMonitor::updateHotspot, Qt::UniqueConnection);
++        connect(active.data(), &NetworkManager::ActiveConnection::devicesChanged, this, &HotspotMonitor::updateHotspot, Qt::UniqueConnection);
++    }
++}
++
++void HotspotMonitor::updateHotspot()
++{
++    const NetworkManager::ActiveConnection::Ptr hotspot = Handler::activeHotspot();
++    const QString interfaceName = Handler::interfaceOfHotspot(hotspot);
++    const bool active = hotspot != nullptr;
++    const bool newInterface = interfaceName != m_stations.interfaceName();
++    if (active == m_active && !newInterface) {
++        return;
++    }
++
++    m_active = active;
++    qCDebug(PLASMA_NM_KDED_LOG) << "Hotspot" << (active ? "on" : "off") << interfaceName;
++    updateInhibition();
++    m_stations.setInterfaceName(interfaceName);
++    updateStations();
++    m_idleTimer.setHotspotActive(active);
++
++    if (active) {
++        m_turnedOffAt = {};
++        if (m_notification) {
++            m_notification->close();
++        }
++    } else if (m_turnedOffAt.isValid()) {
++        // not when the hotspot ended later for another reason
++        if (m_turnedOffAt.secsTo(QDateTime::currentDateTime()) < 30) {
++            notifyTurnedOff();
++        }
++        m_turnedOffAt = {};
++    }
++}
++
++void HotspotMonitor::updateStations()
++{
++    m_stationsTimer.stop();
++    if (m_stations.interfaceName().isEmpty()) {
++        m_idleTimer.setDevicesConnected(false);
++        return;
++    }
++
++    const std::optional<QList<HotspotStation>> stations = HotspotStations::read(m_stations.interfaceName());
++    if (!stations) {
++        // Not known is not without devices: never cut somebody off for that
++        m_idleTimer.setDevicesConnected(true);
++        m_stationsTimer.start(30s);
++        return;
++    }
++
++    const auto authorized = std::ranges::count(*stations, true, &HotspotStation::authorized);
++    qCDebug(PLASMA_NM_KDED_LOG) << "Hotspot devices:" << authorized << "of" << stations->size();
++    m_idleTimer.setDevicesConnected(authorized > 0);
++    if (authorized < stations->size()) {
++        // no event tells about the end of the key exchange
++        m_stationsTimer.start(2s);
++    }
++}
++
++void HotspotMonitor::updateTimeout()
++{
++    m_idleTimer.setTimeout(std::chrono::seconds(Configuration::self().hotspotIdleTimeout()));
++}
++
++void HotspotMonitor::readPowerSource()
++{
++    QDBusMessage message = QDBusMessage::createMethodCall(s_upower, u"/org/freedesktop/UPower"_s, u"org.freedesktop.DBus.Properties"_s, u"Get"_s);
++    message << s_upower << u"OnBattery"_s;
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher]() {
++        watcher->deleteLater();
++        const QDBusPendingReply<QDBusVariant> reply = *watcher;
++        if (reply.isValid()) {
++            m_idleTimer.setOnBattery(reply.value().variant().toBool());
++        }
++    });
++}
++
++void HotspotMonitor::upowerPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated)
++{
++    if (interface != s_upower) {
++        return;
++    }
++    const auto onBattery = changed.constFind(u"OnBattery"_s);
++    if (onBattery != changed.constEnd()) {
++        m_idleTimer.setOnBattery(onBattery->toBool());
++    } else if (invalidated.contains("OnBattery"_L1)) {
++        readPowerSource();
++    }
++}
++
++void HotspotMonitor::onIdleTimeout()
++{
++    // An event may have been missed. If a device is there this stops the timer, otherwise it starts again, for the
++    // case that the hotspot does not end.
++    updateStations();
++    if (!m_active || !m_idleTimer.isRunning()) {
++        return;
++    }
++
++    qCDebug(PLASMA_NM_KDED_LOG) << "Turning the hotspot off, no device connected";
++    m_turnedOffAt = QDateTime::currentDateTime();
++    handler()->stopHotspot();
++}
++
++void HotspotMonitor::updateInhibition()
++{
++    const bool wanted = m_active && Configuration::self().hotspotKeepAwake();
++
++    if (!wanted) {
++        // a request on its way is released when its answer arrives
++        if (m_inhibitionCookie != 0) {
++            releaseInhibition(m_inhibitionCookie);
++            m_inhibitionCookie = 0;
++        }
++        return;
++    }
++    if (m_inhibitionCookie != 0 || m_inhibitionRequested) {
++        return;
++    }
++
++    // Only the automatic sleep: the display may turn off, and sleep on request of the user or for a critical battery
++    // stays possible. The inhibition ends with this process at the latest.
++    constexpr uint interruptSession = 1;
++    QDBusMessage message = policyAgentCall(u"AddInhibition"_s);
++    message << interruptSession << i18nc("Name of the application that keeps the system awake", "Hotspot") << i18n("Sharing the internet connection");
++    m_inhibitionRequested = true;
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, generation = m_inhibitionGeneration]() {
++        watcher->deleteLater();
++        if (generation != m_inhibitionGeneration) {
++            return;
++        }
++        m_inhibitionRequested = false;
++        const QDBusPendingReply<uint> reply = *watcher;
++        if (reply.isError()) {
++            // without the service nothing puts the system to sleep; its start requests the inhibition again
++            qCWarning(PLASMA_NM_KDED_LOG) << "Cannot keep the system awake for the hotspot:" << reply.error().message();
++            return;
++        }
++        m_inhibitionCookie = reply.value();
++        updateInhibition();
++    });
++}
++
++void HotspotMonitor::releaseInhibition(uint cookie)
++{
++    QDBusMessage message = policyAgentCall(u"ReleaseInhibition"_s);
++    message << cookie;
++    QDBusConnection::sessionBus().asyncCall(message);
++}
++
++void HotspotMonitor::notifyTurnedOff()
++{
++    if (m_notification) {
++        m_notification->close();
++    }
++
++    const int seconds = Configuration::self().hotspotIdleTimeout();
++    m_notification = new KNotification(u"HotspotTurnedOff"_s);
++    m_notification->setComponentName(u"networkmanagement"_s);
++    m_notification->setIconName(u"network-wireless-hotspot"_s);
++    m_notification->setTitle(i18n("Hotspot turned off"));
++    m_notification->setText(seconds >= 60 ? i18np("No device was connected for one minute.", "No device was connected for %1 minutes.", seconds / 60)
++                                          : i18n("No device was connected."));
++
++    auto turnOnAction = m_notification->addAction(i18nc("@action:button", "Turn On Again"));
++    connect(turnOnAction, &KNotificationAction::activated, this, [this]() {
++        if (!Handler::activeHotspot()) {
++            handler()->createHotspot();
++        }
++    });
++    auto settingsAction = m_notification->addDefaultAction(i18nc("@action:button", "Open Settings"));
++    connect(settingsAction, &KNotificationAction::activated, this, [this]() {
++        auto job = new KIO::CommandLauncherJob(u"plasma-open-settings"_s, {u"kcm_mobile_hotspot"_s});
++        if (m_notification) {
++            job->setStartupId(m_notification->xdgActivationToken().toUtf8());
++        }
++        job->start();
++    });
++    m_notification->sendEvent();
++}
++
++Handler *HotspotMonitor::handler()
++{
++    if (!m_handler) {
++        m_handler = new Handler(this);
++    }
++    m_handlerTimer.start();
++    return m_handler;
++}
++
++#include "moc_hotspotmonitor.cpp"
+diff --git a/kded/hotspotmonitor.h b/kded/hotspotmonitor.h
+new file mode 100644
+index 000000000..885b3c007
+--- /dev/null
++++ b/kded/hotspotmonitor.h
+@@ -0,0 +1,68 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++#ifndef PLASMA_NM_HOTSPOT_MONITOR_H
++#define PLASMA_NM_HOTSPOT_MONITOR_H
++
++#include "hotspotidletimer.h"
++#include "hotspotstations.h"
++
++#include <QDateTime>
++#include <QObject>
++#include <QPointer>
++#include <QTimer>
++
++class Handler;
++class KNotification;
++
++/**
++ * Looks after the running hotspot, whichever process started it: keeps the system awake where the hotspot needs that
++ * and turns the hotspot off when no device was connected for a while.
++ */
++class HotspotMonitor : public QObject
++{
++    Q_OBJECT
++
++public:
++    explicit HotspotMonitor(QObject *parent = nullptr);
++    ~HotspotMonitor() override;
++
++private Q_SLOTS:
++    void upowerPropertiesChanged(const QString &interface, const QVariantMap &changed, const QStringList &invalidated);
++
++private:
++    void followActiveConnections();
++    void updateHotspot();
++    void updateStations();
++    void updateTimeout();
++    void readPowerSource();
++    void onIdleTimeout();
++
++    void updateInhibition();
++    void releaseInhibition(uint cookie);
++
++    void notifyTurnedOff();
++    Handler *handler();
++
++    bool m_active = false;
++    HotspotStations m_stations;
++    // reads the stations again where no event tells about a change
++    QTimer m_stationsTimer;
++    HotspotIdleTimer m_idleTimer;
++
++    // 0: none
++    uint m_inhibitionCookie = 0;
++    bool m_inhibitionRequested = false;
++    // changes when the service that keeps the inhibitions is a new one
++    uint m_inhibitionGeneration = 0;
++
++    QDateTime m_turnedOffAt;
++    QPointer<KNotification> m_notification;
++    QPointer<Handler> m_handler;
++    QTimer m_handlerTimer;
++};
++
++#endif // PLASMA_NM_HOTSPOT_MONITOR_H
+diff --git a/kded/networkmanagement.notifyrc b/kded/networkmanagement.notifyrc
+index 8f700572c..fcc2000da 100644
+--- a/kded/networkmanagement.notifyrc
++++ b/kded/networkmanagement.notifyrc
+@@ -1017,3 +1017,10 @@ Name[zh_TW]=熱點建立失敗
+ Urgency=Low
+ IconName=applications-internet
+ Action=Popup
++
++[Event/HotspotTurnedOff]
++Name=Hotspot Turned Off
++Name[de]=Hotspot ausgeschaltet
++Urgency=Normal
++IconName=network-wireless-hotspot
++Action=Popup
+diff --git a/kded/service.cpp b/kded/service.cpp
+index 593538fe6..033f07e96 100644
+--- a/kded/service.cpp
++++ b/kded/service.cpp
+@@ -14,6 +14,7 @@
+ 
+ #include "cellularmonitor.h"
+ #include "connectivitymonitor.h"
++#include "hotspotmonitor.h"
+ #include "monitor.h"
+ #include "notification.h"
+ #include "secretagent.h"
+@@ -34,6 +35,7 @@ public:
+     Monitor *monitor = nullptr;
+     ConnectivityMonitor *connectivityMonitor = nullptr;
+     CellularMonitor *cellularMonitor = nullptr;
++    HotspotMonitor *hotspotMonitor = nullptr;
+ };
+ 
+ NetworkManagementService::NetworkManagementService(QObject *parent, const QVariantList &)
+@@ -74,6 +76,10 @@ void NetworkManagementService::init()
+                 &ConnectivityMonitor::cancelLimitedConnectivityNotificationTimer);
+     }
+ 
++    if (!d->hotspotMonitor) {
++        d->hotspotMonitor = new HotspotMonitor(this);
++    }
++
+     // a phone uses mobile data also without a user session
+     if (!d->cellularMonitor && KRuntimePlatform::runtimePlatform().contains(QStringLiteral("phone"))) {
+         d->cellularMonitor = new CellularMonitor(this);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index d4af53e85..b2ce7e7ad 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -28,6 +28,13 @@ ecm_add_test(
+     LINK_LIBRARIES Qt::Test plasmanm_hotspot
+ )
+ 
++ecm_add_test(
++    hotspotidletimertest.cpp ../kded/hotspotidletimer.cpp
++    TEST_NAME hotspotidletimertest
++    LINK_LIBRARIES Qt::Test
++)
++target_include_directories(hotspotidletimertest PRIVATE ../kded)
++
+ add_test(NAME kcm_cellular_network_smoketest COMMAND kcmshell6 --smoke-test kcm_cellular_network)
+ set_tests_properties(kcm_cellular_network_smoketest PROPERTIES
+     ENVIRONMENT_MODIFICATION QT_PLUGIN_PATH=path_list_prepend:${CMAKE_BINARY_DIR}/bin
+diff --git a/tests/hotspotidletimertest.cpp b/tests/hotspotidletimertest.cpp
+new file mode 100644
+index 000000000..7c7874a10
+--- /dev/null
++++ b/tests/hotspotidletimertest.cpp
+@@ -0,0 +1,73 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL
++*/
++
++#include "hotspotidletimer.h"
++
++#include <QSignalSpy>
++#include <QTest>
++
++using namespace std::chrono_literals;
++
++class HotspotIdleTimerTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void onlyWithoutDevicesOnBattery()
++    {
++        HotspotIdleTimer timer;
++        timer.setTimeout(1h);
++        QVERIFY(!timer.isRunning());
++        timer.setHotspotActive(true);
++        QVERIFY(timer.isRunning());
++        timer.setDevicesConnected(true);
++        QVERIFY(!timer.isRunning());
++        timer.setDevicesConnected(false);
++        QVERIFY(timer.isRunning());
++        timer.setOnBattery(false);
++        QVERIFY(!timer.isRunning());
++        timer.setOnBattery(true);
++        QVERIFY(timer.isRunning());
++        timer.setHotspotActive(false);
++        QVERIFY(!timer.isRunning());
++    }
++
++    void never()
++    {
++        HotspotIdleTimer timer;
++        timer.setHotspotActive(true);
++        QVERIFY(!timer.isRunning());
++        timer.setTimeout(1h);
++        QVERIFY(timer.isRunning());
++        timer.setTimeout(0ms);
++        QVERIFY(!timer.isRunning());
++    }
++
++    void startsAgain()
++    {
++        HotspotIdleTimer timer;
++        QSignalSpy spy(&timer, &HotspotIdleTimer::timeout);
++        timer.setTimeout(600ms);
++        timer.setHotspotActive(true);
++        QTest::qWait(400);
++        // the same state again does not start it again
++        timer.setDevicesConnected(false);
++        QVERIFY(spy.wait(400));
++
++        timer.setDevicesConnected(false);
++        QVERIFY(timer.isRunning());
++        QTest::qWait(400);
++        timer.setDevicesConnected(true);
++        timer.setDevicesConnected(false);
++        QTest::qWait(400);
++        QCOMPARE(spy.count(), 1);
++        QVERIFY(spy.wait(400));
++    }
++};
++
++QTEST_GUILESS_MAIN(HotspotIdleTimerTest)
++
++#include "hotspotidletimertest.moc"
