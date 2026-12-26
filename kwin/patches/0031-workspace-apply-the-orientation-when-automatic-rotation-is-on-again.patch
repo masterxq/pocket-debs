@@ -1,0 +1,213 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 08:00:00 +0100
+Subject: [PATCH] workspace: apply the orientation when automatic rotation is turned on again
+Description:
+ The orientation is kept while the sensor is disabled, so that the screen
+ does not rotate there and back when it turns on. It was also kept while
+ the user had turned automatic rotation off. After rotating the screen by
+ hand and turning automatic rotation on again, the first reading was the
+ same as before and was ignored: the screen kept the transform chosen by
+ hand until the device was really turned.
+ .
+ Forget the orientation while the internal output is on and automatic
+ rotation is not active. The virtual backend takes over the rotation policy
+ and the manual transform, for the test.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: no
+License: GPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-26
+---
+diff --git a/autotests/integration/outputchanges_test.cpp b/autotests/integration/outputchanges_test.cpp
+index 2d49f459e..3b93580a2 100644
+--- a/autotests/integration/outputchanges_test.cpp
++++ b/autotests/integration/outputchanges_test.cpp
+@@ -20,6 +20,10 @@
+ 
+ #include <KWayland/Client/surface.h>
+ 
++#include <QDBusConnection>
++#include <QScopeGuard>
++#include <QSignalSpy>
++
+ #if KWIN_BUILD_X11
+ #include "x11window.h"
+ 
+@@ -97,6 +101,33 @@ public:
+     }
+ };
+ 
++// KWin looks for the sensor proxy on the system bus; the tests take the session bus for it, before anything connects.
++static const bool s_ownSystemBus = qputenv("DBUS_SYSTEM_BUS_ADDRESS", qgetenv("DBUS_SESSION_BUS_ADDRESS"));
++
++// Stands in for iio-sensor-proxy.
++class FakeSensorProxy : public QObject
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "net.hadess.SensorProxy")
++    Q_PROPERTY(bool HasAccelerometer MEMBER hasAccelerometer)
++    Q_PROPERTY(QString AccelerometerOrientation MEMBER orientation)
++
++public:
++    bool hasAccelerometer = true;
++    QString orientation = QStringLiteral("normal");
++    int claims = 0;
++
++public Q_SLOTS:
++    void ClaimAccelerometer()
++    {
++        ++claims;
++    }
++    void ReleaseAccelerometer()
++    {
++        --claims;
++    }
++};
++
+ class OutputChangesTest : public QObject
+ {
+     Q_OBJECT
+@@ -135,6 +166,7 @@ private Q_SLOTS:
+     void testGeneratePartialConfigs();
+     void testAutorotate_data();
+     void testAutorotate();
++    void testAutorotateAppliesOrientationAgain();
+     void testSettingRestoration_data();
+     void testSettingRestoration();
+     void testSettingRestoration_initialParsingFailure();
+@@ -1726,6 +1758,64 @@ void OutputChangesTest::testAutorotate()
+     QCOMPARE(outputConfig->transform->kind(), expectedRotation);
+ }
+ 
++void OutputChangesTest::testAutorotateAppliesOrientationAgain()
++{
++    // Automatic rotation is turned off, the user rotates the screen, and turns it on again without having moved the
++    // device: the screen goes back to the orientation of the device. While the screen is only off, it stays.
++    QFile(QStandardPaths::locate(QStandardPaths::ConfigLocation, QStringLiteral("kwinoutputconfig.json"))).remove();
++
++    QVERIFY(s_ownSystemBus);
++    FakeSensorProxy proxy;
++    QDBusConnection bus = QDBusConnection::systemBus();
++    QVERIFY(bus.registerObject(QStringLiteral("/net/hadess/SensorProxy"), &proxy, QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllProperties));
++    QVERIFY(bus.registerService(QStringLiteral("net.hadess.SensorProxy")));
++    const auto cleanup = qScopeGuard([&bus] {
++        bus.unregisterService(QStringLiteral("net.hadess.SensorProxy"));
++        bus.unregisterObject(QStringLiteral("/net/hadess/SensorProxy"));
++    });
++
++    Test::setOutputConfig({Test::OutputInfo{
++        .geometry = Rect(0, 0, 1280, 1024),
++        .internal = true,
++        .physicalSizeInMM = QSize(598, 336),
++        .modes = {OutputModeline(QSize(1280, 1024), 60000, OutputModeline::Flag::Preferred)},
++    }});
++    BackendOutput *output = kwinApp()->outputBackend()->outputs().front();
++
++    const auto apply = [output](BackendOutput::AutoRotationPolicy policy, std::optional<OutputTransform> transform) {
++        OutputConfiguration config;
++        const auto change = config.changeSet(output);
++        change->autoRotationPolicy = policy;
++        if (transform) {
++            change->transform = transform;
++            change->manualTransform = transform;
++        }
++        return workspace()->applyOutputConfiguration(config) == OutputConfigurationError::None;
++    };
++
++    proxy.orientation = QStringLiteral("left-up");
++    QVERIFY(apply(BackendOutput::AutoRotationPolicy::Always, std::nullopt));
++    QTRY_COMPARE(output->transform().kind(), OutputTransform::Kind::Rotate90);
++    QCOMPARE(proxy.claims, 1);
++
++    QVERIFY(apply(BackendOutput::AutoRotationPolicy::Never, OutputTransform(OutputTransform::Kind::Normal)));
++    QCOMPARE(output->transform().kind(), OutputTransform::Kind::Normal);
++    QTRY_COMPARE(proxy.claims, 0);
++
++    QVERIFY(apply(BackendOutput::AutoRotationPolicy::Always, std::nullopt));
++    QTRY_COMPARE(output->transform().kind(), OutputTransform::Kind::Rotate90);
++
++    // the display goes off and on: no rotation to the manual transform and back
++    QSignalSpy transformChanged(output, &BackendOutput::transformChanged);
++    workspace()->requestDpmsState(Workspace::DpmsState::Off);
++    QTRY_COMPARE(proxy.claims, 0);
++    workspace()->requestDpmsState(Workspace::DpmsState::On);
++    QTRY_COMPARE(proxy.claims, 1);
++    QTest::qWait(300);
++    QCOMPARE(output->transform().kind(), OutputTransform::Kind::Rotate90);
++    QCOMPARE(transformChanged.count(), 0);
++}
++
+ struct IdentificationData
+ {
+     std::optional<QString> connectorName;
+diff --git a/src/backends/virtual/virtual_output.cpp b/src/backends/virtual/virtual_output.cpp
+index 8c036fbd6..b947b52f0 100644
+--- a/src/backends/virtual/virtual_output.cpp
++++ b/src/backends/virtual/virtual_output.cpp
+@@ -92,6 +92,8 @@ void VirtualOutput::applyChanges(const OutputConfiguration &config)
+     State next = m_state;
+     next.enabled = props->enabled.value_or(m_state.enabled);
+     next.transform = props->transform.value_or(m_state.transform);
++    next.manualTransform = props->manualTransform.value_or(m_state.manualTransform);
++    next.autoRotatePolicy = props->autoRotationPolicy.value_or(m_state.autoRotatePolicy);
+     next.position = props->pos.value_or(m_state.position);
+     next.scale = props->scale.value_or(m_state.scale);
+     next.scaleSetting = props->scaleSetting.value_or(m_state.scaleSetting);
+diff --git a/src/utils/orientationsensor.cpp b/src/utils/orientationsensor.cpp
+index aeb09199d..924fb6443 100644
+--- a/src/utils/orientationsensor.cpp
++++ b/src/utils/orientationsensor.cpp
+@@ -197,6 +197,12 @@ void OrientationSensor::setEnabled(bool enabled)
+     }
+ }
+ 
++void OrientationSensor::clearReading()
++{
++    Q_ASSERT(!m_enabled);
++    m_orientation = AccelerometerOrientation::Undefined;
++}
++
+ void OrientationSensor::subscribe()
+ {
+     if (m_subscription) {
+diff --git a/src/utils/orientationsensor.h b/src/utils/orientationsensor.h
+index 17967f5f6..27d481985 100644
+--- a/src/utils/orientationsensor.h
++++ b/src/utils/orientationsensor.h
+@@ -42,6 +42,12 @@ public:
+     bool isEnabled() const;
+     void setEnabled(bool enabled);
+ 
++    /**
++     * Forgets the last reading, so that the first reading after enabling the sensor again is
++     * reported even if it is the same. The sensor must be disabled.
++     */
++    void clearReading();
++
+ Q_SIGNALS:
+     void availableChanged();
+     void readingReceived();
+diff --git a/src/workspace.cpp b/src/workspace.cpp
+index dbf4e356e..21efde49c 100644
+--- a/src/workspace.cpp
++++ b/src/workspace.cpp
+@@ -635,7 +635,19 @@ void Workspace::updateOrientationSensor()
+     const bool anyOn = std::ranges::any_of(outputs, [](BackendOutput *output) {
+         return output->dpmsMode() == BackendOutput::DpmsMode::On;
+     });
+-    m_orientationSensor->setEnabled(anyOn && m_outputConfigStore->isAutoRotateActive(outputs, kwinApp()->tabletModeManager()->effectiveTabletMode()));
++    const bool autoRotate = m_outputConfigStore->isAutoRotateActive(outputs, kwinApp()->tabletModeManager()->effectiveTabletMode());
++    m_orientationSensor->setEnabled(anyOn && autoRotate);
++
++    // The orientation stays while the output is off, so that it does not rotate there and back when it turns on.
++    // But while automatic rotation is off, the user may choose another transform: once it is on again, the first
++    // reading has to be applied even if it is the same as before.
++    const bool internalOn = std::ranges::any_of(outputs, [](BackendOutput *output) {
++        return output->isInternal() && output->isEnabled() && output->dpmsMode() == BackendOutput::DpmsMode::On;
++    });
++    if (internalOn && !autoRotate) {
++        m_orientationSensor->clearReading();
++        m_orientation = AccelerometerOrientation::Undefined;
++    }
+ }
+ 
+ Workspace::DpmsState Workspace::dpmsState() const
