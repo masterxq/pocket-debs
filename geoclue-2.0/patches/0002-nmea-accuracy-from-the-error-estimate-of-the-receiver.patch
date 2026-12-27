@@ -1,0 +1,142 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 08:00:00 +0100
+Subject: [PATCH] nmea: accuracy from the error estimate of the receiver
+Description:
+ The accuracy of an NMEA position was guessed from the HDOP alone: 0 to 3 m up
+ to an HDOP of 5. The HDOP only describes the geometry of the satellites; with
+ weak signals the error is many times that, and maps drew a circle that did
+ not contain the position.
+ .
+ A receiver that knows its error reports it in the GST sentence. It is used
+ when its time is that of the position, otherwise the HDOP as before.
+Forwarded: no
+License: GPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-27
+---
+--- a/src/gclue-location.c	2026-12-27 07:47:03.716105776 +0100
++++ b/src/gclue-location.c	2026-12-27 07:47:03.724201680 +0100
+@@ -742,6 +742,36 @@
+         return location;
+ }
+ 
++/* Error estimate of the receiver (GST) for the position with the given time,
++ * in meters. Returns FALSE if the sentence has none for that time.
++ *
++ * https://gpsd.gitlab.io/gpsd/NMEA.html#_gst_gps_pseudorange_noise_statistics
++ */
++static gboolean
++get_accuracy_from_gst (const char *gst,
++                       const char *position,
++                       gdouble    *accuracy)
++{
++        g_auto(GStrv) parts = NULL;
++        g_auto(GStrv) position_parts = NULL;
++        gdouble lat_error, lon_error;
++
++        parts = g_strsplit (gst, ",", -1);
++        position_parts = g_strsplit (position, ",", 3);
++        if (g_strv_length (parts) < 9 || g_strv_length (position_parts) < 2)
++                return FALSE;
++        if (parts[1][0] == '\0' || g_strcmp0 (parts[1], position_parts[1]) != 0)
++                return FALSE;
++
++        lat_error = g_ascii_strtod (parts[6], NULL);
++        lon_error = g_ascii_strtod (parts[7], NULL);
++        if (!(lat_error > 0) || !(lon_error > 0))
++                return FALSE;
++
++        *accuracy = sqrt (lat_error * lat_error + lon_error * lon_error);
++        return TRUE;
++}
++
+ /**
+  * gclue_location_create_from_nmeas:
+  * @nmea: A NULL terminated array NMEA sentence strings
+@@ -760,18 +790,29 @@
+ {
+         GClueLocation *gga_loc = NULL;
+         GClueLocation *rmc_loc = NULL;
++        const char *gga = NULL;
++        const char *gst = NULL;
++        gdouble accuracy;
+         const char **iter;
+ 
+         for (iter = nmeas; *iter != NULL; iter++) {
+-                if (!gga_loc && gclue_nmea_type_is (*iter, "GGA"))
++                if (!gga_loc && gclue_nmea_type_is (*iter, "GGA")) {
+                         gga_loc = gclue_location_create_from_gga (*iter);
++                        gga = *iter;
++                }
+                 if (!rmc_loc && gclue_nmea_type_is (*iter, "RMC"))
+                         rmc_loc = gclue_location_create_from_rmc
+                                 (*iter, prev_location);
+-                if (gga_loc && rmc_loc)
++                if (!gst && gclue_nmea_type_is (*iter, "GST"))
++                        gst = *iter;
++                if (gga_loc && rmc_loc && gst)
+                     break;
+         }
+ 
++        /* The estimate of the receiver instead of the guess from the HDOP */
++        if (gga_loc && gst && get_accuracy_from_gst (gst, gga, &accuracy))
++                g_object_set (gga_loc, "accuracy", accuracy, NULL);
++
+         if (gga_loc && rmc_loc) {
+                 gclue_location_set_speed
+                         (gga_loc, gclue_location_get_speed(rmc_loc));
+--- a/src/gclue-nmea-source.c	2026-12-27 07:47:03.716212268 +0100
++++ b/src/gclue-nmea-source.c	2026-12-27 07:47:14.321724671 +0100
+@@ -47,6 +47,8 @@
+ 
+ typedef struct AvahiServiceInfo AvahiServiceInfo;
+ 
++#define NMEA_STR_LEN 128
++
+ struct _GClueNMEASourcePrivate {
+         GSocketConnection *connection;
+         GDataInputStream *input_stream;
+@@ -68,6 +70,9 @@
+         GList *broken_services;
+ 
+         guint accuracy_refresh_source, unbreak_timer;
++
++        /* Last GST sentence; may arrive in another read than the position */
++        gchar gst[NMEA_STR_LEN];
+ };
+ 
+ G_DEFINE_TYPE_WITH_CODE (GClueNMEASource,
+@@ -689,7 +694,6 @@
+         return strnpbrk (buf, NMEA_LINE_END, buf_size) != NULL;
+ }
+ 
+-#define NMEA_STR_LEN 128
+ static void
+ on_read_nmea_sentence (GObject      *object,
+                        GAsyncResult *result,
+@@ -703,7 +707,7 @@
+         gsize data_size = 0 ;
+         g_autofree char *message = NULL;
+         gint i;
+-        const gchar *sentences[3];
++        const gchar *sentences[4];
+         gchar gga[NMEA_STR_LEN];
+         gchar rmc[NMEA_STR_LEN];
+ 
+@@ -749,6 +753,8 @@
+                         g_strlcpy (gga, message, NMEA_STR_LEN);
+                 } else if (gclue_nmea_type_is (message, "RMC")) {
+                         g_strlcpy (rmc, message, NMEA_STR_LEN);
++                } else if (gclue_nmea_type_is (message, "GST")) {
++                        g_strlcpy (source->priv->gst, message, NMEA_STR_LEN);
+                 }
+ 
+                 nmea_skip_delim (G_BUFFERED_INPUT_STREAM (data_input_stream),
+@@ -770,6 +776,8 @@
+                 sentences[i++] = gga;
+         if (rmc[0])
+                 sentences[i++] = rmc;
++        if (i > 0 && source->priv->gst[0])
++                sentences[i++] = source->priv->gst;
+         sentences[i] = NULL;
+ 
+         if (i > 0) {
