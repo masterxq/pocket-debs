@@ -1,0 +1,339 @@
+From: pocket-debs <masterxq@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 10:16:00 +0100
+Subject: [PATCH] bluez5: HFP AG: hide unanswered calls while "do not disturb" is on
+Description:
+ The HFP audio gateway follows ModemManager and announced every incoming call
+ to the car or headset, also while "do not disturb" of the phone is on.
+ .
+ An incoming or waiting call is now hidden from the HF while the setting is
+ on: no callsetup indicator, no RING, +CLIP or +CCWA, no +CLCC entry, and no
+ command of the HF acts on it. AT+CHLD=2 is refused and AT+CHLD=1 only
+ releases the active calls while a hidden call waits, as the modem methods
+ would accept it. Once accepted on the phone it is a call like any other.
+ .
+ The setting is read from plasmanotifyrc (Plasma), once a second while a call
+ waits for an answer, so that switching it takes effect while it rings.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: no
+License: MIT (as the patched file)
+Last-Update: 2026-12-27
+---
+
+diff --git a/spa/plugins/bluez5/backend-native.c b/spa/plugins/bluez5/backend-native.c
+index 69399c9..ef2880f 100644
+--- a/spa/plugins/bluez5/backend-native.c
++++ b/spa/plugins/bluez5/backend-native.c
+@@ -130,6 +130,7 @@ struct impl {
+ 
+ 	void *modemmanager;
+ 	struct spa_source *ring_timer;
++	struct spa_source *watch_timer;
+ 	void *upower;
+ 	struct spa_bt_telephony *telephony;
+ 	bool pts;
+@@ -1359,7 +1360,7 @@ next_indicator:
+ 		if (backend->modemmanager) {
+ 			calls = mm_get_calls(backend->modemmanager);
+ 			spa_list_for_each(call, calls, link) {
+-				if (!call->state_known)
++				if (!call->state_known || call->hidden)
+ 					continue;
+ 				if (!call->number) {
+ 					rfcomm_send_reply(rfcomm, "+CLCC: %u,%u,%u,0,%u", call->index, call->direction, call->state, call->multiparty);
+@@ -4125,6 +4126,31 @@ static void call_waiting(const char *number, void *user_data)
+ 	}
+ }
+ 
++static void watch_timer_event(void *data, uint64_t expirations)
++{
++	struct impl *backend = data;
++	struct timespec ts = { .tv_sec = 1 };
++
++	if (mm_check_calls(backend->modemmanager))
++		spa_loop_utils_update_timer(backend->loop_utils, backend->watch_timer, &ts, NULL, false);
++}
++
++static void watch_calls(void *user_data)
++{
++	struct impl *backend = user_data;
++	struct timespec ts = { .tv_sec = 1 };
++
++	if (backend->watch_timer == NULL)
++		backend->watch_timer = spa_loop_utils_add_timer(backend->loop_utils, watch_timer_event, backend);
++
++	if (backend->watch_timer == NULL) {
++		spa_log_warn(backend->log, "Failed to create call timer");
++		return;
++	}
++
++	spa_loop_utils_update_timer(backend->loop_utils, backend->watch_timer, &ts, NULL, false);
++}
++
+ static void set_battery_level(unsigned int level, void *user_data)
+ {
+ 	struct impl *backend = user_data;
+@@ -4235,6 +4261,8 @@ static int backend_native_free(void *data)
+ 
+ 	if (backend->ring_timer)
+ 		spa_loop_utils_destroy_source(backend->loop_utils, backend->ring_timer);
++	if (backend->watch_timer)
++		spa_loop_utils_destroy_source(backend->loop_utils, backend->watch_timer);
+ 
+ #ifdef HAVE_BLUEZ_5_BACKEND_HSP_NATIVE
+ 	dbus_connection_unregister_object_path(backend->conn, PROFILE_HSP_AG);
+@@ -4350,6 +4378,7 @@ static const struct mm_ops mm_ops = {
+ 	.set_call_setup = set_call_setup,
+ 	.set_call_held = set_call_held,
+ 	.call_waiting = call_waiting,
++	.watch_calls = watch_calls,
+ };
+ 
+ struct spa_bt_backend *backend_native_new(struct spa_bt_monitor *monitor,
+diff --git a/spa/plugins/bluez5/modemmanager.c b/spa/plugins/bluez5/modemmanager.c
+index e4aaa76..b91475a 100644
+--- a/spa/plugins/bluez5/modemmanager.c
++++ b/spa/plugins/bluez5/modemmanager.c
+@@ -4,6 +4,9 @@
+ 
+ #include <errno.h>
+ #include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
+ #include <spa/utils/string.h>
+ #include <spa-private/dbus-helpers.h>
+ 
+@@ -135,7 +138,7 @@ static struct call *find_call_by_index(struct impl *this, unsigned int index)
+ 	struct call *call;
+ 
+ 	spa_list_for_each(call, &this->call_list, link)
+-		if (call->index == index)
++		if (call->index == index && !call->hidden)
+ 			return call;
+ 	return NULL;
+ }
+@@ -145,11 +148,97 @@ static struct call *find_call_by_state(struct impl *this, enum call_state state)
+ 	struct call *call;
+ 
+ 	spa_list_for_each(call, &this->call_list, link)
+-		if (call->state_known && call->state == state)
++		if (call->state_known && call->state == state && !call->hidden)
+ 			return call;
+ 	return NULL;
+ }
+ 
++/*
++ * "Do not disturb" of the phone, as Plasma stores it: [DoNotDisturb] Until in
++ * plasmanotifyrc, a local time "year,month,day,hour,minute,second[.fraction]".
++ * It is on while that time is in the future. Read from the file and not asked
++ * over D-Bus: the shell may not answer while the display is off.
++ */
++static bool do_not_disturb(void)
++{
++	const char *dir;
++	char path[PATH_MAX], line[1024];
++	bool in_group = false, on = false;
++	FILE *f;
++	int len;
++
++	if ((dir = getenv("XDG_CONFIG_HOME")) != NULL && dir[0] == '/')
++		len = snprintf(path, sizeof(path), "%s/plasmanotifyrc", dir);
++	else if ((dir = getenv("HOME")) != NULL)
++		len = snprintf(path, sizeof(path), "%s/.config/plasmanotifyrc", dir);
++	else
++		return false;
++	if (len < 0 || (size_t)len >= sizeof(path))
++		return false;
++
++	if ((f = fopen(path, "re")) == NULL)
++		return false;
++
++	while (fgets(line, sizeof(line), f) != NULL) {
++		struct tm tm;
++		time_t until;
++
++		if (line[0] == '[') {
++			in_group = spa_strstartswith(line, "[DoNotDisturb]") &&
++				(line[14] == '\n' || line[14] == '\r' || line[14] == '\0');
++			continue;
++		}
++		if (!in_group || !spa_strstartswith(line, "Until="))
++			continue;
++
++		spa_zero(tm);
++		if (sscanf(line + 6, "%d,%d,%d,%d,%d,%d", &tm.tm_year, &tm.tm_mon, &tm.tm_mday,
++					&tm.tm_hour, &tm.tm_min, &tm.tm_sec) == 6) {
++			tm.tm_year -= 1900;
++			tm.tm_mon -= 1;
++			tm.tm_isdst = -1;
++			until = mktime(&tm);
++			on = until != (time_t)-1 && until > time(NULL);
++		}
++		break;
++	}
++	fclose(f);
++
++	return on;
++}
++
++/*
++ * An incoming or waiting call is hidden from the HF while "do not disturb" is
++ * on: no indicator, no RING, no +CCWA, not listed, no command acts on it. Once
++ * accepted on the phone it is a call like any other.
++ */
++static bool update_hidden_calls(struct impl *this, bool *changed)
++{
++	struct call *call;
++	bool unanswered = false, hide = false;
++
++	*changed = false;
++	spa_list_for_each(call, &this->call_list, link) {
++		bool hidden = false;
++
++		if (call->state_known && (call->state == CLCC_INCOMING || call->state == CLCC_WAITING)) {
++			if (!unanswered) {
++				unanswered = true;
++				hide = do_not_disturb();
++			}
++			hidden = hide;
++		}
++		if (call->hidden != hidden) {
++			spa_log_debug(this->log, "Call %s %s", call->path, hidden ? "hidden" : "shown");
++			call->hidden = hidden;
++			if (hidden)
++				call->waiting_reported = false;
++			*changed = true;
++		}
++	}
++	return unanswered;
++}
++
+ /* Report the indicators of the selected modem, or none */
+ static void publish_modem(struct impl *this)
+ {
+@@ -228,9 +317,14 @@ static void mm_call_state_changed(struct impl *this)
+ 	bool active = false, held = false;
+ 	enum call_setup call_setup_indicator = CIND_CALLSETUP_NONE;
+ 	enum call_held call_held_indicator;
++	bool changed;
++
++	/* the setting is followed until the call is answered or gone */
++	if (update_hidden_calls(this, &changed) && this->ops->watch_calls)
++		this->ops->watch_calls(this->user_data);
+ 
+ 	spa_list_for_each(call, &this->call_list, link) {
+-		if (!call->state_known)
++		if (!call->state_known || call->hidden)
+ 			continue;
+ 
+ 		active |= (call->state == CLCC_ACTIVE);
+@@ -261,7 +355,7 @@ static void mm_call_state_changed(struct impl *this)
+ 		this->ops->set_call_held(call_held_indicator, this->user_data);
+ 
+ 	spa_list_for_each(call, &this->call_list, link) {
+-		if (call->state_known && call->state == CLCC_WAITING && !call->waiting_reported) {
++		if (call->state_known && call->state == CLCC_WAITING && !call->hidden && !call->waiting_reported) {
+ 			call->waiting_reported = true;
+ 			if (this->ops->call_waiting)
+ 				this->ops->call_waiting(call->number, this->user_data);
+@@ -1359,9 +1453,12 @@ bool mm_call_hold(void *modemmanager, enum chld_op op, unsigned int index, void
+ 	struct impl *this = modemmanager;
+ 	struct call *call, *target = NULL;
+ 	struct mm_cmd *cmd;
+-	bool ok = true;
++	bool ok = true, hidden_waiting = false;
+ 	enum cmee_error err = CMEE_OPERATION_NOT_ALLOWED;
+ 
++	spa_list_for_each(call, &this->call_list, link)
++		hidden_waiting |= call->hidden;
++
+ 	switch (op) {
+ 	case CHLD_RELEASE_HELD_OR_WAITING:
+ 		/* a waiting call is rejected, otherwise the held calls end */
+@@ -1377,6 +1474,10 @@ bool mm_call_hold(void *modemmanager, enum chld_op op, unsigned int index, void
+ 			target = find_call_by_state(this, CLCC_WAITING);
+ 		if (target == NULL)
+ 			target = find_call_by_state(this, CLCC_HELD);
++		/* the modem method would accept a waiting call the HF does not know of */
++		if (hidden_waiting && (op == CHLD_HOLD_ACTIVE_ACCEPT_OTHER ||
++					(target && target->state != CLCC_ACTIVE)))
++			target = NULL;
+ 		break;
+ 	case CHLD_RELEASE_CALL:
+ 	case CHLD_PRIVATE_CONSULTATION:
+@@ -1418,6 +1519,12 @@ bool mm_call_hold(void *modemmanager, enum chld_op op, unsigned int index, void
+ 		}
+ 		break;
+ 	case CHLD_RELEASE_ACTIVE_ACCEPT_OTHER:
++		if (hidden_waiting) {
++			spa_list_for_each(call, &this->call_list, link)
++				if (call->state_known && call->state == CLCC_ACTIVE)
++					ok &= cmd_send(cmd, call_method(call->path, MM_CALL_METHOD_HANGUP));
++			break;
++		}
+ 		ok = cmd_send(cmd, voice_method(target->modem_path, MM_MODEM_VOICE_METHOD_HANGUPANDACCEPT));
+ 		break;
+ 	case CHLD_HOLD_ACTIVE_ACCEPT_OTHER:
+@@ -1451,6 +1558,21 @@ bool mm_get_incoming_call(void *modemmanager, const char **number)
+ 	return call != NULL;
+ }
+ 
++/* Applies a change of "do not disturb", returns whether a call still waits for an answer */
++bool mm_check_calls(void *modemmanager)
++{
++	struct impl *this = modemmanager;
++	bool changed, unanswered;
++
++	if (this == NULL)
++		return false;
++
++	unanswered = update_hidden_calls(this, &changed);
++	if (changed)
++		mm_call_state_changed(this);
++	return unanswered;
++}
++
+ struct spa_list *mm_get_calls(void *modemmanager)
+ {
+ 	struct impl *this = modemmanager;
+diff --git a/spa/plugins/bluez5/modemmanager.h b/spa/plugins/bluez5/modemmanager.h
+index 33063fe..15e4a21 100644
+--- a/spa/plugins/bluez5/modemmanager.h
++++ b/spa/plugins/bluez5/modemmanager.h
+@@ -73,6 +73,7 @@ struct call {
+ 	bool state_known;
+ 	bool multiparty;
+ 	bool waiting_reported;
++	bool hidden;	/* not reported to the HF: "do not disturb" is on */
+ };
+ 
+ struct mm_ops {
+@@ -86,6 +87,8 @@ struct mm_ops {
+ 	void (*set_call_setup)(enum call_setup value, void *user_data);
+ 	void (*set_call_held)(enum call_held value, void *user_data);
+ 	void (*call_waiting)(const char *number, void *user_data);
++	/* a call waits for an answer: call mm_check_calls() regularly while it returns true */
++	void (*watch_calls)(void *user_data);
+ };
+ 
+ #ifdef HAVE_BLUEZ_5_BACKEND_NATIVE_MM
+@@ -101,6 +104,7 @@ bool mm_redial(void *modemmanager, void *user_data, enum cmee_error *error);
+ bool mm_send_dtmf(void *modemmanager, const char *dtmf, void *user_data, enum cmee_error *error);
+ bool mm_call_hold(void *modemmanager, enum chld_op op, unsigned int index, void *user_data, enum cmee_error *error);
+ bool mm_get_incoming_call(void *modemmanager, const char **number);
++bool mm_check_calls(void *modemmanager);
+ struct spa_list *mm_get_calls(void *modemmanager);
+ #else
+ static inline void *mm_register(struct spa_log *log, void *dbus_connection, const struct spa_dict *info,
+@@ -171,6 +175,11 @@ static inline bool mm_get_incoming_call(void *modemmanager, const char **number)
+ 	return false;
+ }
+ 
++static inline bool mm_check_calls(void *modemmanager)
++{
++	return false;
++}
++
+ static inline struct spa_list *mm_get_calls(void *modemmanager)
+ {
+ 	return NULL;
