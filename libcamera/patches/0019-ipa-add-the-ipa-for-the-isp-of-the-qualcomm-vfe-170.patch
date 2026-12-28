@@ -101,10 +101,10 @@ index 0000000..f17d8ec
 +};
 diff --git a/include/linux/media/qcom/vfe170-config.h b/include/linux/media/qcom/vfe170-config.h
 new file mode 100644
-index 0000000..87fa9e1
+index 0000000..9d900c2
 --- /dev/null
 +++ b/include/linux/media/qcom/vfe170-config.h
-@@ -0,0 +1,741 @@
+@@ -0,0 +1,742 @@
 +/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 +/*
 + * Qualcomm Titan 170 VFE - ISP parameters and statistics
@@ -799,25 +799,26 @@ index 0000000..87fa9e1
 + * The fields are those of the hardware, the masks and shifts below give the
 + * valid bits.
 + *
++ * @h_luma_lo: Sum of the input of the horizontal filter, bits 31:0
++ * @h_luma_hi: Bits 4:0: bits 36:32 of the sum, bits 29:7: number of samples in
++ *	the sums
 + * @h_sharpness_lo: Sum of the horizontal filter output, bits 31:0
-+ * @h_sharpness_hi: Bits 4:0: bits 36:32 of the sum, bits 29:7: number of
-+ *	samples in the sum
-+ * @h_luma_lo: Sum of the input, bits 31:0
-+ * @h_luma_hi: Bits 7:0: bits 39:32 of the sum, bits 29:22: number of the region
++ * @h_sharpness_hi: Bits 7:0: bits 39:32 of the sum, bits 29:22: number of the
++ *	region
++ * @v_luma_lo: Sum of the input of the vertical filter, bits 31:0
++ * @v_luma_hi: As @h_luma_hi
 + * @v_sharpness_lo: Sum of the vertical filter output, bits 31:0
-+ * @v_sharpness_hi: As @h_sharpness_hi
-+ * @v_luma_lo: Sum of the input, bits 31:0
-+ * @v_luma_hi: Bits 7:0: bits 39:32 of the sum
++ * @v_sharpness_hi: Bits 7:0: bits 39:32 of the sum
 + */
 +struct vfe170_focus_result {
-+	__u32 h_sharpness_lo;
-+	__u32 h_sharpness_hi;
 +	__u32 h_luma_lo;
 +	__u32 h_luma_hi;
-+	__u32 v_sharpness_lo;
-+	__u32 v_sharpness_hi;
++	__u32 h_sharpness_lo;
++	__u32 h_sharpness_hi;
 +	__u32 v_luma_lo;
 +	__u32 v_luma_hi;
++	__u32 v_sharpness_lo;
++	__u32 v_sharpness_hi;
 +};
 +
 +/**
@@ -882,6 +883,40 @@ index 6bf8b23..0bc6597 100644
              'imx8-isi',
              'ipu3',
              'mali-c55',
+diff --git a/src/ipa/libipa/contrast_af.cpp b/src/ipa/libipa/contrast_af.cpp
+index 4cb2bbe..03ec05f 100644
+--- a/src/ipa/libipa/contrast_af.cpp
++++ b/src/ipa/libipa/contrast_af.cpp
+@@ -564,6 +564,7 @@ ContrastAf::Request ContrastAf::prepare(uint32_t frame)
+ 	lastPrepared_ = std::max(lastPrepared_, frame);
+ 
+ 	request.busy = busy();
++	request.comparing = comparing();
+ 	request.interval = request.busy ? 1 : phase_ == Phase::Monitor ? monitorInterval_ : 0;
+ 
+ 	if (meteringWindows_ && !afWindow_.isNull()) {
+diff --git a/src/ipa/libipa/contrast_af.h b/src/ipa/libipa/contrast_af.h
+index 11a01a0..b2fa031 100644
+--- a/src/ipa/libipa/contrast_af.h
++++ b/src/ipa/libipa/contrast_af.h
+@@ -42,6 +42,8 @@ public:
+ 		Rectangle region;
+ 		/* The region is a window set by the application */
+ 		bool window;
++		/* Sharpness values are being compared, they need the same setup */
++		bool comparing;
+ 	};
+ 
+ 	int init(const ValueNode &tuningData, const IPACameraSensorInfo &sensorInfo,
+@@ -72,6 +74,8 @@ protected:
+ 		Monitor,	/* continuous: watch for a scene change */
+ 	};
+ 
++	virtual bool comparing() const { return busy(); }
++
+ 	/* Wait for a steady scene and search then, search now, watch the scene */
+ 	virtual void startWait();
+ 	virtual void startScan();
 diff --git a/src/ipa/meson.build b/src/ipa/meson.build
 index cb555bc..7111074 100644
 --- a/src/ipa/meson.build
@@ -896,10 +931,10 @@ index cb555bc..7111074 100644
      'mtkisp50':   'mtkisp50',
 diff --git a/src/ipa/vfe170/algorithms/af.cpp b/src/ipa/vfe170/algorithms/af.cpp
 new file mode 100644
-index 0000000..ca51502
+index 0000000..f90714c
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/af.cpp
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,487 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Autofocus with the focus statistics
@@ -1186,7 +1221,7 @@ index 0000000..ca51502
 +	const ContrastAf::Request request = af_->prepare(frame);
 +
 +	bool dark = dark_;
-+	if (hasDark_ && !request.busy) {
++	if (hasDark_ && !request.comparing) {
 +		const double limit = darkGain_ + (dark_ ? -darkHysteresis_ : darkHysteresis_);
 +		dark = context.gain() >= limit;
 +	}
@@ -1221,37 +1256,46 @@ index 0000000..ca51502
 +/* The sum of the filters relative to the brightness, for FocusRegulator */
 +std::optional<AfMeasurement> Af::measureWeighted(const struct vfe170_stats_focus &focus) const
 +{
-+	double horizontal = 0.0;
-+	double vertical = 0.0;
-+	double luma = 0.0;
++	double levels = 0.0;
 +	double samples = 0.0;
-+	double sum = 0.0;
 +
-+	for (unsigned int i = 0; i < focus.num_regions; i++) {
-+		const struct vfe170_focus_result &r = focus.result[i];
-+		const struct vfe170_focus_region &region = block_.regions[i];
-+		const double count = region.width * region.height / 2.0;
-+		const double brightness = value(r.h_luma_lo, r.h_luma_hi & 0xff);
-+		const double weight = weights_[i] * (levelWeights_.empty()
-+							     ? 1.0
-+							     : levelWeights_(brightness / count));
++	/* One direction, relative to the mean of the samples with an output */
++	auto direction = [&](auto luma, auto lumaHigh, auto sharpness, auto sharpnessHigh) {
++		double output = 0.0;
++		double weights = 0.0;
++		double sum = 0.0;
++		double count = 0.0;
 +
-+		sum += weight;
-+		luma += brightness * weight;
-+		samples += count * weight;
-+		if (sampleCount(r.h_sharpness_hi) > minSamples_)
-+			horizontal += value(r.h_sharpness_lo, r.h_sharpness_hi & 0x1f) * weight;
-+		if (sampleCount(r.v_sharpness_hi) > minSamples_)
-+			vertical += value(r.v_sharpness_lo, r.v_sharpness_hi & 0x1f) * weight;
-+	}
++		for (unsigned int i = 0; i < focus.num_regions; i++) {
++			const struct vfe170_focus_result &r = focus.result[i];
++			const unsigned int number = sampleCount(r.*lumaHigh);
++			const double level = value(r.*luma, r.*lumaHigh & 0x1f);
++			const double weight = weights_[i] * (levelWeights_.empty() || !number
++								     ? 1.0
++								     : levelWeights_(level / number));
 +
-+	if (sum <= 0.0 || luma <= 0.0)
-+		return std::nullopt;
++			weights += weight;
++			if (number <= minSamples_)
++				continue;
++			output += value(r.*sharpness, r.*sharpnessHigh & 0xff) * weight;
++			sum += level;
++			count += number;
++		}
 +
-+	/* The mean of a sample; without any edge there is nothing to compare */
-+	const double sharpness = (horizontal + vertical) / 2 * focus.num_regions / sum;
-+	const double level = luma / samples;
-+	return AfMeasurement{ sharpness > 0.0 ? sharpness / level : -1.0, level };
++		levels += sum;
++		samples += count;
++		return output * focus.num_regions / std::max(weights, 1.0) / std::max(sum, 1.0) * count;
++	};
++
++	using Result = struct vfe170_focus_result;
++	const double sharpness = (direction(&Result::h_luma_lo, &Result::h_luma_hi,
++					    &Result::h_sharpness_lo, &Result::h_sharpness_hi) +
++				  direction(&Result::v_luma_lo, &Result::v_luma_hi,
++					    &Result::v_sharpness_lo, &Result::v_sharpness_hi)) / 2;
++
++	/* Without any edge there is nothing to compare */
++	return AfMeasurement{ sharpness > 0.0 ? sharpness : -1.0,
++			      samples > 0.0 ? levels / samples : 0.0 };
 +}
 +
 +/*
@@ -1272,9 +1316,9 @@ index 0000000..ca51502
 +	double samples = 0.0;
 +	for (unsigned int i = 0; i < focus->num_regions; i++) {
 +		const struct vfe170_focus_result &r = focus->result[i];
-+		sharpness += value(r.h_sharpness_lo, r.h_sharpness_hi & 0x1f) +
-+			     value(r.v_sharpness_lo, r.v_sharpness_hi & 0x1f);
-+		samples += sampleCount(r.h_sharpness_hi) + sampleCount(r.v_sharpness_hi);
++		sharpness += value(r.h_sharpness_lo, r.h_sharpness_hi & 0xff) +
++			     value(r.v_sharpness_lo, r.v_sharpness_hi & 0xff);
++		samples += block_.regions[i].width * block_.regions[i].height;
 +	}
 +	if (samples <= 0.0)
 +		return std::nullopt;
@@ -6859,10 +6903,10 @@ index 0000000..a1396f6
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/focus_regulator.cpp b/src/ipa/vfe170/focus_regulator.cpp
 new file mode 100644
-index 0000000..c8bec0d
+index 0000000..8f39e79
 --- /dev/null
 +++ b/src/ipa/vfe170/focus_regulator.cpp
-@@ -0,0 +1,474 @@
+@@ -0,0 +1,479 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Autofocus with phase detection and contrast
@@ -7153,6 +7197,7 @@ index 0000000..c8bec0d
 +	samples_.clear();
 +	falls_ = 0;
 +	beyond_ = 0;
++	waited_ = 0;
 +	direction_ = 1;
 +	end_ = range_.to;
 +	moveTo(range_.from);
@@ -7294,6 +7339,8 @@ index 0000000..c8bec0d
 +		break;
 +	}
 +
++	steadyFrames_ = exposureSteady ? steadyFrames_ + 1 : 0;
++
 +	if (m.sharpness < 0.0) {
 +		if (++invalid_ >= kMaxInvalid)
 +			finish(travel_.position(*lensCode_), false);
@@ -7308,7 +7355,6 @@ index 0000000..c8bec0d
 +		 */
 +		const bool phase = defocus_ &&
 +				   phaseModel_.valid(confidence_, *defocus_, input_.gain, false);
-+		steadyFrames_ = exposureSteady ? steadyFrames_ + 1 : 0;
 +		if (!phase && steadyFrames_ < kSteadyFrames && ++waited_ < kMaxWait)
 +			return;
 +		begin();
@@ -7320,6 +7366,9 @@ index 0000000..c8bec0d
 +		break;
 +
 +	case Stage::Fine:
++		/* The first sharpness is comparable once the exposure has settled */
++		if (samples_.empty() && steadyFrames_ < kSteadyFrames && ++waited_ < kMaxWait)
++			return;
 +		fine(m.sharpness);
 +		break;
 +
@@ -7339,10 +7388,10 @@ index 0000000..c8bec0d
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/focus_regulator.h b/src/ipa/vfe170/focus_regulator.h
 new file mode 100644
-index 0000000..813af59
+index 0000000..7d1e432
 --- /dev/null
 +++ b/src/ipa/vfe170/focus_regulator.h
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,136 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Autofocus with phase detection and contrast
@@ -7388,6 +7437,10 @@ index 0000000..813af59
 +	void setInput(const Input &input) { input_ = input; }
 +
 +protected:
++	bool comparing() const override
++	{
++		return phase_ == Phase::Scan && stage_ != Stage::Start && stage_ != Stage::Track;
++	}
 +	void startWait() override;
 +	void startScan() override;
 +	void startMonitor() override;
@@ -11153,10 +11206,10 @@ index 0000000..bd14101
 +...
 diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
 new file mode 100644
-index 0000000..d352afb
+index 0000000..ec71a1c
 --- /dev/null
 +++ b/test/vfe170/isp.h
-@@ -0,0 +1,420 @@
+@@ -0,0 +1,421 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * A sensor with a lens and the ISP, as far as the IPA sees them
@@ -11553,12 +11606,13 @@ index 0000000..d352afb
 +				const unsigned int samples = setup->regions[i].width *
 +							     setup->regions[i].height / 2;
 +				struct vfe170_focus_result &r = focus->result[i];
-+				r.h_sharpness_lo = r.v_sharpness_lo = sharp * samples;
-+				r.h_sharpness_hi = r.v_sharpness_hi = samples << 7;
++				const uint64_t output = sharp * samples;
++				r.h_sharpness_lo = r.v_sharpness_lo = output;
++				r.h_sharpness_hi = i << 22 | output >> 32;
++				r.v_sharpness_hi = output >> 32;
 +				const uint64_t luma = level(1, 0.5, 0.5) * samples;
 +				r.h_luma_lo = r.v_luma_lo = luma;
-+				r.h_luma_hi = i << 22 | luma >> 32;
-+				r.v_luma_hi = luma >> 32;
++				r.h_luma_hi = r.v_luma_hi = samples << 7 | luma >> 32;
 +			}
 +		}
 +	}
