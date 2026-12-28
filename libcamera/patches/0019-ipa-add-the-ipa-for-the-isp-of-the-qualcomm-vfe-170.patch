@@ -2201,10 +2201,10 @@ index 0000000..dcfd55c
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/awb.cpp b/src/ipa/vfe170/algorithms/awb.cpp
 new file mode 100644
-index 0000000..ae6c326
+index 0000000..734666c
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/awb.cpp
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,316 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * White balance
@@ -2330,9 +2330,15 @@ index 0000000..ae6c326
 +	}
 +
 +	enabled_ = true;
-+	filter_.reset();
++	reset(context);
 +
 +	return 0;
++}
++
++void Awb::reset(const IPAContext &context)
++{
++	filter_.reset(context.activeState.awb.point);
++	mixed_ = {};
 +}
 +
 +void Awb::setPoint(IPAContext &context, const ColourPoint &point)
@@ -2365,7 +2371,7 @@ index 0000000..ae6c326
 +	const auto &enable = controls.get(controls::AwbEnable);
 +	if (enable && *enable != enabled_) {
 +		enabled_ = *enable;
-+		filter_.reset();
++		reset(context);
 +		LOG(Vfe170Awb, Debug) << (enabled_ ? "Enabling" : "Disabling") << " AWB";
 +	}
 +
@@ -2377,7 +2383,7 @@ index 0000000..ae6c326
 +			setKelvin(context, it->second);
 +		const bool enabled = it == kModes.end() && enable.value_or(true);
 +		if (enabled && !enabled_)
-+			filter_.reset();
++			reset(context);
 +		enabled_ = enabled;
 +	}
 +
@@ -2412,7 +2418,8 @@ index 0000000..ae6c326
 +}
 +
 +std::vector<ColourPoint> Awb::regions(const struct vfe170_stats_grid &stats, double index,
-+				      unsigned int *total) const
++				      unsigned int *total,
++				      std::vector<ColourPoint> *unusable) const
 +{
 +	const struct vfe170_grid &grid = stats.grid;
 +	const unsigned int count = std::min<unsigned int>(grid.columns * grid.rows,
@@ -2435,8 +2442,7 @@ index 0000000..ae6c326
 +				    r.count[VFE170_GRID_GR] + r.count[VFE170_GRID_GB] +
 +				    r.count[VFE170_GRID_B];
 +		if (!r.count[VFE170_GRID_R] || !r.count[VFE170_GRID_GR] ||
-+		    !r.count[VFE170_GRID_GB] || !r.count[VFE170_GRID_B] ||
-+		    1.0 - used / samples >= saturated)
++		    !r.count[VFE170_GRID_GB] || !r.count[VFE170_GRID_B])
 +			continue;
 +
 +		/* Mean values, 64 is one step of 8 bit */
@@ -2446,10 +2452,12 @@ index 0000000..ae6c326
 +		const double red = mean(VFE170_GRID_R);
 +		const double green = (mean(VFE170_GRID_GR) + mean(VFE170_GRID_GB)) / 2;
 +		const double blue = mean(VFE170_GRID_B);
-+		if (red <= dark[0] || green <= dark[1] || blue <= dark[2])
++		if (green <= 0.0)
 +			continue;
 +
-+		regions.push_back({ red / green, blue / green });
++		const bool usable = red > dark[0] && green > dark[1] && blue > dark[2] &&
++				    1.0 - used / samples < saturated;
++		(usable ? regions : *unusable).push_back({ red / green, blue / green });
 +	}
 +
 +	return regions;
@@ -2476,10 +2484,13 @@ index 0000000..ae6c326
 +	if (due) {
 +		bool trusted = true;
 +		unsigned int total;
-+		const std::vector<ColourPoint> regions = this->regions(*grid, index, &total);
++		std::vector<ColourPoint> unusable;
++		const std::vector<ColourPoint> regions = this->regions(*grid, index, &total, &unusable);
 +
 +		if (calibrated_) {
-+			const LocusAwb::Result result = awb_.estimate(regions, total, index);
++			const LocusAwb::Result result =
++				awb_.estimate(regions, total, index, unusable, mixed_);
++			mixed_ = result.mixed;
 +			point = result.point;
 +			trusted = result.trusted;
 +		} else if (!regions.empty()) {
@@ -2512,10 +2523,10 @@ index 0000000..ae6c326
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/awb.h b/src/ipa/vfe170/algorithms/awb.h
 new file mode 100644
-index 0000000..0687b2b
+index 0000000..44adc2a
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/awb.h
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,66 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * White balance
@@ -2551,7 +2562,9 @@ index 0000000..0687b2b
 +
 +private:
 +	std::vector<ColourPoint> regions(const struct vfe170_stats_grid &stats, double index,
-+					 unsigned int *total) const;
++					 unsigned int *total,
++					 std::vector<ColourPoint> *unusable) const;
++	void reset(const IPAContext &context);
 +	void setPoint(IPAContext &context, const ColourPoint &point);
 +	void setKelvin(IPAContext &context, double kelvin);
 +
@@ -2570,6 +2583,7 @@ index 0000000..0687b2b
 +	std::array<double, 3> startGains_;
 +	double startKelvin_ = 0.0;
 +	LightFilter filter_;
++	LocusAwb::MixedCounts mixed_{};
 +
 +	bool enabled_ = true;
 +	BlockSender<ParamsBlock::WhiteBalance> gains_;
@@ -4026,10 +4040,10 @@ index 0000000..a8bc757
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/data/README.rst b/src/ipa/vfe170/data/README.rst
 new file mode 100644
-index 0000000..11ca66e
+index 0000000..69d9f6f
 --- /dev/null
 +++ b/src/ipa/vfe170/data/README.rst
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,218 @@
 +.. SPDX-License-Identifier: CC-BY-SA-4.0
 +
 +Tuning files of the vfe170 IPA
@@ -4161,11 +4175,26 @@ index 0000000..11ca66e
 +``id``, ``weight``
 +  number for the log and weight of the target
 +
++``mixedLight`` leaves out the regions a second light shines on, before all of the
++above:
++
++``zones``
++  each with a ``group`` from 0 to 9, ``shape`` and ``corners`` as above. The share of
++  the regions in a group in one estimate selects what the next one leaves out.
++``excluded``
++  zones to leave out: ``shape``, two triggers ``x`` and ``y``, each one ``index``, the
++  number of a group or ``none``, and ``corners``, a list of ``x`` ranges with
++  ``rows`` by the other trigger
++
++Here the values of colour temperatures do not get the factor of the module.
++``rectangle`` and ``triangle`` also count the regions that are too dark or saturated.
++
 +``decision`` mixes the targets with the average, by rows of the ``confidence`` of a
 +scene, its ``rank`` and the confidence of the ``average``.
 +
 +The point is the target the smoothed one approaches in every frame (``speed``).
-+Under a steady light the next estimates are left out (``skip``). The smoothed
++Under a steady light, by the last estimates in the last ``history`` frames, the
++next ones are left out (``skip``). The smoothed
 +point gives the colour temperature for the other
 +algorithms. The gains are those that make it grey, times the ones of
 +``fineTuning``: a mesh of ``triangles`` between ``vertices`` with a ``point`` and rows
@@ -5612,10 +5641,10 @@ index 0000000..4ba61c4
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/focus_model.cpp b/src/ipa/vfe170/focus_model.cpp
 new file mode 100644
-index 0000000..9a7c4ff
+index 0000000..cedde3c
 --- /dev/null
 +++ b/src/ipa/vfe170/focus_model.cpp
-@@ -0,0 +1,929 @@
+@@ -0,0 +1,935 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Focus from phase detection and contrast
@@ -6060,6 +6089,12 @@ index 0000000..9a7c4ff
 +			   target <= 0 || target >= travel_->last();
 +
 +	return Step{ travel_->clamp(target), frame >= minFrames_ && close, tolerance };
++}
++
++/* Factor of the tolerances for the noise */
++double PhaseModel::noise(double gain) const
++{
++	return noise_(decibels(gain));
 +}
 +
 +int PhaseModel::steadiness(double gain) const
@@ -6547,10 +6582,10 @@ index 0000000..9a7c4ff
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/focus_model.h b/src/ipa/vfe170/focus_model.h
 new file mode 100644
-index 0000000..ec2d813
+index 0000000..a1396f6
 --- /dev/null
 +++ b/src/ipa/vfe170/focus_model.h
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,271 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Focus from phase detection and contrast
@@ -6643,6 +6678,7 @@ index 0000000..ec2d813
 +	bool lowLight(double gain) const { return gain >= lowLight_; }
 +	/* How close to each other the targets in a video have to be */
 +	int steadiness(double gain) const;
++	double noise(double gain) const;
 +
 +private:
 +	/* The last ways per pixel in a field, towards the near and the far end */
@@ -6823,10 +6859,10 @@ index 0000000..ec2d813
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/focus_regulator.cpp b/src/ipa/vfe170/focus_regulator.cpp
 new file mode 100644
-index 0000000..ec405b3
+index 0000000..c8bec0d
 --- /dev/null
 +++ b/src/ipa/vfe170/focus_regulator.cpp
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,474 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Autofocus with phase detection and contrast
@@ -6850,8 +6886,31 @@ index 0000000..ec405b3
 +/* Frames to wait for the scene to come to rest before a search starts anyway */
 +static constexpr unsigned int kMaxWait = 30;
 +
++/* Frames of a settled exposure in a row before a search by contrast */
++static constexpr unsigned int kSteadyFrames = 2;
++
 +/* Frames the phase may be followed without getting to the end */
 +static constexpr unsigned int kMaxTrack = 30;
++
++/* The sharpness of a frame relative to the one before that counts as a fall */
++static constexpr double kFall = 0.992;
++
++/* Positions the fine search goes on beyond its range, and how often */
++static constexpr int kBeyond = 15;
++static constexpr unsigned int kMaxBeyond = 20;
++
++/* Least confidence of a phase the result of a search is compared with */
++static constexpr double kTrusted = 1000.0;
++
++/* Offset and spread (as a part of the travel) of the phase after a doubtful search */
++static constexpr double kMaxReference = 30.0;
++static constexpr double kMaxSpread = 0.05;
++
++/* Doubtful searches in a row that keep the phase from starting another one */
++static constexpr unsigned int kMaxDoubtful = 2;
++
++/* Frames the target of the phase is taken from */
++static constexpr unsigned int kTargets = 3;
 +
 +/* Frames without a sharpness that end a search */
 +static constexpr unsigned int kMaxInvalid = 15;
@@ -6862,15 +6921,28 @@ index 0000000..ec405b3
 + *
 + * With a reliable phase difference the lens follows it and a short search by
 + * contrast around the result ends the move. Otherwise the search of LensScan
-+ * runs. In the continuous mode both start when the picture has changed since
-+ * the last focus, the former also when the phase tells a defocus, but only
-+ * once nothing moves any more.
++ * runs. In the continuous mode they start once nothing moves any more: without
++ * a reliable phase when the picture has changed since the last focus, otherwise
++ * with a large defocus, or with a small one after the picture has changed.
++ *
++ * The phase and the contrast do not agree exactly. What the phase tells at the
++ * end of a search is thus the reference for the large defocus. After searches
++ * with a result the phase does not confirm it does not start any more alone, as
++ * long as there is enough light.
 + *
 + * The parameters are those of LensTravel, PhaseModel and LensScan, and below
 + * "monitors" those of ValueMonitor for the difference of the picture to the one
-+ * of the last focus ("scene"), to the last frame ("motion") and for the defocus
-+ * relative to the depth of field ("defocus"). The modes, controls and the
-+ * remaining parameters are those of ContrastAf.
++ * of the last focus ("scene"), to the last frame ("motion") and for the small
++ * and the large defocus relative to the depth of field ("defocus" and
++ * "largeDefocus"), and
++ *
++ * - sceneFrames: a small defocus starts a search with more than this number of
++ *   frames with a changed picture, less those without
++ * - spread: greatest difference in positions of the defocus in three frames
++ *   without noise. With it a small defocus also needs the phase to be steady and
++ *   of high confidence.
++ *
++ * The modes, controls and the remaining parameters are those of ContrastAf.
 + */
 +int FocusRegulator::init(const ValueNode &tuningData, const IPACameraSensorInfo &sensorInfo,
 +			 const ControlInfoMap &lensControls, ControlInfoMap::Map &ctrlMap)
@@ -6894,6 +6966,10 @@ index 0000000..ec405b3
 +		ret = motionMonitor_.init(monitors["motion"], false);
 +	if (!ret && hasPhase_)
 +		ret = defocusMonitor_.init(monitors["defocus"], true);
++	if (!ret && hasPhase_)
++		ret = largeDefocusMonitor_.init(monitors["largeDefocus"], true);
++	sceneFrames_ = monitors["sceneFrames"].get<uint32_t>(0);
++	spread_ = monitors["spread"].get<double>(0.0);
 +
 +	return ret;
 +}
@@ -6912,6 +6988,8 @@ index 0000000..ec405b3
 +	state_ = controls::AfStateScanning;
 +	stage_ = Stage::Start;
 +	invalid_ = 0;
++	waited_ = 0;
++	steadyFrames_ = 0;
 +}
 +
 +void FocusRegulator::startMonitor()
@@ -6922,6 +7000,9 @@ index 0000000..ec405b3
 +	sceneMonitor_.reset();
 +	motionMonitor_.reset();
 +	defocusMonitor_.reset();
++	largeDefocusMonitor_.reset();
++	changedFrames_ = 0;
++	steady_.clear();
 +}
 +
 +void FocusRegulator::moveTo(int position)
@@ -6936,6 +7017,7 @@ index 0000000..ec405b3
 +		<< (found ? "Focused" : "Focus failed") << " at position " << position << " ("
 +		<< travel_.code(position) << ")";
 +
++	compare(position);
 +	moveTo(position);
 +	state_ = found ? controls::AfStateFocused : controls::AfStateFailed;
 +	first_ = false;
@@ -6943,6 +7025,37 @@ index 0000000..ec405b3
 +		startMonitor();
 +	else
 +		phase_ = Phase::Idle;
++}
++
++/* What the phase told in the last frames of a search against its result */
++void FocusRegulator::compare(int position)
++{
++	std::vector<double> targets;
++	unsigned int valid = 0;
++	for (const PhaseTarget &target : lastTargets_) {
++		const bool trusted = target.confidence > kTrusted;
++		targets.push_back(trusted ? travel_.clamp(target.position + target.defocus)
++					  : target.position);
++		valid += trusted;
++	}
++	lastTargets_.clear();
++
++	reference_ = 0.0;
++	if (!valid) {
++		doubtful_++;
++		return;
++	}
++
++	const double mean = std::accumulate(targets.begin(), targets.end(), 0.0) / targets.size();
++	double spread = 0.0;
++	for (double target : targets)
++		spread += std::abs(target - mean) / targets.size();
++
++	reference_ = std::trunc(mean - position);
++	if (std::abs(reference_) > kMaxReference || spread / travel_.last() > kMaxSpread)
++		doubtful_++;
++	else
++		doubtful_ = 0;
 +}
 +
 +/* Choose between phase and contrast */
@@ -6969,8 +7082,6 @@ index 0000000..ec405b3
 +/* The mean of the last targets, once they agree with the position of the lens */
 +std::optional<int> FocusRegulator::steadyTarget(const PhaseModel::Step &step)
 +{
-+	static constexpr unsigned int kTargets = 3;
-+
 +	if (targets_.empty() && !(step.done && std::abs(*defocus_) <= step.tolerance))
 +		return std::nullopt;
 +
@@ -7038,52 +7149,92 @@ index 0000000..ec405b3
 +{
 +	stage_ = Stage::Fine;
 +	range_ = phaseModel_.fineRange(position_, defocus, input_.gain);
++	places_.clear();
 +	samples_.clear();
-+	bestSharpness_ = 0.0;
-+	lastSharpness_ = 0.0;
 +	falls_ = 0;
-+	backwards_ = false;
++	beyond_ = 0;
++	direction_ = 1;
++	end_ = range_.to;
 +	moveTo(range_.from);
 +}
 +
-+/* From the near end of the range to the far one, beyond it as long as it helps */
++/*
++ * From the near end of the range to the far one, beyond it as long as it helps
++ * and back from there when the first one was the best
++ */
 +void FocusRegulator::fine(double sharpness)
 +{
-+	samples_[position_] = sharpness;
-+	falls_ = sharpness < lastSharpness_ ? falls_ + 1 : 0;
-+	lastSharpness_ = sharpness;
-+	bestSharpness_ = std::max(bestSharpness_, sharpness);
++	if (!samples_.empty() && sharpness < samples_.back() * kFall)
++		falls_++;
++	places_.push_back(position_);
++	samples_.push_back(sharpness);
 +
-+	const auto best = std::max_element(samples_.begin(), samples_.end(),
-+					   [](const auto &a, const auto &b) { return a.second < b.second; });
-+	const int nearest = samples_.begin()->first;
-+	const int farthest = samples_.rbegin()->first;
++	auto next = [&]() {
++		moveTo(travel_.clamp(position_ + direction_ * range_.step));
++	};
 +
-+	if (!backwards_) {
-+		const bool more = position_ < range_.to || best->first == farthest;
-+		if (falls_ < 2 && more && farthest < travel_.last()) {
-+			moveTo(travel_.clamp(farthest + range_.step));
-+			return;
-+		}
-+	}
-+
-+	/* The best one is the first one: the peak is nearer */
-+	if (best->first == nearest && nearest > 0) {
-+		backwards_ = true;
-+		moveTo(travel_.clamp(nearest - range_.step));
++	if (falls_ < 2 && (end_ - position_) * direction_ > 0) {
++		next();
 +		return;
 +	}
 +
-+	std::vector<int> positions;
-+	std::vector<double> values;
-+	for (const auto &[position, value] : samples_) {
-+		positions.push_back(position);
-+		values.push_back(value);
++	const std::size_t best = std::max_element(samples_.begin(), samples_.end()) - samples_.begin();
++	const bool last = best + 1 == samples_.size();
++	const bool stop = position_ == 0 || position_ == travel_.last();
++	if (last && stop) {
++		finish(position_, true);
++		return;
 +	}
-+	finish(travel_.clamp(focusPeak(positions, values)), true);
++
++	if (beyond_ < kMaxBeyond && (last || !best || samples_.size() <= 2)) {
++		beyond_++;
++		if (last) {
++			end_ = travel_.clamp(position_ + direction_ * kBeyond);
++			next();
++			return;
++		}
++		direction_ = -direction_;
++		end_ = travel_.clamp(position_ + direction_ * kBeyond);
++		places_.clear();
++		samples_.clear();
++		falls_ = 0;
++		moveTo(position_);
++		return;
++	}
++
++	finish(travel_.clamp(focusPeak(places_, samples_)), true);
 +}
 +
-+void FocusRegulator::update(const AfMeasurement &m, [[maybe_unused]] bool exposureSteady)
++/* The reason for another search with a reliable phase, null without one */
++const char *FocusRegulator::defocused()
++{
++	const int position = travel_.position(*lensCode_);
++	/* At its ends the lens cannot go any farther */
++	const bool blocked = (position <= 0 && *defocus_ < 0) ||
++			     (position >= travel_.last() && *defocus_ > 0);
++	const double depth = travel_.depth(position);
++	const bool small = defocusMonitor_.update(blocked ? 0.0 : *defocus_ / depth);
++	const bool large = largeDefocusMonitor_.update(blocked ? 0.0 : (*defocus_ - reference_) / depth);
++
++	if (blocked || confidence_ <= kTrusted)
++		steady_.clear();
++	else
++		steady_.push_back(*defocus_);
++	if (steady_.size() > kTargets)
++		steady_.erase(steady_.begin());
++	const auto [least, greatest] = std::minmax_element(steady_.begin(), steady_.end());
++	const bool steady = spread_ <= 0.0 ||
++			    (steady_.size() == kTargets &&
++			     *greatest - *least < spread_ * phaseModel_.noise(input_.gain));
++
++	if (large && (doubtful_ < kMaxDoubtful || phaseModel_.lowLight(input_.gain)))
++		return "large defocus";
++	if ((small || large) && changedFrames_ > sceneFrames_ && steady)
++		return "defocus and scene change";
++	return nullptr;
++}
++
++void FocusRegulator::update(const AfMeasurement &m, bool exposureSteady)
 +{
 +	defocus_.reset();
 +	confidence_ = 0.0;
@@ -7092,6 +7243,12 @@ index 0000000..ec405b3
 +		confidence_ = phaseModel_.confidence(input_.phase->confidence);
 +		phaseModel_.learn(travel_.position(*lensCode_), input_.phase->difference,
 +				  confidence_, input_.x, input_.y);
++	}
++
++	if (phase_ == Phase::Scan && hasPhase_) {
++		lastTargets_.push_back({ travel_.position(*lensCode_), defocus_.value_or(0), confidence_ });
++		if (lastTargets_.size() > kTargets)
++			lastTargets_.erase(lastTargets_.begin());
 +	}
 +
 +	const double motion = lastCells_ ? cellDifference(input_.cells, *lastCells_) : 0.0;
@@ -7115,23 +7272,20 @@ index 0000000..ec405b3
 +
 +		const bool moving = motionMonitor_.update(motion);
 +		const bool changed = sceneMonitor_.update(cellDifference(input_.cells, *focusCells_));
-+		bool blurred = false;
-+		if (hasPhase_) {
-+			const bool valid = defocus_ &&
-+					   phaseModel_.valid(confidence_, *defocus_, input_.gain, false);
-+			const int position = travel_.position(*lensCode_);
-+			/* At its ends the lens cannot go any farther */
-+			const bool blocked = valid && ((position <= 0 && *defocus_ < 0) ||
-+						       (position >= travel_.last() && *defocus_ > 0));
-+			const double defocus = valid && !blocked ? *defocus_ / travel_.depth(position)
-+								 : 0.0;
-+			blurred = defocusMonitor_.update(defocus) && valid;
-+		}
++		if (changed)
++			changedFrames_++;
++		else if (changedFrames_)
++			changedFrames_--;
 +
-+		if (moving || (!changed && !blurred) || m.sharpness < 0.0)
++		const char *reason = changed ? "scene change" : nullptr;
++		if (defocus_ && phaseModel_.valid(confidence_, *defocus_, input_.gain, false))
++			reason = defocused();
++		else
++			steady_.clear();
++
++		if (moving || !reason || m.sharpness < 0.0)
 +			return;
-+		LOG(Vfe170FocusRegulator, Debug)
-+			<< "Focus again: " << (blurred ? "defocus" : "scene change");
++		LOG(Vfe170FocusRegulator, Debug) << "Focus again: " << reason;
 +		startScan();
 +		break;
 +	}
@@ -7147,9 +7301,19 @@ index 0000000..ec405b3
 +	}
 +
 +	switch (stage_) {
-+	case Stage::Start:
++	case Stage::Start: {
++		/*
++		 * While the exposure still moves so does the sharpness, and a dark
++		 * picture has no phase yet. Only a reliable phase needs no wait.
++		 */
++		const bool phase = defocus_ &&
++				   phaseModel_.valid(confidence_, *defocus_, input_.gain, false);
++		steadyFrames_ = exposureSteady ? steadyFrames_ + 1 : 0;
++		if (!phase && steadyFrames_ < kSteadyFrames && ++waited_ < kMaxWait)
++			return;
 +		begin();
 +		break;
++	}
 +
 +	case Stage::Track:
 +		track();
@@ -7175,10 +7339,10 @@ index 0000000..ec405b3
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/focus_regulator.h b/src/ipa/vfe170/focus_regulator.h
 new file mode 100644
-index 0000000..a00c13b
+index 0000000..813af59
 --- /dev/null
 +++ b/src/ipa/vfe170/focus_regulator.h
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,132 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Autofocus with phase detection and contrast
@@ -7186,7 +7350,6 @@ index 0000000..a00c13b
 +
 +#pragma once
 +
-+#include <map>
 +#include <optional>
 +
 +#include <libipa/contrast_af.h>
@@ -7238,6 +7401,8 @@ index 0000000..a00c13b
 +		Search,		/* contrast without a reliable phase */
 +	};
 +
++	const char *defocused();
++	void compare(int position);
 +	void begin();
 +	void moveTo(int position);
 +	void finish(int position, bool found);
@@ -7252,6 +7417,9 @@ index 0000000..a00c13b
 +	ValueMonitor sceneMonitor_;
 +	ValueMonitor motionMonitor_;
 +	ValueMonitor defocusMonitor_;
++	ValueMonitor largeDefocusMonitor_;
++	unsigned int sceneFrames_ = 0;
++	double spread_ = 0.0;
 +	bool hasPhase_ = false;
 +
 +	Input input_{};
@@ -7263,6 +7431,7 @@ index 0000000..a00c13b
 +	int position_ = 0;
 +	bool first_ = true;
 +	unsigned int waited_ = 0;
++	unsigned int steadyFrames_ = 0;
 +	unsigned int invalid_ = 0;
 +
 +	/* The pictures of the last frame and of the last focus */
@@ -7278,12 +7447,29 @@ index 0000000..a00c13b
 +	std::vector<int> targets_;
 +
 +	PhaseModel::Range range_{};
-+	std::map<int, double> samples_;
-+	double bestSharpness_ = 0.0;
-+	double lastSharpness_ = 0.0;
++	std::vector<int> places_;
++	std::vector<double> samples_;
++	int direction_ = 1;
++	int end_ = 0;
 +	unsigned int falls_ = 0;
-+	/* Back towards the near end behind the range */
-+	bool backwards_ = false;
++	/* Continuations beyond the range */
++	unsigned int beyond_ = 0;
++
++	/* What the phase told in the last frames of a search */
++	struct PhaseTarget {
++		int position;
++		int defocus;
++		double confidence;
++	};
++	std::vector<PhaseTarget> lastTargets_;
++	/* Offset of the phase to the result of the last search */
++	double reference_ = 0.0;
++	/* Searches in a row the phase does not confirm */
++	unsigned int doubtful_ = 0;
++	/* Frames with a changed picture, less those without */
++	unsigned int changedFrames_ = 0;
++	/* The defocus in the last frames with a high confidence */
++	std::vector<int> steady_;
 +};
 +
 +} /* namespace ipa::vfe170 */
@@ -7451,10 +7637,10 @@ index 0000000..d262bca
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/light_filter.cpp b/src/ipa/vfe170/light_filter.cpp
 new file mode 100644
-index 0000000..2a339ce
+index 0000000..37a1b85
 --- /dev/null
 +++ b/src/ipa/vfe170/light_filter.cpp
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,120 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * The colour of the light over the frames
@@ -7465,7 +7651,6 @@ index 0000000..2a339ce
 +#include <algorithm>
 +#include <cmath>
 +#include <errno.h>
-+#include <numeric>
 +
 +#include <libcamera/base/log.h>
 +
@@ -7483,6 +7668,8 @@ index 0000000..2a339ce
 + * - skip: rows of [from, to, frames], frames without a new estimate by the
 + *   change of the last one in percent, or the mean change of the last five when
 + *   that is larger. Without it every frame gets an estimate.
++ * - history: number of frames the last five estimates have to be in, with fewer
++ *   of them the light counts as changing
 + */
 +int LightFilter::init(const ValueNode &data)
 +{
@@ -7500,21 +7687,28 @@ index 0000000..2a339ce
 +		return -EINVAL;
 +	}
 +
++	const unsigned int history = data["history"].get<uint32_t>(30);
++	if (!history) {
++		LOG(Vfe170LightFilter, Error) << "Invalid history";
++		return -EINVAL;
++	}
++	history_.resize(history);
++
 +	return 0;
 +}
 +
-+void LightFilter::reset()
++void LightFilter::reset(const ColourPoint &start)
 +{
 +	frames_ = 0;
 +	skipped_ = 0;
-+	changes_ = {};
-+	change_ = 0;
-+	last_ = {};
++	std::fill(history_.begin(), history_.end(), Frame{});
++	last_ = start;
 +	target_.reset();
 +}
 +
 +bool LightFilter::due()
 +{
++	history_[frames_ % history_.size()].estimated = !skipped_;
 +	if (!skipped_)
 +		return true;
 +
@@ -7532,9 +7726,19 @@ index 0000000..2a339ce
 +	if (!skip_.empty() && rg != 0.0 && bg != 0.0) {
 +		const double change = 200.0 * std::max(std::abs(now.rg - last_.rg) / rg,
 +						       std::abs(now.bg - last_.bg) / bg);
-+		changes_[change_] = change;
-+		change_ = (change_ + 1) % kHistory;
-+		const double mean = std::accumulate(changes_.begin(), changes_.end(), 0.0) / kHistory;
++		history_[frames_ % history_.size()].change = change;
++
++		double sum = 0.0;
++		unsigned int count = 0;
++		for (std::size_t i = 0; i < history_.size() && count < kEstimates; i++) {
++			const Frame &frame = history_[(frames_ + history_.size() - i) %
++						      history_.size()];
++			if (!frame.estimated)
++				continue;
++			sum += frame.change;
++			count++;
++		}
++		const double mean = count < kEstimates ? 100.0 : sum / kEstimates;
 +		skipped_ = std::max(0.0, interpolate(skip_, std::max(change, mean))[0]);
 +	}
 +
@@ -7559,10 +7763,10 @@ index 0000000..2a339ce
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/light_filter.h b/src/ipa/vfe170/light_filter.h
 new file mode 100644
-index 0000000..92cad0f
+index 0000000..2718792
 --- /dev/null
 +++ b/src/ipa/vfe170/light_filter.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,67 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * The colour of the light over the frames
@@ -7570,7 +7774,6 @@ index 0000000..92cad0f
 +
 +#pragma once
 +
-+#include <array>
 +#include <optional>
 +
 +#include "libcamera/internal/value_node.h"
@@ -7590,7 +7793,8 @@ index 0000000..92cad0f
 +{
 +public:
 +	int init(const ValueNode &data);
-+	void reset();
++	/* Start with this colour */
++	void reset(const ColourPoint &start);
 +
 +	/* To be called once per frame, tells whether to estimate the light */
 +	bool due();
@@ -7605,7 +7809,13 @@ index 0000000..92cad0f
 +	bool valid() const { return target_.has_value(); }
 +
 +private:
-+	static constexpr unsigned int kHistory = 5;
++	static constexpr unsigned int kEstimates = 5;
++
++	struct Frame {
++		bool estimated = false;
++		/* Of its estimate, in percent */
++		double change = 0.0;
++	};
 +
 +	/* Frames to skip by the change in percent */
 +	ValueTable<1> skip_;
@@ -7616,8 +7826,7 @@ index 0000000..92cad0f
 +
 +	unsigned int frames_ = 0;
 +	unsigned int skipped_ = 0;
-+	std::array<double, kHistory> changes_{};
-+	unsigned int change_ = 0;
++	std::vector<Frame> history_;
 +	ColourPoint last_;
 +	std::optional<ColourPoint> target_;
 +};
@@ -7627,10 +7836,10 @@ index 0000000..92cad0f
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/locus_awb.cpp b/src/ipa/vfe170/locus_awb.cpp
 new file mode 100644
-index 0000000..b51de40
+index 0000000..37b62a2
 --- /dev/null
 +++ b/src/ipa/vfe170/locus_awb.cpp
-@@ -0,0 +1,828 @@
+@@ -0,0 +1,953 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * White balance along the locus of the light sources
@@ -7711,13 +7920,80 @@ index 0000000..b51de40
 +	return true;
 +}
 +
-+bool LocusAwb::parseScene(const ValueNode &node)
++std::optional<LocusAwb::Zone::Shape> LocusAwb::parseShape(const ValueNode &node)
 +{
 +	static const std::map<std::string, Zone::Shape> shapes = {
 +		{ "rectangle", Zone::Shape::Rectangle },
 +		{ "triangle", Zone::Shape::Triangle },
 +		{ "ct", Zone::Shape::Temperature },
 +	};
++
++	const auto it = shapes.find(node.get<std::string>(""));
++	if (it == shapes.end())
++		return std::nullopt;
++
++	return it->second;
++}
++
++bool LocusAwb::parseCorners(const ValueNode &node, Zone *zone)
++{
++	const auto shape = parseShape(node["shape"]);
++	if (!shape)
++		return false;
++	zone->shape = *shape;
++
++	if (zone->shape != Zone::Shape::Temperature)
++		return parse(node["corners"], &zone->corners);
++
++	/* The range of temperatures only has two corners */
++	ValueTable<2> range;
++	if (!parse(node["corners"], &range))
++		return false;
++	for (const auto &row : range.rows())
++		zone->corners.add(row.low, row.high, { row.value[0], row.value[1] });
++	return true;
++}
++
++bool LocusAwb::parseMixedLight(const ValueNode &node)
++{
++	for (const ValueNode &z : node["zones"].asList()) {
++		Zone zone;
++		zone.group = z["group"].get<uint32_t>(0);
++		if (zone.group >= kMixedGroups || !parseCorners(z, &zone))
++			return false;
++		mixedZones_.push_back(std::move(zone));
++	}
++
++	auto trigger = [](const ValueNode &n) -> std::optional<unsigned int> {
++		const std::string name = n.get<std::string>("");
++		if (name == "index")
++			return Exclusion::kIndex;
++		if (name == "none")
++			return Exclusion::kNone;
++		const auto group = n.get<uint32_t>();
++		if (!group || *group >= kMixedGroups)
++			return std::nullopt;
++		return *group;
++	};
++
++	for (const ValueNode &e : node["excluded"].asList()) {
++		const auto shape = parseShape(e["shape"]);
++		const auto x = trigger(e["x"]);
++		const auto y = trigger(e["y"]);
++		Exclusion exclusion;
++		if (!shape || !x || !y || !parse(e["corners"], "x", &exclusion.corners))
++			return false;
++		exclusion.shape = *shape;
++		exclusion.x = *x;
++		exclusion.y = *y;
++		exclusions_.push_back(std::move(exclusion));
++	}
++
++	return true;
++}
++
++bool LocusAwb::parseScene(const ValueNode &node)
++{
 +	static const std::map<std::string, Scene::Combine> combines = {
 +		{ "product", Scene::Combine::Product },
 +		{ "mean", Scene::Combine::Mean },
@@ -7738,26 +8014,10 @@ index 0000000..b51de40
 +	scene.reference = node["reference"].get<bool>(true);
 +
 +	for (const ValueNode &z : node["zones"].asList()) {
-+		const auto shape = shapes.find(z["shape"].get<std::string>(""));
 +		Zone zone;
 +		zone.group = z["group"].get<uint32_t>(0);
-+
-+		if (shape == shapes.end() || zone.group >= kZoneGroups)
++		if (zone.group >= kZoneGroups || !parseCorners(z, &zone))
 +			return false;
-+		zone.shape = shape->second;
-+
-+		/* The range of temperatures only has two corners */
-+		if (zone.shape == Zone::Shape::Temperature) {
-+			ValueTable<2> range;
-+			if (!parse(z["corners"], &range))
-+				return false;
-+			for (const auto &row : range.rows())
-+				zone.corners.add(row.low, row.high,
-+						 { row.value[0], row.value[1] });
-+		} else if (!parse(z["corners"], &zone.corners)) {
-+			return false;
-+		}
-+
 +		scene.zones.push_back(std::move(zone));
 +	}
 +
@@ -7904,6 +8164,9 @@ index 0000000..b51de40
 +		if (!parseScene(scene))
 +			return invalid("scenes");
 +	}
++
++	if (data.contains("mixedLight") && !parseMixedLight(data["mixedLight"]))
++		return invalid("mixedLight");
 +
 +	if (!scenes_.empty()) {
 +		const ValueNode &decision = data["decision"];
@@ -8067,32 +8330,29 @@ index 0000000..b51de40
 + * Scenes
 + */
 +
-+/* All pairs of values get the factor of the module, those of temperatures too */
-+std::array<double, 6> LocusAwb::corners(const Scene &scene, const Zone &zone, double index) const
++/* All pairs of values get the factor of the module */
++std::array<double, 6> LocusAwb::scaleCorners(const std::array<double, 6> &corners) const
 +{
-+	std::array<double, 6> v = interpolate(zone.corners, index);
-+
-+	if (scene.reference) {
-+		for (unsigned int i = 0; i < v.size(); i += 2) {
-+			v[i] *= factor_.rg;
-+			v[i + 1] *= factor_.bg;
-+		}
++	std::array<double, 6> v = corners;
++	for (unsigned int i = 0; i < v.size(); i += 2) {
++		v[i] *= factor_.rg;
++		v[i + 1] *= factor_.bg;
 +	}
 +
 +	return v;
 +}
 +
-+bool LocusAwb::inside(const Zone &zone, const std::array<double, 6> &corners,
-+		      const ColourPoint &region, double kelvin) const
++bool LocusAwb::inside(Zone::Shape shape, const std::array<double, 6> &corners,
++		      const ColourPoint &region, double kelvin)
 +{
-+	if (zone.shape == Zone::Shape::Temperature)
++	if (shape == Zone::Shape::Temperature)
 +		return kelvin >= corners[0] && kelvin <= corners[1];
 +
 +	const ColourPoint a{ corners[0], corners[1] };
 +	const ColourPoint b{ corners[2], corners[3] };
 +
 +	/* The upper left and the lower right corner */
-+	if (zone.shape == Zone::Shape::Rectangle)
++	if (shape == Zone::Shape::Rectangle)
 +		return region.rg >= a.rg && region.rg <= b.rg &&
 +		       region.bg <= a.bg && region.bg >= b.bg;
 +
@@ -8109,14 +8369,78 @@ index 0000000..b51de40
 +	return u > 0.0 && v > 0.0 && u + v < 1.0;
 +}
 +
++/*
++ * The regions a light of its own shines on do not tell the main one. The zones
++ * they lie in depend on the shares of the regions in other zones in the last
++ * estimate. All but the ranges of temperatures also take the regions that do not
++ * count.
++ */
++std::vector<ColourPoint> LocusAwb::exclude(std::span<const ColourPoint> regions,
++					   std::span<const ColourPoint> unusable,
++					   unsigned int count, double index,
++					   const MixedCounts &last, MixedCounts *counts) const
++{
++	auto corners = [&](Zone::Shape shape, const std::array<double, 6> &v) {
++		return shape == Zone::Shape::Temperature ? v : scaleCorners(v);
++	};
++
++	std::vector<std::array<double, 6>> zones;
++	for (const Zone &zone : mixedZones_)
++		zones.push_back(corners(zone.shape, interpolate(zone.corners, index)));
++
++	*counts = {};
++	auto countRegion = [&](const ColourPoint &region, bool usable) {
++		const double kelvin = temperature(region).kelvin;
++		std::array<bool, kMixedGroups> member{};
++		for (std::size_t z = 0; z < zones.size(); z++) {
++			const Zone &zone = mixedZones_[z];
++			if ((usable || zone.shape != Zone::Shape::Temperature) &&
++			    inside(zone.shape, zones[z], region, kelvin))
++				member[zone.group] = true;
++		}
++		for (unsigned int g = 0; g < kMixedGroups; g++)
++			(*counts)[g] += member[g];
++	};
++
++	for (const ColourPoint &region : regions)
++		countRegion(region, true);
++	for (const ColourPoint &region : unusable)
++		countRegion(region, false);
++
++	auto value = [&](unsigned int trigger) {
++		return trigger == Exclusion::kIndex  ? index
++		       : trigger == Exclusion::kNone ? 1.0
++						     : static_cast<double>(last[trigger]) / count;
++	};
++
++	std::vector<std::array<double, 6>> excluded;
++	for (const Exclusion &e : exclusions_)
++		excluded.push_back(corners(e.shape, interpolate(e.corners, value(e.x), value(e.y))));
++
++	std::vector<ColourPoint> result;
++	for (const ColourPoint &region : regions) {
++		const double kelvin = temperature(region).kelvin;
++		bool out = false;
++		for (std::size_t i = 0; i < excluded.size() && !out; i++)
++			out = inside(exclusions_[i].shape, excluded[i], region, kelvin);
++		if (!out)
++			result.push_back(region);
++	}
++
++	return result;
++}
++
 +LocusAwb::SceneResult LocusAwb::evaluate(const Scene &scene,
 +					 std::span<const ColourPoint> regions,
 +					 std::span<const RegionState> states,
 +					 unsigned int total, Triggers &t) const
 +{
 +	std::vector<std::array<double, 6>> corners;
-+	for (const Zone &zone : scene.zones)
-+		corners.push_back(this->corners(scene, zone, t[Index]));
++	/* Those of temperatures get the factor of the module as well */
++	for (const Zone &zone : scene.zones) {
++		const auto v = interpolate(zone.corners, t[Index]);
++		corners.push_back(scene.reference ? scaleCorners(v) : v);
++	}
 +
 +	std::array<ColourPoint, kZoneGroups> mean{};
 +	std::array<unsigned int, kZoneGroups> count{};
@@ -8132,7 +8456,7 @@ index 0000000..b51de40
 +			if (zone.shape == Zone::Shape::Temperature && !states[i].used)
 +				continue;
 +			bool &m = member[zone.group];
-+			m = m || inside(zone, corners[z], regions[i], states[i].kelvin);
++			m = m || inside(zone.shape, corners[z], regions[i], states[i].kelvin);
 +		}
 +		for (unsigned int g = 0; g < kZoneGroups; g++) {
 +			if (!member[g])
@@ -8216,13 +8540,23 @@ index 0000000..b51de40
 + * \param[in] regions The regions that are neither too dark nor saturated
 + * \param[in] count The number of all regions
 + * \param[in] index The exposure index
++ * \param[in] unusable The regions that are too dark or saturated, as far as they
++ * have got a colour
++ * \param[in] mixed What the last estimate told about mixed light
 + */
 +LocusAwb::Result LocusAwb::estimate(std::span<const ColourPoint> regions, unsigned int count,
-+				    double index) const
++				    double index, std::span<const ColourPoint> unusable,
++				    const MixedCounts &mixed) const
 +{
 +	Result result{};
 +	if (!count)
 +		return result;
++
++	std::vector<ColourPoint> remaining;
++	if (!exclusions_.empty()) {
++		remaining = exclude(regions, unusable, count, index, mixed, &result.mixed);
++		regions = remaining;
++	}
 +
 +	std::vector<RegionState> states(regions.size());
 +	double total = 0.0;
@@ -8461,10 +8795,10 @@ index 0000000..b51de40
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/locus_awb.h b/src/ipa/vfe170/locus_awb.h
 new file mode 100644
-index 0000000..687e970
+index 0000000..924ce03
 --- /dev/null
 +++ b/src/ipa/vfe170/locus_awb.h
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,243 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * White balance along the locus of the light sources
@@ -8517,6 +8851,10 @@ index 0000000..687e970
 +		ColourPoint point;
 +	};
 +
++	/* Number of the regions in the zones that tell a mixed light */
++	static constexpr unsigned int kMixedGroups = 10;
++	using MixedCounts = std::array<unsigned int, kMixedGroups>;
++
 +	struct Result {
 +		ColourPoint average;
 +		/* Weight of all regions divided by their number */
@@ -8527,12 +8865,15 @@ index 0000000..687e970
 +		std::optional<ColourPoint> point;
 +		/* Not only a point without any confidence */
 +		bool trusted;
++		/* For the next estimate */
++		MixedCounts mixed;
 +	};
 +
 +	int init(const ValueNode &data);
 +
 +	Result estimate(std::span<const ColourPoint> regions, unsigned int count,
-+			double index) const;
++			double index, std::span<const ColourPoint> unusable = {},
++			const MixedCounts &mixed = {}) const;
 +	Temperature temperature(const ColourPoint &point) const;
 +	/* The point of the locus at a colour temperature */
 +	ColourPoint pointAt(double kelvin) const;
@@ -8599,6 +8940,17 @@ index 0000000..687e970
 +		ValueTable<6> corners;
 +	};
 +
++	struct Exclusion {
++		static constexpr unsigned int kIndex = kMixedGroups;
++		static constexpr unsigned int kNone = kMixedGroups + 1;
++
++		Zone::Shape shape;
++		/* A group, or one of the above */
++		unsigned int x;
++		unsigned int y;
++		RangeTable<ValueTable<6>> corners;
++	};
++
 +	struct Condition {
 +		double weight;
 +		TriggerTable<1> table;
@@ -8646,15 +8998,22 @@ index 0000000..687e970
 +	template<std::size_t N>
 +	static bool parseTriggerTable(const ValueNode &node, TriggerTable<N> *table);
 +	static bool parsePoint(const ValueNode &node, ColourPoint *point);
++	static std::optional<Zone::Shape> parseShape(const ValueNode &node);
++	static bool parseCorners(const ValueNode &node, Zone *zone);
++	bool parseMixedLight(const ValueNode &node);
 +	bool parseScene(const ValueNode &node);
 +	bool parseFineTuning(const ValueNode &node);
 +
 +	double illuminantWeight(double index, double kelvin) const;
 +	double distanceWeight(double index, const Temperature &t) const;
 +	double specialWeight(double index, const ColourPoint &region) const;
-+	std::array<double, 6> corners(const Scene &scene, const Zone &zone, double index) const;
-+	bool inside(const Zone &zone, const std::array<double, 6> &corners,
-+		    const ColourPoint &region, double kelvin) const;
++	std::array<double, 6> scaleCorners(const std::array<double, 6> &corners) const;
++	std::vector<ColourPoint> exclude(std::span<const ColourPoint> regions,
++					 std::span<const ColourPoint> unusable,
++					 unsigned int count, double index,
++					 const MixedCounts &last, MixedCounts *counts) const;
++	static bool inside(Zone::Shape shape, const std::array<double, 6> &corners,
++			   const ColourPoint &region, double kelvin);
 +	SceneResult evaluate(const Scene &scene, std::span<const ColourPoint> regions,
 +			     std::span<const RegionState> states, unsigned int total,
 +			     Triggers &triggers) const;
@@ -8668,6 +9027,8 @@ index 0000000..687e970
 +	std::vector<SpecialPoint> special_;
 +	std::vector<Condition> confidence_;
 +	std::vector<Scene> scenes_;
++	std::vector<Zone> mixedZones_;
++	std::vector<Exclusion> exclusions_;
 +	ValueTable<1> decisionConfidence_;
 +	ValueTable<1> decisionRank_;
 +	ValueTable<1> decisionAverage_;
@@ -10470,10 +10831,10 @@ index 0df0de0..84b7dbf 100644
  subdir('py')
 diff --git a/test/vfe170/focus.cpp b/test/vfe170/focus.cpp
 new file mode 100644
-index 0000000..41212df
+index 0000000..56215de
 --- /dev/null
 +++ b/test/vfe170/focus.cpp
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,246 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * vfe170 IPA: focus with phase detection and with contrast alone
@@ -10633,7 +10994,17 @@ index 0000000..41212df
 +		CHECK(!isp_.init());
 +		isp_.scene.phase = 40;
 +		CHECK(!isp_.configure(StreamUsePreview, { 2592, 1940 }));
++		/* No search in a dark picture without a phase: the exposure comes first */
++		isp_.scene.light = { 3.0, 6.0, 4.0 };
++		isp_.scene.confidence = 0;
 +		CHECK(!isp_.start());
++		const unsigned int still = isp_.lensMoves;
++		unsigned int dark = 1;
++		while (isp_.run().get(controls::AeState) != controls::AeStateConverged && dark < 30)
++			dark++;
++		std::cout << "exposure settled after " << dark << " frames" << std::endl;
++		CHECK(dark > 2 && dark < 30 && isp_.lensMoves == still);
++		isp_.scene.confidence = 400;
 +
 +		const unsigned int first = until(controls::AfStateFocused);
 +		std::cout << "first focus after " << first << " frames at " << isp_.lensPosition << std::endl;
@@ -10649,6 +11020,16 @@ index 0000000..41212df
 +		for (unsigned int i = 0; i < 100; i++)
 +			isp_.run();
 +		CHECK(isp_.lensMoves == moves);
++
++		/* Neither does a phase that does not agree with the contrast */
++		isp_.scene.phaseOffset = 30;
++		if (follow(450, 60))
++			return TestFail;
++		const unsigned int settled = isp_.lensMoves;
++		for (unsigned int i = 0; i < 100; i++)
++			isp_.run();
++		CHECK(isp_.lensMoves == settled);
++		isp_.scene.phaseOffset = 0;
 +
 +		/* The factor of the phase differs from the calibration */
 +		for (double factor : { 0.6, 1.5 }) {
@@ -10702,10 +11083,10 @@ index 0000000..41212df
 +}
 diff --git a/test/vfe170/focus.yaml b/test/vfe170/focus.yaml
 new file mode 100644
-index 0000000..da2ea2f
+index 0000000..bd14101
 --- /dev/null
 +++ b/test/vfe170/focus.yaml
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,64 @@
 +# SPDX-License-Identifier: CC0-1.0
 +%YAML 1.1
 +---
@@ -10766,13 +11147,16 @@ index 0000000..da2ea2f
 +        scene: { threshold: 8, count: 3, wait: 2, median: 3, mean: 3 }
 +        motion: { threshold: 1.5, count: 2, wait: 2, median: 3, mean: 2 }
 +        defocus: { threshold: 9, count: 2, wait: 2, median: 3, mean: 2 }
++        largeDefocus: { threshold: 25, count: 1, wait: 2, median: 1, mean: 2 }
++        sceneFrames: 1
++        spread: 15
 +...
 diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
 new file mode 100644
-index 0000000..504d293
+index 0000000..d352afb
 --- /dev/null
 +++ b/test/vfe170/isp.h
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,420 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * A sensor with a lens and the ISP, as far as the IPA sees them
@@ -10826,6 +11210,8 @@ index 0000000..504d293
 +		double lens = 600.0;
 +		/* Units of the lens for a phase difference of one pixel, 0 without phase */
 +		double phase = 0.0;
++		/* Distance of the phase zero from the sharpest image */
++		double phaseOffset = 0.0;
 +		/* Confidence of the phase as the sensor tells it */
 +		unsigned int confidence = 400;
 +		/* Relative light at a position (0 to 1) */
@@ -11098,7 +11484,8 @@ index 0000000..504d293
 +	/* As the IMX519 sends it: bytes in 10 bit pixels, a header of 10 bytes */
 +	void fillPhase()
 +	{
-+		const int difference = std::clamp<int>(std::lround((lensPosition - scene.lens) /
++		const int difference = std::clamp<int>(std::lround((lensPosition - scene.lens -
++								    scene.phaseOffset) /
 +								   scene.phase * 16),
 +						       -1024, 1023);
 +		uint8_t *line = data(kPhaseId);
@@ -11192,10 +11579,10 @@ index 0000000..504d293
 +};
 diff --git a/test/vfe170/light.cpp b/test/vfe170/light.cpp
 new file mode 100644
-index 0000000..2e5abb0
+index 0000000..fb04485
 --- /dev/null
 +++ b/test/vfe170/light.cpp
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,144 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * vfe170 IPA: colour of the light and its course over the frames
@@ -11266,6 +11653,15 @@ index 0000000..2e5abb0
 +		CHECK(near(result.weight, 0.25));
 +		CHECK(!awb.estimate({}, 4, 100).point);
 +
++		/* Regions of a second light, once the last estimate told about it */
++		const std::vector<ColourPoint> mixed{ { 0.6, 0.6 }, { 0.6, 0.6 }, { 0.8, 0.4 } };
++		const std::vector<ColourPoint> unusable{ { 0.4, 0.8 }, { 0.6, 0.6 } };
++		const auto first = awb.estimate(mixed, 5, 100, unusable);
++		CHECK(first.point && near(first.point->rg, 2.0 / 3));
++		CHECK(first.mixed[1] == 3 && first.mixed[2] == 0);
++		const auto second = awb.estimate(mixed, 5, 100, unusable, first.mixed);
++		CHECK(second.point && near(second.point->rg, 0.6) && near(second.weight, 0.4));
++
 +		return TestPass;
 +	}
 +
@@ -11273,18 +11669,19 @@ index 0000000..2e5abb0
 +	{
 +		LightFilter filter;
 +		CHECK(!filter.init(data));
++		filter.reset({ 1.0, 1.0 });
 +
-+		/* Nothing seen so far, the colour stays and every frame is due */
++		/* Nothing seen so far, the colour stays. That is a change, one frame is left out. */
 +		ColourPoint q{ 1.0, 1.0 };
++		CHECK(filter.due());
++		filter.set(std::nullopt);
 +		for (unsigned int i = 0; i < 2; i++) {
-+			CHECK(filter.due());
-+			filter.set(std::nullopt);
 +			q = filter.next(q);
 +			CHECK(near(q.rg, 1.0) && !filter.valid());
++			CHECK(filter.due() == (i == 1));
 +		}
 +
 +		/* The first estimate, then a steady light */
-+		CHECK(filter.due());
 +		filter.set(ColourPoint{ 0.5, 0.5 });
 +		q = filter.next(q);
 +		CHECK(near(q.rg, 0.75) && filter.valid());
@@ -11332,10 +11729,10 @@ index 0000000..2e5abb0
 +}
 diff --git a/test/vfe170/light.yaml b/test/vfe170/light.yaml
 new file mode 100644
-index 0000000..66bf5ce
+index 0000000..e192364
 --- /dev/null
 +++ b/test/vfe170/light.yaml
-@@ -0,0 +1,14 @@
+@@ -0,0 +1,24 @@
 +# SPDX-License-Identifier: CC0-1.0
 +%YAML 1.1
 +---
@@ -11347,6 +11744,16 @@ index 0000000..66bf5ce
 +  - index: [ 0, 1000 ]
 +    temperatures:
 +      - { ct: [ 1000, 9000 ], rows: [ [ -9, -0.1, 0 ], [ -0.05, 0.05, 1 ], [ 0.1, 9, 0 ] ] }
++mixedLight:
++  zones:
++    - { group: 1, shape: rectangle, corners: [ [ 0, 1000, 0.5, 0.7, 0.65, 0.5, 0, 0 ] ] }
++    - { group: 2, shape: ct, corners: [ [ 0, 1000, 7000, 9000 ] ] }
++  excluded:
++    - shape: rectangle
++      x: index
++      y: 1
++      corners:
++        - { x: [ 0, 1000 ], rows: [ [ 0, 0.2, 0, 0, 0, 0, 0, 0 ], [ 0.4, 1, 0.75, 0.5, 0.9, 0.3, 0, 0 ] ] }
 +speed: [ 0.5, 4, 0.25 ]
 +skip: [ [ 0, 2, 3 ], [ 4, 100, 1 ] ]
 +...
