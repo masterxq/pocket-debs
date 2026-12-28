@@ -1,0 +1,190 @@
+From: pocket-debs
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Interpolate the lens shading with cubic curves
+Description:
+ The nodes of the ISP do not lie at those of the tables. Straight lines between
+ them give too much gain, by up to 0.3 %. Take the tables for the full size of
+ the sensor up to the last pixel, go on beyond the edge for the outer nodes, and
+ limit the gain to the range of 1 to 7.9 once the tables are mixed.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/src/ipa/vfe170/algorithms/lens_shading.cpp b/src/ipa/vfe170/algorithms/lens_shading.cpp
+index f614f8c..85e73a5 100644
+--- a/src/ipa/vfe170/algorithms/lens_shading.cpp
++++ b/src/ipa/vfe170/algorithms/lens_shading.cpp
+@@ -34,6 +34,9 @@ namespace ipa::vfe170::algorithms {
+ 
+ namespace {
+ 
++constexpr double kMinGain = 1.0;
++constexpr double kMaxGain = 7.9;
++
+ unsigned int divRoundUp(unsigned int a, unsigned int b)
+ {
+ 	return (a + b - 1) / b;
+@@ -70,50 +73,75 @@ LensShading::Cells LensShading::cells(const Size &size)
+ }
+ 
+ LensShading::Table LensShading::resample(const Table &table, const Size &size,
+-					 const std::array<double, 4> &region)
++					 const Size &full, int left, int top)
+ {
++	/* The table goes on straight by a node on each side */
++	static constexpr int kWidth = VFE170_LSC_COLUMNS + 2;
++	static constexpr int kHeight = VFE170_LSC_ROWS + 2;
+ 	const Cells cell = cells(size);
+-	const int w = size.width / 2;
+-	const int h = size.height / 2;
+ 
+ 	struct Position {
+-		unsigned int index;
++		int index;
+ 		double share;
+ 	};
+ 
+-	/* The outer nodes lie outside of the image, the last cell goes on there */
+-	auto position = [](int pixel, int length, double start, double end, unsigned int count) {
+-		const double p = (start + static_cast<double>(pixel) / length * (end - start)) *
+-				 (count - 1);
+-		const int i = std::clamp<int>(std::floor(p), 0, count - 2);
+-		return Position{ static_cast<unsigned int>(i), p - i };
++	/* The outer nodes lie outside of the image */
++	auto position = [](int node, int width, int length, int fullLength, int offset, int count) {
++		const double pitch = (fullLength / 2 - 1.0) / (count - 1);
++		const int start = ((count - 1) * width - length / 2 + 1) / 2;
++		const double p = (node * width - start + offset / 2 + pitch) / pitch;
++		const int i = std::clamp<int>(std::floor(p), 0, count);
++		return Position{ i, p - i };
+ 	};
+ 
+-	std::array<Position, VFE170_LSC_COLUMNS> columns;
+-	const int left = ((VFE170_LSC_COLUMNS - 1) * static_cast<int>(cell.width) - w + 1) / 2;
+-	for (unsigned int i = 0; i < columns.size(); i++)
+-		columns[i] = position(static_cast<int>(i * cell.width) - left, w,
+-				      region[0], region[2], VFE170_LSC_COLUMNS);
+-
+-	std::array<Position, VFE170_LSC_ROWS> rows;
+-	const int top = ((VFE170_LSC_ROWS - 1) * static_cast<int>(cell.height) - h + 1) / 2;
+-	for (unsigned int i = 0; i < rows.size(); i++)
+-		rows[i] = position(static_cast<int>(i * cell.height) - top, h,
+-				   region[1], region[3], VFE170_LSC_ROWS);
++	auto cubic = [](double t) {
++		return std::array<double, 4>{ (2 * t * t - t * t * t - t) / 2,
++					      (3 * t * t * t - 5 * t * t + 2) / 2,
++					      (4 * t * t - 3 * t * t * t + t) / 2,
++					      (t * t * t - t * t) / 2 };
++	};
+ 
+ 	Table result;
+ 	for (unsigned int c = 0; c < VFE170_NUM_CH; c++) {
+-		for (unsigned int y = 0; y < VFE170_LSC_ROWS; y++) {
+-			const double *a = &table[c][rows[y].index * VFE170_LSC_COLUMNS];
+-			const double *b = a + VFE170_LSC_COLUMNS;
+-			const double v = rows[y].share;
+-
+-			for (unsigned int x = 0; x < VFE170_LSC_COLUMNS; x++) {
+-				const unsigned int i = columns[x].index;
+-				const double u = columns[x].share;
+-				result[c][y * VFE170_LSC_COLUMNS + x] =
+-					(a[i] * (1 - u) + a[i + 1] * u) * (1 - v) +
+-					(b[i] * (1 - u) + b[i + 1] * u) * v;
++		std::array<std::array<double, kWidth>, kHeight> wide;
++		auto at = [&](int row, int column) {
++			return table[c][row * VFE170_LSC_COLUMNS + column];
++		};
++		for (int y = 0; y < kHeight; y++) {
++			for (int x = 0; x < kWidth; x++) {
++				const int row = std::clamp<int>(y - 1, 0, VFE170_LSC_ROWS - 1);
++				const int column = std::clamp<int>(x - 1, 0, VFE170_LSC_COLUMNS - 1);
++				/* The edge itself and its mirrored neighbour */
++				wide[y][x] = 2 * at(row, column) - at(2 * row - (y - 1), 2 * column - (x - 1));
++			}
++		}
++
++		for (int y = 0; y < static_cast<int>(VFE170_LSC_ROWS); y++) {
++			const Position v = position(y, cell.height, size.height, full.height, top,
++						    VFE170_LSC_ROWS);
++			for (int x = 0; x < static_cast<int>(VFE170_LSC_COLUMNS); x++) {
++				const Position u = position(x, cell.width, size.width, full.width, left,
++							    VFE170_LSC_COLUMNS);
++				double gain = 0.0;
++
++				if (x == 0 || x == VFE170_LSC_COLUMNS - 1 ||
++				    y == 0 || y == VFE170_LSC_ROWS - 1) {
++					const auto &a = wide[v.index];
++					const auto &b = wide[v.index + 1];
++					gain = (a[u.index] * (1 - u.share) + a[u.index + 1] * u.share) * (1 - v.share) +
++					       (b[u.index] * (1 - u.share) + b[u.index + 1] * u.share) * v.share;
++				} else {
++					const auto wx = cubic(u.share);
++					const auto wy = cubic(v.share);
++					for (int m = 0; m < 4; m++) {
++						const auto &row = wide[std::clamp(v.index - 1 + m, 0, kHeight - 1)];
++						for (int n = 0; n < 4; n++)
++							gain += wy[m] * wx[n] *
++								row[std::clamp(u.index - 1 + n, 0, kWidth - 1)];
++					}
++				}
++
++				result[c][y * VFE170_LSC_COLUMNS + x] = gain;
+ 			}
+ 		}
+ 	}
+@@ -208,15 +236,19 @@ int LensShading::configure(IPAContext &context,
+ 		return 0;
+ 	}
+ 
+-	std::array<double, 4> region{ 0.0, 0.0, 1.0, 1.0 };
+-	if (!active.isNull() && !crop.isNull())
+-		region = { static_cast<double>(crop.x - active.x) / active.width,
+-			   static_cast<double>(crop.y - active.y) / active.height,
+-			   static_cast<double>(crop.x - active.x + static_cast<int>(crop.width)) / active.width,
+-			   static_cast<double>(crop.y - active.y + static_cast<int>(crop.height)) / active.height };
++	/* The whole sensor in pixels of the mode, they may be binned */
++	Size full = size;
++	int left = 0;
++	int top = 0;
++	if (!active.isNull() && !crop.isNull()) {
++		full = Size(active.width * size.width / crop.width,
++			    active.height * size.height / crop.height);
++		left = (crop.x - active.x) * static_cast<int>(size.width) / static_cast<int>(crop.width);
++		top = (crop.y - active.y) * static_cast<int>(size.height) / static_cast<int>(crop.height);
++	}
+ 
+ 	for (const Table &table : tables_)
+-		nodes_.push_back(resample(table, size, region));
++		nodes_.push_back(resample(table, size, full, left, top));
+ 
+ 	return 0;
+ }
+@@ -242,7 +274,7 @@ void LensShading::prepare(IPAContext &context, [[maybe_unused]] const uint32_t f
+ 	for (unsigned int c = 0; c < VFE170_NUM_CH; c++) {
+ 		for (unsigned int i = 0; i < kNodes; i++)
+ 			block.gain[c][i / VFE170_LSC_COLUMNS][i % VFE170_LSC_COLUMNS] =
+-				std::lround(std::clamp(gains[c][i] * 1024, 0.0, 8191.0));
++				std::lround(std::clamp(gains[c][i], kMinGain, kMaxGain) * 1024);
+ 	}
+ 
+ 	sender_.send(params, block);
+diff --git a/src/ipa/vfe170/algorithms/lens_shading.h b/src/ipa/vfe170/algorithms/lens_shading.h
+index 613f645..6ee7f8a 100644
+--- a/src/ipa/vfe170/algorithms/lens_shading.h
++++ b/src/ipa/vfe170/algorithms/lens_shading.h
+@@ -32,9 +32,12 @@ public:
+ 	};
+ 
+ 	static Cells cells(const Size &size);
+-	/* @table from the part @region of its area to the nodes of the ISP */
+-	static Table resample(const Table &table, const Size &size,
+-			      const std::array<double, 4> &region);
++	/*
++	 * @table to the nodes of the ISP for an image of @size. It covers @full, the
++	 * image begins at @left and @top there, all in pixels of the image.
++	 */
++	static Table resample(const Table &table, const Size &size, const Size &full,
++			      int left, int top);
+ 
+ 	int init(IPAContext &context, const ValueNode &tuningData) override;
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
