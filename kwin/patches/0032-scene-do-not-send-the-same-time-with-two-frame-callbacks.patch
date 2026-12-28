@@ -1,0 +1,324 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 13:30:00 +0100
+Subject: [PATCH] scene: don't send the same time with two frame callbacks
+Description:
+ Frame callbacks get the time of the last page flip that was reported. If
+ a frame is composited while the page flip of the previous one is still
+ pending, that time hasn't changed and two callbacks get the same time.
+ Firefox drops a callback that has the same time as the previous one and
+ skips a frame.
+ .
+ Send the vblank before the one the frame is targeted at if it's newer
+ than the last page flip. If the previous page flip was reported already,
+ the time stays the same.
+ .
+ Windows that are hidden but rendered offscreen got the current time,
+ which can be older than the time sent before they were hidden, or newer
+ than the one sent when they are shown again. Determine it the same way.
+Author: masterxq <masterxq@users.noreply.github.com>
+Forwarded: no
+License: GPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/autotests/integration/CMakeLists.txt b/autotests/integration/CMakeLists.txt
+index 4d57f22f7..88bac623d 100644
+--- a/autotests/integration/CMakeLists.txt
++++ b/autotests/integration/CMakeLists.txt
+@@ -165,6 +165,7 @@ integrationTest(NAME testColorManagement SRCS test_colormanagement.cpp)
+ integrationTest(NAME testAlphaModifier SRCS alpha_modifier_test.cpp)
+ integrationTest(NAME testKeyboardInput SRCS keyboard_input_test.cpp)
+ integrationTest(NAME testFifo SRCS test_fifo.cpp PROPERTIES RUN_SERIAL TRUE)
++integrationTest(NAME testFrameCallback SRCS frame_callback_test.cpp PROPERTIES RUN_SERIAL TRUE)
+ integrationTest(NAME testMouseKeys SRCS mouse_keys_test.cpp)
+ integrationTest(NAME testXdgSession SRCS xdgsession_test.cpp)
+ integrationTest(NAME testDnd SRCS dnd_test.cpp)
+diff --git a/autotests/integration/frame_callback_test.cpp b/autotests/integration/frame_callback_test.cpp
+new file mode 100644
+index 000000000..f3df8b087
+--- /dev/null
++++ b/autotests/integration/frame_callback_test.cpp
+@@ -0,0 +1,240 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: GPL-2.0-or-later
++*/
++
++#include "kwin_wayland_test.h"
++
++#include "core/backendoutput.h"
++#include "core/outputbackend.h"
++#include "core/renderloop.h"
++#include "wayland_server.h"
++#include "window.h"
++#include "workspace.h"
++
++#include <KWayland/Client/surface.h>
++
++#include <wayland-client-protocol.h>
++
++using namespace std::chrono_literals;
++
++namespace KWin
++{
++
++/**
++ * Commits a new frame on every frame callback and collects the times of the callbacks.
++ */
++class AnimatedSurface : public QObject
++{
++    Q_OBJECT
++
++public:
++    struct Callback
++    {
++        std::chrono::milliseconds time;
++        std::chrono::milliseconds committed;
++        std::chrono::milliseconds received;
++    };
++
++    explicit AnimatedSurface(KWayland::Client::Surface *surface)
++        : m_surface(surface)
++    {
++    }
++
++    ~AnimatedSurface() override
++    {
++        if (m_callback) {
++            wl_callback_destroy(m_callback);
++        }
++    }
++
++    void commit()
++    {
++        m_committed = now();
++        m_callback = wl_surface_frame(*m_surface);
++        wl_callback_add_listener(m_callback, &s_listener, this);
++        m_surface->damage(QRect(0, 0, 100, 50));
++        m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
++    }
++
++    QList<Callback> callbacks;
++    bool animate = true;
++
++Q_SIGNALS:
++    void frameCallback();
++
++private:
++    static std::chrono::milliseconds now()
++    {
++        return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch());
++    }
++
++    static void done(void *data, wl_callback *callback, uint32_t time)
++    {
++        auto self = static_cast<AnimatedSurface *>(data);
++        wl_callback_destroy(callback);
++        self->m_callback = nullptr;
++        const auto received = now();
++        // the time is sent with 32 bits
++        const int32_t offset = time - uint32_t(received.count());
++        self->callbacks.push_back(Callback{
++            .time = received + std::chrono::milliseconds(offset),
++            .committed = self->m_committed,
++            .received = received,
++        });
++        if (self->animate) {
++            self->commit();
++        }
++        Q_EMIT self->frameCallback();
++    }
++    static constexpr wl_callback_listener s_listener{
++        .done = done,
++    };
++
++    KWayland::Client::Surface *const m_surface;
++    wl_callback *m_callback = nullptr;
++    std::chrono::milliseconds m_committed;
++};
++
++class FrameCallbackTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void initTestCase();
++    void init();
++    void cleanup();
++
++    void testTime_data();
++    void testTime();
++    void testTimeAfterIdle();
++    void testTimeWhenHidden_data();
++    void testTimeWhenHidden();
++};
++
++void FrameCallbackTest::initTestCase()
++{
++    qRegisterMetaType<Window *>();
++
++    QVERIFY(waylandServer()->init(qAppName()));
++    kwinApp()->start();
++}
++
++void FrameCallbackTest::init()
++{
++    Test::setOutputConfig({Rect(0, 0, 1280, 1024)});
++    QVERIFY(Test::setupWaylandConnection());
++}
++
++void FrameCallbackTest::cleanup()
++{
++    Test::destroyWaylandConnection();
++}
++
++static RenderLoop *renderLoop()
++{
++    return kwinApp()->outputBackend()->outputs().front()->renderLoop();
++}
++
++void FrameCallbackTest::testTime_data()
++{
++    QTest::addColumn<int>("maxPendingFrames");
++    QTest::addColumn<std::chrono::nanoseconds>("safetyMargin");
++
++    QTest::addRow("page flip completed") << 1 << std::chrono::nanoseconds(3ms);
++    // With two refresh cycles, compositing starts right at the page flip of the previous frame. Some of the
++    // frames are composited before it's completed.
++    QTest::addRow("page flip pending") << 2 << std::chrono::nanoseconds(34ms);
++}
++
++void FrameCallbackTest::testTime()
++{
++    // This test verifies that the time of frame callbacks always advances, also if a frame is composited
++    // while the page flip of the previous one is still pending.
++    QFETCH(int, maxPendingFrames);
++    QFETCH(std::chrono::nanoseconds, safetyMargin);
++    renderLoop()->setMaxPendingFrameCount(maxPendingFrames);
++    renderLoop()->setPresentationSafetyMargin(safetyMargin);
++
++    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
++    std::unique_ptr<Test::XdgToplevel> shellSurface(Test::createXdgToplevelSurface(surface.get()));
++    QVERIFY(Test::renderAndWaitForShown(surface.get(), QSize(100, 50), Qt::blue));
++
++    AnimatedSurface animation(surface.get());
++    QSignalSpy frameCallbackSpy(&animation, &AnimatedSurface::frameCallback);
++    animation.commit();
++    while (animation.callbacks.size() < 60) {
++        QVERIFY(frameCallbackSpy.wait());
++    }
++
++    for (int i = 1; i < animation.callbacks.size(); i++) {
++        const auto &callback = animation.callbacks[i];
++        QCOMPARE_GT(callback.time, animation.callbacks[i - 1].time);
++        // at most one refresh cycle ahead, plus 1ms because the timer that starts compositing has ms precision
++        QCOMPARE_LE(callback.time, callback.received + 18ms);
++    }
++}
++
++void FrameCallbackTest::testTimeAfterIdle()
++{
++    // This test verifies that the first frame callback after a pause doesn't have the time of the last
++    // page flip before the pause.
++    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
++    std::unique_ptr<Test::XdgToplevel> shellSurface(Test::createXdgToplevelSurface(surface.get()));
++    QVERIFY(Test::renderAndWaitForShown(surface.get(), QSize(100, 50), Qt::blue));
++
++    AnimatedSurface animation(surface.get());
++    animation.animate = false;
++    QSignalSpy frameCallbackSpy(&animation, &AnimatedSurface::frameCallback);
++    animation.commit();
++    QVERIFY(frameCallbackSpy.wait());
++
++    QTest::qWait(500);
++    animation.commit();
++    QVERIFY(frameCallbackSpy.wait());
++    // the vblank before the commit at the earliest
++    QCOMPARE_GE(animation.callbacks.back().time, animation.callbacks.back().committed - 18ms);
++}
++
++void FrameCallbackTest::testTimeWhenHidden_data()
++{
++    testTime_data();
++}
++
++void FrameCallbackTest::testTimeWhenHidden()
++{
++    // This test verifies that the time doesn't go back when a window gets hidden and its frame callbacks
++    // aren't sent by the scene anymore, or when it's shown again.
++    QFETCH(int, maxPendingFrames);
++    QFETCH(std::chrono::nanoseconds, safetyMargin);
++    renderLoop()->setMaxPendingFrameCount(maxPendingFrames);
++    renderLoop()->setPresentationSafetyMargin(safetyMargin);
++
++    std::unique_ptr<KWayland::Client::Surface> surface(Test::createSurface());
++    std::unique_ptr<Test::XdgToplevel> shellSurface(Test::createXdgToplevelSurface(surface.get()));
++    auto window = Test::renderAndWaitForShown(surface.get(), QSize(100, 50), Qt::blue);
++    QVERIFY(window);
++    window->refOffscreenRendering();
++
++    AnimatedSurface animation(surface.get());
++    QSignalSpy frameCallbackSpy(&animation, &AnimatedSurface::frameCallback);
++    animation.commit();
++    for (int i = 0; i < 20; i++) {
++        window->setMinimized(i % 2);
++        const int count = animation.callbacks.size();
++        while (animation.callbacks.size() < count + 7) {
++            QVERIFY(frameCallbackSpy.wait());
++        }
++    }
++    window->unrefOffscreenRendering();
++
++    for (int i = 1; i < animation.callbacks.size(); i++) {
++        QCOMPARE_GE(animation.callbacks[i].time, animation.callbacks[i - 1].time);
++    }
++}
++
++} // namespace KWin
++
++WAYLANDTEST_MAIN(KWin::FrameCallbackTest)
++#include "frame_callback_test.moc"
+diff --git a/src/scene/workspacescene.cpp b/src/scene/workspacescene.cpp
+index 571948e9f..2330f1302 100644
+--- a/src/scene/workspacescene.cpp
++++ b/src/scene/workspacescene.cpp
+@@ -506,7 +506,10 @@ double WorkspaceScene::desiredHdrHeadroom() const
+ void WorkspaceScene::frame(SceneView *delegate, OutputFrame *frame)
+ {
+     LogicalOutput *logicalOutput = delegate->logicalOutput();
+-    const auto frameTime = std::chrono::duration_cast<std::chrono::milliseconds>(logicalOutput->backendOutput()->renderLoop()->lastPresentationTimestamp());
++    // The page flip of the previous frame may still be pending. Use the vblank before the one this frame
++    // is meant for, so that two frames never get the same time.
++    const std::chrono::nanoseconds previousVblank = frame->targetPageflipTime().time_since_epoch() - frame->refreshDuration();
++    const auto frameTime = std::chrono::duration_cast<std::chrono::milliseconds>(std::max(logicalOutput->backendOutput()->renderLoop()->lastPresentationTimestamp(), previousVblank));
+     m_containerItem->framePainted(delegate, logicalOutput, frame, frameTime);
+     if (m_overlayItem) {
+         m_overlayItem->framePainted(delegate, logicalOutput, frame, frameTime);
+diff --git a/src/window.cpp b/src/window.cpp
+index 005ae66de..b445efeb1 100644
+--- a/src/window.cpp
++++ b/src/window.cpp
+@@ -17,7 +17,9 @@
+ #include "appmenu.h"
+ #include "client_machine.h"
+ #include "compositor.h"
++#include "core/backendoutput.h"
+ #include "core/output.h"
++#include "core/renderloop.h"
+ #include "decorations/decoratedwindow.h"
+ #include "decorations/decorationpalette.h"
+ #include "focuschain.h"
+@@ -4510,7 +4512,12 @@ void Window::maybeSendFrameCallback()
+ {
+     if (m_windowItem && !m_windowItem->isVisible()) {
+         ref();
+-        const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch());
++        // Like in WorkspaceScene::frame(), with a frame that is meant for now. That way the time doesn't go back
++        // when the window gets hidden or shown.
++        const RenderLoop *renderLoop = output()->backendOutput()->renderLoop();
++        const std::chrono::nanoseconds now = std::chrono::steady_clock::now().time_since_epoch();
++        const std::chrono::nanoseconds previousVblank = std::max(now, renderLoop->nextPresentationTimestamp()) - std::chrono::nanoseconds(1'000'000'000'000ull / output()->refreshRate());
++        const auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(std::max(renderLoop->lastPresentationTimestamp(), previousVblank));
+         m_windowItem->framePainted(nullptr, output(), nullptr, timestamp);
+         // update refresh rate, it might have changed
+         m_offscreenFramecallbackTimer.start(1'000'000 / output()->refreshRate());
