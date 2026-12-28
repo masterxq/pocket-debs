@@ -248,6 +248,8 @@ without issues.
 Fetch the CI results instead of building (needs an authenticated GitHub CLI `gh`):
 
     ./bau.sh holen <source...>|alle|image   # newest unexpired artifact from main, checks SHA256SUMS and the key
+    ./bau.sh build-deps <source>            # the same for the recipes <source> builds on (BAUT_AUF); builds one only
+                                            # if there is no artifact of its current state
 
 `holen` refuses an artifact whose key differs from the local recipe (local changes, or CI has not built this state
 yet; `--trotzdem` takes it anyway) and puts it into `$PAKETE_OUT/repo` like a local build, so a following
