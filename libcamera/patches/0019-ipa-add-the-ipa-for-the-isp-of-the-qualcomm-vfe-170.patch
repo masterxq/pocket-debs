@@ -2200,10 +2200,10 @@ index 0000000..91888e7
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/algorithm.h b/src/ipa/vfe170/algorithms/algorithm.h
 new file mode 100644
-index 0000000..dcfd55c
+index 0000000..592adef
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/algorithm.h
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,46 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Qualcomm VFE 170 control algorithm interface
@@ -2223,6 +2223,13 @@ index 0000000..dcfd55c
 +
 +class Algorithm : public libcamera::ipa::Algorithm<Module>
 +{
++public:
++	/*
++	 * Work that need not be ready for the current frame. It takes place when
++	 * the parameters are on their way to the ISP, which wait for nothing then.
++	 */
++	virtual void background([[maybe_unused]] IPAContext &context) {}
++
 +protected:
 +	/* Regions of the grid statistics, as large as possible and centred */
 +	static struct vfe170_grid grid(const Size &size, unsigned int columns, unsigned int rows)
@@ -2245,10 +2252,10 @@ index 0000000..dcfd55c
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/awb.cpp b/src/ipa/vfe170/algorithms/awb.cpp
 new file mode 100644
-index 0000000..734666c
+index 0000000..d58871c
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/awb.cpp
-@@ -0,0 +1,316 @@
+@@ -0,0 +1,355 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * White balance
@@ -2302,6 +2309,10 @@ index 0000000..734666c
 + * - columnStep: only every so many columns of the 64 count, from the first on
 + *
 + * See LightFilter for speed and skip.
++ *
++ * The estimate takes longer than the parameters of the next frame can wait at
++ * high frame rates. The colour of the light in a frame is therefore found in the
++ * background and used from the next statistics on.
 + */
 +int Awb::init(IPAContext &context, const ValueNode &tuningData)
 +{
@@ -2383,16 +2394,17 @@ index 0000000..734666c
 +{
 +	filter_.reset(context.activeState.awb.point);
 +	mixed_ = {};
++	last_.reset();
 +}
 +
-+void Awb::setPoint(IPAContext &context, const ColourPoint &point)
++void Awb::setPoint(IPAContext &context, const ColourPoint &point, double index)
 +{
 +	auto &state = context.activeState.awb;
 +
 +	state.point = point;
 +	if (calibrated_) {
 +		state.kelvin = awb_.temperature(point).kelvin;
-+		state.gains = awb_.gains(point, context.activeState.agc.index);
++		state.gains = awb_.gains(point, index);
 +		return;
 +	}
 +
@@ -2405,7 +2417,8 @@ index 0000000..734666c
 +
 +void Awb::setKelvin(IPAContext &context, double kelvin)
 +{
-+	setPoint(context, awb_.pointAt(std::clamp(kelvin, awb_.minKelvin(), awb_.maxKelvin())));
++	setPoint(context, awb_.pointAt(std::clamp(kelvin, awb_.minKelvin(), awb_.maxKelvin())),
++		 context.activeState.agc.index);
 +}
 +
 +void Awb::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t frame,
@@ -2516,48 +2529,81 @@ index 0000000..734666c
 +		       static_cast<float>(frameContext.gains[2]) });
 +	metadata.set(controls::ColourTemperature, static_cast<int32_t>(frameContext.kelvin));
 +
-+	const auto *grid = stats ? stats->block<StatsBlock::Awb>() : nullptr;
-+	if (!grid || !enabled_)
++	if (!enabled_) {
++		last_.reset();
 +		return;
-+
-+	auto &state = context.activeState.awb;
-+	const double index = context.activeState.agc.index;
-+
-+	std::optional<ColourPoint> point;
-+	const bool due = filter_.due();
-+	if (due) {
-+		bool trusted = true;
-+		unsigned int total;
-+		std::vector<ColourPoint> unusable;
-+		const std::vector<ColourPoint> regions = this->regions(*grid, index, &total, &unusable);
-+
-+		if (calibrated_) {
-+			const LocusAwb::Result result =
-+				awb_.estimate(regions, total, index, unusable, mixed_);
-+			mixed_ = result.mixed;
-+			point = result.point;
-+			trusted = result.trusted;
-+		} else if (!regions.empty()) {
-+			point.emplace();
-+			for (const ColourPoint &r : regions) {
-+				point->rg += r.rg / regions.size();
-+				point->bg += r.bg / regions.size();
-+			}
-+		}
-+		filter_.set(point, trusted);
 +	}
 +
++	finish(context);
++
++	const auto *grid = stats ? stats->block<StatsBlock::Awb>() : nullptr;
++	if (!grid)
++		return;
++
++	last_.emplace();
++	last_->number = frame;
++	last_->index = context.activeState.agc.index;
++	last_->due = filter_.due();
++	if (last_->due)
++		last_->regions = regions(*grid, last_->index, &last_->total, &last_->unusable);
++}
++
++void Awb::background([[maybe_unused]] IPAContext &context)
++{
++	if (last_)
++		estimate(&*last_);
++}
++
++void Awb::estimate(Frame *frame)
++{
++	if (!frame->due || frame->estimated)
++		return;
++
++	frame->estimated = true;
++	frame->trusted = true;
++
++	if (calibrated_) {
++		const LocusAwb::Result result =
++			awb_.estimate(frame->regions, frame->total, frame->index,
++				      frame->unusable, mixed_);
++		mixed_ = result.mixed;
++		frame->point = result.point;
++		frame->trusted = result.trusted;
++	} else if (!frame->regions.empty()) {
++		frame->point.emplace();
++		for (const ColourPoint &r : frame->regions) {
++			frame->point->rg += r.rg / frame->regions.size();
++			frame->point->bg += r.bg / frame->regions.size();
++		}
++	}
++}
++
++/* Take over the colour of the light in the last frame */
++void Awb::finish(IPAContext &context)
++{
++	if (!last_)
++		return;
++
++	/* In case there was no time for it in the background */
++	estimate(&*last_);
++	if (last_->due)
++		filter_.set(last_->point, last_->trusted);
++
 +	/* Without a result the last one stays, its gains follow the index */
++	auto &state = context.activeState.awb;
 +	const ColourPoint smoothed = filter_.next(state.point);
 +	state.valid = state.valid || filter_.valid();
-+	setPoint(context, smoothed);
++	setPoint(context, smoothed, last_->index);
 +
++	const ColourPoint point = last_->point.value_or(ColourPoint{});
 +	LOG(Vfe170Awb, Debug)
-+		<< "Frame " << frame << ": index " << index
-+		<< (due ? ", point " : ", skipped, point ") << (point ? point->rg : 0.0) << " " << (point ? point->bg : 0.0)
++		<< "Frame " << last_->number << ": index " << last_->index
++		<< (last_->due ? ", point " : ", skipped, point ") << point.rg << " " << point.bg
 +		<< ", smoothed " << smoothed.rg << " " << smoothed.bg
 +		<< ", " << state.kelvin << " K, gains " << state.gains[0] << " "
 +		<< state.gains[1] << " " << state.gains[2];
++
++	last_.reset();
 +}
 +
 +REGISTER_IPA_ALGORITHM(Awb, "Awb")
@@ -2567,10 +2613,10 @@ index 0000000..734666c
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/awb.h b/src/ipa/vfe170/algorithms/awb.h
 new file mode 100644
-index 0000000..44adc2a
+index 0000000..5170845
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/awb.h
-@@ -0,0 +1,66 @@
+@@ -0,0 +1,85 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * White balance
@@ -2579,6 +2625,7 @@ index 0000000..44adc2a
 +#pragma once
 +
 +#include <array>
++#include <optional>
 +#include <vector>
 +
 +#include "../light_filter.h"
@@ -2603,13 +2650,30 @@ index 0000000..44adc2a
 +	void process(IPAContext &context, const uint32_t frame,
 +		     IPAFrameContext &frameContext, const Vfe170Stats *stats,
 +		     ControlList &metadata) override;
++	void background(IPAContext &context) override;
 +
 +private:
++	/* A frame whose colour of the light is still to be found */
++	struct Frame {
++		uint32_t number;
++		double index;
++		/* The filter wants an estimate */
++		bool due;
++		unsigned int total;
++		std::vector<ColourPoint> regions;
++		std::vector<ColourPoint> unusable;
++		bool estimated;
++		std::optional<ColourPoint> point;
++		bool trusted;
++	};
++
 +	std::vector<ColourPoint> regions(const struct vfe170_stats_grid &stats, double index,
 +					 unsigned int *total,
 +					 std::vector<ColourPoint> *unusable) const;
 +	void reset(const IPAContext &context);
-+	void setPoint(IPAContext &context, const ColourPoint &point);
++	void estimate(Frame *frame);
++	void finish(IPAContext &context);
++	void setPoint(IPAContext &context, const ColourPoint &point, double index);
 +	void setKelvin(IPAContext &context, double kelvin);
 +
 +	/* Without data of the light sources the mean of the image is grey */
@@ -2628,6 +2692,7 @@ index 0000000..44adc2a
 +	double startKelvin_ = 0.0;
 +	LightFilter filter_;
 +	LocusAwb::MixedCounts mixed_{};
++	std::optional<Frame> last_;
 +
 +	bool enabled_ = true;
 +	BlockSender<ParamsBlock::WhiteBalance> gains_;
@@ -4460,10 +4525,10 @@ index 0000000..1f0ecab
 +...
 diff --git a/src/ipa/vfe170/exposure_model.cpp b/src/ipa/vfe170/exposure_model.cpp
 new file mode 100644
-index 0000000..08ef860
+index 0000000..c9ba01b
 --- /dev/null
 +++ b/src/ipa/vfe170/exposure_model.cpp
-@@ -0,0 +1,681 @@
+@@ -0,0 +1,723 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure from the brightness of the image on a logarithmic scale
@@ -4505,13 +4570,6 @@ index 0000000..08ef860
 +double mix(double a, double b, double share)
 +{
 +	return a + (b - a) * share;
-+}
-+
-+double ramp(double value, double from, double to)
-+{
-+	if (value <= from)
-+		return 0.0;
-+	return value > to ? 1.0 : (value - from) / (to - from);
 +}
 +
 +} /* namespace */
@@ -4692,53 +4750,64 @@ index 0000000..08ef860
 +		return std::nullopt;
 +
 +	const double black = blackLevel / 2;
-+	const double scale = 256.0 / (kFullScale - black);
 +	const double samples = grid.width * grid.height / 4.0;
++	/* From the sum of a region to its level */
++	const double scale = 256.0 / (kFullScale - black) / samples;
++	const double blackSum = black * samples;
 +	/* A colour takes this many samples that are not saturated */
-+	const double least = std::floor(samples / 10);
++	const double least = std::max(std::floor(samples / 10), 1.0);
++	const double maxLuma = kMaxRegionLevel / compression;
++	const double brightLuma = kBrightLevel / compression;
 +
 +	Measurement result;
 +	result.regions.reserve(count);
 +	std::array<unsigned int, kCells * kCells> regions{};
 +
-+	for (unsigned int i = 0; i < count; i++) {
-+		if (i % grid.columns % columnStep_)
-+			continue;
-+
-+		const struct vfe170_grid_region &r = stats.region[i];
++	auto measureRegion = [&](const struct vfe170_grid_region &r, unsigned int cell) {
 +		/* The samples left out are above the limit */
-+		auto mean = [&](unsigned int channel) {
++		auto level = [&](unsigned int channel) {
 +			const double missing = std::max(samples - r.count[channel], 0.0);
-+			return std::max((r.sum[channel] + missing * grid.max_level) / samples - black,
-+					0.0) * scale;
++			return std::max(r.sum[channel] + missing * grid.max_level - blackSum, 0.0) *
++			       scale;
 +		};
-+		const double red = mean(VFE170_GRID_R);
-+		const double green = (mean(VFE170_GRID_GR) + mean(VFE170_GRID_GB)) / 2;
-+		const double blue = mean(VFE170_GRID_B);
++		const double red = level(VFE170_GRID_R);
++		const double green = (level(VFE170_GRID_GR) + level(VFE170_GRID_GB)) / 2;
++		const double blue = level(VFE170_GRID_B);
 +		const double luma = std::min(red * lumaWeights_[0] + green * lumaWeights_[1] +
 +						     blue * lumaWeights_[2],
-+					     kMaxRegionLevel / compression);
++					     maxLuma);
 +
-+		const unsigned int cell = i / grid.columns * kCells / grid.rows * kCells +
-+					  i % grid.columns * kCells / grid.columns;
 +		result.cells[cell] += luma;
 +		regions[cell]++;
-+		result.bright += luma >= kBrightLevel / compression;
++		result.bright += luma >= brightLuma;
 +		result.dark += luma <= kDarkLevel;
 +
-+		auto counted = [&](unsigned int first, unsigned int second) {
-+			const double n = static_cast<double>(r.count[first]) + r.count[second];
-+			return n ? std::max((static_cast<double>(r.sum[first]) + r.sum[second]) / n - black, 0.0)
-+				 : 0.0;
-+		};
-+		const double reference = counted(VFE170_GRID_GR, VFE170_GRID_GB);
++		/* The colour only from the samples that are not saturated */
++		const double greens = static_cast<double>(r.count[VFE170_GRID_GR]) +
++				      r.count[VFE170_GRID_GB];
++		const double reference = static_cast<double>(r.sum[VFE170_GRID_GR]) +
++					 r.sum[VFE170_GRID_GB] - black * greens;
 +		const bool colour = reference > 0.0 && r.count[VFE170_GRID_R] >= least &&
 +				    r.count[VFE170_GRID_GB] >= least &&
 +				    (r.count[VFE170_GRID_GR] >= least || r.count[VFE170_GRID_B] >= least);
-+		result.regions.push_back({ luma,
-+					   colour ? counted(VFE170_GRID_R, VFE170_GRID_R) / reference : 0.0,
-+					   colour ? counted(VFE170_GRID_B, VFE170_GRID_B) / reference : 0.0,
-+					   cell });
++		auto ratio = [&](unsigned int channel) {
++			const double n = r.count[channel];
++			return n ? std::max(r.sum[channel] - black * n, 0.0) * greens / (n * reference)
++				 : 0.0;
++		};
++		result.regions.push_back({ luma, colour ? ratio(VFE170_GRID_R) : 0.0,
++					   colour ? ratio(VFE170_GRID_B) : 0.0, cell });
++	};
++
++	std::array<unsigned int, VFE170_GRID_MAX_REGIONS> cellColumns;
++	for (unsigned int x = 0; x < grid.columns; x += columnStep_)
++		cellColumns[x] = x * kCells / grid.columns;
++
++	for (unsigned int y = 0; y < grid.rows; y++) {
++		const struct vfe170_grid_region *row = &stats.region[y * grid.columns];
++		const unsigned int cells = y * kCells / grid.rows * kCells;
++		for (unsigned int x = 0; x < grid.columns; x += columnStep_)
++			measureRegion(row[x], cells + cellColumns[x]);
 +	}
 +
 +	for (unsigned int i = 0; i < result.cells.size(); i++) {
@@ -4808,14 +4877,19 @@ index 0000000..08ef860
 +	if (count <= 0.0 || to <= from)
 +		return 0.0;
 +
++	/* In samples instead of shares */
++	from *= count;
++	to *= count;
++
 +	double sum = 0.0;
 +	double below = 0.0;
 +	for (const HistogramBin &bin : histogram) {
-+		const double start = below / count;
++		const double start = below;
++		if (start >= to)
++			break;
 +		below += bin.count;
-+		const double share = std::min(to, below / count) - std::max(from, start);
-+		if (share > 0.0)
-+			sum += share * bin.level;
++		if (below > from)
++			sum += (std::min(to, below) - std::max(from, start)) * bin.level;
 +	}
 +
 +	return sum / (to - from);
@@ -4842,16 +4916,52 @@ index 0000000..08ef860
 +	const double edgeFrom = slope + 1 - (1 + greenDiagonal_.margin) * edge;
 +	const double edgeTo = slope + 1 - (1 - greenDiagonal_.margin) * edge;
 +
-+	auto above = [](double value, const Colour &c) {
-+		return ramp(value, c.limit * (1 - c.margin), c.limit * (1 + c.margin));
++	/* A ramp with its slope calculated in advance */
++	struct Ramp {
++		Ramp(double from, double to)
++			: from_(from), to_(to), slope_(1.0 / (to - from))
++		{
++		}
++		explicit Ramp(const Colour &c)
++			: Ramp(c.limit * (1 - c.margin), c.limit * (1 + c.margin))
++		{
++		}
++		double operator()(double value) const
++		{
++			if (value <= from_)
++				return 0.0;
++			return value > to_ ? 1.0 : (value - from_) * slope_;
++		}
++
++		double from_;
++		double to_;
++		double slope_;
 +	};
++
++	const Ramp aboveRed(red_), aboveBlue(blue_);
++	const Ramp aboveGreenRed(greenRed_), aboveGreenBlue(greenBlue_), aboveEdge(edgeFrom, edgeTo);
++	const auto factors = interpolate(colourFactors_, sceneIndex);
++	const double toLevel = target / luma;
 +
 +	std::array<double, 3> sums{};
 +	for (const Region &region : regions) {
 +		if (region.rg <= 0.05 || region.bg <= 0.05)
 +			continue;
 +
-+		const double level = target * region.luma / luma;
++		const double rg = region.rg * toRg;
++		const double bg = region.bg * toBg;
++		/* A colour with a factor of 1 makes no difference */
++		const std::array<double, 3> shares{
++			factors[0] != 1.0 ? aboveRed(rg) : 0.0,
++			factors[1] != 1.0 ? std::min({ 1 - aboveGreenRed(rg), 1 - aboveGreenBlue(bg),
++						       1 - aboveEdge(bg + slope * rg) })
++					  : 0.0,
++			factors[2] != 1.0 ? aboveBlue(bg) : 0.0,
++		};
++		if (shares[0] <= 0.0 && shares[1] <= 0.0 && shares[2] <= 0.0)
++			continue;
++
++		const double level = toLevel * region.luma;
 +		double weight = 1.0;
 +		if (level <= 0.0 || level >= kMaxLevel)
 +			weight = 0.0;
@@ -4860,17 +4970,14 @@ index 0000000..08ef860
 +		else if (level > colourLevels_[1])
 +			weight = (kMaxLevel - level) / (kMaxLevel - colourLevels_[1]);
 +
-+		const double rg = region.rg * toRg;
-+		const double bg = region.bg * toBg;
-+		sums[0] += weight * above(rg, red_);
-+		sums[1] += weight * std::min({ 1 - above(rg, greenRed_), 1 - above(bg, greenBlue_),
-+					       1 - ramp(bg + slope * rg, edgeFrom, edgeTo) });
-+		sums[2] += weight * above(bg, blue_);
++		for (unsigned int i = 0; i < 3; i++)
++			sums[i] += weight * shares[i];
 +	}
 +
-+	const auto factors = interpolate(colourFactors_, sceneIndex);
 +	double factor = 1.0;
 +	for (unsigned int i = 0; i < 3; i++) {
++		if (factors[i] == 1.0)
++			continue;
 +		const double share = (sums[i] / regions.size() - colourShare_[0]) /
 +				     (colourShare_[1] - colourShare_[0]);
 +		factor = std::min(factor, mix(1.0, factors[i], std::clamp(share, 0.0, 1.0)));
@@ -10484,10 +10591,10 @@ index 0000000..ed48ceb
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/vfe170.cpp b/src/ipa/vfe170/vfe170.cpp
 new file mode 100644
-index 0000000..9b4b57e
+index 0000000..35a2e33
 --- /dev/null
 +++ b/src/ipa/vfe170/vfe170.cpp
-@@ -0,0 +1,449 @@
+@@ -0,0 +1,454 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Qualcomm VFE 170 image processing algorithms
@@ -10518,6 +10625,8 @@ index 0000000..9b4b57e
 +
 +#include "libcamera/internal/mapped_framebuffer.h"
 +#include "libcamera/internal/yaml_parser.h"
++
++#include "algorithms/algorithm.h"
 +
 +#include "ipa_context.h"
 +#include "module.h"
@@ -10846,6 +10955,9 @@ index 0000000..9b4b57e
 +void IPAVfe170::computeParams(uint32_t bufferId)
 +{
 +	paramsComputed.emit(bufferId, fillParams(bufferId));
++
++	for (const auto &algo : algorithms())
++		static_cast<vfe170::Algorithm *>(algo.get())->background(context_);
 +}
 +
 +void IPAVfe170::paramsApplied(uint32_t bufferId, uint32_t sequence)
