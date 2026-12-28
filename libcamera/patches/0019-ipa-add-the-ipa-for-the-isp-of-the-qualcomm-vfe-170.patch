@@ -1468,10 +1468,10 @@ index 0000000..b9310ae
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
 new file mode 100644
-index 0000000..cc6ac84
+index 0000000..42ac2ae
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/agc.cpp
-@@ -0,0 +1,531 @@
+@@ -0,0 +1,578 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure time and gain
@@ -1501,10 +1501,8 @@ index 0000000..cc6ac84
 +/* Longest frame of a video without limits of the application */
 +static constexpr utils::Duration kVideoFrameDuration = 1.0s / 30;
 +
-+/* Frames until the statistics show a new setting of the sensor */
-+static constexpr unsigned int kDelay = 2;
-+/* Give up waiting for the sensor to take over an exposure */
-+static constexpr unsigned int kMaxWait = 8;
++/* Settings to remember until the statistics show them */
++static constexpr unsigned int kSettings = 8;
 +
 +/* The part of the image spot metering uses without a window */
 +static constexpr std::array<double, 4> kSpot{ 0.4375, 0.4375, 0.5625, 0.5625 };
@@ -1518,8 +1516,8 @@ index 0000000..cc6ac84
 + * \class Agc
 + * \brief Exposure from the grid statistics and the histogram
 + *
-+ * The regulation follows ExposureModel, see there for its parameters. Further
-+ * ones are:
++ * ExposureModel and ExposureRegulator work it out, see there and data/README.rst
++ * for their parameters. Further ones are:
 + *
 + * - metering: "centre" (default) or "matrix", the metering mode without a
 + *   setting of the application
@@ -1532,6 +1530,8 @@ index 0000000..cc6ac84
 +int Agc::init(IPAContext &context, const ValueNode &tuningData)
 +{
 +	int ret = model_.init(tuningData);
++	if (!ret)
++		ret = regulator_.init(tuningData);
 +	if (ret)
 +		return ret;
 +
@@ -1619,23 +1619,22 @@ index 0000000..cc6ac84
 +	exposureValue_ = 0.0;
 +	manualTime_.reset();
 +	manualGain_.reset();
-+	autoTime_ = true;
-+	autoGain_ = true;
++	setMode(true, true);
 +
 +	/*
-+	 * The exposure of the last session is the best guess for a new one. The
-+	 * regulation starts over: in other light it goes straight to the target.
++	 * The exposure of the last session is the best guess for a new one. In
++	 * other light the regulation goes straight to the target.
 +	 */
-+	current_ = state.valid ? model_.index(state.analogueGain * state.digitalGain,
-+					      state.exposureTime)
-+			       : model_.start().index;
-+	if (!state.valid)
-+		state.index = current_;
++	if (state.valid) {
++		regulator_.reset(regulator_.current(), ExposureRegulator::Start::Resume);
++	} else {
++		const double index = regulator_.startIndex();
++		regulator_.reset({ index, index, index }, ExposureRegulator::Start::Fresh);
++		state.index = index;
++	}
 +	state.converged = false;
-+	start_.emplace(0, 0);
-+	waiting_ = 0;
++	settings_.clear();
 +	first_ = true;
-+	limitRatio_ = 1.0;
 +
 +	apply(context);
 +
@@ -1651,7 +1650,7 @@ index 0000000..cc6ac84
 +
 +	const auto &timeMode = controls.get(controls::ExposureTimeMode);
 +	if (timeMode) {
-+		autoTime_ = *timeMode == controls::ExposureTimeModeAuto;
++		setMode(*timeMode == controls::ExposureTimeModeAuto, autoGain_);
 +		/* Without a value the last one of the regulation stays */
 +		if (autoTime_)
 +			manualTime_.reset();
@@ -1662,7 +1661,7 @@ index 0000000..cc6ac84
 +
 +	const auto &gainMode = controls.get(controls::AnalogueGainMode);
 +	if (gainMode) {
-+		autoGain_ = *gainMode == controls::AnalogueGainModeAuto;
++		setMode(autoTime_, *gainMode == controls::AnalogueGainModeAuto);
 +		if (autoGain_)
 +			manualGain_.reset();
 +		else if (!manualGain_)
@@ -1804,19 +1803,65 @@ index 0000000..cc6ac84
 +	return weights;
 +}
 +
-+/* Work out the settings of the sensor for the current index */
++/*
++ * Without control over both the time and the gain the image is not compressed,
++ * so that the regulation goes on from the exposure of the sensor.
++ */
++void Agc::setMode(bool automaticTime, bool automaticGain)
++{
++	if (automaticTime == autoTime_ && automaticGain == autoGain_)
++		return;
++
++	autoTime_ = automaticTime;
++	autoGain_ = automaticGain;
++	if (settings_.empty())
++		return;
++
++	const double index = settings_.back().applied;
++	regulator_.reset({ index, index, index }, ExposureRegulator::Start::Running);
++	settings_.back().exposures = regulator_.current();
++	compression_ = { 1.0, 1.0 };
++}
++
++utils::Duration Agc::maxExposureTime(const IPAContext &context) const
++{
++	const auto &sensor = context.configuration.sensor;
++
++	return std::max<utils::Duration>(maxFrameDuration_ - sensor.exposureMargin * sensor.lineDuration,
++					 sensor.exposureMin * sensor.lineDuration);
++}
++
++/* The lowest and the highest index the table and the sensor allow for */
++std::array<double, 2> Agc::limits(const IPAContext &context) const
++{
++	const auto &sensor = context.configuration.sensor;
++	utils::Duration minTime = sensor.exposureMin * sensor.lineDuration;
++	utils::Duration maxTime = maxExposureTime(context);
++	if (flicker_ > 0s && maxTime >= flicker_)
++		maxTime = std::floor(maxTime / flicker_) * flicker_;
++	if (manualTime_)
++		minTime = maxTime = *manualTime_;
++
++	const double minGain = manualGain_.value_or(sensor.gainMin);
++	const double maxGain = manualGain_.value_or(sensor.gainMax * sensor.digitalGainMax);
++
++	const double low = std::max(model_.minIndex(), model_.index(minGain, minTime));
++	return { low, std::max(low, std::min(model_.maxIndex(), model_.index(maxGain, maxTime))) };
++}
++
++/* Work out the settings of the sensor for the current exposure */
 +void Agc::apply(IPAContext &context)
 +{
 +	const auto &sensor = context.configuration.sensor;
 +	const int height = context.configuration.size.height;
 +	auto &state = context.activeState.agc;
 +
-+	const ExposureModel::Exposure exposure = model_.exposure(current_);
++	const ExposureModel::Exposure exposure = model_.exposure(regulator_.current().sensor);
 +	const double total = exposure.gain * (exposure.time / 1.0us);
 +
 +	const utils::Duration minTime = sensor.exposureMin * sensor.lineDuration;
 +	const utils::Duration margin = sensor.exposureMargin * sensor.lineDuration;
-+	const utils::Duration maxTime = std::max<utils::Duration>(maxFrameDuration_ - margin, minTime);
++	const utils::Duration maxTime = maxExposureTime(context);
 +
 +	utils::Duration time = exposure.time;
 +	if (manualTime_) {
@@ -1855,10 +1900,9 @@ index 0000000..cc6ac84
 +	state.exposureTime = time;
 +	state.analogueGain = analogue;
 +	state.digitalGain = digitalCode / 256.0;
-+	applied_ = model_.index(analogue * state.digitalGain, time);
-+	/* Go on from what the sensor can do */
-+	if (std::abs(applied_ - current_) > model_.tolerance())
-+		current_ = applied_;
++	settings_.push_back({ regulator_.current(), model_.index(analogue * state.digitalGain, time) });
++	if (settings_.size() > kSettings)
++		settings_.pop_front();
 +
 +	context.outputs.sensor = Outputs::Sensor{
 +		.exposure = lines,
@@ -1868,50 +1912,56 @@ index 0000000..cc6ac84
 +	};
 +}
 +
-+void Agc::regulate(IPAContext &context, double target, double measured,
-+		   const ExposureModel::Measurement &measurement)
++/* The exposures the frame measured was taken with */
++ExposureModel::Exposures Agc::taken(double measured, double compression) const
++{
++	static constexpr double kSame = 0.05;
++	const double raise = ExposureModel::steps(compression);
++
++	const Setting *found = nullptr;
++	for (auto it = settings_.rbegin(); it != settings_.rend(); ++it) {
++		if (std::abs(it->applied - measured) > kSame)
++			continue;
++		if (std::abs(it->exposures.normal - it->exposures.sensor - raise) < kSame)
++			return it->exposures;
++		if (!found)
++			found = &*it;
++	}
++
++	return found ? found->exposures
++		     : ExposureModel::Exposures{ measured, measured + raise, measured + raise };
++}
++
++void Agc::regulate(IPAContext &context, const ExposureModel::Exposures &target, double measured,
++		   double compression, const ExposureModel::Measurement &measurement)
 +{
 +	auto &state = context.activeState.agc;
-+	const ExposureModel::Start &start = model_.start();
-+	const double error = target - measured;
-+	/* The statistics are of a frame with the settings made last */
-+	const bool settled = std::abs(measured - applied_) < model_.tolerance() / 2;
-+	double next = current_;
++	const ExposureModel::Exposures last = regulator_.current();
++	const std::array<double, 2> range = limits(context);
++	const double compensation = ExposureModel::steps(std::pow(2.0, exposureValue_));
 +
-+	if (start_) {
-+		if (!settled && waiting_ < kMaxWait) {
-+			waiting_++;
-+			state.converged = false;
-+			return;
-+		}
-+		waiting_ = 0;
++	const ExposureRegulator::Input input{
++		.target = target,
++		.measured = taken(measured, compression),
++		.dark = measurement.dark,
++		.bright = measurement.bright,
++		.limits = range,
++		.compensation = compensation,
++		.compensationChanged = exposureValue_ != lastExposureValue_,
++	};
++	lastExposureValue_ = exposureValue_;
++	const ExposureModel::Exposures &next = regulator_.step(input);
 +
-+		auto &[frames, stable] = *start_;
-+		frames++;
-+		if (std::abs(error) < start.tolerance)
-+			stable++;
-+		if (std::abs(error) >= model_.tolerance())
-+			next = model_.startStep(target, measured);
-+		if (stable >= start.stableFrames || frames >= start.maxFrames)
-+			start_.reset();
-+	} else {
-+		next = model_.converge(target, current_, measured, kDelay,
-+				       measurement.dark, measurement.bright);
-+	}
-+
-+	const double before = applied_;
-+	if (next != current_) {
-+		current_ = next;
++	auto equal = [](const ExposureModel::Exposures &a, const ExposureModel::Exposures &b) {
++		return a.sensor == b.sensor && a.shadows == b.shadows && a.normal == b.normal;
++	};
++	const bool unchanged = equal(next, last);
++	if (!unchanged)
 +		apply(context);
-+	}
 +
-+	/* At the limits of the sensor there is nothing left to wait for */
-+	const bool unchanged = std::abs(applied_ - before) < 1e-6;
-+	const bool limited = unchanged && next != current_;
-+	const bool reached = std::abs(target - current_) < model_.tolerance() ||
-+			     (current_ <= model_.minIndex() && error < 0) ||
-+			     (current_ >= model_.maxIndex() && error > 0);
-+	state.converged = settled && unchanged && (reached || limited);
++	const double wanted = std::clamp(target.normal + compensation, range[0], range[1]);
++	state.converged = unchanged && equal(input.measured, last) &&
++			  std::abs(wanted - next.normal) < 2 * regulator_.tolerance();
 +	state.valid = true;
 +}
 +
@@ -1941,42 +1991,39 @@ index 0000000..cc6ac84
 +
 +		const double luma = model_.luma(measurement->regions, weights(), state.index,
 +					       frameContext.compression);
++		/* A wish of the user must not be undone by the histogram */
++		const bool hold = ratios_ && exposureValue_ != 0.0 && exposureValue_ != ratios_->second;
 +		const ExposureModel::Target target =
 +			model_.target(state.index, luma, histograms(measured), context.activeState.awb.gains,
-+				      measurement->regions, limits_);
++				      measurement->regions, limits_,
++				      hold ? std::optional(ratios_->first) : std::nullopt, exposureValue_);
 +		limits_ = target.limits;
++		if (!hold)
++			ratios_ = { target.histogram, exposureValue_ };
 +
-+		/* The histogram must not work against a wish of the user */
-+		double level = target.value;
-+		if (exposureValue_ == 0.0)
-+			limitRatio_ = target.limited / target.base;
-+		else
-+			level *= target.base * limitRatio_ / target.limited;
-+
-+		/*
-+		 * The new exposure shows up a frame later than new parameters. A
-+		 * manual exposure is not compensated for.
-+		 */
 +		const bool automatic = autoTime_ && autoGain_;
-+		state.compression = automatic ? compression_[0] : 1.0;
-+		state.darkGain = automatic ? compression_[1] : 1.0;
++		ExposureModel::Exposures wanted = model_.exposures(measured, luma, target, flicker_);
++		if (!automatic)
++			wanted.sensor = wanted.shadows = wanted.normal;
 +
-+		double targetIndex = measured + ExposureModel::steps(level / luma) +
-+				     ExposureModel::steps(std::pow(2.0, exposureValue_));
-+		const double compression =
-+			model_.limitCompression(targetIndex, target.compression, flicker_);
-+		compression_ = { compression, target.darkGain };
-+		if (automatic)
-+			targetIndex -= ExposureModel::steps(compression);
++		/* The new exposure shows up a frame later than new parameters */
++		state.compression = compression_[0];
++		state.darkGain = compression_[1];
 +
 +		if (autoTime_ || autoGain_)
-+			regulate(context, targetIndex, measured, *measurement);
++			regulate(context, wanted, measured, frameContext.compression, *measurement);
++
++		const ExposureModel::Exposures &set = regulator_.current();
++		if (automatic)
++			compression_ = { ExposureModel::ratio(set.normal - set.sensor),
++					 ExposureModel::ratio(set.shadows - set.normal) };
 +
 +		LOG(Vfe170Agc, Debug)
 +			<< "Frame " << frame << ": scene " << state.index << ", level " << luma
-+			<< ", target " << level << ", compression " << compression << " x "
-+			<< target.darkGain << ", index " << measured << " -> " << targetIndex
-+			<< ", set " << current_ << " (" << state.exposureTime << ", "
++			<< ", target " << target.base * target.ratios.normal * target.factor
++			<< ", index " << measured << " -> " << wanted.sensor << " " << wanted.normal
++			<< " " << wanted.shadows << ", set " << set.sensor << " " << set.normal
++			<< " " << set.shadows << " (" << state.exposureTime << ", "
 +			<< state.analogueGain << " x " << state.digitalGain << ")"
 +			<< (state.converged ? ", converged" : "");
 +	}
@@ -2005,10 +2052,10 @@ index 0000000..cc6ac84
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/agc.h b/src/ipa/vfe170/algorithms/agc.h
 new file mode 100644
-index 0000000..8f4a1d7
+index 0000000..91888e7
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/agc.h
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,96 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure time and gain
@@ -2017,12 +2064,14 @@ index 0000000..8f4a1d7
 +#pragma once
 +
 +#include <array>
++#include <deque>
 +#include <optional>
 +#include <vector>
 +
 +#include <libcamera/control_ids.h>
 +
 +#include "../exposure_model.h"
++#include "../exposure_regulator.h"
 +
 +#include "algorithm.h"
 +
@@ -2047,12 +2096,18 @@ index 0000000..8f4a1d7
 +	void takeHistogram(const struct vfe170_stats_hist &stats, double index);
 +	std::array<ExposureModel::Histogram, 3> histograms(double index) const;
 +	ExposureModel::Cells weights() const;
-+	void regulate(IPAContext &context, double target, double measured,
++	void regulate(IPAContext &context, const ExposureModel::Exposures &target,
++		      double measured, double compression,
 +		      const ExposureModel::Measurement &measurement);
++	ExposureModel::Exposures taken(double measured, double compression) const;
++	std::array<double, 2> limits(const IPAContext &context) const;
++	utils::Duration maxExposureTime(const IPAContext &context) const;
++	void setMode(bool automaticTime, bool automaticGain);
 +	void apply(IPAContext &context);
 +	void updateControls(IPAContext &context);
 +
 +	ExposureModel model_;
++	ExposureRegulator regulator_;
 +	/* Half a period of the mains supply */
 +	utils::Duration flicker_;
 +	controls::AeMeteringModeEnum defaultMetering_ = controls::AeMeteringModeCentreWeighted;
@@ -2071,17 +2126,18 @@ index 0000000..8f4a1d7
 +	utils::Duration sensorMinFrameDuration_;
 +	utils::Duration sensorMaxFrameDuration_;
 +
-+	/* The index set last and the one the sensor made of it */
-+	double current_ = 0.0;
-+	double applied_ = 0.0;
++	/* The exposures set last and the index the sensor made of them */
++	struct Setting {
++		ExposureModel::Exposures exposures;
++		double applied;
++	};
++	std::deque<Setting> settings_;
 +	bool first_ = true;
-+	/* Frames measured, and stable ones, during the start; none after it */
-+	std::optional<std::pair<unsigned int, unsigned int>> start_;
-+	unsigned int waiting_ = 0;
 +
 +	std::optional<ExposureModel::Limits> limits_;
-+	/* Limited target divided by the base one without exposure value */
-+	double limitRatio_ = 1.0;
++	/* The last ratios of the histogram, and the exposure value they belong to */
++	std::optional<std::pair<ExposureModel::Ratios, double>> ratios_;
++	double lastExposureValue_ = 0.0;
 +	/* Compression and gain for the dark pixels for the next frame */
 +	std::array<double, 2> compression_{ 1.0, 1.0 };
 +	std::array<ExposureModel::Histogram, 3> histograms_;
@@ -2143,10 +2199,10 @@ index 0000000..dcfd55c
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/awb.cpp b/src/ipa/vfe170/algorithms/awb.cpp
 new file mode 100644
-index 0000000..dd588c0
+index 0000000..ae6c326
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/awb.cpp
-@@ -0,0 +1,302 @@
+@@ -0,0 +1,305 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * White balance
@@ -2416,11 +2472,14 @@ index 0000000..dd588c0
 +	std::optional<ColourPoint> point;
 +	const bool due = filter_.due();
 +	if (due) {
++		bool trusted = true;
 +		unsigned int total;
 +		const std::vector<ColourPoint> regions = this->regions(*grid, index, &total);
 +
 +		if (calibrated_) {
-+			point = awb_.estimate(regions, total, index).point;
++			const LocusAwb::Result result = awb_.estimate(regions, total, index);
++			point = result.point;
++			trusted = result.trusted;
 +		} else if (!regions.empty()) {
 +			point.emplace();
 +			for (const ColourPoint &r : regions) {
@@ -2428,7 +2487,7 @@ index 0000000..dd588c0
 +				point->bg += r.bg / regions.size();
 +			}
 +		}
-+		filter_.set(point);
++		filter_.set(point, trusted);
 +	}
 +
 +	/* Without a result the last one stays, its gains follow the index */
@@ -3965,10 +4024,10 @@ index 0000000..a8bc757
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/data/README.rst b/src/ipa/vfe170/data/README.rst
 new file mode 100644
-index 0000000..1fe6150
+index 0000000..3c3cbdb
 --- /dev/null
 +++ b/src/ipa/vfe170/data/README.rst
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,200 @@
 +.. SPDX-License-Identifier: CC-BY-SA-4.0
 +
 +Tuning files of the vfe170 IPA
@@ -4086,7 +4145,8 @@ index 0000000..1fe6150
 +  corners with the least R/G and largest B/G and the opposite one for a
 +  ``rectangle``, three corners for a ``triangle``, two colour temperatures for
 +  ``ct``, which only takes regions with a weight. Rows of the first two have got
-+  six values. The trigger ``zoneNShare`` is the share of the regions in group N.
++  six values, colours of the reference module unless ``reference`` is false. The
++  trigger ``zoneNShare`` is the share of the regions in group N.
 +``conditions``
 +  trigger tables with a ``weight``, combined to the confidence of the scene as
 +  ``combine`` tells: ``product``, ``mean``, ``min`` or ``max``
@@ -4105,7 +4165,10 @@ index 0000000..1fe6150
 +algorithms. The gains are those that make it grey, times the ones of
 +``fineTuning``: a mesh of ``triangles`` between ``vertices`` with a ``point`` and rows
 +``gains`` by the index, and ``temperature``, gains by the index and the colour
-+temperature. No gain is below 1.
++temperature. A triangle has got three vertices and the triangles behind the edges
++between the first two, the last two, and the last and the first one, -1 for none.
++The search for the one with the point goes along these from the nearest one of
++the list ``starts``, outside of the mesh it ends at an edge. No gain is below 1.
 +
 +Agc
 +~~~
@@ -4154,14 +4217,17 @@ index 0000000..1fe6150
 +  darker or brighter than ``levels`` count less.
 +``convergence``
 +  smaller distances than ``tolerance`` are left alone, others are reduced by the
-+  part ``speed``, in multiples of ``step``. ``dark`` and ``bright`` hold a factor and
++  part ``speed``, in multiples of ``step``. The distances of the exposure of the
++  sensor and the one for the shadows to the normal one follow with
++  ``differenceSpeed``. ``dark`` and ``bright`` hold a factor and
 +  the share of nearly black or saturated regions from which on the steps get
 +  larger.
 +``start``
 +  the first frames go to the target at once: the ``index`` without an earlier
 +  session, the largest rise (``maxRise``), a ``factor`` for steps down between
-+  ``saturatedFrom`` and ``saturatedTo``. It ends after ``stableFrames`` closer than
-+  ``tolerance`` or ``maxFrames``.
++  ``saturatedFrom`` and ``saturatedTo``. It begins after ``waitFrames`` and ends after ``stableFrames`` closer than
++  ``tolerance`` or ``maxFrames``. With an earlier session it only takes place when
++  the light has changed.
 diff --git a/src/ipa/vfe170/data/imx371.yaml b/src/ipa/vfe170/data/imx371.yaml
 new file mode 100644
 index 0000000..1f0ecab
@@ -4316,10 +4382,10 @@ index 0000000..1f0ecab
 +...
 diff --git a/src/ipa/vfe170/exposure_model.cpp b/src/ipa/vfe170/exposure_model.cpp
 new file mode 100644
-index 0000000..88bee08
+index 0000000..04a86a3
 --- /dev/null
 +++ b/src/ipa/vfe170/exposure_model.cpp
-@@ -0,0 +1,675 @@
+@@ -0,0 +1,626 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure from the brightness of the image on a logarithmic scale
@@ -4491,39 +4557,6 @@ index 0000000..88bee08
 +		colourLevels_ = *levels;
 +	}
 +
-+	const ValueNode &convergence = data["convergence"];
-+	tolerance_ = convergence["tolerance"].get<double>(tolerance_);
-+	speed_ = convergence["speed"].get<double>(speed_);
-+	step_ = convergence["step"].get<double>(step_);
-+	if (tolerance_ <= 0.0 || speed_ <= 0.0 || step_ <= 0.0)
-+		return invalid("convergence");
-+	if (convergence.contains("dark")) {
-+		const auto v = parseRange(convergence["dark"]);
-+		if (!v)
-+			return invalid("convergence of a dark image");
-+		darkFactor_ = (*v)[0];
-+		darkShare_ = (*v)[1];
-+	}
-+	if (convergence.contains("bright")) {
-+		const auto v = parseRange(convergence["bright"]);
-+		if (!v)
-+			return invalid("convergence of a bright image");
-+		brightFactor_ = (*v)[0];
-+		brightShare_ = (*v)[1];
-+	}
-+
-+	const ValueNode &start = data["start"];
-+	start_.index = start["index"].get<double>(start_.index);
-+	start_.maxRise = start["maxRise"].get<double>(start_.maxRise);
-+	start_.saturatedFrom = start["saturatedFrom"].get<double>(start_.saturatedFrom);
-+	start_.saturatedTo = start["saturatedTo"].get<double>(start_.saturatedTo);
-+	start_.factor = start["factor"].get<double>(start_.factor);
-+	start_.tolerance = start["tolerance"].get<double>(start_.tolerance);
-+	start_.stableFrames = start["stableFrames"].get<uint32_t>(start_.stableFrames);
-+	start_.maxFrames = start["maxFrames"].get<uint32_t>(start_.maxFrames);
-+	if (start_.saturatedTo <= start_.saturatedFrom)
-+		return invalid("start");
-+
 +	if (!data.contains("exposureTable")) {
 +		for (const auto &[gain, time] : { std::pair{ 1.0, utils::Duration(10us) },
 +						  std::pair{ 2.0, utils::Duration(20ms) },
@@ -4583,6 +4616,8 @@ index 0000000..88bee08
 +	const double black = blackLevel / 2;
 +	const double scale = 256.0 / (kFullScale + 1 - black);
 +	const double samples = grid.width * grid.height / 4.0;
++	/* A colour takes this many samples that are not saturated */
++	const double least = std::floor(samples / 10);
 +
 +	Measurement result;
 +	result.regions.reserve(count);
@@ -4613,12 +4648,19 @@ index 0000000..88bee08
 +		result.bright += luma >= kBrightLevel / compression;
 +		result.dark += luma <= kDarkLevel;
 +
-+		/* Without half of the samples there is no colour */
-+		const bool colour = green > 0.0 &&
-+				    std::all_of(std::begin(r.count), std::end(r.count),
-+						[&](double c) { return c >= samples / 2; });
-+		result.regions.push_back({ luma, colour ? red / green : 0.0,
-+					   colour ? blue / green : 0.0, cell });
++		auto counted = [&](unsigned int first, unsigned int second) {
++			const double n = static_cast<double>(r.count[first]) + r.count[second];
++			return n ? std::max((static_cast<double>(r.sum[first]) + r.sum[second]) / n - black, 0.0)
++				 : 0.0;
++		};
++		const double reference = counted(VFE170_GRID_GR, VFE170_GRID_GB);
++		const bool colour = reference > 0.0 && r.count[VFE170_GRID_R] >= least &&
++				    r.count[VFE170_GRID_GB] >= least &&
++				    (r.count[VFE170_GRID_GR] >= least || r.count[VFE170_GRID_B] >= least);
++		result.regions.push_back({ luma,
++					   colour ? counted(VFE170_GRID_R, VFE170_GRID_R) / reference : 0.0,
++					   colour ? counted(VFE170_GRID_B, VFE170_GRID_B) / reference : 0.0,
++					   cell });
 +	}
 +
 +	for (unsigned int i = 0; i < result.cells.size(); i++) {
@@ -4767,16 +4809,22 @@ index 0000000..88bee08
 + * \param[in] gains The white balance gains
 + * \param[in] regions The regions of the statistics
 + * \param[in] previous The limits of the last frame
++ * \param[in] held Ratios to use in place of the ones from the histogram
++ * \param[in] compensation The exposure compensation in stops
 + */
 +ExposureModel::Target
 +ExposureModel::target(double sceneIndex, double luma,
 +		      const std::array<Histogram, 3> &histograms,
 +		      const std::array<double, 3> &gains, std::span<const Region> regions,
-+		      const std::optional<Limits> &previous) const
++		      const std::optional<Limits> &previous,
++		      const std::optional<Ratios> &held, double compensation) const
 +{
 +	Target result{};
 +	result.base = interpolate(target_, sceneIndex)[0];
-+	result.limited = result.base;
++
++	double limited = result.base;
++	double raise = 1.0;
++	double darkGain = 1.0;
 +
 +	const bool complete = std::none_of(histograms.begin(), histograms.end(),
 +					   [](const Histogram &h) { return h.empty(); });
@@ -4827,33 +4875,41 @@ index 0000000..88bee08
 +		}
 +
 +		if (result.base < low)
-+			result.limited = low;
++			limited = low;
 +		else
-+			result.limited = std::min(result.base, high);
-+		result.limited = std::max(std::min(result.limited, v[1] * result.base),
-+					  v[0] * result.base);
++			limited = std::min(result.base, high);
++		limited = std::max(std::min(limited, v[1] * result.base), v[0] * result.base);
 +
 +		if (!compression_.empty()) {
 +			/* The second limit of the bright pixels keeps them from saturation */
-+			const double highlights = std::min(bright0 <= bright1 ? b : a, result.limited);
-+			result.compression =
-+				std::min({ result.limited / std::max(highlights, 1.0),
++			const double highlights = std::min(bright0 <= bright1 ? b : a, limited);
++			raise = std::min({ limited / std::max(highlights, 1.0),
 +					   interpolate(compression_, sceneIndex)[0], kMaxCompression });
-+			if (raiseDark_ && c > result.limited && result.compression < kMaxCompression)
-+				result.darkGain = std::min({ kMaxCompression / result.compression,
-+							     kMaxDarkGain, c / result.limited });
-+			result.compression = std::max(result.compression, 1.0);
++			if (raiseDark_ && c > limited && raise < kMaxCompression)
++				darkGain = std::min({ kMaxCompression / raise, kMaxDarkGain, c / limited });
++			raise = std::max(raise, 1.0);
 +		}
 +	}
 +
-+	result.value = result.limited *
-+		       colourFactor(sceneIndex, luma, result.limited, gains, regions);
++	limited /= result.base;
++	result.histogram = { limited / raise, limited * darkGain, limited };
++	result.ratios = result.histogram;
++
++	if (held) {
++		/* The more the image shall get brighter, the less from the histogram */
++		const double brighter = std::pow(2.0, compensation);
++		const double share = brighter > 1.0 ? 1.0 - std::min(1.0, brighter / 4) : 1.0;
++		auto weaken = [&](double r) { return r > 1.0 ? 1.0 + share * (r - 1.0) : r; };
++		result.ratios = { weaken(held->sensor), weaken(held->shadows), weaken(held->normal) };
++	}
++
++	result.factor = colourFactor(sceneIndex, luma, result.ratios.normal * result.base, gains, regions);
 +
 +	return result;
 +}
 +
 +/* -----------------------------------------------------------------------------
-+ * Regulation
++ * Exposures
 + */
 +
 +/* The lowest index with this exposure time */
@@ -4909,63 +4965,24 @@ index 0000000..88bee08
 +	return compression;
 +}
 +
-+double ExposureModel::limitToTable(double index) const
-+{
-+	return std::clamp(std::round(index / step_) * step_, minIndex(), maxIndex());
-+}
-+
 +/**
-+ * \brief The next exposure index
-+ * \param[in] target Index that brings the image to its target
-+ * \param[in] current Index set last
-+ * \param[in] measured Index of the frame the target was calculated from
-+ * \param[in] delay Frames until a new index shows up in the statistics
-+ * \param[in] dark Share of the regions that are nearly black
-+ * \param[in] bright Share of the regions that are nearly saturated
++ * \brief The exposures that bring the image to its target
++ * \param[in] index Index of the frame measured
++ * \param[in] luma Weighted mean level of it
++ * \param[in] target The target of the frame
++ * \param[in] flicker Half a period of the mains supply, 0 for no limit
 + */
-+double ExposureModel::converge(double target, double current, double measured,
-+			       unsigned int delay, double dark, double bright) const
++ExposureModel::Exposures ExposureModel::exposures(double index, double luma, const Target &target,
++						  utils::Duration flicker) const
 +{
-+	double next = current;
++	auto to = [&](double ratio) {
++		return index + steps(ratio * target.base * target.factor / luma);
++	};
++	const double normal = to(target.ratios.normal);
++	const double compression = limitCompression(normal, target.ratios.normal / target.ratios.sensor,
++						    flicker);
 +
-+	if (std::abs(target - current) >= tolerance_) {
-+		double error = target - measured;
-+		if (dark > darkShare_)
-+			error *= 1 + darkFactor_;
-+		if (bright > brightShare_)
-+			error += error * bright * (1 + brightFactor_);
-+
-+		/* What is on its way already */
-+		const double pending = current - measured;
-+		if ((error > 0 && pending < error) || (error < 0 && pending > error)) {
-+			const double limit = error / std::max(delay, 1U);
-+			double step = std::trunc((error - pending) * speed_);
-+
-+			if ((error > 0 && limit < step) || (error < 0 && limit > step))
-+				step = limit;
-+			if (std::abs(step) < step_)
-+				step = std::copysign(step_, error);
-+			next = current + step;
-+		}
-+	}
-+
-+	if ((current < target && target < next) || (next < target && target < current))
-+		next = target;
-+
-+	return limitToTable(next);
-+}
-+
-+/* The next exposure index right after the start, straight to the target */
-+double ExposureModel::startStep(double target, double measured) const
-+{
-+	double error = target - measured;
-+
-+	/* A saturated image does not show how much too bright it is */
-+	if (error < -start_.saturatedFrom)
-+		error *= mix(1.0, start_.factor,
-+			     ramp(-error, start_.saturatedFrom, start_.saturatedTo));
-+
-+	return limitToTable(measured + std::min(error, start_.maxRise));
++	return { normal - steps(compression), to(target.ratios.shadows), normal };
 +}
 +
 +ExposureModel::Exposure ExposureModel::exposure(double index) const
@@ -4997,10 +5014,10 @@ index 0000000..88bee08
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/exposure_model.h b/src/ipa/vfe170/exposure_model.h
 new file mode 100644
-index 0000000..2c1f1a0
+index 0000000..478a176
 --- /dev/null
 +++ b/src/ipa/vfe170/exposure_model.h
-@@ -0,0 +1,196 @@
+@@ -0,0 +1,191 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure from the brightness of the image on a logarithmic scale
@@ -5066,34 +5083,39 @@ index 0000000..2c1f1a0
 +	/* Two limits from the bright pixels, two from the dark ones */
 +	using Limits = std::array<double, 4>;
 +
++	/* Exposures relative to the one for the base target */
++	struct Ratios {
++		double sensor;
++		double shadows;
++		double normal;
++	};
++
 +	struct Target {
-+		/* By the exposure index alone */
++		/* The level by the exposure index alone */
 +		double base;
-+		/* Within the limits the histogram gives */
-+		double limited;
-+		double value;
++		/* What the histogram makes of it */
++		Ratios histogram;
++		/* The ones in use, held with an exposure compensation */
++		Ratios ratios;
++		/* For images of one colour */
++		double factor;
 +		std::optional<Limits> limits;
-+		/* The exposure may be lower by this for the bright pixels */
-+		double compression = 1.0;
-+		/* What the dark pixels lack beyond the target */
-+		double darkGain = 1.0;
++	};
++
++	/*
++	 * Positions on the scale. The image gets the normal exposure through
++	 * the compression, the sensor is set to a lower one for the sake of the
++	 * bright pixels. The dark ones would need the one for the shadows.
++	 */
++	struct Exposures {
++		double sensor;
++		double shadows;
++		double normal;
 +	};
 +
 +	struct Exposure {
 +		double gain;
 +		utils::Duration time;
-+	};
-+
-+	struct Start {
-+		double index = 230.0;
-+		double maxRise = 100.0;
-+		/* Errors below are taken for larger by up to @factor */
-+		double saturatedFrom = 30.0;
-+		double saturatedTo = 50.0;
-+		double factor = 2.0;
-+		double tolerance = 4.0;
-+		unsigned int stableFrames = 4;
-+		unsigned int maxFrames = 13;
 +	};
 +
 +	static double steps(double ratio);
@@ -5111,17 +5133,13 @@ index 0000000..2c1f1a0
 +	Target target(double sceneIndex, double luma,
 +		      const std::array<Histogram, 3> &histograms,
 +		      const std::array<double, 3> &gains, std::span<const Region> regions,
-+		      const std::optional<Limits> &previous) const;
-+	double limitCompression(double index, double compression,
-+				utils::Duration flicker) const;
-+	double converge(double target, double current, double measured, unsigned int delay,
-+			double dark, double bright) const;
-+	double startStep(double target, double measured) const;
++		      const std::optional<Limits> &previous,
++		      const std::optional<Ratios> &held, double compensation) const;
++	Exposures exposures(double index, double luma, const Target &target,
++			    utils::Duration flicker) const;
 +	Exposure exposure(double index) const;
 +
 +	const Cells &centreWeights() const { return centreWeights_; }
-+	const Start &start() const { return start_; }
-+	double tolerance() const { return tolerance_; }
 +	double minIndex() const { return table_.front().index; }
 +	double maxIndex() const { return table_.back().index; }
 +
@@ -5153,7 +5171,8 @@ index 0000000..2c1f1a0
 +			    const std::array<double, 3> &gains,
 +			    std::span<const Region> regions) const;
 +	bool parseCells(const ValueNode &node, std::optional<CellWeights> *weights);
-+	double limitToTable(double index) const;
++	double limitCompression(double index, double compression,
++				utils::Duration flicker) const;
 +	double timeIndex(utils::Duration time) const;
 +
 +	utils::Duration referenceTime_;
@@ -5184,14 +5203,345 @@ index 0000000..2c1f1a0
 +	std::array<double, 2> colourShare_{};
 +	std::array<double, 2> colourLevels_{};
 +
++	std::vector<Point> table_;
++};
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/exposure_regulator.cpp b/src/ipa/vfe170/exposure_regulator.cpp
+new file mode 100644
+index 0000000..b2f52e5
+--- /dev/null
++++ b/src/ipa/vfe170/exposure_regulator.cpp
+@@ -0,0 +1,228 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Regulation of the exposure over the frames
++ */
++
++#include "exposure_regulator.h"
++
++#include <algorithm>
++#include <cmath>
++#include <errno.h>
++
++#include <libcamera/base/log.h>
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(Vfe170ExposureRegulator)
++
++namespace ipa::vfe170 {
++
++namespace {
++
++bool same(double a, double b)
++{
++	return std::abs(a - b) < 1e-3;
++}
++
++bool same(const ExposureModel::Exposures &a, const ExposureModel::Exposures &b)
++{
++	return same(a.sensor, b.sensor) && same(a.shadows, b.shadows) && same(a.normal, b.normal);
++}
++
++} /* namespace */
++
++int ExposureRegulator::init(const ValueNode &data)
++{
++	auto invalid = [](const char *what) {
++		LOG(Vfe170ExposureRegulator, Error) << "Invalid " << what;
++		return -EINVAL;
++	};
++
++	const ValueNode &convergence = data["convergence"];
++	tolerance_ = convergence["tolerance"].get<double>(tolerance_);
++	speed_ = convergence["speed"].get<double>(speed_);
++	differenceSpeed_ = convergence["differenceSpeed"].get<double>(differenceSpeed_);
++	step_ = convergence["step"].get<double>(step_);
++	if (tolerance_ <= 0.0 || speed_ <= 0.0 || differenceSpeed_ <= 0.0 || step_ <= 0.0)
++		return invalid("convergence");
++	if (convergence.contains("dark")) {
++		const auto v = parseRange(convergence["dark"]);
++		if (!v)
++			return invalid("convergence of a dark image");
++		darkFactor_ = (*v)[0];
++		darkShare_ = (*v)[1];
++	}
++	if (convergence.contains("bright")) {
++		const auto v = parseRange(convergence["bright"]);
++		if (!v)
++			return invalid("convergence of a bright image");
++		brightFactor_ = (*v)[0];
++		brightShare_ = (*v)[1];
++	}
++
++	const ValueNode &start = data["start"];
++	startIndex_ = start["index"].get<double>(startIndex_);
++	maxRise_ = start["maxRise"].get<double>(maxRise_);
++	saturatedFrom_ = start["saturatedFrom"].get<double>(saturatedFrom_);
++	saturatedTo_ = start["saturatedTo"].get<double>(saturatedTo_);
++	saturatedFactor_ = start["factor"].get<double>(saturatedFactor_);
++	startTolerance_ = start["tolerance"].get<double>(startTolerance_);
++	waitFrames_ = start["waitFrames"].get<uint32_t>(waitFrames_);
++	stableFrames_ = start["stableFrames"].get<uint32_t>(stableFrames_);
++	maxFrames_ = start["maxFrames"].get<uint32_t>(maxFrames_);
++	if (saturatedTo_ <= saturatedFrom_)
++		return invalid("start");
++
++	return 0;
++}
++
++void ExposureRegulator::reset(const Exposures &exposures, Start start)
++{
++	current_ = exposures;
++	starting_ = start == Start::Fresh;
++	resume_ = start == Start::Resume;
++	first_ = true;
++	wait_ = waitFrames_;
++	stable_ = 0;
++	frames_ = 0;
++}
++
++/* The next normal exposure during the start, straight to the target */
++double ExposureRegulator::start(double target, const std::array<double, 2> &limits)
++{
++	const double current = current_.normal;
++	const double error = target - current;
++
++	if (wait_) {
++		wait_--;
++		return current;
++	}
++
++	if (std::abs(error) < startTolerance_ || current + startTolerance_ >= limits[1] ||
++	    current - startTolerance_ <= limits[0]) {
++		stable_++;
++		return current;
++	}
++
++	stable_ = 0;
++	if (!first_)
++		return target;
++	first_ = false;
++
++	if (error > 0.0)
++		return current + std::min(maxRise_, error);
++
++	/* A saturated image does not show how much too bright it is */
++	const double share = std::clamp((-error - saturatedFrom_) / (saturatedTo_ - saturatedFrom_),
++					0.0, 1.0);
++	return current + error * (1.0 + (saturatedFactor_ - 1.0) * share);
++}
++
++/* The next normal exposure in the course of the frames */
++double ExposureRegulator::converge(double target, double measured, double dark,
++				   double bright) const
++{
++	const double current = current_.normal;
++	double error = target - measured;
++
++	if (std::abs(target - current) < tolerance_)
++		return current;
++
++	if (dark > darkShare_)
++		error *= 1 + darkFactor_;
++	if (bright > brightShare_)
++		error += error * bright * (1 + brightFactor_);
++
++	/* What is on its way already */
++	const double pending = current - measured;
++	if (!(error > 0 && pending < error) && !(error < 0 && pending > error))
++		return current;
++
++	const double limit = error / kDelay;
++	double step = std::trunc((error - pending) * speed_);
++	if ((error > 0 && limit < step) || (error < 0 && limit > step))
++		step = limit;
++	if (std::abs(step) < step_)
++		step = std::copysign(step_, error);
++
++	return current + step;
++}
++
++/**
++ * \brief The exposures to set after a frame
++ *
++ * The normal exposure is regulated, the distances of the other two to it follow
++ * their targets on their own.
++ */
++const ExposureModel::Exposures &ExposureRegulator::step(const Input &input)
++{
++	const auto [low, high] = input.limits;
++	const Exposures target{ input.target.sensor + input.compensation,
++				input.target.shadows + input.compensation,
++				input.target.normal + input.compensation };
++	const Exposures &measured = input.measured;
++	const Exposures last = current_;
++
++	auto limit = [&](double index) { return std::clamp(index, low, high); };
++	auto toGrid = [&](double index) { return limit(std::round(index / step_) * step_); };
++
++	if (resume_) {
++		resume_ = false;
++		starting_ = std::abs(target.normal - last.normal) >= startTolerance_;
++	}
++
++	const bool searching = starting_ && !stable_ && !wait_;
++	const double tolerance = starting_ ? startTolerance_ : tolerance_;
++
++	auto follow = [&](double Exposures::*which, double next) {
++		const double error = target.*which - last.*which;
++		const double is = last.*which - last.normal;
++		double wanted = target.*which - target.normal;
++		double result = next + is;
++
++		if (input.compensation > 0.0 && which == &Exposures::sensor && target.normal > high)
++			wanted = std::min(target.sensor - high, 0.0);
++
++		if (std::abs(error) < tolerance || same(wanted, is) ||
++		    (!searching && (target.*which - measured.*which) * error < 0.0))
++			return result;
++
++		const double difference = wanted - is;
++		double step = difference * differenceSpeed_;
++		if (std::abs(difference - step) < tolerance)
++			step = difference;
++		step = std::round(step / step_) * step_;
++		if (std::abs(step) < step_)
++			step = difference > 0.0 ? step_ : -step_;
++		result += step;
++		if (std::max(std::abs(is), std::abs(wanted)) < std::abs(next - result))
++			result += step <= 0.0 ? step_ : -step_;
++
++		return result;
++	};
++
++	if (input.compensationChanged) {
++		current_ = { target.sensor, target.shadows, toGrid(target.normal) };
++	} else if (searching && !same(last, measured)) {
++		/* Wait until the statistics show the last step */
++		current_.normal = toGrid(last.normal);
++	} else {
++		const double next = toGrid(starting_ ? start(target.normal, input.limits)
++						     : converge(target.normal, measured.normal,
++								input.dark, input.bright));
++		current_ = { follow(&Exposures::sensor, next),
++			     starting_ ? next : follow(&Exposures::shadows, next), next };
++	}
++
++	current_.sensor = std::min(limit(current_.sensor), current_.normal);
++	current_.shadows = std::max(limit(current_.shadows), current_.normal);
++
++	if (starting_ && (++frames_ >= maxFrames_ || stable_ >= stableFrames_))
++		starting_ = false;
++
++	return current_;
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/exposure_regulator.h b/src/ipa/vfe170/exposure_regulator.h
+new file mode 100644
+index 0000000..4ba61c4
+--- /dev/null
++++ b/src/ipa/vfe170/exposure_regulator.h
+@@ -0,0 +1,98 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Regulation of the exposure over the frames
++ */
++
++#pragma once
++
++#include <array>
++
++#include "libcamera/internal/value_node.h"
++
++#include "exposure_model.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/*
++ * Bring the exposure to its target without oscillations while the statistics
++ * lag behind. See data/README.rst for the parameters.
++ */
++class ExposureRegulator
++{
++public:
++	using Exposures = ExposureModel::Exposures;
++
++	struct Input {
++		/* What the frame measured calls for, without the compensation */
++		Exposures target;
++		/* The ones the frame measured was taken with */
++		Exposures measured;
++		/* Shares of the regions that are nearly black or saturated */
++		double dark;
++		double bright;
++		/* Lowest and highest index */
++		std::array<double, 2> limits;
++		/* Wish of the user, in steps of the scale */
++		double compensation;
++		/* It differs from the one of the last frame */
++		bool compensationChanged;
++	};
++
++	enum class Start {
++		/* Nothing is known about the light */
++		Fresh,
++		/* Fast to the target, but only if the light has changed */
++		Resume,
++		/* Regulate as usual */
++		Running,
++	};
++
++	int init(const ValueNode &data);
++	void reset(const Exposures &exposures, Start start);
++
++	const Exposures &step(const Input &input);
++
++	const Exposures &current() const { return current_; }
++	double startIndex() const { return startIndex_; }
++	double tolerance() const { return tolerance_; }
++
++private:
++	/* Frames until a new exposure shows up in the statistics */
++	static constexpr unsigned int kDelay = 2;
++
++	double start(double target, const std::array<double, 2> &limits);
++	double converge(double target, double measured, double dark, double bright) const;
++
 +	double tolerance_ = 1.0;
 +	double speed_ = 0.5;
++	double differenceSpeed_ = 0.5;
 +	double step_ = 0.5;
 +	double darkFactor_ = 0.0, darkShare_ = 1.0;
 +	double brightFactor_ = 0.0, brightShare_ = 1.0;
 +
-+	Start start_;
-+	std::vector<Point> table_;
++	double startIndex_ = 230.0;
++	double maxRise_ = 100.0;
++	/* Errors below are taken for larger by up to the factor */
++	double saturatedFrom_ = 30.0;
++	double saturatedTo_ = 50.0;
++	double saturatedFactor_ = 2.0;
++	double startTolerance_ = 4.0;
++	unsigned int waitFrames_ = 0;
++	unsigned int stableFrames_ = 4;
++	unsigned int maxFrames_ = 13;
++
++	Exposures current_{};
++	bool starting_ = true;
++	bool resume_ = false;
++	/* No step to the target so far */
++	bool first_ = true;
++	unsigned int wait_ = 0;
++	unsigned int stable_ = 0;
++	unsigned int frames_ = 0;
 +};
 +
 +} /* namespace ipa::vfe170 */
@@ -7038,7 +7388,7 @@ index 0000000..d262bca
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/light_filter.cpp b/src/ipa/vfe170/light_filter.cpp
 new file mode 100644
-index 0000000..ec6da20
+index 0000000..2a339ce
 --- /dev/null
 +++ b/src/ipa/vfe170/light_filter.cpp
 @@ -0,0 +1,102 @@
@@ -7109,7 +7459,7 @@ index 0000000..ec6da20
 +	return false;
 +}
 +
-+void LightFilter::set(const std::optional<ColourPoint> &point)
++void LightFilter::set(const std::optional<ColourPoint> &point, bool trusted)
 +{
 +	const ColourPoint now = point.value_or(ColourPoint{});
 +	const double rg = now.rg + last_.rg;
@@ -7126,7 +7476,7 @@ index 0000000..ec6da20
 +	}
 +
 +	last_ = now;
-+	if (point)
++	if (point && trusted)
 +		target_ = point;
 +}
 +
@@ -7146,10 +7496,10 @@ index 0000000..ec6da20
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/light_filter.h b/src/ipa/vfe170/light_filter.h
 new file mode 100644
-index 0000000..0b9015b
+index 0000000..92cad0f
 --- /dev/null
 +++ b/src/ipa/vfe170/light_filter.h
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,62 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * The colour of the light over the frames
@@ -7181,8 +7531,11 @@ index 0000000..0b9015b
 +
 +	/* To be called once per frame, tells whether to estimate the light */
 +	bool due();
-+	/* The estimate, without a value when nothing qualified */
-+	void set(const std::optional<ColourPoint> &point);
++	/*
++	 * The estimate, without a value when nothing qualified. One that is not
++	 * trusted does not become the target.
++	 */
++	void set(const std::optional<ColourPoint> &point, bool trusted = true);
 +	/* The colour to use after the one of the last frame */
 +	ColourPoint next(const ColourPoint &last);
 +	/* There has been an estimate with a value */
@@ -7211,10 +7564,10 @@ index 0000000..0b9015b
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/locus_awb.cpp b/src/ipa/vfe170/locus_awb.cpp
 new file mode 100644
-index 0000000..cdc99a5
+index 0000000..5abef3e
 --- /dev/null
 +++ b/src/ipa/vfe170/locus_awb.cpp
-@@ -0,0 +1,740 @@
+@@ -0,0 +1,817 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * White balance along the locus of the light sources
@@ -7237,8 +7590,6 @@ index 0000000..cdc99a5
 +namespace ipa::vfe170 {
 +
 +namespace {
-+
-+constexpr double kEpsilon = 1e-9;
 +
 +double distance(const ColourPoint &a, const ColourPoint &b)
 +{
@@ -7330,6 +7681,7 @@ index 0000000..cdc99a5
 +		if (shape == shapes.end() || zone.group >= kZoneGroups)
 +			return false;
 +		zone.shape = shape->second;
++		zone.reference = z["reference"].get<bool>(true);
 +
 +		/* The range of temperatures only has two corners */
 +		if (zone.shape == Zone::Shape::Temperature) {
@@ -7379,21 +7731,36 @@ index 0000000..cdc99a5
 +		vertices_.push_back(std::move(vertex));
 +	}
 +
++	const std::size_t count = node["triangles"].size();
 +	for (const ValueNode &t : node["triangles"].asList()) {
-+		const auto v = parseNumbers(t, 3);
++		const auto v = parseNumbers(t, 6);
 +		if (!v)
 +			return false;
 +
-+		std::array<unsigned int, 3> triangle;
++		Triangle triangle;
 +		for (unsigned int i = 0; i < 3; i++) {
-+			if ((*v)[i] < 0 || (*v)[i] >= vertices_.size())
++			const double vertex = (*v)[i];
++			const double neighbour = (*v)[3 + i];
++			if (vertex < 0 || vertex >= vertices_.size() ||
++			    neighbour >= static_cast<double>(count))
 +				return false;
-+			triangle[i] = static_cast<unsigned int>((*v)[i]);
++			triangle.vertices[i] = vertex;
++			triangle.neighbours[i] = neighbour < 0 ? -1 : neighbour;
 +		}
 +		triangles_.push_back(triangle);
 +	}
 +
 +	if (triangles_.empty())
++		return false;
++
++	const std::vector<double> starts =
++		node["starts"].get<std::vector<double>>().value_or(std::vector<double>{ 0.0 });
++	for (double start : starts) {
++		if (start < 0 || start >= static_cast<double>(count))
++			return false;
++		starts_.push_back(start);
++	}
++	if (starts_.empty())
 +		return false;
 +
 +	if (node.contains("temperature") &&
@@ -7643,15 +8010,19 @@ index 0000000..cdc99a5
 +	if (zone.shape == Zone::Shape::Temperature)
 +		return kelvin >= corners[0] && kelvin <= corners[1];
 +
-+	const ColourPoint a = scale({ corners[0], corners[1] });
-+	const ColourPoint b = scale({ corners[2], corners[3] });
++	auto corner = [&](unsigned int i) {
++		const ColourPoint p{ corners[i], corners[i + 1] };
++		return zone.reference ? scale(p) : p;
++	};
++	const ColourPoint a = corner(0);
++	const ColourPoint b = corner(2);
 +
 +	/* The upper left and the lower right corner */
 +	if (zone.shape == Zone::Shape::Rectangle)
 +		return region.rg >= a.rg && region.rg <= b.rg &&
 +		       region.bg <= a.bg && region.bg >= b.bg;
 +
-+	const ColourPoint c = scale({ corners[4], corners[5] });
++	const ColourPoint c = corner(4);
 +	const double ux = b.rg - a.rg, uy = b.bg - a.bg;
 +	const double vx = c.rg - a.rg, vy = c.bg - a.bg;
 +	const double px = region.rg - a.rg, py = region.bg - a.bg;
@@ -7850,6 +8221,7 @@ index 0000000..cdc99a5
 +		}
 +	}
 +
++	result.trusted = sum > 0.0 || result.confidence > 0.0;
 +	if (sum > 0.0)
 +		result.point = ColourPoint{ point.rg / sum, point.bg / sum };
 +	else if (total > 0.0)
@@ -7865,77 +8237,135 @@ index 0000000..cdc99a5
 + * Gains
 + */
 +
-+/* Gains by the position in a mesh of triangles, outside those of its edge */
++/*
++ * Go from triangle to triangle towards the point. Outside of the mesh the place
++ * is on the edge the way ends at.
++ */
++LocusAwb::Position LocusAwb::locate(const ColourPoint &q) const
++{
++	static constexpr double kEpsilon = 1e-7;
++
++	auto cross = [](const ColourPoint &a, const ColourPoint &b, const ColourPoint &c) {
++		return (a.rg - c.rg) * (b.bg - c.bg) - (b.rg - c.rg) * (a.bg - c.bg);
++	};
++	auto sign = [](double v) { return v < -kEpsilon ? -1 : v > kEpsilon ? 1 : 0; };
++	auto square = [](const ColourPoint &a, const ColourPoint &b) {
++		return (a.rg - b.rg) * (a.rg - b.rg) + (a.bg - b.bg) * (a.bg - b.bg);
++	};
++	auto corner = [&](const Triangle &t, unsigned int i) -> const ColourPoint & {
++		return vertices_[t.vertices[i]].point;
++	};
++	auto centre = [&](const Triangle &t) {
++		ColourPoint sum;
++		for (unsigned int i = 0; i < 3; i++) {
++			sum.rg += corner(t, i).rg / 3;
++			sum.bg += corner(t, i).bg / 3;
++		}
++		return sum;
++	};
++
++	unsigned int current = *std::min_element(starts_.begin(), starts_.end(),
++						 [&](unsigned int a, unsigned int b) {
++							 return square(q, centre(triangles_[a])) <
++								square(q, centre(triangles_[b]));
++						 });
++	/* The edge crossed last */
++	int crossed = -1;
++	unsigned int first = 0, second = 1;
++
++	/* Two edges at most lead towards the point, no triangle comes up twice */
++	for (std::size_t steps = 0; steps < 2 * triangles_.size(); steps++) {
++		const Triangle &t = triangles_[current];
++		std::array<int, 3> sides;
++		for (unsigned int i = 0; i < 3; i++)
++			sides[i] = sign(cross(q, corner(t, i), corner(t, (i + 1) % 3)));
++
++		if (sides[0] * sides[1] != -1 && sides[1] * sides[2] != -1 &&
++		    sides[0] * sides[2] != -1) {
++			std::array<double, 3> areas;
++			double sum = 0.0;
++			for (unsigned int i = 0; i < 3; i++) {
++				areas[i] = std::abs(cross(corner(t, (i + 1) % 3),
++							  corner(t, (i + 2) % 3), q));
++				sum += areas[i];
++			}
++			if (sum <= 0.0)
++				return { { t.vertices[0], 1.0 } };
++			return { { t.vertices[0], areas[0] / sum },
++				 { t.vertices[1], areas[1] / sum },
++				 { t.vertices[2], areas[2] / sum } };
++		}
++
++		/* The edges the point lies behind */
++		const ColourPoint middle = centre(t);
++		unsigned int behind = 0;
++		int next = -1;
++		int border = -1;
++		for (unsigned int i = 0; i < 3; i++) {
++			const ColourPoint &a = corner(t, i);
++			const ColourPoint &b = corner(t, (i + 1) % 3);
++			if (cross(a, b, q) * cross(a, b, middle) >= 0.0)
++				continue;
++			behind++;
++			crossed = i;
++			if (t.neighbours[i] >= 0)
++				next = t.neighbours[i];
++			else
++				border = i;
++		}
++
++		if (next >= 0) {
++			current = next;
++			continue;
++		}
++
++		if (behind < 2) {
++			first = t.vertices[crossed == 1 ? 1 : 0];
++			second = t.vertices[crossed == 1 || crossed == 2 ? 2 : 1];
++			break;
++		}
++
++		/* At a corner of the mesh */
++		first = t.vertices[border];
++		second = t.vertices[(border + 1) % 3];
++		const double length = square(vertices_[first].point, vertices_[second].point);
++		if (square(vertices_[first].point, q) > length)
++			first = second;
++		else if (length < square(vertices_[second].point, q))
++			second = first;
++		break;
++	}
++
++	const ColourPoint &a = vertices_[first].point;
++	const ColourPoint &b = vertices_[second].point;
++	const double length = square(a, b);
++	double weight = length > 0.0 ? 0.5 * (length + square(b, q) - square(a, q)) / length : 1.0;
++	if (weight < 0.0)
++		weight = 1.0;
++
++	return { { first, weight }, { second, 1.0 - weight } };
++}
++
++/* Gains by the position in a mesh of triangles */
 +std::array<double, 3> LocusAwb::fineTuning(const ColourPoint &point, double index) const
 +{
 +	/* The mesh belongs to the reference module */
 +	const ColourPoint q{ point.rg / factor_.rg, point.bg / factor_.bg };
-+	auto mix = [&](std::initializer_list<std::pair<unsigned int, double>> parts) {
-+		std::array<double, 3> result{};
-+		for (const auto &[vertex, weight] : parts) {
-+			const auto g = interpolate(vertices_[vertex].gains, index);
-+			for (unsigned int i = 0; i < 3; i++)
-+				result[i] += g[i] * weight;
-+		}
-+		return result;
-+	};
 +
-+	std::optional<std::array<double, 3>> gains;
-+
-+	for (const auto &[ia, ib, ic] : triangles_) {
-+		const ColourPoint &a = vertices_[ia].point;
-+		const double ux = vertices_[ib].point.rg - a.rg;
-+		const double uy = vertices_[ib].point.bg - a.bg;
-+		const double vx = vertices_[ic].point.rg - a.rg;
-+		const double vy = vertices_[ic].point.bg - a.bg;
-+		const double det = ux * vy - uy * vx;
-+		if (std::abs(det) < kEpsilon)
-+			continue;
-+
-+		const double px = q.rg - a.rg, py = q.bg - a.bg;
-+		const double u = (px * vy - py * vx) / det;
-+		const double v = (py * ux - px * uy) / det;
-+		if (u < -1e-6 || v < -1e-6 || u + v > 1.0 + 1e-6)
-+			continue;
-+
-+		gains = mix({ { ia, 1.0 - u - v }, { ib, u }, { ic, v } });
-+		break;
-+	}
-+
-+	if (!gains) {
-+		double nearest = std::numeric_limits<double>::max();
-+		std::pair<unsigned int, unsigned int> edge{};
-+		double position = 0.0;
-+
-+		for (const auto &t : triangles_) {
-+			for (unsigned int i = 0; i < 3; i++) {
-+				const unsigned int ia = t[i], ib = t[(i + 1) % 3];
-+				const ColourPoint &a = vertices_[ia].point;
-+				const ColourPoint &b = vertices_[ib].point;
-+				const double dx = b.rg - a.rg, dy = b.bg - a.bg;
-+				const double length = dx * dx + dy * dy;
-+				const double u = length > 0.0
-+					? std::clamp(((q.rg - a.rg) * dx + (q.bg - a.bg) * dy) / length, 0.0, 1.0)
-+					: 0.0;
-+				const double d = distance(q, { a.rg + u * dx, a.bg + u * dy });
-+				if (d < nearest) {
-+					nearest = d;
-+					edge = { ia, ib };
-+					position = u;
-+				}
-+			}
-+		}
-+
-+		gains = mix({ { edge.first, 1.0 - position }, { edge.second, position } });
++	std::array<double, 3> gains{};
++	for (const auto &[vertex, weight] : locate(q)) {
++		const auto g = interpolate(vertices_[vertex].gains, index);
++		for (unsigned int i = 0; i < 3; i++)
++			gains[i] += g[i] * weight;
 +	}
 +
 +	if (!temperatureGains_.empty()) {
 +		const auto g = interpolate(temperatureGains_, index, temperature(point).kelvin);
 +		for (unsigned int i = 0; i < 3; i++)
-+			(*gains)[i] *= g[i] < 1e-3 ? 1.0 : g[i];
++			gains[i] *= g[i] < 1e-3 ? 1.0 : g[i];
 +	}
 +
-+	return *gains;
++	return gains;
 +}
 +
 +std::array<double, 3> LocusAwb::gains(const ColourPoint &point, double index) const
@@ -7957,10 +8387,10 @@ index 0000000..cdc99a5
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/locus_awb.h b/src/ipa/vfe170/locus_awb.h
 new file mode 100644
-index 0000000..8f5d29a
+index 0000000..2746903
 --- /dev/null
 +++ b/src/ipa/vfe170/locus_awb.h
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,215 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * White balance along the locus of the light sources
@@ -7973,6 +8403,7 @@ index 0000000..8f5d29a
 +#include <span>
 +#include <stdint.h>
 +#include <string>
++#include <utility>
 +#include <vector>
 +
 +#include "libcamera/internal/value_node.h"
@@ -8020,6 +8451,8 @@ index 0000000..8f5d29a
 +		std::vector<SceneResult> scenes;
 +		/* The colour of the light, no value when nothing qualified */
 +		std::optional<ColourPoint> point;
++		/* Not only a point without any confidence */
++		bool trusted;
 +	};
 +
 +	int init(const ValueNode &data);
@@ -8089,6 +8522,8 @@ index 0000000..8f5d29a
 +
 +		unsigned int group;
 +		Shape shape;
++		/* The corners are those of the reference module */
++		bool reference;
 +		ValueTable<6> corners;
 +	};
 +
@@ -8121,6 +8556,16 @@ index 0000000..8f5d29a
 +		ValueTable<3> gains;
 +	};
 +
++	/* Corners against the clock or with it, all alike */
++	struct Triangle {
++		std::array<unsigned int, 3> vertices;
++		/* Behind the edges between the corners 0-1, 1-2 and 2-0, -1 for none */
++		std::array<int, 3> neighbours;
++	};
++
++	/* Vertices of the mesh with their weights */
++	using Position = std::vector<std::pair<unsigned int, double>>;
++
 +	static constexpr unsigned int kZoneGroups = 4;
 +
 +	static std::optional<Trigger> parseTrigger(const ValueNode &node);
@@ -8138,6 +8583,7 @@ index 0000000..8f5d29a
 +	SceneResult evaluate(const Scene &scene, std::span<const ColourPoint> regions,
 +			     std::span<const RegionState> states, unsigned int total,
 +			     Triggers &triggers) const;
++	Position locate(const ColourPoint &q) const;
 +	std::array<double, 3> fineTuning(const ColourPoint &point, double index) const;
 +
 +	ColourPoint factor_{ 1.0, 1.0 };
@@ -8151,7 +8597,9 @@ index 0000000..8f5d29a
 +	ValueTable<1> decisionRank_;
 +	ValueTable<1> decisionAverage_;
 +	std::vector<Vertex> vertices_;
-+	std::vector<std::array<unsigned int, 3>> triangles_;
++	std::vector<Triangle> triangles_;
++	/* Triangles the search may start at */
++	std::vector<unsigned int> starts_;
 +	RangeTable<ValueTable<3>> temperatureGains_;
 +};
 +
@@ -8160,10 +8608,10 @@ index 0000000..8f5d29a
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/meson.build b/src/ipa/vfe170/meson.build
 new file mode 100644
-index 0000000..14bfaae
+index 0000000..e259766
 --- /dev/null
 +++ b/src/ipa/vfe170/meson.build
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,40 @@
 +# SPDX-License-Identifier: CC0-1.0
 +
 +subdir('algorithms')
@@ -8173,6 +8621,7 @@ index 0000000..14bfaae
 +
 +vfe170_ipa_sources = files([
 +    'exposure_model.cpp',
++    'exposure_regulator.cpp',
 +    'focus_model.cpp',
 +    'focus_regulator.cpp',
 +    'light_filter.cpp',
@@ -10948,10 +11397,10 @@ index 0000000..1c5f6d1
 +...
 diff --git a/test/vfe170/regulation.cpp b/test/vfe170/regulation.cpp
 new file mode 100644
-index 0000000..e362bae
+index 0000000..525d461
 --- /dev/null
 +++ b/test/vfe170/regulation.cpp
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,233 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * vfe170 IPA: the regulation of exposure, white balance and focus, over
@@ -11098,7 +11547,10 @@ index 0000000..e362bae
 +		return TestPass;
 +	}
 +
-+	/* One step of exposure compensation is a factor of two in light */
++	/*
++	 * One step of exposure compensation is a factor of two in light, less
++	 * where the histogram made the image brighter already
++	 */
 +	int compensation()
 +	{
 +		const double exposure = isp_.exposure;
@@ -11111,7 +11563,7 @@ index 0000000..e362bae
 +				isp_.run();
 +			std::cout << "compensation " << value << ": exposure x "
 +				  << isp_.exposure / exposure << std::endl;
-+			CHECK(std::abs(isp_.exposure / exposure / factor - 1) < 0.08);
++			CHECK(std::abs(isp_.exposure / exposure / factor - 1) < (value > 0 ? 0.25 : 0.08));
 +		}
 +		return TestPass;
 +	}
