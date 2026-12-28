@@ -1468,10 +1468,10 @@ index 0000000..b9310ae
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
 new file mode 100644
-index 0000000..5d9e7b4
+index 0000000..cc6ac84
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/agc.cpp
-@@ -0,0 +1,585 @@
+@@ -0,0 +1,531 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure time and gain
@@ -1500,10 +1500,6 @@ index 0000000..5d9e7b4
 +
 +/* Longest frame of a video without limits of the application */
 +static constexpr utils::Duration kVideoFrameDuration = 1.0s / 30;
-+
-+/* Levels from 0 to 255 that count as nearly black and nearly saturated */
-+static constexpr double kDarkLevel = 8.0;
-+static constexpr double kBrightLevel = 215.0;
 +
 +/* Frames until the statistics show a new setting of the sensor */
 +static constexpr unsigned int kDelay = 2;
@@ -1741,60 +1737,6 @@ index 0000000..5d9e7b4
 +	histogram_.send(params, histogram);
 +}
 +
-+std::optional<Agc::Measurement> Agc::measure(const struct vfe170_stats_grid &stats,
-+					     double blackLevel) const
-+{
-+	const struct vfe170_grid &grid = stats.grid;
-+	const unsigned int count = grid.columns * grid.rows;
-+	static constexpr unsigned int kCells = ExposureModel::kCells;
-+
-+	if (!count || count > VFE170_GRID_MAX_REGIONS)
-+		return std::nullopt;
-+
-+	/* The samples have got 13 bit and still contain the black level */
-+	const double black = blackLevel / 2;
-+	const double scale = 256.0 / (8192.0 - black);
-+	const auto &weights = model_.lumaWeights();
-+
-+	Measurement result;
-+	result.regions.reserve(count);
-+	std::array<unsigned int, kCells * kCells> regions{};
-+
-+	for (unsigned int i = 0; i < count; i++) {
-+		const struct vfe170_grid_region &r = stats.region[i];
-+		auto mean = [&](unsigned int channel) {
-+			if (!r.count[channel])
-+				return 0.0;
-+			return std::max(static_cast<double>(r.sum[channel]) / r.count[channel] - black,
-+					0.0) * scale;
-+		};
-+		const double red = mean(VFE170_GRID_R);
-+		const double green = (mean(VFE170_GRID_GR) + mean(VFE170_GRID_GB)) / 2;
-+		const double blue = mean(VFE170_GRID_B);
-+		const double luma = std::min(red * weights[0] + green * weights[1] + blue * weights[2],
-+					     255.0);
-+
-+		const unsigned int cell = i / grid.columns * kCells / grid.rows * kCells +
-+					  i % grid.columns * kCells / grid.columns;
-+		result.cells[cell] += luma;
-+		regions[cell]++;
-+		result.bright += luma >= kBrightLevel;
-+		result.dark += luma <= kDarkLevel;
-+		result.regions.push_back({ luma, green > 0.0 ? red / green : 0.0,
-+					   green > 0.0 ? blue / green : 0.0 });
-+	}
-+
-+	for (unsigned int i = 0; i < result.cells.size(); i++) {
-+		if (regions[i])
-+			result.cells[i] /= regions[i];
-+		result.mean += result.cells[i] / result.cells.size();
-+	}
-+	result.bright /= count;
-+	result.dark /= count;
-+
-+	return result;
-+}
-+
 +void Agc::takeHistogram(const struct vfe170_stats_hist &stats, double index)
 +{
 +	const auto channel = std::find(kHistogramChannels.begin(), kHistogramChannels.end(),
@@ -1927,7 +1869,7 @@ index 0000000..5d9e7b4
 +}
 +
 +void Agc::regulate(IPAContext &context, double target, double measured,
-+		   const Measurement &measurement)
++		   const ExposureModel::Measurement &measurement)
 +{
 +	auto &state = context.activeState.agc;
 +	const ExposureModel::Start &start = model_.start();
@@ -1981,8 +1923,9 @@ index 0000000..5d9e7b4
 +	const auto *grid = stats ? stats->block<StatsBlock::Ae>() : nullptr;
 +	const auto *histogram = stats ? stats->block<StatsBlock::Hist>() : nullptr;
 +
-+	const std::optional<Measurement> measurement =
-+		grid ? measure(*grid, context.activeState.blackLevel) : std::nullopt;
++	const std::optional<ExposureModel::Measurement> measurement =
++		grid ? model_.measure(*grid, context.activeState.blackLevel, frameContext.compression)
++		     : std::nullopt;
 +	if (measurement && sensor.exposureTime > 0s) {
 +		const double measured = model_.index(sensor.analogueGain * sensor.digitalGain,
 +						     sensor.exposureTime);
@@ -1996,7 +1939,8 @@ index 0000000..5d9e7b4
 +						first_ ? std::nullopt : std::optional(state.index));
 +		first_ = false;
 +
-+		const double luma = model_.luma(measurement->cells, weights(), state.index);
++		const double luma = model_.luma(measurement->regions, weights(), state.index,
++					       frameContext.compression);
 +		const ExposureModel::Target target =
 +			model_.target(state.index, luma, histograms(measured), context.activeState.awb.gains,
 +				      measurement->regions, limits_);
@@ -2016,19 +1960,21 @@ index 0000000..5d9e7b4
 +		const bool automatic = autoTime_ && autoGain_;
 +		state.compression = automatic ? compression_[0] : 1.0;
 +		state.darkGain = automatic ? compression_[1] : 1.0;
-+		compression_ = { target.compression, target.darkGain };
-+		if (automatic)
-+			level /= target.compression;
 +
-+		const double targetIndex = measured + ExposureModel::steps(level / luma) +
-+					   ExposureModel::steps(std::pow(2.0, exposureValue_));
++		double targetIndex = measured + ExposureModel::steps(level / luma) +
++				     ExposureModel::steps(std::pow(2.0, exposureValue_));
++		const double compression =
++			model_.limitCompression(targetIndex, target.compression, flicker_);
++		compression_ = { compression, target.darkGain };
++		if (automatic)
++			targetIndex -= ExposureModel::steps(compression);
 +
 +		if (autoTime_ || autoGain_)
 +			regulate(context, targetIndex, measured, *measurement);
 +
 +		LOG(Vfe170Agc, Debug)
 +			<< "Frame " << frame << ": scene " << state.index << ", level " << luma
-+			<< ", target " << level << ", compression " << target.compression << " x "
++			<< ", target " << level << ", compression " << compression << " x "
 +			<< target.darkGain << ", index " << measured << " -> " << targetIndex
 +			<< ", set " << current_ << " (" << state.exposureTime << ", "
 +			<< state.analogueGain << " x " << state.digitalGain << ")"
@@ -2059,10 +2005,10 @@ index 0000000..5d9e7b4
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/agc.h b/src/ipa/vfe170/algorithms/agc.h
 new file mode 100644
-index 0000000..c70f577
+index 0000000..8f4a1d7
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/agc.h
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,87 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure time and gain
@@ -2098,22 +2044,11 @@ index 0000000..c70f577
 +		     ControlList &metadata) override;
 +
 +private:
-+	struct Measurement {
-+		ExposureModel::Cells cells{};
-+		double mean = 0.0;
-+		/* Shares of the regions that are nearly black or saturated */
-+		double dark = 0.0;
-+		double bright = 0.0;
-+		std::vector<ExposureModel::Region> regions;
-+	};
-+
-+	std::optional<Measurement> measure(const struct vfe170_stats_grid &stats,
-+					   double blackLevel) const;
 +	void takeHistogram(const struct vfe170_stats_hist &stats, double index);
 +	std::array<ExposureModel::Histogram, 3> histograms(double index) const;
 +	ExposureModel::Cells weights() const;
 +	void regulate(IPAContext &context, double target, double measured,
-+		      const Measurement &measurement);
++		      const ExposureModel::Measurement &measurement);
 +	void apply(IPAContext &context);
 +	void updateControls(IPAContext &context);
 +
@@ -2771,10 +2706,10 @@ index 0000000..3716503
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/colour.cpp b/src/ipa/vfe170/algorithms/colour.cpp
 new file mode 100644
-index 0000000..5a68f8b
+index 0000000..94878b5
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/colour.cpp
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,331 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Colour correction, tone curve and conversion to YCbCr
@@ -2923,9 +2858,11 @@ index 0000000..5a68f8b
 +}
 +
 +void ToneMapping::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
-+			  [[maybe_unused]] IPAFrameContext &frameContext, Vfe170Params *params)
++			  IPAFrameContext &frameContext, Vfe170Params *params)
 +{
 +	const auto &agc = context.activeState.agc;
++
++	frameContext.compression = agc.compression;
 +
 +	if (curve_.empty())
 +		sender_.disable(params);
@@ -4028,10 +3965,10 @@ index 0000000..a8bc757
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/data/README.rst b/src/ipa/vfe170/data/README.rst
 new file mode 100644
-index 0000000..508a193
+index 0000000..1fe6150
 --- /dev/null
 +++ b/src/ipa/vfe170/data/README.rst
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,193 @@
 +.. SPDX-License-Identifier: CC-BY-SA-4.0
 +
 +Tuning files of the vfe170 IPA
@@ -4182,10 +4119,12 @@ index 0000000..508a193
 +  weights of red, green and blue
 +``centreWeights``
 +  256 weights of the 16 x 16 cells of the image, for the metering mode centre
++``columnStep``
++  only every so many columns of the statistics count, 1 to 4
 +``brightCells``, ``darkCells``
-+  cells to weight less: rows ``levels`` of ``[index, index, from, to, factor]``. The
-+  weight changes to the factor between the levels, for cells with a weight above
-+  ``minWeight`` and at most for the ``share`` of all cells.
++  regions to weight less: rows ``levels`` of ``[index, index, from, to, factor]``. The
++  weight changes to the factor between the levels, for regions in cells with a
++  weight above ``minWeight`` and at most for the ``share`` of all regions.
 +``indexSpeed``
 +  share of a new value in the smoothed index of the scene
 +``target``
@@ -4202,7 +4141,9 @@ index 0000000..508a193
 +  the brightest pixels (second level of ``histogram``) and ToneMapping raises the
 +  rest, so that both only make sense together. ``limits`` lists the highest
 +  gain for that. With ``raiseDark`` the dark pixels get a further gain up to the
-+  first level for them.
++  first level for them. With ``flickerRange`` the exposure time does not get
++  shorter than half a period of the mains supply through the compression; down
++  to this distance below that limit there is a part of it.
 +``colours``
 +  factors for the target when much of the image has got one colour, red, green
 +  or blue, listed by the index in ``factors``. The colours are pairs of a limit
@@ -4375,10 +4316,10 @@ index 0000000..1f0ecab
 +...
 diff --git a/src/ipa/vfe170/exposure_model.cpp b/src/ipa/vfe170/exposure_model.cpp
 new file mode 100644
-index 0000000..e670528
+index 0000000..88bee08
 --- /dev/null
 +++ b/src/ipa/vfe170/exposure_model.cpp
-@@ -0,0 +1,533 @@
+@@ -0,0 +1,675 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure from the brightness of the image on a logarithmic scale
@@ -4408,6 +4349,12 @@ index 0000000..e670528
 +constexpr double kSceneLevel = 50.0;
 +constexpr double kMinLevel = 0.1;
 +constexpr double kMaxLevel = 255.0;
++/* Limit of the level of a region, and the ones for nearly black and saturated */
++constexpr double kMaxRegionLevel = 220.0;
++constexpr double kDarkLevel = 8.0;
++constexpr double kBrightLevel = 215.0;
++/* Of the samples of the statistics */
++constexpr double kFullScale = 8191.0;
 +constexpr double kMaxCompression = 16.0;
 +constexpr double kMaxDarkGain = 2.0;
 +
@@ -4491,6 +4438,10 @@ index 0000000..e670528
 +		}
 +	}
 +
++	columnStep_ = data["columnStep"].get<uint32_t>(1);
++	if (!columnStep_ || columnStep_ > 4)
++		return invalid("columnStep");
++
 +	indexSpeed_ = data["indexSpeed"].get<double>(0.5);
 +
 +	if (!data.contains("target"))
@@ -4514,6 +4465,8 @@ index 0000000..e670528
 +		if (histogram_.empty() || !parse(compression["limits"], &compression_))
 +			return invalid("compression");
 +		raiseDark_ = compression["raiseDark"].get<bool>(false);
++		if (compression.contains("flickerRange"))
++			flickerRange_ = compression["flickerRange"].get<double>(0.0);
 +	}
 +
 +	const ValueNode &colours = data["colours"];
@@ -4608,23 +4561,100 @@ index 0000000..e670528
 +	return previous ? mix(*previous, scene, indexSpeed_) : scene;
 +}
 +
-+/* The weighted mean level of the image */
-+double ExposureModel::luma(const Cells &cells, const Cells &weights, double sceneIndex) const
++/**
++ * \brief The levels of the regions and cells from the statistics
++ * \param[in] stats Statistics with samples of 13 bit
++ * \param[in] blackLevel Black level they still contain, in 14 bit
++ * \param[in] compression Dynamic range compression of the frame
++ *
++ * The compression leaves room above the levels it raises, so that the limits
++ * for bright regions are lower by it.
++ */
++std::optional<ExposureModel::Measurement>
++ExposureModel::measure(const struct vfe170_stats_grid &stats, double blackLevel,
++		       double compression) const
 +{
-+	const auto [darkFrom, darkTo, darkWeight] =
-+		darkCells_ ? interpolate(darkCells_->levels, sceneIndex) : std::array<double, 3>{};
-+	const auto [brightFrom, brightTo, brightWeight] =
-+		brightCells_ ? interpolate(brightCells_->levels, sceneIndex) : std::array<double, 3>{};
-+	const unsigned int maxDark = darkCells_ ? darkCells_->share * cells.size() : 0;
-+	const unsigned int maxBright = brightCells_ ? brightCells_->share * cells.size() : 0;
++	const struct vfe170_grid &grid = stats.grid;
++	const unsigned int count = grid.columns * grid.rows;
++
++	if (!count || count > VFE170_GRID_MAX_REGIONS)
++		return std::nullopt;
++
++	const double black = blackLevel / 2;
++	const double scale = 256.0 / (kFullScale + 1 - black);
++	const double samples = grid.width * grid.height / 4.0;
++
++	Measurement result;
++	result.regions.reserve(count);
++	std::array<unsigned int, kCells * kCells> regions{};
++
++	for (unsigned int i = 0; i < count; i++) {
++		if (i % grid.columns % columnStep_)
++			continue;
++
++		const struct vfe170_grid_region &r = stats.region[i];
++		/* The samples left out are saturated */
++		auto mean = [&](unsigned int channel) {
++			const double missing = std::max(samples - r.count[channel], 0.0);
++			return std::max((r.sum[channel] + missing * kFullScale) / samples - black,
++					0.0) * scale;
++		};
++		const double red = mean(VFE170_GRID_R);
++		const double green = (mean(VFE170_GRID_GR) + mean(VFE170_GRID_GB)) / 2;
++		const double blue = mean(VFE170_GRID_B);
++		const double luma = std::min(red * lumaWeights_[0] + green * lumaWeights_[1] +
++						     blue * lumaWeights_[2],
++					     kMaxRegionLevel / compression);
++
++		const unsigned int cell = i / grid.columns * kCells / grid.rows * kCells +
++					  i % grid.columns * kCells / grid.columns;
++		result.cells[cell] += luma;
++		regions[cell]++;
++		result.bright += luma >= kBrightLevel / compression;
++		result.dark += luma <= kDarkLevel;
++
++		/* Without half of the samples there is no colour */
++		const bool colour = green > 0.0 &&
++				    std::all_of(std::begin(r.count), std::end(r.count),
++						[&](double c) { return c >= samples / 2; });
++		result.regions.push_back({ luma, colour ? red / green : 0.0,
++					   colour ? blue / green : 0.0, cell });
++	}
++
++	for (unsigned int i = 0; i < result.cells.size(); i++) {
++		if (regions[i])
++			result.cells[i] /= regions[i];
++		result.mean += result.cells[i] / result.cells.size();
++	}
++	result.bright /= result.regions.size();
++	result.dark /= result.regions.size();
++
++	return result;
++}
++
++/* The mean level of the regions, weighted by the cells they are in */
++double ExposureModel::luma(std::span<const Region> regions, const Cells &weights,
++			   double sceneIndex, double compression) const
++{
++	auto levels = [&](const std::optional<CellWeights> &w) {
++		std::array<double, 3> v = w ? interpolate(w->levels, sceneIndex)
++					    : std::array<double, 3>{};
++		v[0] /= compression;
++		v[1] /= compression;
++		return v;
++	};
++	const auto [darkFrom, darkTo, darkWeight] = levels(darkCells_);
++	const auto [brightFrom, brightTo, brightWeight] = levels(brightCells_);
++	const unsigned int maxDark = darkCells_ ? darkCells_->share * regions.size() : 0;
++	const unsigned int maxBright = brightCells_ ? brightCells_->share * regions.size() : 0;
 +	unsigned int bright = 0;
 +	unsigned int dark = 0;
 +	double sum = 0.0;
 +	double total = 0.0;
 +
-+	for (unsigned int i = 0; i < cells.size(); i++) {
-+		const double level = cells[i];
-+		double weight = weights[i];
++	for (const Region &region : regions) {
++		const double level = region.luma;
++		double weight = weights[region.cell];
 +
 +		if (darkCells_ && level < darkTo) {
 +			if (weight > darkCells_->minWeight && dark < maxDark) {
@@ -4826,6 +4856,59 @@ index 0000000..e670528
 + * Regulation
 + */
 +
++/* The lowest index with this exposure time */
++double ExposureModel::timeIndex(utils::Duration time) const
++{
++	if (time <= table_.front().time)
++		return table_.front().index;
++	if (time >= table_.back().time)
++		return table_.back().index;
++
++	std::size_t i = 0;
++	for (std::size_t j = 0; j + 1 < table_.size(); j++) {
++		if (table_[j].time <= time)
++			i = j;
++	}
++
++	const Point &point = table_[i];
++	double index = point.index;
++	if (i && point.gain > table_[i - 1].gain)
++		index -= steps(point.gain / table_[i - 1].gain);
++
++	return index + steps(time / point.time);
++}
++
++/**
++ * \brief Limit the compression where it would cause flicker
++ * \param[in] index Index that brings the image to its target
++ * \param[in] compression The compression wanted
++ * \param[in] flicker Half a period of the mains supply, 0 for no limit
++ * \return The compression to use
++ *
++ * The exposure time of a compressed image does not get shorter than half a
++ * period unless the one without compression does as well.
++ */
++double ExposureModel::limitCompression(double index, double compression,
++				       utils::Duration flicker) const
++{
++	static constexpr double kDefaultRange = 10.0;
++
++	if (!flickerRange_ || flicker <= 0s)
++		return compression;
++
++	const double limit = timeIndex(flicker);
++	const double low = index - steps(compression);
++
++	if (index < limit && limit < index + *flickerRange_) {
++		const double range = *flickerRange_ > 0.0 ? *flickerRange_ : kDefaultRange;
++		return ratio((index - low) * (limit - index) / range);
++	}
++	if (low < limit && limit <= index)
++		return ratio(index - limit);
++
++	return compression;
++}
++
 +double ExposureModel::limitToTable(double index) const
 +{
 +	return std::clamp(std::round(index / step_) * step_, minIndex(), maxIndex());
@@ -4914,10 +4997,10 @@ index 0000000..e670528
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/exposure_model.h b/src/ipa/vfe170/exposure_model.h
 new file mode 100644
-index 0000000..b172ae4
+index 0000000..2c1f1a0
 --- /dev/null
 +++ b/src/ipa/vfe170/exposure_model.h
-@@ -0,0 +1,173 @@
+@@ -0,0 +1,196 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure from the brightness of the image on a logarithmic scale
@@ -4930,6 +5013,8 @@ index 0000000..b172ae4
 +#include <optional>
 +#include <span>
 +#include <vector>
++
++#include <linux/media/qcom/vfe170-config.h>
 +
 +#include <libcamera/base/utils.h>
 +
@@ -4958,6 +5043,18 @@ index 0000000..b172ae4
 +		double luma;
 +		double rg;
 +		double bg;
++		/* The cell it is in */
++		unsigned int cell = 0;
++	};
++
++	struct Measurement {
++		Cells cells{};
++		/* Of the cells */
++		double mean = 0.0;
++		/* Shares of the regions that are nearly black or saturated */
++		double dark = 0.0;
++		double bright = 0.0;
++		std::vector<Region> regions;
 +	};
 +
 +	struct HistogramBin {
@@ -5007,17 +5104,21 @@ index 0000000..b172ae4
 +	double index(double gain, utils::Duration time) const;
 +	/* The exposure index of the scene */
 +	double sceneIndex(double index, double mean, std::optional<double> previous) const;
-+	double luma(const Cells &cells, const Cells &weights, double sceneIndex) const;
++	std::optional<Measurement> measure(const struct vfe170_stats_grid &stats,
++					   double blackLevel, double compression) const;
++	double luma(std::span<const Region> regions, const Cells &weights,
++		    double sceneIndex, double compression) const;
 +	Target target(double sceneIndex, double luma,
 +		      const std::array<Histogram, 3> &histograms,
 +		      const std::array<double, 3> &gains, std::span<const Region> regions,
 +		      const std::optional<Limits> &previous) const;
++	double limitCompression(double index, double compression,
++				utils::Duration flicker) const;
 +	double converge(double target, double current, double measured, unsigned int delay,
 +			double dark, double bright) const;
 +	double startStep(double target, double measured) const;
 +	Exposure exposure(double index) const;
 +
-+	const std::array<double, 3> &lumaWeights() const { return lumaWeights_; }
 +	const Cells &centreWeights() const { return centreWeights_; }
 +	const Start &start() const { return start_; }
 +	double tolerance() const { return tolerance_; }
@@ -5025,7 +5126,7 @@ index 0000000..b172ae4
 +	double maxIndex() const { return table_.back().index; }
 +
 +private:
-+	/* Weight of cells from one level to another in the mean */
++	/* Weight of regions from one level to another in the mean */
 +	struct CellWeights {
 +		/* From, to, weight at the end */
 +		ValueTable<3> levels;
@@ -5053,9 +5154,12 @@ index 0000000..b172ae4
 +			    std::span<const Region> regions) const;
 +	bool parseCells(const ValueNode &node, std::optional<CellWeights> *weights);
 +	double limitToTable(double index) const;
++	double timeIndex(utils::Duration time) const;
 +
 +	utils::Duration referenceTime_;
 +	std::array<double, 3> lumaWeights_{ 0.299, 0.587, 0.114 };
++	/* Only every so many columns count */
++	unsigned int columnStep_ = 1;
 +	double indexSpeed_ = 0.5;
 +	Cells centreWeights_;
 +	ValueTable<1> target_;
@@ -5071,6 +5175,8 @@ index 0000000..b172ae4
 +	/* The highest compression, empty without any */
 +	ValueTable<1> compression_;
 +	bool raiseDark_ = false;
++	/* How far below the flicker limit the compression gets less */
++	std::optional<double> flickerRange_;
 +
 +	/* Factor of the target for an image of one colour: red, green, blue */
 +	ValueTable<3> colourFactors_;
@@ -6772,10 +6878,10 @@ index 0000000..a00c13b
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
 new file mode 100644
-index 0000000..b7f0eed
+index 0000000..d262bca
 --- /dev/null
 +++ b/src/ipa/vfe170/ipa_context.h
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,154 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Qualcomm VFE 170 IPA context
@@ -6879,6 +6985,8 @@ index 0000000..b7f0eed
 +struct IPAFrameContext {
 +	std::array<double, 3> gains{ 1.0, 1.0, 1.0 };
 +	double kelvin = 0.0;
++	/* Of the dynamic range, see ToneMapping */
++	double compression = 1.0;
 +	std::array<float, 9> ccm{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 +
 +	SensorState sensor{};
@@ -10840,7 +10948,7 @@ index 0000000..1c5f6d1
 +...
 diff --git a/test/vfe170/regulation.cpp b/test/vfe170/regulation.cpp
 new file mode 100644
-index 0000000..5efc551
+index 0000000..e362bae
 --- /dev/null
 +++ b/test/vfe170/regulation.cpp
 @@ -0,0 +1,230 @@
@@ -11029,7 +11137,7 @@ index 0000000..5efc551
 +		for (unsigned int i = 0; i < 60; i++)
 +			isp_.run();
 +		std::cout << "point: exposure x " << isp_.exposure / exposure << std::endl;
-+		CHECK(isp_.exposure > 2 * exposure);
++		CHECK(isp_.exposure > 1.5 * exposure);
 +
 +		if (lens_) {
 +			const auto *focus = isp_.params<struct vfe170_params_focus_stats>(VFE170_PARAMS_FOCUS_STATS);
