@@ -265,6 +265,10 @@ git_holen() {   # git_holen <ziel>: <ziel>/<quelle>_<upstream>.orig.tar.xz aus C
 			| xz -6 -T1 > "$1/$f.part"
 		git -C "$g" archive --format=tar -o "$1/${QUELLE}_$UPSTREAM_FASSUNG.packaging.tar" "$COMMIT" -- debian \
 			|| fehler "$QUELLE: commit ${COMMIT:0:7} has no debian/ (NATIVE_TO_QUILT)"
+	elif [ "$PAKETIERUNG" = eigen ] && [ -n "$(git -C "$g" ls-tree "$COMMIT" debian)" ]; then
+		# packaging of our own: a debian/ of the upstream source stays out of the orig tarball
+		git -C "$g" archive --format=tar --prefix="$QUELLE-$UPSTREAM_FASSUNG/" "$COMMIT" -- . ':(exclude)debian' \
+			| xz -6 -T1 > "$1/$f.part"
 	else
 		git -C "$g" archive --format=tar --prefix="$QUELLE-$UPSTREAM_FASSUNG/" "$COMMIT" | xz -6 -T1 > "$1/$f.part"
 	fi
