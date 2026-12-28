@@ -2208,10 +2208,10 @@ index 0000000..dcfd55c
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/awb.cpp b/src/ipa/vfe170/algorithms/awb.cpp
 new file mode 100644
-index 0000000..a7cd55d
+index 0000000..a5e2c71
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/awb.cpp
-@@ -0,0 +1,288 @@
+@@ -0,0 +1,300 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * White balance
@@ -2262,8 +2262,9 @@ index 0000000..a7cd55d
 + * - maxLevel: level a pixel is saturated from, as a fraction of the full scale
 + * - startGains, startTemperature: gains of red, green and blue and the colour
 + *   temperature before the first result
-+ * - speed: [start, frames, normal], share of a new result in the smoothed one,
-+ *   for this number of frames after the start and afterwards
++ * - columnStep: only every so many columns of the 64 count, from the first on
++ *
++ * See LightFilter for speed and skip.
 + */
 +int Awb::init(IPAContext &context, const ValueNode &tuningData)
 +{
@@ -2298,12 +2299,13 @@ index 0000000..a7cd55d
 +		return invalid("startGains");
 +	startKelvin_ = tuningData["startTemperature"].get<double>(5000.0);
 +
-+	const auto speed = parseNumbers(tuningData["speed"], 3);
-+	startSpeed_ = speed ? (*speed)[0] : 0.5;
-+	startFrames_ = speed ? (*speed)[1] : 30;
-+	speed_ = speed ? (*speed)[2] : 0.2;
-+	if (startSpeed_ <= 0.0 || startSpeed_ > 1.0 || speed_ <= 0.0 || speed_ > 1.0)
-+		return invalid("speed");
++	columnStep_ = tuningData["columnStep"].get<uint32_t>(1);
++	if (!columnStep_ || columnStep_ > kColumns)
++		return invalid("columnStep");
++
++	ret = filter_.init(tuningData);
++	if (ret)
++		return ret;
 +
 +	context.ctrlMap[&controls::AwbEnable] = ControlInfo(false, true, true);
 +	context.ctrlMap[&controls::ColourGains] =
@@ -2334,7 +2336,7 @@ index 0000000..a7cd55d
 +	}
 +
 +	enabled_ = true;
-+	frames_ = 0;
++	filter_.reset();
 +
 +	return 0;
 +}
@@ -2369,6 +2371,7 @@ index 0000000..a7cd55d
 +	const auto &enable = controls.get(controls::AwbEnable);
 +	if (enable && *enable != enabled_) {
 +		enabled_ = *enable;
++		filter_.reset();
 +		LOG(Vfe170Awb, Debug) << (enabled_ ? "Enabling" : "Disabling") << " AWB";
 +	}
 +
@@ -2378,7 +2381,10 @@ index 0000000..a7cd55d
 +					     [&](const auto &m) { return m.first == *mode; });
 +		if (it != kModes.end())
 +			setKelvin(context, it->second);
-+		enabled_ = it == kModes.end() && enable.value_or(true);
++		const bool enabled = it == kModes.end() && enable.value_or(true);
++		if (enabled && !enabled_)
++			filter_.reset();
++		enabled_ = enabled;
 +	}
 +
 +	if (enabled_)
@@ -2411,7 +2417,8 @@ index 0000000..a7cd55d
 +	stats_.send(params, stats);
 +}
 +
-+std::vector<ColourPoint> Awb::regions(const struct vfe170_stats_grid &stats, double index) const
++std::vector<ColourPoint> Awb::regions(const struct vfe170_stats_grid &stats, double index,
++				      unsigned int *total) const
 +{
 +	const struct vfe170_grid &grid = stats.grid;
 +	const unsigned int count = std::min<unsigned int>(grid.columns * grid.rows,
@@ -2423,8 +2430,13 @@ index 0000000..a7cd55d
 +
 +	std::vector<ColourPoint> regions;
 +	regions.reserve(count);
++	*total = 0;
 +
 +	for (unsigned int i = 0; i < count; i++) {
++		if (i % grid.columns % columnStep_)
++			continue;
++		(*total)++;
++
 +		const struct vfe170_grid_region &r = stats.region[i];
 +		const double used = r.count[VFE170_GRID_GR];
 +		if (!r.count[VFE170_GRID_R] || !r.count[VFE170_GRID_GR] ||
@@ -2463,33 +2475,33 @@ index 0000000..a7cd55d
 +
 +	auto &state = context.activeState.awb;
 +	const double index = context.activeState.agc.index;
-+	const std::vector<ColourPoint> regions = this->regions(*grid, index);
 +
 +	std::optional<ColourPoint> point;
-+	if (calibrated_) {
-+		point = awb_.estimate(regions, index).point;
-+	} else if (!regions.empty()) {
-+		point.emplace();
-+		for (const ColourPoint &r : regions) {
-+			point->rg += r.rg / regions.size();
-+			point->bg += r.bg / regions.size();
++	const bool due = filter_.due();
++	if (due) {
++		unsigned int total;
++		const std::vector<ColourPoint> regions = this->regions(*grid, index, &total);
++
++		if (calibrated_) {
++			point = awb_.estimate(regions, total, index).point;
++		} else if (!regions.empty()) {
++			point.emplace();
++			for (const ColourPoint &r : regions) {
++				point->rg += r.rg / regions.size();
++				point->bg += r.bg / regions.size();
++			}
 +		}
++		filter_.set(point);
 +	}
 +
 +	/* Without a result the last one stays, its gains follow the index */
-+	ColourPoint smoothed = state.point;
-+	if (point) {
-+		const double speed = frames_ < startFrames_ ? startSpeed_ : speed_;
-+		smoothed.rg += speed * (point->rg - smoothed.rg);
-+		smoothed.bg += speed * (point->bg - smoothed.bg);
-+		frames_++;
-+		state.valid = true;
-+	}
++	const ColourPoint smoothed = filter_.next(state.point);
++	state.valid = state.valid || filter_.valid();
 +	setPoint(context, smoothed);
 +
 +	LOG(Vfe170Awb, Debug)
-+		<< "Frame " << frame << ": " << regions.size() << " regions, index " << index
-+		<< ", point " << (point ? point->rg : 0.0) << " " << (point ? point->bg : 0.0)
++		<< "Frame " << frame << ": index " << index
++		<< (due ? ", point " : ", skipped, point ") << (point ? point->rg : 0.0) << " " << (point ? point->bg : 0.0)
 +		<< ", smoothed " << smoothed.rg << " " << smoothed.bg
 +		<< ", " << state.kelvin << " K, gains " << state.gains[0] << " "
 +		<< state.gains[1] << " " << state.gains[2];
@@ -2502,7 +2514,7 @@ index 0000000..a7cd55d
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/awb.h b/src/ipa/vfe170/algorithms/awb.h
 new file mode 100644
-index 0000000..af889b0
+index 0000000..0687b2b
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/awb.h
 @@ -0,0 +1,63 @@
@@ -2516,6 +2528,7 @@ index 0000000..af889b0
 +#include <array>
 +#include <vector>
 +
++#include "../light_filter.h"
 +#include "../locus_awb.h"
 +#include "../range_table.h"
 +
@@ -2539,7 +2552,8 @@ index 0000000..af889b0
 +		     ControlList &metadata) override;
 +
 +private:
-+	std::vector<ColourPoint> regions(const struct vfe170_stats_grid &stats, double index) const;
++	std::vector<ColourPoint> regions(const struct vfe170_stats_grid &stats, double index,
++					 unsigned int *total) const;
 +	void setPoint(IPAContext &context, const ColourPoint &point);
 +	void setKelvin(IPAContext &context, double kelvin);
 +
@@ -2552,16 +2566,14 @@ index 0000000..af889b0
 +	/* Share of saturated pixels from which on a region does not count */
 +	ValueTable<1> saturated_;
 +	double maxLevel_ = 0.0;
++	/* Only every so many columns count */
++	unsigned int columnStep_ = 1;
 +
 +	std::array<double, 3> startGains_;
 +	double startKelvin_ = 0.0;
-+	/* Share of a new result during the first frames, and afterwards */
-+	double startSpeed_ = 0.0;
-+	double speed_ = 0.0;
-+	unsigned int startFrames_ = 0;
++	LightFilter filter_;
 +
 +	bool enabled_ = true;
-+	unsigned int frames_ = 0;
 +	BlockSender<ParamsBlock::WhiteBalance> gains_;
 +	BlockSender<ParamsBlock::AwbStats> stats_;
 +};
@@ -4014,10 +4026,10 @@ index 0000000..a8bc757
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/data/README.rst b/src/ipa/vfe170/data/README.rst
 new file mode 100644
-index 0000000..9a00796
+index 0000000..508a193
 --- /dev/null
 +++ b/src/ipa/vfe170/data/README.rst
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,189 @@
 +.. SPDX-License-Identifier: CC-BY-SA-4.0
 +
 +Tuning files of the vfe170 IPA
@@ -4104,8 +4116,10 @@ index 0000000..9a00796
 +  below are those of the reference, they are multiplied by module / reference.
 +``locus``
 +  rows ``[kelvin, R/G, B/G]`` of grey under known lights, with falling colour
-+  temperatures. The colour temperature of a region is the one of the nearest
-+  point on the line through them, its distance to the line has got a sign.
++  temperatures. The lines across the locus at these points tell the segment a
++  region belongs to, its place along it is the colour temperature, its distance
++  has got a sign (positive with more blue). Beyond the first and the last line
++  the temperature is the one of the end, the distance the square without a sign.
 +``illuminantWeights``
 +  list of ``index`` and ``rows`` of ``[kelvin, kelvin, weight]``
 +``distanceWeights``
@@ -4115,6 +4129,7 @@ index 0000000..9a00796
 +  colours that count although they are off the line: ``point``, rows ``distance``
 +  (to the point) and rows ``index``, whose weights are multiplied
 +
++Regions that are too dark or saturated only count in the number of all regions.
 +The weight of a region is the illuminant weight times the larger one of the
 +distance weight and the weight of the special points. The weighted mean of all
 +regions is the average. ``confidence`` is a list of trigger tables, the product
@@ -4131,7 +4146,8 @@ index 0000000..9a00796
 +  each with a ``group`` from 0 to 3, a ``shape`` and rows ``corners`` by the index: the
 +  corners with the least R/G and largest B/G and the opposite one for a
 +  ``rectangle``, three corners for a ``triangle``, two colour temperatures for
-+  ``ct``. Rows of the first two have got six values. The trigger ``zoneNShare`` is the share of the regions in group N.
++  ``ct``, which only takes regions with a weight. Rows of the first two have got
++  six values. The trigger ``zoneNShare`` is the share of the regions in group N.
 +``conditions``
 +  trigger tables with a ``weight``, combined to the confidence of the scene as
 +  ``combine`` tells: ``product``, ``mean``, ``min`` or ``max``
@@ -4144,7 +4160,9 @@ index 0000000..9a00796
 +``decision`` mixes the targets with the average, by rows of the ``confidence`` of a
 +scene, its ``rank`` and the confidence of the ``average``.
 +
-+The point is smoothed (``speed``) and gives the colour temperature for the other
++The point is the target the smoothed one approaches in every frame (``speed``).
++Under a steady light the next estimates are left out (``skip``). The smoothed
++point gives the colour temperature for the other
 +algorithms. The gains are those that make it grey, times the ones of
 +``fineTuning``: a mesh of ``triangles`` between ``vertices`` with a ``point`` and rows
 +``gains`` by the index, and ``temperature``, gains by the index and the colour
@@ -6908,12 +6926,185 @@ index 0000000..b7f0eed
 +} /* namespace ipa::vfe170 */
 +
 +} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/light_filter.cpp b/src/ipa/vfe170/light_filter.cpp
+new file mode 100644
+index 0000000..ec6da20
+--- /dev/null
++++ b/src/ipa/vfe170/light_filter.cpp
+@@ -0,0 +1,102 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * The colour of the light over the frames
++ */
++
++#include "light_filter.h"
++
++#include <algorithm>
++#include <cmath>
++#include <errno.h>
++#include <numeric>
++
++#include <libcamera/base/log.h>
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(Vfe170LightFilter)
++
++namespace ipa::vfe170 {
++
++/**
++ * \brief Read the parameters
++ *
++ * - speed: [start, frames, normal], share of the target in the colour of a
++ *   frame, for this number of frames after the start and afterwards
++ * - skip: rows of [from, to, frames], frames without a new estimate by the
++ *   change of the last one in percent, or the mean change of the last five when
++ *   that is larger. Without it every frame gets an estimate.
++ */
++int LightFilter::init(const ValueNode &data)
++{
++	const auto speed = parseNumbers(data["speed"], 3);
++	startSpeed_ = speed ? (*speed)[0] : 0.5;
++	startFrames_ = speed ? (*speed)[1] : 30;
++	speed_ = speed ? (*speed)[2] : 0.2;
++	if (startSpeed_ <= 0.0 || startSpeed_ > 1.0 || speed_ <= 0.0 || speed_ > 1.0) {
++		LOG(Vfe170LightFilter, Error) << "Invalid speed";
++		return -EINVAL;
++	}
++
++	if (data.contains("skip") && !parse(data["skip"], &skip_)) {
++		LOG(Vfe170LightFilter, Error) << "Invalid skip";
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++void LightFilter::reset()
++{
++	frames_ = 0;
++	skipped_ = 0;
++	changes_ = {};
++	change_ = 0;
++	last_ = {};
++	target_.reset();
++}
++
++bool LightFilter::due()
++{
++	if (!skipped_)
++		return true;
++
++	skipped_--;
++	return false;
++}
++
++void LightFilter::set(const std::optional<ColourPoint> &point)
++{
++	const ColourPoint now = point.value_or(ColourPoint{});
++	const double rg = now.rg + last_.rg;
++	const double bg = now.bg + last_.bg;
++
++	/* Two empty results in a row are no steady light */
++	if (!skip_.empty() && rg != 0.0 && bg != 0.0) {
++		const double change = 200.0 * std::max(std::abs(now.rg - last_.rg) / rg,
++						       std::abs(now.bg - last_.bg) / bg);
++		changes_[change_] = change;
++		change_ = (change_ + 1) % kHistory;
++		const double mean = std::accumulate(changes_.begin(), changes_.end(), 0.0) / kHistory;
++		skipped_ = std::max(0.0, interpolate(skip_, std::max(change, mean))[0]);
++	}
++
++	last_ = now;
++	if (point)
++		target_ = point;
++}
++
++ColourPoint LightFilter::next(const ColourPoint &last)
++{
++	const double speed = frames_++ < startFrames_ ? startSpeed_ : speed_;
++
++	if (!target_)
++		return last;
++
++	return { last.rg + speed * (target_->rg - last.rg),
++		 last.bg + speed * (target_->bg - last.bg) };
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/light_filter.h b/src/ipa/vfe170/light_filter.h
+new file mode 100644
+index 0000000..0b9015b
+--- /dev/null
++++ b/src/ipa/vfe170/light_filter.h
+@@ -0,0 +1,59 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * The colour of the light over the frames
++ */
++
++#pragma once
++
++#include <array>
++#include <optional>
++
++#include "libcamera/internal/value_node.h"
++
++#include "locus_awb.h"
++#include "range_table.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/*
++ * An estimate is a target the colour in use approaches in every frame. The
++ * steadier the light the more frames pass until the next estimate.
++ */
++class LightFilter
++{
++public:
++	int init(const ValueNode &data);
++	void reset();
++
++	/* To be called once per frame, tells whether to estimate the light */
++	bool due();
++	/* The estimate, without a value when nothing qualified */
++	void set(const std::optional<ColourPoint> &point);
++	/* The colour to use after the one of the last frame */
++	ColourPoint next(const ColourPoint &last);
++	/* There has been an estimate with a value */
++	bool valid() const { return target_.has_value(); }
++
++private:
++	static constexpr unsigned int kHistory = 5;
++
++	/* Frames to skip by the change in percent */
++	ValueTable<1> skip_;
++	/* Share of the target during the first frames, and afterwards */
++	double startSpeed_ = 0.0;
++	double speed_ = 0.0;
++	unsigned int startFrames_ = 0;
++
++	unsigned int frames_ = 0;
++	unsigned int skipped_ = 0;
++	std::array<double, kHistory> changes_{};
++	unsigned int change_ = 0;
++	ColourPoint last_;
++	std::optional<ColourPoint> target_;
++};
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/locus_awb.cpp b/src/ipa/vfe170/locus_awb.cpp
 new file mode 100644
-index 0000000..77fc03f
+index 0000000..cdc99a5
 --- /dev/null
 +++ b/src/ipa/vfe170/locus_awb.cpp
-@@ -0,0 +1,700 @@
+@@ -0,0 +1,740 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * White balance along the locus of the light sources
@@ -7196,30 +7387,59 @@ index 0000000..77fc03f
 + * Colour temperature
 + */
 +
-+/* The nearest point of the locus */
++/*
++ * The lines across the locus at its points divide the colours. Beyond the first
++ * and the last one the temperature is fixed and the distance squared, without a
++ * sign.
++ */
 +LocusAwb::Temperature LocusAwb::temperature(const ColourPoint &q) const
 +{
-+	double nearest = std::numeric_limits<double>::max();
-+	Temperature result{};
++	const int size = locus_.size();
++	const int middle = size / 2;
 +
-+	for (std::size_t i = 1; i < locus_.size(); i++) {
-+		const ColourPoint &a = locus_[i - 1].point;
-+		const ColourPoint &b = locus_[i].point;
-+		const double dx = b.rg - a.rg;
-+		const double dy = b.bg - a.bg;
-+		const double t = std::clamp(((q.rg - a.rg) * dx + (q.bg - a.bg) * dy) /
-+					    (dx * dx + dy * dy), 0.0, 1.0);
-+		const double d = distance(q, { a.rg + t * dx, a.bg + t * dy });
-+		if (d >= nearest)
-+			continue;
++	/* Whether q lies on the side of the lower temperatures, 0 on the line */
++	auto side = [&](int i) {
++		const int first = i && i >= middle - 1 ? i - 1 : i;
++		const ColourPoint &a = locus_[first].point;
++		const ColourPoint &b = locus_[first + 1].point;
++		const ColourPoint &p = locus_[i].point;
++		return (q.rg - p.rg) * (b.rg - a.rg) + (q.bg - p.bg) * (b.bg - a.bg);
++	};
 +
-+		const double side = (q.bg - a.bg) * dx - (q.rg - a.rg) * dy;
-+		nearest = d;
-+		result.kelvin = locus_[i - 1].kelvin * (1.0 - t) + locus_[i].kelvin * t;
-+		result.distance = std::copysign(d, side);
++	auto beyond = [&](const LocusPoint &p) {
++		const double d = distance(q, p.point);
++		return Temperature{ p.kelvin, d * d };
++	};
++
++	/* The first point of the segment, starting the search in the middle */
++	int segment;
++	if (side(middle) > 0.0) {
++		segment = middle;
++		while (segment + 1 < size && side(segment + 1) > 0.0)
++			segment++;
++		if (segment + 1 == size)
++			return beyond(locus_.back());
++	} else {
++		segment = middle - 1;
++		while (segment >= 0 && side(segment) < 0.0)
++			segment--;
++		if (segment < 0)
++			return beyond(locus_.front());
 +	}
 +
-+	return result;
++	const LocusPoint &a = locus_[segment];
++	const LocusPoint &b = locus_[segment + 1];
++	const double dx = b.point.rg - a.point.rg;
++	const double dy = b.point.bg - a.point.bg;
++	const double length = dx * dx + dy * dy;
++	const double px = q.rg - a.point.rg;
++	const double py = q.bg - a.point.bg;
++	const double t = (px * dx + py * dy) / length;
++	const double across = py * dx - px * dy;
++	const double d = t < 0.0 ? std::hypot(px, py) : std::abs(across) / std::sqrt(length);
++	const double share = std::clamp(t, 0.0, 1.0);
++
++	return { a.kelvin * (1.0 - share) + b.kelvin * share, std::copysign(d, across) };
 +}
 +
 +ColourPoint LocusAwb::pointAt(double kelvin) const
@@ -7253,13 +7473,15 @@ index 0000000..77fc03f
 +/*
 + * Tables next to each other along the colour temperature may reach to
 + * different distances from the locus. The distance is scaled to the reach of
-+ * each one before they are mixed.
++ * each one before they are mixed: the start of the last row above the locus,
++ * the end of the second one below it. The first table tells the number of rows.
 + */
 +double LocusAwb::distanceWeight(double index, const Temperature &t) const
 +{
-+	auto reach = [&](const ValueTable<1> &table) {
-+		return t.distance >= 0.0 ? table.rows().back().low
-+					 : table.rows().front().high;
++	auto reach = [&](const ValueTable<1> &table, std::size_t rows) {
++		const auto &r = table.rows();
++		return t.distance >= 0.0 ? r[std::min(rows, r.size()) - 1].low
++					 : r[std::min<std::size_t>(1, r.size() - 1)].high;
 +	};
 +
 +	auto weight = [&](const RangeTable<ValueTable<1>> &tables) {
@@ -7270,13 +7492,15 @@ index 0000000..77fc03f
 +		if (mix.a == mix.b)
 +			return interpolate(a, t.distance)[0];
 +
-+		const double mean = reach(a) * (1.0 - mix.share) + reach(b) * mix.share;
++		const double reachA = reach(a, a.rows().size());
++		const double reachB = reach(b, a.rows().size());
++		const double mean = reachA * (1.0 - mix.share) + reachB * mix.share;
 +		if (mean == 0.0)
 +			return interpolate(a, t.distance)[0] * (1.0 - mix.share) +
 +			       interpolate(b, t.distance)[0] * mix.share;
 +
-+		return interpolate(a, t.distance * reach(a) / mean)[0] * (1.0 - mix.share) +
-+		       interpolate(b, t.distance * reach(b) / mean)[0] * mix.share;
++		return interpolate(a, t.distance * reachA / mean)[0] * (1.0 - mix.share) +
++		       interpolate(b, t.distance * reachB / mean)[0] * mix.share;
 +	};
 +
 +	const auto mix = distanceWeights_.at(index);
@@ -7332,8 +7556,8 @@ index 0000000..77fc03f
 +
 +LocusAwb::SceneResult LocusAwb::evaluate(const Scene &scene,
 +					 std::span<const ColourPoint> regions,
-+					 std::span<const double> kelvins,
-+					 Triggers &t) const
++					 std::span<const RegionState> states,
++					 unsigned int total, Triggers &t) const
 +{
 +	std::vector<std::array<double, 6>> corners;
 +	for (const Zone &zone : scene.zones)
@@ -7342,12 +7566,18 @@ index 0000000..77fc03f
 +	std::array<ColourPoint, kZoneGroups> mean{};
 +	std::array<unsigned int, kZoneGroups> count{};
 +
-+	/* A region counts once per group, also when several zones contain it */
++	/*
++	 * A region counts once per group, also when several zones contain it. A
++	 * range of temperatures only takes regions with a weight.
++	 */
 +	for (std::size_t i = 0; i < regions.size(); i++) {
 +		std::array<bool, kZoneGroups> member{};
 +		for (std::size_t z = 0; z < scene.zones.size(); z++) {
-+			bool &m = member[scene.zones[z].group];
-+			m = m || inside(scene.zones[z], corners[z], regions[i], kelvins[i]);
++			const Zone &zone = scene.zones[z];
++			if (zone.shape == Zone::Shape::Temperature && !states[i].used)
++				continue;
++			bool &m = member[zone.group];
++			m = m || inside(zone, corners[z], regions[i], states[i].kelvin);
 +		}
 +		for (unsigned int g = 0; g < kZoneGroups; g++) {
 +			if (!member[g])
@@ -7363,7 +7593,7 @@ index 0000000..77fc03f
 +			mean[g].rg /= count[g];
 +			mean[g].bg /= count[g];
 +		}
-+		t[Zone0Share + g] = static_cast<double>(count[g]) / regions.size();
++		t[Zone0Share + g] = static_cast<double>(count[g]) / total;
 +	}
 +	t[Zone0Rg] = mean[0].rg;
 +	t[Zone0Bg] = mean[0].bg;
@@ -7429,22 +7659,22 @@ index 0000000..77fc03f
 +/**
 + * \brief Estimate the colour of the light
 + * \param[in] regions The regions that are neither too dark nor saturated
++ * \param[in] count The number of all regions
 + * \param[in] index The exposure index
 + */
-+LocusAwb::Result LocusAwb::estimate(std::span<const ColourPoint> regions, double index) const
++LocusAwb::Result LocusAwb::estimate(std::span<const ColourPoint> regions, unsigned int count,
++				    double index) const
 +{
 +	Result result{};
-+	if (regions.empty())
++	if (!count)
 +		return result;
 +
-+	std::vector<double> kelvins(regions.size());
++	std::vector<RegionState> states(regions.size());
 +	double total = 0.0;
 +	unsigned int used = 0;
 +
 +	for (std::size_t i = 0; i < regions.size(); i++) {
 +		const Temperature t = temperature(regions[i]);
-+		kelvins[i] = t.kelvin;
-+
 +		const double w = illuminantWeight(index, t.kelvin) *
 +				 std::max(distanceWeight(index, t),
 +					  specialWeight(index, regions[i]));
@@ -7452,6 +7682,7 @@ index 0000000..77fc03f
 +		result.average.bg += w * regions[i].bg;
 +		total += w;
 +		used += w > 0.0;
++		states[i] = { t.kelvin, w > 0.0 };
 +	}
 +
 +	if (total > 0.0) {
@@ -7460,12 +7691,12 @@ index 0000000..77fc03f
 +	} else {
 +		result.average = {};
 +	}
-+	result.weight = total / regions.size();
++	result.weight = total / count;
 +
 +	Triggers triggers{};
 +	triggers[Index] = index;
 +	triggers[LocusDistance] = total > 0.0 ? temperature(result.average).distance : 0.0;
-+	triggers[UsedShare] = static_cast<double>(used) / regions.size();
++	triggers[UsedShare] = static_cast<double>(used) / count;
 +	triggers[AverageRg] = result.average.rg;
 +	triggers[AverageBg] = result.average.bg;
 +
@@ -7474,7 +7705,7 @@ index 0000000..77fc03f
 +		result.confidence *= c.table.at(triggers)[0];
 +
 +	for (const Scene &scene : scenes_)
-+		result.scenes.push_back(evaluate(scene, regions, kelvins, triggers));
++		result.scenes.push_back(evaluate(scene, regions, states, count, triggers));
 +
 +	/* Mix the targets of the scenes, the most certain ones first */
 +	double sum = 0.0;
@@ -7511,7 +7742,7 @@ index 0000000..77fc03f
 +
 +	if (sum > 0.0)
 +		result.point = ColourPoint{ point.rg / sum, point.bg / sum };
-+	else if (total > 0.0 && result.confidence > 0.0)
++	else if (total > 0.0)
 +		result.point = result.average;
 +
 +	if (result.point && (result.point->rg <= 0.0 || result.point->bg <= 0.0))
@@ -7616,10 +7847,10 @@ index 0000000..77fc03f
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/locus_awb.h b/src/ipa/vfe170/locus_awb.h
 new file mode 100644
-index 0000000..318362e
+index 0000000..819f801
 --- /dev/null
 +++ b/src/ipa/vfe170/locus_awb.h
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,196 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * White balance along the locus of the light sources
@@ -7661,7 +7892,7 @@ index 0000000..318362e
 +public:
 +	struct Temperature {
 +		double kelvin;
-+		/* Distance from the locus, positive towards more blue */
++		/* Distance from the locus, positive towards more blue, see temperature() */
 +		double distance;
 +	};
 +
@@ -7683,7 +7914,8 @@ index 0000000..318362e
 +
 +	int init(const ValueNode &data);
 +
-+	Result estimate(std::span<const ColourPoint> regions, double index) const;
++	Result estimate(std::span<const ColourPoint> regions, unsigned int count,
++			double index) const;
 +	Temperature temperature(const ColourPoint &point) const;
 +	/* The point of the locus at a colour temperature */
 +	ColourPoint pointAt(double kelvin) const;
@@ -7762,6 +7994,12 @@ index 0000000..318362e
 +		TriggerTable<2> point;
 +	};
 +
++	struct RegionState {
++		double kelvin;
++		/* It has got a weight */
++		bool used;
++	};
++
 +	struct Vertex {
 +		ColourPoint point;
 +		ValueTable<3> gains;
@@ -7782,7 +8020,8 @@ index 0000000..318362e
 +	bool inside(const Zone &zone, const std::array<double, 6> &corners,
 +		    const ColourPoint &region, double kelvin) const;
 +	SceneResult evaluate(const Scene &scene, std::span<const ColourPoint> regions,
-+			     std::span<const double> kelvins, Triggers &triggers) const;
++			     std::span<const RegionState> states, unsigned int total,
++			     Triggers &triggers) const;
 +	std::array<double, 3> fineTuning(const ColourPoint &point, double index) const;
 +
 +	ColourPoint scale(const ColourPoint &p) const
@@ -7810,10 +8049,10 @@ index 0000000..318362e
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/meson.build b/src/ipa/vfe170/meson.build
 new file mode 100644
-index 0000000..f170721
+index 0000000..14bfaae
 --- /dev/null
 +++ b/src/ipa/vfe170/meson.build
-@@ -0,0 +1,38 @@
+@@ -0,0 +1,39 @@
 +# SPDX-License-Identifier: CC0-1.0
 +
 +subdir('algorithms')
@@ -7825,6 +8064,7 @@ index 0000000..f170721
 +    'exposure_model.cpp',
 +    'focus_model.cpp',
 +    'focus_regulator.cpp',
++    'light_filter.cpp',
 +    'locus_awb.cpp',
 +    'phase_data.cpp',
 +    'phase_pixels.cpp',
@@ -10315,12 +10555,172 @@ index 0000000..504d293
 +	Settings current_;
 +	std::map<uint32_t, Settings> settings_;
 +};
+diff --git a/test/vfe170/light.cpp b/test/vfe170/light.cpp
+new file mode 100644
+index 0000000..2e5abb0
+--- /dev/null
++++ b/test/vfe170/light.cpp
+@@ -0,0 +1,134 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * vfe170 IPA: colour of the light and its course over the frames
++ */
++
++#include <cmath>
++#include <iostream>
++#include <string>
++#include <vector>
++
++#include <libcamera/base/file.h>
++
++#include "libcamera/internal/yaml_parser.h"
++
++#include "vfe170/light_filter.h"
++#include "vfe170/locus_awb.h"
++
++#include "test.h"
++
++using namespace libcamera;
++using namespace libcamera::ipa::vfe170;
++
++#define CHECK(condition)                                                                           \
++	do {                                                                                       \
++		if (!(condition)) {                                                                \
++			std::cerr << __func__ << ":" << __LINE__ << ": " #condition << std::endl; \
++			return TestFail;                                                           \
++		}                                                                                  \
++	} while (0)
++
++namespace {
++
++bool near(double a, double b)
++{
++	return std::abs(a - b) < 1e-6;
++}
++
++} /* namespace */
++
++class LightTest : public Test
++{
++public:
++	LightTest(const std::string &tuning)
++		: tuning_(tuning)
++	{
++	}
++
++protected:
++	int estimate(const ValueNode &data)
++	{
++		LocusAwb awb;
++		CHECK(!awb.init(data));
++
++		/* On the locus, beside it and beyond its ends */
++		CHECK(near(awb.temperature({ 0.7, 0.5 }).kelvin, 4000));
++		CHECK(near(awb.temperature({ 0.7, 0.5 }).distance, 0));
++		CHECK(near(awb.temperature({ 0.71, 0.51 }).kelvin, 4000));
++		CHECK(near(awb.temperature({ 0.71, 0.51 }).distance, 0.01 * std::sqrt(2)));
++		CHECK(near(awb.temperature({ 0.69, 0.49 }).distance, -0.01 * std::sqrt(2)));
++		CHECK(near(awb.temperature({ 0.3, 0.9 }).kelvin, 8000));
++		CHECK(near(awb.temperature({ 0.3, 0.9 }).distance, 0.02));
++		CHECK(near(awb.temperature({ 1.1, 0.1 }).kelvin, 2000));
++
++		/* The regions that do not qualify only count in the number */
++		const std::vector<ColourPoint> regions{ { 0.7, 0.5 }, { 0.7, 0.9 } };
++		const auto result = awb.estimate(regions, 4, 100);
++		CHECK(result.point && near(result.point->rg, 0.7) && near(result.point->bg, 0.5));
++		CHECK(near(result.weight, 0.25));
++		CHECK(!awb.estimate({}, 4, 100).point);
++
++		return TestPass;
++	}
++
++	int course(const ValueNode &data)
++	{
++		LightFilter filter;
++		CHECK(!filter.init(data));
++
++		/* Nothing seen so far, the colour stays and every frame is due */
++		ColourPoint q{ 1.0, 1.0 };
++		for (unsigned int i = 0; i < 2; i++) {
++			CHECK(filter.due());
++			filter.set(std::nullopt);
++			q = filter.next(q);
++			CHECK(near(q.rg, 1.0) && !filter.valid());
++		}
++
++		/* The first estimate, then a steady light */
++		CHECK(filter.due());
++		filter.set(ColourPoint{ 0.5, 0.5 });
++		q = filter.next(q);
++		CHECK(near(q.rg, 0.75) && filter.valid());
++
++		unsigned int due = 0;
++		for (unsigned int i = 0; i < 400; i++) {
++			if (filter.due()) {
++				filter.set(ColourPoint{ 0.5, 0.5 });
++				due++;
++			}
++			q = filter.next(q);
++		}
++		CHECK(near(q.rg, 0.5));
++		CHECK(due > 100 && due < 110);
++
++		/* An empty result keeps the target */
++		while (!filter.due())
++			;
++		filter.set(std::nullopt);
++		CHECK(near(filter.next({ 0.5, 0.5 }).bg, 0.5));
++
++		return TestPass;
++	}
++
++	int run() override
++	{
++		File file(tuning_);
++		CHECK(file.open(File::OpenModeFlag::ReadOnly));
++		const std::unique_ptr<ValueNode> data = YamlParser::parse(file);
++		CHECK(data);
++
++		const int ret = estimate(*data);
++		return ret ? ret : course(*data);
++	}
++
++private:
++	std::string tuning_;
++};
++
++int main(int argc, char *argv[])
++{
++	if (argc < 2)
++		return TestFail;
++	return LightTest(argv[1]).execute();
++}
+diff --git a/test/vfe170/light.yaml b/test/vfe170/light.yaml
+new file mode 100644
+index 0000000..66bf5ce
+--- /dev/null
++++ b/test/vfe170/light.yaml
+@@ -0,0 +1,14 @@
++# SPDX-License-Identifier: CC0-1.0
++%YAML 1.1
++---
++# Made-up values for the tests, of no camera module
++locus: [ [ 8000, 0.4, 0.8 ], [ 5000, 0.6, 0.6 ], [ 3000, 0.8, 0.4 ], [ 2000, 1.0, 0.2 ] ]
++illuminantWeights:
++  - { index: [ 0, 1000 ], rows: [ [ 1000, 9000, 1 ] ] }
++distanceWeights:
++  - index: [ 0, 1000 ]
++    temperatures:
++      - { ct: [ 1000, 9000 ], rows: [ [ -9, -0.1, 0 ], [ -0.05, 0.05, 1 ], [ 0.1, 9, 0 ] ] }
++speed: [ 0.5, 4, 0.25 ]
++skip: [ [ 0, 2, 3 ], [ 4, 100, 1 ] ]
++...
 diff --git a/test/vfe170/meson.build b/test/vfe170/meson.build
 new file mode 100644
-index 0000000..1a122e0
+index 0000000..b670699
 --- /dev/null
 +++ b/test/vfe170/meson.build
-@@ -0,0 +1,33 @@
+@@ -0,0 +1,37 @@
 +# SPDX-License-Identifier: CC0-1.0
 +
 +if 'vfe170' not in enabled_ipa_names
@@ -10329,7 +10729,7 @@ index 0000000..1a122e0
 +
 +vfe170_ipa_dir = meson.project_source_root() / 'src/ipa/vfe170'
 +
-+foreach name : ['focus', 'regulation', 'tone']
++foreach name : ['focus', 'light', 'regulation', 'tone']
 +    exe = executable('vfe170-' + name,
 +                     [name + '.cpp', vfe170_ipa_sources],
 +                     dependencies : [libcamera_private, libipa_dep],
@@ -10342,6 +10742,10 @@ index 0000000..1a122e0
 +test('vfe170-focus', vfe170_focus,
 +     args : [meson.current_source_dir() / 'focus.yaml',
 +             meson.current_source_dir() / 'phase.yaml'],
++     suite : 'vfe170', is_parallel : false)
++
++test('vfe170-light', vfe170_light,
++     args : meson.current_source_dir() / 'light.yaml',
 +     suite : 'vfe170', is_parallel : false)
 +
 +test('vfe170-tone', vfe170_tone,
