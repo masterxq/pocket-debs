@@ -1,0 +1,146 @@
+From: pocket-debs
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Calculate the way for a phase difference in integers
+Description:
+ The map and the phase difference come as integers. Keep them until the result,
+ which is rounded down for the negative ways too.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/src/ipa/vfe170/focus_model.cpp b/src/ipa/vfe170/focus_model.cpp
+index 79b09d6..d580178 100644
+--- a/src/ipa/vfe170/focus_model.cpp
++++ b/src/ipa/vfe170/focus_model.cpp
+@@ -259,20 +259,41 @@ int PhaseModel::init(const ValueNode &tuningData, const LensTravel *travel)
+ 	return 0;
+ }
+ 
+-/* Units of the motor for a phase difference of one pixel, at a part of the image */
+-double PhaseModel::sensitivity(double x, double y) const
++/*
++ * Units of the motor for a phase difference at a part of the image. The phase
++ * is in sixteenths of a pixel and the map in 1/1024, as the module holds it. Each
++ * step is cut to an integer.
++ */
++int PhaseModel::way(int phase, double x, double y) const
+ {
+-	auto at = [&](int column, int row) { return map_[row * 8 + column]; };
++	/* The place between two nodes, a pixel that is met exactly must not get lost */
++	struct Place {
++		int node;
++		int offset;
++	};
++	auto place = [&](double part, unsigned int axis, int nodes) {
++		const int first = grid_[axis];
++		const int pitch = grid_[axis + 2];
++		const int pixel = std::clamp(static_cast<int>(part * size_[axis] + 1e-6), first,
++					     first + (nodes - 1) * pitch) - first;
++		const int node = std::min(pixel / pitch, nodes - 2);
++		return Place{ node, pixel - node * pitch };
++	};
++	auto between = [](int64_t a, int64_t b, int offset, double pitch) {
++		return static_cast<int64_t>(offset * static_cast<double>(b - a) / pitch + a);
++	};
++	auto at = [&](int row, int column) {
++		return static_cast<int64_t>(std::lround(map_[row * 8 + column] * 1024)) * phase;
++	};
+ 
+-	const double u = std::clamp((x * size_[0] - grid_[0]) / grid_[2], 0.0, 7.0);
+-	const double v = std::clamp((y * size_[1] - grid_[1]) / grid_[3], 0.0, 5.0);
+-	const int i = std::min(static_cast<int>(u), 6);
+-	const int j = std::min(static_cast<int>(v), 4);
+-	const double a = u - i;
+-	const double b = v - j;
++	const Place u = place(x, 0, 8);
++	const Place v = place(y, 1, 6);
++	const int64_t upper = between(at(v.node, u.node), at(v.node, u.node + 1), u.offset, grid_[2]);
++	const int64_t lower = between(at(v.node + 1, u.node), at(v.node + 1, u.node + 1), u.offset,
++				      grid_[2]);
+ 
+-	return (at(i, j) * (1 - a) + at(i + 1, j) * a) * (1 - b) +
+-	       (at(i, j + 1) * (1 - a) + at(i + 1, j + 1) * a) * b;
++	/* Negative ways are rounded down */
++	return between(upper, lower, v.offset, grid_[3]) >> 14;
+ }
+ 
+ unsigned int PhaseModel::field(double x, double y) const
+@@ -295,7 +316,7 @@ int PhaseModel::defocus(double phase, double x, double y) const
+ 	if (fields_)
+ 		return travel_->steps(static_cast<int>(phase) *
+ 				      median(ways_[field(x, y)][phase > 0]));
+-	return travel_->steps(static_cast<int>(phase * sensitivity(x, y)));
++	return travel_->steps(way(std::lround(phase * 16), x, y));
+ }
+ 
+ void PhaseModel::endMove(Move state)
+diff --git a/src/ipa/vfe170/focus_model.h b/src/ipa/vfe170/focus_model.h
+index a1396f6..d464a82 100644
+--- a/src/ipa/vfe170/focus_model.h
++++ b/src/ipa/vfe170/focus_model.h
+@@ -105,7 +105,7 @@ private:
+ 	/* A move of the lens to learn from */
+ 	enum class Move { None, Running, Done };
+ 
+-	double sensitivity(double x, double y) const;
++	int way(int phase, double x, double y) const;
+ 	int leastConfidence(double gain, bool running) const;
+ 	unsigned int field(double x, double y) const;
+ 	static int median(const std::array<int, 5> &ways);
+diff --git a/test/vfe170/focus.cpp b/test/vfe170/focus.cpp
+index 56215de..76ea6b1 100644
+--- a/test/vfe170/focus.cpp
++++ b/test/vfe170/focus.cpp
+@@ -81,6 +81,21 @@ int testPhasePixels(const ValueNode &tuning)
+ 	return TestPass;
+ }
+ 
++/* 17/16 pixels are 42.5 units of the motor, which are rounded down */
++int testPhaseNodes(const ValueNode &tuning)
++{
++	LensTravel travel;
++	PhaseModel model;
++	CHECK(!travel.init(tuning) && !model.init(tuning, &travel));
++	CHECK(travel.steps(-43) != travel.steps(-42));
++	for (const double place : { 0.0, 0.3, 0.5, 1.0 }) {
++		CHECK(model.defocus(1.0625, place, 1.0 - place) == travel.steps(42));
++		CHECK(model.defocus(-1.0625, place, 1.0 - place) == travel.steps(-43));
++	}
++
++	return TestPass;
++}
++
+ /* The moves of the lens correct a map that is wrong by half */
+ int testPhaseMap(const ValueNode &tuning)
+ {
+@@ -113,7 +128,7 @@ class FocusTest : public Test
+ {
+ public:
+ 	FocusTest(const std::string &tuning, const std::string &phase)
+-		: isp_("imx519", tuning, true), phase_(phase)
++		: isp_("imx519", tuning, true), tuning_(tuning), phase_(phase)
+ 	{
+ 	}
+ 
+@@ -154,6 +169,13 @@ protected:
+ 		if (testPhasePixels((*phase)["pixels"]) || testPhaseMap((*phase)["map"]))
+ 			return TestFail;
+ 
++		File tuningFile(tuning_);
++		CHECK(tuningFile.open(File::OpenModeFlag::ReadOnly));
++		const std::unique_ptr<ValueNode> tuning = YamlParser::parse(tuningFile);
++		CHECK(tuning);
++		if (testPhaseNodes((*tuning)["algorithms"][4]["Af"]))
++			return TestFail;
++
+ 		CHECK(!isp_.init());
+ 		isp_.scene.phase = 40;
+ 		CHECK(!isp_.configure(StreamUsePreview, { 2592, 1940 }));
+@@ -235,6 +257,7 @@ protected:
+ 
+ private:
+ 	Isp isp_;
++	std::string tuning_;
+ 	std::string phase_;
+ };
+ 
