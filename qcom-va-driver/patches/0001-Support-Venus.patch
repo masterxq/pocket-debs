@@ -1,0 +1,252 @@
+From 274a985b6e8deffca6bfe922e034f1d2bb9af7cc Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 06:22:38 +0100
+Subject: [PATCH] Support Venus, the predecessor of Iris
+
+The Venus driver of older SoCs, such as SDM845, offers the same stateful
+V4L2 interface. Differences to Iris:
+
+ - The driver name is qcom-venus.
+ - A capture queue holds 32 buffers at most. The pool preferred for clients
+   that keep many surfaces is larger, take what the kernel gives.
+ - There is no control to join the parameter sets with every IDR, the
+   encoder always does it.
+ - Setting the coded format resets the visible size, select it again.
+ - The hardware does not snoop the CPU caches. Allocate surfaces
+   write-combined, so that the GPU, the CPU and the encoder can share them.
+   A GPU with cached coherent memory made every encoder input go through a
+   copy on the CPU from uncached memory (1080p at 36 pictures per second
+   instead of 131 on SDM845).
+---
+ src/decoder.cpp      |  7 +++++--
+ src/encoder.cpp      | 49 +++++++++++++++++++++++++++++---------------
+ src/internal.hpp     | 12 +++++++++++
+ src/msm.c            | 16 ++++++++++-----
+ src/surface-copy.cpp |  3 ++-
+ 5 files changed, 63 insertions(+), 24 deletions(-)
+
+diff --git a/src/decoder.cpp b/src/decoder.cpp
+index 1b13105..451041e 100644
+--- a/src/decoder.cpp
++++ b/src/decoder.cpp
+@@ -78,7 +78,7 @@ std::string find_device(bool &av1) {
+         v4l2_capability cap{};
+         bool match = false, has_av1 = false;
+         if (!call(fd, VIDIOC_QUERYCAP, &cap) &&
+-            !strcmp(reinterpret_cast<char *>(cap.driver), "iris_driver")) {
++            is_supported_driver(cap.driver)) {
+             unsigned caps =
+                 cap.capabilities & V4L2_CAP_DEVICE_CAPS ? cap.device_caps : cap.capabilities;
+             if (caps & V4L2_CAP_VIDEO_M2M_MPLANE) {
+@@ -95,6 +95,7 @@ std::string find_device(bool &av1) {
+         }
+         close(fd);
+         if (match) {
++            vpu_snoops = !is_venus(cap.driver);
+             av1 = has_av1;
+             return path;
+         }
+@@ -225,7 +226,9 @@ void Decoder::configure_capture() {
+     trace("CAPTURE pool preferred=%u target=%u firmware-min=%d bytes-per-buffer=%u",
+           preferred_pool_size_, count, minimum.value, fmt.fmt.pix_mp.plane_fmt[0].sizeimage);
+     allocate(CAPTURE, count, capture_);
+-    check(capture_.size() >= count,
++    // The kernel may limit the pool (32 buffers for Venus). A client that retains
++    // more surfaces than are left then waits for one of them to be released.
++    check(capture_.size() >= std::min(count, 32u),
+           "CAPTURE pool too small; apply the Iris gen2 capture-pool kernel patch",
+           VA_STATUS_ERROR_ALLOCATION_FAILED);
+     for (auto &m : capture_) {
+diff --git a/src/encoder.cpp b/src/encoder.cpp
+index 55a8dc2..d19d5f3 100644
+--- a/src/encoder.cpp
++++ b/src/encoder.cpp
+@@ -233,7 +233,7 @@ std::string find_encoder_device() {
+         v4l2_capability cap{};
+         bool match = false;
+         if (!call(fd, VIDIOC_QUERYCAP, &cap) &&
+-            !strcmp(reinterpret_cast<char *>(cap.driver), "iris_driver") &&
++            is_supported_driver(cap.driver) &&
+             (cap.device_caps & V4L2_CAP_VIDEO_M2M_MPLANE)) {
+             v4l2_fmtdesc fmt{};
+             fmt.type = CAPTURE;
+@@ -421,6 +421,13 @@ struct Encoder::Impl {
+         trace("encoder control id=%#x value=%d", id, value);
+         checked(fd, VIDIOC_S_CTRL, &ctrl, "encoder S_CTRL");
+     }
++    // Venus joins the parameter sets with every IDR on its own.
++    void optional_control(unsigned id, int value) {
++        v4l2_queryctrl query{};
++        query.id = id;
++        if (!call(fd, VIDIOC_QUERYCTRL, &query) && !(query.flags & V4L2_CTRL_FLAG_DISABLED))
++            control(id, value);
++    }
+     void configure_deblocking() {
+         const int ids[] = {settings.hevc ? V4L2_CID_MPEG_VIDEO_HEVC_LOOP_FILTER_MODE
+                                          : V4L2_CID_MPEG_VIDEO_H264_LOOP_FILTER_MODE,
+@@ -640,11 +647,15 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
+     e.filter = deblocking(p, s.hevc);
+     e.render_fd = fcntl(render_fd, F_DUPFD_CLOEXEC, 0);
+     check(e.render_fd >= 0, "duplicate encoder DRM fd");
+-    int coherent = 0;
+-    int probe = irisva_msm_allocate(e.render_fd, 4096, &coherent);
+-    check(probe >= 0, "probe encoder shared memory", VA_STATUS_ERROR_ALLOCATION_FAILED);
+-    close(probe);
+-    e.import = coherent;
++    if (vpu_snoops) {
++        int coherent = 0;
++        int probe = irisva_msm_allocate(e.render_fd, 4096, &coherent);
++        check(probe >= 0, "probe encoder shared memory", VA_STATUS_ERROR_ALLOCATION_FAILED);
++        close(probe);
++        e.import = coherent;
++    } else {
++        e.import = true;
++    }
+     e.fd = open(device.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+     check(e.fd >= 0, "open Iris encoder");
+     v4l2_format fmt{};
+@@ -712,7 +723,7 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
+     // Keyframes follow VA picture requests; prevent autonomous periodic IDRs.
+     e.control(V4L2_CID_MPEG_VIDEO_GOP_SIZE, std::numeric_limits<int>::max());
+     e.control(V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
+-    e.control(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1);
++    e.optional_control(V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, 1);
+     e.control(V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, s.rate_control != VA_RC_CQP);
+     if (s.rate_control != VA_RC_CQP) {
+         e.control(V4L2_CID_MPEG_VIDEO_BITRATE_MODE, s.rate_control == VA_RC_CBR
+@@ -733,6 +744,9 @@ Encoder::Encoder(const std::string &device, unsigned width, unsigned height, VAP
+     fmt.fmt.pix_mp.height = height;
+     fmt.fmt.pix_mp.pixelformat = s.hevc ? V4L2_PIX_FMT_HEVC : V4L2_PIX_FMT_H264;
+     checked(e.fd, VIDIOC_S_FMT, &fmt, "encoder refresh CAPTURE format");
++    // Venus takes the visible size from this format as well, padded to its
++    // alignment, so select it again.
++    checked(e.fd, VIDIOC_S_SELECTION, &crop, "encoder refresh S_SELECTION");
+     for (unsigned type : {OUTPUT, CAPTURE}) {
+         v4l2_requestbuffers req{};
+         req.type = type;
+@@ -892,8 +906,10 @@ std::shared_ptr<EncodeTask> Encoder::encode(const EncodeSettings &s, const Encod
+         }
+         const bool direct =
+             e.import && memory->fd >= 0 &&
+-            (memory->origin == MemoryOrigin::MsmCoherent || memory->origin == MemoryOrigin::Iris ||
+-             memory->origin == MemoryOrigin::DmaHeap) &&
++            (memory->origin == MemoryOrigin::Iris ||
++             (vpu_snoops ? memory->origin == MemoryOrigin::MsmCoherent ||
++                               memory->origin == MemoryOrigin::DmaHeap
++                         : memory->origin == MemoryOrigin::MsmWriteCombined)) &&
+             memory->stride == e.stride && memory->storage_height == e.storage_height &&
+             !memory->data_offset && !memory->chroma_skew && memory->size >= e.input_size;
+         if (!e.import) {
+@@ -901,8 +917,9 @@ std::shared_ptr<EncodeTask> Encoder::encode(const EncodeSettings &s, const Encod
+             copy_surface(*raw, *memory, e.width, e.height);
+             memory = raw;
+         } else if (!direct) {
+-            // Never send write-combined GEM directly to a coherent VPU, or
+-            // GPU-write an Iris MMAP allocation with cached CPU aliases.
++            // Never send write-combined GEM directly to a coherent VPU, cached
++            // GEM to one that is not, or GPU-write an Iris MMAP allocation with
++            // cached CPU aliases.
+             if (!e.staging[index]) {
+                 auto m = std::make_shared<Memory>();
+                 m->fourcc = e.fourcc;
+@@ -911,11 +928,11 @@ std::shared_ptr<EncodeTask> Encoder::encode(const EncodeSettings &s, const Encod
+                 m->stride = e.stride;
+                 m->storage_height = e.storage_height;
+                 m->size = e.input_size;
+-                int coherent = 0;
+-                m->fd = irisva_msm_allocate(e.render_fd, m->size, &coherent);
+-                check(m->fd >= 0 && coherent, "allocate coherent encoder staging",
+-                      VA_STATUS_ERROR_ALLOCATION_FAILED);
+-                m->origin = MemoryOrigin::MsmCoherent;
++                m->fd = vpu_snoops ? irisva_msm_allocate_coherent(e.render_fd, m->size)
++                                   : irisva_msm_allocate_wc(e.render_fd, m->size);
++                check(m->fd >= 0, "allocate encoder staging", VA_STATUS_ERROR_ALLOCATION_FAILED);
++                m->origin =
++                    vpu_snoops ? MemoryOrigin::MsmCoherent : MemoryOrigin::MsmWriteCombined;
+                 e.staging[index] = m;
+                 if (!e.copier)
+                     e.copier = std::make_unique<SurfaceCopier>(e.render_fd);
+diff --git a/src/internal.hpp b/src/internal.hpp
+index 4c15c84..1c22863 100644
+--- a/src/internal.hpp
++++ b/src/internal.hpp
+@@ -26,6 +26,7 @@
+ #include <type_traits>
+ 
+ extern "C" int irisva_msm_allocate(int drm_fd, uint64_t size, int *coherent);
++extern "C" int irisva_msm_allocate_wc(int drm_fd, uint64_t size);
+ extern "C" int irisva_msm_allocate_coherent(int drm_fd, uint64_t size);
+ 
+ namespace irisva {
+@@ -204,6 +205,17 @@ std::vector<uint8_t> h264_bitstream(VAProfile profile, const Picture &picture, H
+ std::vector<uint8_t> hevc_bitstream(VAProfile profile, const HevcPicture &picture,
+                                     HevcState &state);
+ 
++// Stateful V4L2 codecs with the buffer layout this backend relies on: Iris, and
++// Venus, its predecessor with the same interface.
++inline bool is_venus(const void *driver) {
++    return !std::strcmp(static_cast<const char *>(driver), "qcom-venus");
++}
++inline bool is_supported_driver(const void *driver) {
++    return !std::strcmp(static_cast<const char *>(driver), "iris_driver") || is_venus(driver);
++}
++// Whether the VPU snoops the CPU caches. Venus does not, so surfaces it may read
++// have to be write-combined rather than cached.
++inline std::atomic<bool> vpu_snoops{true};
+ inline unsigned capture_pool_size(unsigned preferred, unsigned minimum, size_t buffer_size) {
+     check(minimum && minimum <= 64 && buffer_size, "invalid CAPTURE requirements");
+     // Leave room in Iris's DMA address space for internal/reference buffers.
+diff --git a/src/msm.c b/src/msm.c
+index eb633ee..6b6d442 100644
+--- a/src/msm.c
++++ b/src/msm.c
+@@ -12,13 +12,14 @@
+ #define MSM_BO_CACHED_COHERENT 0x080000
+ #endif
+ 
+-static int allocate(int drm_fd, uint64_t size, int *coherent, int allow_wc) {
++static int allocate(int drm_fd, uint64_t size, int *coherent, int cached, int allow_wc) {
+     *coherent = 0;
+-    struct drm_msm_gem_new allocation = {.size = size, .flags = MSM_BO_CACHED_COHERENT};
++    struct drm_msm_gem_new allocation = {.size = size,
++                                         .flags = cached ? MSM_BO_CACHED_COHERENT : MSM_BO_WC};
+     if (drmIoctl(drm_fd, DRM_IOCTL_MSM_GEM_NEW, &allocation) < 0) {
+         // Unsupported cache modes return EINVAL. Do not hide allocation or
+         // permission failures by retrying with different memory attributes.
+-        if (!allow_wc || (errno != EINVAL && errno != EOPNOTSUPP))
++        if (!cached || !allow_wc || (errno != EINVAL && errno != EOPNOTSUPP))
+             return -1;
+         allocation.flags = MSM_BO_WC;
+         if (drmIoctl(drm_fd, DRM_IOCTL_MSM_GEM_NEW, &allocation) < 0)
+@@ -42,10 +43,15 @@ static int allocate(int drm_fd, uint64_t size, int *coherent, int allow_wc) {
+ }
+ 
+ int irisva_msm_allocate(int drm_fd, uint64_t size, int *coherent) {
+-    return allocate(drm_fd, size, coherent, 1);
++    return allocate(drm_fd, size, coherent, 1, 1);
++}
++
++int irisva_msm_allocate_wc(int drm_fd, uint64_t size) {
++    int coherent;
++    return allocate(drm_fd, size, &coherent, 0, 1);
+ }
+ 
+ int irisva_msm_allocate_coherent(int drm_fd, uint64_t size) {
+     int coherent;
+-    return allocate(drm_fd, size, &coherent, 0);
++    return allocate(drm_fd, size, &coherent, 1, 0);
+ }
+diff --git a/src/surface-copy.cpp b/src/surface-copy.cpp
+index d6c6ff5..4a45caf 100644
+--- a/src/surface-copy.cpp
++++ b/src/surface-copy.cpp
+@@ -84,7 +84,8 @@ std::shared_ptr<Memory> allocate_surface(int render_fd, unsigned width, unsigned
+         size = size * 3 / 2;
+     m->size = (size + size_t(page_size) - 1) / size_t(page_size) * size_t(page_size);
+     int coherent = 0;
+-    m->fd = irisva_msm_allocate(render_fd, m->size, &coherent);
++    m->fd = vpu_snoops ? irisva_msm_allocate(render_fd, m->size, &coherent)
++                       : irisva_msm_allocate_wc(render_fd, m->size);
+     m->origin = coherent ? MemoryOrigin::MsmCoherent : MemoryOrigin::MsmWriteCombined;
+     check(m->fd >= 0, "allocate/export MSM surface", VA_STATUS_ERROR_ALLOCATION_FAILED);
+     trace("allocated surface %ux%u fourcc=%#x pitch=%u size=%zu coherent=%d", width, height, fourcc,
