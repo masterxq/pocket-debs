@@ -101,10 +101,10 @@ index 0000000..f17d8ec
 +};
 diff --git a/include/linux/media/qcom/vfe170-config.h b/include/linux/media/qcom/vfe170-config.h
 new file mode 100644
-index 0000000..4b9e130
+index 0000000..71159df
 --- /dev/null
 +++ b/include/linux/media/qcom/vfe170-config.h
-@@ -0,0 +1,717 @@
+@@ -0,0 +1,740 @@
 +/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 +/*
 + * Qualcomm Titan 170 VFE - ISP parameters and statistics
@@ -112,7 +112,7 @@ index 0000000..4b9e130
 + * The image processing pipeline of the PIX path works on 14 bit Bayer data in
 + * this order: linearization, phase detection pixels, channel gains, defective
 + * pixels, noise reduction, black level, lens shading, white balance, demosaic,
-+ * colour correction, gamma, colour conversion, scaler.
++ * colour correction, tone mapping, gamma, colour conversion, scaler.
 + *
 + * The statistics are taken at these points:
 + *
@@ -174,6 +174,7 @@ index 0000000..4b9e130
 + * @VFE170_PARAMS_AE_STATS: struct vfe170_params_grid_stats, exposure
 + * @VFE170_PARAMS_HIST_STATS: struct vfe170_params_hist_stats
 + * @VFE170_PARAMS_FOCUS_STATS: struct vfe170_params_focus_stats
++ * @VFE170_PARAMS_TONE_MAPPING: struct vfe170_params_tone_mapping
 + *
 + * A block stays in effect until another one of its type is queued. A block
 + * with the V4L2_ISP_PARAMS_FL_BLOCK_DISABLE flag restores the state at stream
@@ -196,6 +197,7 @@ index 0000000..4b9e130
 +	VFE170_PARAMS_AE_STATS,
 +	VFE170_PARAMS_HIST_STATS,
 +	VFE170_PARAMS_FOCUS_STATS,
++	VFE170_PARAMS_TONE_MAPPING,
 +};
 +
 +#define VFE170_LIN_KNEES	8
@@ -448,6 +450,26 @@ index 0000000..4b9e130
 +	__u16 reserved[3];
 +} __attribute__((aligned(8)));
 +
++#define VFE170_TONE_SEGMENTS	64
++
++/**
++ * struct vfe170_params_tone_mapping - Gain depending on the luminance
++ *
++ * The same gain is applied to all colours of a pixel, which keeps their ratio.
++ * It is a piecewise linear function of the 14 bit luminance. The segments
++ * start at inputs that are fixed in the hardware and get wider towards the
++ * highlights. Segment n returns base[n] + (x - start) * slope[n].
++ *
++ * @header: Block header, type VFE170_PARAMS_TONE_MAPPING
++ * @base: Gain at the start of each segment, unsigned Q12, 18 bit
++ * @slope: Change of the gain per input step, signed Q20, 26 bit
++ */
++struct vfe170_params_tone_mapping {
++	struct v4l2_isp_block_header header;
++	__u32 base[VFE170_TONE_SEGMENTS];
++	__s32 slope[VFE170_TONE_SEGMENTS];
++} __attribute__((aligned(8)));
++
 +#define VFE170_GAMMA_POINTS	65
 +
 +/**
@@ -677,7 +699,8 @@ index 0000000..4b9e130
 +	 sizeof(struct vfe170_params_color_conversion) +	\
 +	 sizeof(struct vfe170_params_grid_stats) * 2 +		\
 +	 sizeof(struct vfe170_params_hist_stats) +		\
-+	 sizeof(struct vfe170_params_focus_stats))
++	 sizeof(struct vfe170_params_focus_stats) +		\
++	 sizeof(struct vfe170_params_tone_mapping))
 +
 +/* -----------------------------------------------------------------------------
 + * Statistics
@@ -1443,10 +1466,10 @@ index 0000000..b9310ae
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
 new file mode 100644
-index 0000000..8c38b94
+index 0000000..499fabf
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/agc.cpp
-@@ -0,0 +1,572 @@
+@@ -0,0 +1,584 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure time and gain
@@ -1983,6 +2006,17 @@ index 0000000..8c38b94
 +		else
 +			level *= target.base * limitRatio_ / target.limited;
 +
++		/*
++		 * The new exposure shows up a frame later than new parameters. A
++		 * manual exposure is not compensated for.
++		 */
++		const bool automatic = autoTime_ && autoGain_;
++		state.compression = automatic ? compression_[0] : 1.0;
++		state.darkGain = automatic ? compression_[1] : 1.0;
++		compression_ = { target.compression, target.darkGain };
++		if (automatic)
++			level /= target.compression;
++
 +		const double targetIndex = measured + ExposureModel::steps(level / luma) +
 +					   ExposureModel::steps(std::pow(2.0, exposureValue_));
 +
@@ -1991,7 +2025,8 @@ index 0000000..8c38b94
 +
 +		LOG(Vfe170Agc, Debug)
 +			<< "Frame " << frame << ": scene " << state.index << ", level " << luma
-+			<< ", target " << level << ", index " << measured << " -> " << targetIndex
++			<< ", target " << level << ", compression " << target.compression << " x "
++			<< target.darkGain << ", index " << measured << " -> " << targetIndex
 +			<< ", set " << current_ << " (" << state.exposureTime << ", "
 +			<< state.analogueGain << " x " << state.digitalGain << ")"
 +			<< (state.converged ? ", converged" : "");
@@ -2021,10 +2056,10 @@ index 0000000..8c38b94
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/agc.h b/src/ipa/vfe170/algorithms/agc.h
 new file mode 100644
-index 0000000..c2451e3
+index 0000000..c70f577
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/agc.h
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,98 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure time and gain
@@ -2109,6 +2144,8 @@ index 0000000..c2451e3
 +	std::optional<ExposureModel::Limits> limits_;
 +	/* Limited target divided by the base one without exposure value */
 +	double limitRatio_ = 1.0;
++	/* Compression and gain for the dark pixels for the next frame */
++	std::array<double, 2> compression_{ 1.0, 1.0 };
 +	std::array<ExposureModel::Histogram, 3> histograms_;
 +	/* The exposure index of the frame each of them is of */
 +	std::array<double, 3> histogramIndex_{};
@@ -2717,10 +2754,10 @@ index 0000000..3716503
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/colour.cpp b/src/ipa/vfe170/algorithms/colour.cpp
 new file mode 100644
-index 0000000..8261f84
+index 0000000..5a68f8b
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/colour.cpp
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,329 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Colour correction, tone curve and conversion to YCbCr
@@ -2849,6 +2886,34 @@ index 0000000..8261f84
 +		  ControlList &metadata)
 +{
 +	metadata.set(controls::ColourCorrectionMatrix, frameContext.ccm);
++}
++
++/* -----------------------------------------------------------------------------
++ * Dynamic range compression
++ */
++
++/**
++ * \class ToneMapping
++ * \brief Raise the dark parts of an image that is exposed for the bright ones
++ *
++ * The compression comes from the exposure regulation, which has got the
++ * parameter "compression" for it. See ToneCurve for the parameters here, without
++ * them the block is off.
++ */
++int ToneMapping::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++{
++	return curve_.init(tuningData);
++}
++
++void ToneMapping::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
++			  [[maybe_unused]] IPAFrameContext &frameContext, Vfe170Params *params)
++{
++	const auto &agc = context.activeState.agc;
++
++	if (curve_.empty())
++		sender_.disable(params);
++	else
++		sender_.send(params, curve_.block(agc.index, agc.compression, agc.darkGain));
 +}
 +
 +/* -----------------------------------------------------------------------------
@@ -3015,6 +3080,7 @@ index 0000000..8261f84
 +}
 +
 +REGISTER_IPA_ALGORITHM(Ccm, "Ccm")
++REGISTER_IPA_ALGORITHM(ToneMapping, "ToneMapping")
 +REGISTER_IPA_ALGORITHM(Gamma, "Gamma")
 +REGISTER_IPA_ALGORITHM(ColorConversion, "ColorConversion")
 +
@@ -3023,10 +3089,10 @@ index 0000000..8261f84
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/colour.h b/src/ipa/vfe170/algorithms/colour.h
 new file mode 100644
-index 0000000..d014dc4
+index 0000000..75e0246
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/colour.h
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,102 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Colour correction, tone curve and conversion to YCbCr
@@ -3037,6 +3103,7 @@ index 0000000..d014dc4
 +#include <array>
 +#include <optional>
 +
++#include "../tone_curve.h"
 +#include "../use_table.h"
 +
 +#include "algorithm.h"
@@ -3067,6 +3134,18 @@ index 0000000..d014dc4
 +	UseTable<Values> regions_;
 +	std::optional<std::array<float, 9>> manual_;
 +	BlockSender<ParamsBlock::ColorCorrection> sender_;
++};
++
++class ToneMapping : public Algorithm
++{
++public:
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	void prepare(IPAContext &context, const uint32_t frame,
++		     IPAFrameContext &frameContext, Vfe170Params *params) override;
++
++private:
++	ToneCurve curve_;
++	BlockSender<ParamsBlock::ToneMapping> sender_;
 +};
 +
 +class Gamma : public Algorithm
@@ -3932,10 +4011,10 @@ index 0000000..a8bc757
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/data/README.rst b/src/ipa/vfe170/data/README.rst
 new file mode 100644
-index 0000000..2ee2d24
+index 0000000..9a00796
 --- /dev/null
 +++ b/src/ipa/vfe170/data/README.rst
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,183 @@
 +.. SPDX-License-Identifier: CC-BY-SA-4.0
 +
 +Tuning files of the vfe170 IPA
@@ -4007,7 +4086,7 @@ index 0000000..2ee2d24
 +----------
 +
 +The parameters of Linearization, BlackLevel, PhasePixels, DefectPixels,
-+NoiseReduction, LensShading, Ccm, Gamma, Awb and Af are described with their
++NoiseReduction, LensShading, Ccm, ToneMapping, Gamma, Awb and Af are described with their
 +classes in ``algorithms``. LensShading takes its tables for the active area of
 +the sensor, the modes use the part of it they show.
 +
@@ -4095,6 +4174,12 @@ index 0000000..2ee2d24
 +  the shares of the pixels these are the mean of: from and to for R, G and B
 +  for the first bright level, the second one and the dark ones. ``speed`` is the
 +  share of new limits in the smoothed ones.
++``compression``
++  dynamic range compression: the exposure stays below the target for the sake of
++  the brightest pixels (second level of ``histogram``) and ToneMapping raises the
++  rest, so that both only make sense together. ``limits`` lists the highest
++  gain for that. With ``raiseDark`` the dark pixels get a further gain up to the
++  first level for them.
 +``colours``
 +  factors for the target when much of the image has got one colour, red, green
 +  or blue, listed by the index in ``factors``. The colours are pairs of a limit
@@ -4115,10 +4200,10 @@ index 0000000..2ee2d24
 +  ``tolerance`` or ``maxFrames``.
 diff --git a/src/ipa/vfe170/data/imx371.yaml b/src/ipa/vfe170/data/imx371.yaml
 new file mode 100644
-index 0000000..f4fb8a4
+index 0000000..1f0ecab
 --- /dev/null
 +++ b/src/ipa/vfe170/data/imx371.yaml
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,19 @@
 +# SPDX-License-Identifier: CC0-1.0
 +%YAML 1.1
 +---
@@ -4133,16 +4218,17 @@ index 0000000..f4fb8a4
 +  - Awb:
 +  - LensShading:
 +  - Ccm:
++  - ToneMapping:
 +  - Gamma:
 +  - ColorConversion:
 +  - Af:
 +...
 diff --git a/src/ipa/vfe170/data/imx376.yaml b/src/ipa/vfe170/data/imx376.yaml
 new file mode 100644
-index 0000000..adc0bbf
+index 0000000..6c24753
 --- /dev/null
 +++ b/src/ipa/vfe170/data/imx376.yaml
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,45 @@
 +# SPDX-License-Identifier: CC0-1.0
 +%YAML 1.1
 +---
@@ -4176,6 +4262,7 @@ index 0000000..adc0bbf
 +  - Awb:
 +  - LensShading:
 +  - Ccm:
++  - ToneMapping:
 +  - Gamma:
 +  - ColorConversion:
 +  # The LC898217XC voice coil motor has got positions from 0 to 2047, higher
@@ -4189,10 +4276,10 @@ index 0000000..adc0bbf
 +...
 diff --git a/src/ipa/vfe170/data/imx519.yaml b/src/ipa/vfe170/data/imx519.yaml
 new file mode 100644
-index 0000000..be4e7e4
+index 0000000..fdd4ddf
 --- /dev/null
 +++ b/src/ipa/vfe170/data/imx519.yaml
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,26 @@
 +# SPDX-License-Identifier: CC0-1.0
 +%YAML 1.1
 +---
@@ -4207,6 +4294,7 @@ index 0000000..be4e7e4
 +  - Awb:
 +  - LensShading:
 +  - Ccm:
++  - ToneMapping:
 +  - Gamma:
 +  - ColorConversion:
 +  # The LC898217XC voice coil motor has got positions from 0 to 2047, higher
@@ -4239,10 +4327,10 @@ index 0000000..b9b60b6
 +             install_tag : 'runtime')
 diff --git a/src/ipa/vfe170/data/uncalibrated.yaml b/src/ipa/vfe170/data/uncalibrated.yaml
 new file mode 100644
-index 0000000..f4fb8a4
+index 0000000..1f0ecab
 --- /dev/null
 +++ b/src/ipa/vfe170/data/uncalibrated.yaml
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,19 @@
 +# SPDX-License-Identifier: CC0-1.0
 +%YAML 1.1
 +---
@@ -4257,16 +4345,17 @@ index 0000000..f4fb8a4
 +  - Awb:
 +  - LensShading:
 +  - Ccm:
++  - ToneMapping:
 +  - Gamma:
 +  - ColorConversion:
 +  - Af:
 +...
 diff --git a/src/ipa/vfe170/exposure_model.cpp b/src/ipa/vfe170/exposure_model.cpp
 new file mode 100644
-index 0000000..ea50249
+index 0000000..e670528
 --- /dev/null
 +++ b/src/ipa/vfe170/exposure_model.cpp
-@@ -0,0 +1,512 @@
+@@ -0,0 +1,533 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure from the brightness of the image on a logarithmic scale
@@ -4296,6 +4385,8 @@ index 0000000..ea50249
 +constexpr double kSceneLevel = 50.0;
 +constexpr double kMinLevel = 0.1;
 +constexpr double kMaxLevel = 255.0;
++constexpr double kMaxCompression = 16.0;
++constexpr double kMaxDarkGain = 2.0;
 +
 +double mix(double a, double b, double share)
 +{
@@ -4393,6 +4484,13 @@ index 0000000..ea50249
 +		if (!parse(histogram["limits"], &histogram_))
 +			return invalid("histogram");
 +		limitSpeed_ = histogram["speed"].get<double>(0.5);
++	}
++
++	const ValueNode &compression = data["compression"];
++	if (compression) {
++		if (histogram_.empty() || !parse(compression["limits"], &compression_))
++			return invalid("compression");
++		raiseDark_ = compression["raiseDark"].get<bool>(false);
 +	}
 +
 +	const ValueNode &colours = data["colours"];
@@ -4681,6 +4779,18 @@ index 0000000..ea50249
 +			result.limited = std::min(result.base, high);
 +		result.limited = std::max(std::min(result.limited, v[1] * result.base),
 +					  v[0] * result.base);
++
++		if (!compression_.empty()) {
++			/* The second limit of the bright pixels keeps them from saturation */
++			const double highlights = std::min(bright0 <= bright1 ? b : a, result.limited);
++			result.compression =
++				std::min({ result.limited / std::max(highlights, 1.0),
++					   interpolate(compression_, sceneIndex)[0], kMaxCompression });
++			if (raiseDark_ && c > result.limited && result.compression < kMaxCompression)
++				result.darkGain = std::min({ kMaxCompression / result.compression,
++							     kMaxDarkGain, c / result.limited });
++			result.compression = std::max(result.compression, 1.0);
++		}
 +	}
 +
 +	result.value = result.limited *
@@ -4781,10 +4891,10 @@ index 0000000..ea50249
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/exposure_model.h b/src/ipa/vfe170/exposure_model.h
 new file mode 100644
-index 0000000..e8e0d95
+index 0000000..b172ae4
 --- /dev/null
 +++ b/src/ipa/vfe170/exposure_model.h
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,173 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure from the brightness of the image on a logarithmic scale
@@ -4843,6 +4953,10 @@ index 0000000..e8e0d95
 +		double limited;
 +		double value;
 +		std::optional<Limits> limits;
++		/* The exposure may be lower by this for the bright pixels */
++		double compression = 1.0;
++		/* What the dark pixels lack beyond the target */
++		double darkGain = 1.0;
 +	};
 +
 +	struct Exposure {
@@ -4931,6 +5045,9 @@ index 0000000..e8e0d95
 +	 */
 +	ValueTable<kHistogramValues> histogram_;
 +	double limitSpeed_ = 0.5;
++	/* The highest compression, empty without any */
++	ValueTable<1> compression_;
++	bool raiseDark_ = false;
 +
 +	/* Factor of the target for an image of one colour: red, green, blue */
 +	ValueTable<3> colourFactors_;
@@ -6537,10 +6654,10 @@ index 0000000..7eb2799
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
 new file mode 100644
-index 0000000..585f172
+index 0000000..b7f0eed
 --- /dev/null
 +++ b/src/ipa/vfe170/ipa_context.h
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,152 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Qualcomm VFE 170 IPA context
@@ -6611,6 +6728,8 @@ index 0000000..585f172
 +		double index;
 +		/* Gain of the dynamic range compression, 1 without any */
 +		double compression = 1.0;
++		/* Further gain for the dark pixels */
++		double darkGain = 1.0;
 +		bool valid;
 +		/* The exposure reached its target */
 +		bool converged;
@@ -7593,10 +7712,10 @@ index 0000000..318362e
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/meson.build b/src/ipa/vfe170/meson.build
 new file mode 100644
-index 0000000..9f54087
+index 0000000..f170721
 --- /dev/null
 +++ b/src/ipa/vfe170/meson.build
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,38 @@
 +# SPDX-License-Identifier: CC0-1.0
 +
 +subdir('algorithms')
@@ -7612,6 +7731,7 @@ index 0000000..9f54087
 +    'phase_data.cpp',
 +    'phase_pixels.cpp',
 +    'range_table.cpp',
++    'tone_curve.cpp',
 +    'vfe170.cpp',
 +])
 +
@@ -7666,10 +7786,10 @@ index 0000000..b715e03
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/params.h b/src/ipa/vfe170/params.h
 new file mode 100644
-index 0000000..3d910d3
+index 0000000..6c567d9
 --- /dev/null
 +++ b/src/ipa/vfe170/params.h
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,176 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Qualcomm VFE 170 ISP parameters and statistics
@@ -7699,6 +7819,7 @@ index 0000000..3d910d3
 +	LensShading,
 +	WhiteBalance,
 +	ColorCorrection,
++	ToneMapping,
 +	Gamma,
 +	ColorConversion,
 +	AwbStats,
@@ -7739,6 +7860,7 @@ index 0000000..3d910d3
 +VFE170_DEFINE_BLOCK_TYPE(params, ParamsBlock, LensShading, lens_shading, VFE170_PARAMS_LENS_SHADING);
 +VFE170_DEFINE_BLOCK_TYPE(params, ParamsBlock, WhiteBalance, white_balance, VFE170_PARAMS_WHITE_BALANCE);
 +VFE170_DEFINE_BLOCK_TYPE(params, ParamsBlock, ColorCorrection, color_correction, VFE170_PARAMS_COLOR_CORRECTION);
++VFE170_DEFINE_BLOCK_TYPE(params, ParamsBlock, ToneMapping, tone_mapping, VFE170_PARAMS_TONE_MAPPING);
 +VFE170_DEFINE_BLOCK_TYPE(params, ParamsBlock, Gamma, gamma, VFE170_PARAMS_GAMMA);
 +VFE170_DEFINE_BLOCK_TYPE(params, ParamsBlock, ColorConversion, color_conversion, VFE170_PARAMS_COLOR_CONVERSION);
 +VFE170_DEFINE_BLOCK_TYPE(params, ParamsBlock, AwbStats, grid_stats, VFE170_PARAMS_AWB_STATS);
@@ -8583,6 +8705,204 @@ index 0000000..6538481
 +			func(inner.b->value, w * inner.share);
 +	}
 +}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/tone_curve.cpp b/src/ipa/vfe170/tone_curve.cpp
+new file mode 100644
+index 0000000..ce27a15
+--- /dev/null
++++ b/src/ipa/vfe170/tone_curve.cpp
+@@ -0,0 +1,148 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Gain by the luminance for the dynamic range compression
++ */
++
++#include "tone_curve.h"
++
++#include <algorithm>
++#include <cmath>
++#include <errno.h>
++
++#include <libcamera/base/log.h>
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(Vfe170ToneCurve)
++
++namespace ipa::vfe170 {
++
++namespace {
++
++/* Where the segments of the hardware start, the last one ends at 16383 */
++constexpr std::array<int, VFE170_TONE_SEGMENTS + 1> kInputs = {
++	0, 2, 4, 7, 13, 21, 31, 45, 62, 83, 107, 137, 169,
++	201, 233, 265, 297, 329, 361, 428, 463, 499, 538, 578, 621, 665,
++	712, 760, 811, 863, 919, 976, 1037, 1098, 1164, 1230, 1300, 1371, 1447,
++	1524, 1605, 1687, 1774, 1861, 1954, 2047, 2146, 2245, 2456, 2679, 2915, 3429,
++	3999, 4630, 5323, 6083, 6911, 7812, 8787, 9840, 10975, 12193, 13499, 14894, 16383
++};
++
++/* The gain goes in the steps of the exposure scale */
++constexpr float kBase = 1.03f;
++constexpr int kMaxSteps = 94;
++constexpr float kMaxDarkGain = 16.0f;
++/* The local tone mapping does not get more than this */
++constexpr double kMaxLocalGain = 8.0;
++
++int steps(float gain)
++{
++	if (gain <= 1.0f)
++		return 0;
++	const float exact = std::log(static_cast<double>(gain)) / std::log(static_cast<double>(kBase));
++	return std::min<int>(std::floor(exact + 0.5), kMaxSteps);
++}
++
++float toGain(int steps)
++{
++	return std::pow(static_cast<double>(kBase), steps);
++}
++
++} /* namespace */
++
++/**
++ * \class ToneCurve
++ * \brief Gain by the luminance for the dynamic range compression
++ *
++ * The exposure for the bright pixels leaves the rest of the image too dark. The
++ * curve raises it by the compression up to a knee and falls smoothly to a gain
++ * of 1 at the highest luminance. The parameters are:
++ *
++ * - knees: rows of [from, to, output, dark] by the exposure index, the output at
++ *   the knee from 0 to 1 and the share of the further gain for the dark pixels
++ * - share: part of the gain on a logarithmic scale for this curve, 0 to 1. The
++ *   rest is left to a local tone mapping behind the ISP, which nothing here
++ *   does, so that anything but 1 makes the image darker.
++ */
++int ToneCurve::init(const ValueNode &tuningData)
++{
++	if (!tuningData.contains("knees"))
++		return 0;
++
++	if (!parse(tuningData["knees"], &knees_)) {
++		LOG(Vfe170ToneCurve, Error) << "Invalid knees";
++		return -EINVAL;
++	}
++
++	share_ = tuningData["share"].get<double>(1.0);
++	if (share_ < 0.0 || share_ > 1.0) {
++		LOG(Vfe170ToneCurve, Error) << "Invalid share";
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++ToneCurve::Block ToneCurve::block(double sceneIndex, double compression, double darkGain) const
++{
++	const auto [output, darkShare] = interpolate(knees_, sceneIndex);
++
++	const float raised = toGain(steps(compression));
++	float dark = std::clamp((darkGain - 1) * darkShare + 1, 1.0, static_cast<double>(kMaxDarkGain));
++	const float gain = raised * dark;
++
++	double share = share_;
++	const int total = steps(gain);
++	if (total) {
++		const double local = std::log(kMaxLocalGain) /
++				     std::log(static_cast<double>(toGain(total)));
++		share = std::max(share, 1 - local);
++	}
++
++	/* The straight part up to the first knee, then a cubic one from the second */
++	if (std::abs(dark - 1.0f) < 1e-6f)
++		dark = 1.0001f;
++	const float knee = output;
++	const float y1 = knee / dark;
++	const float x1 = y1 / gain;
++	const float x2 = knee / raised;
++	const double h2 = static_cast<float>(x2 - x1);
++	const double h3 = static_cast<float>(1.0f - x2);
++	const double s2 = h2 ? static_cast<double>(static_cast<float>(knee - y1)) / h2 : 0.0;
++	const double s3 = h3 ? static_cast<double>(static_cast<float>(1.0f - knee)) / h3 : 0.0;
++
++	const double w2 = 2 * h3 + h2;
++	const double w3 = h3 + 2 * h2;
++	const double start = (w2 + w3) / (w2 / s2 + w3 / s3);
++	double end = ((2 * h3 + h2) * s3 - h3 * s2) / (h2 + h3);
++	if (s2 * s3 < 0 && std::abs(end) > std::abs(3 * s3))
++		end = 3 * s3;
++	else if (end * s3 < 0)
++		end = 0.0;
++	const double b = (3 * s3 - 2 * start - end) / h3;
++	const double c = (start - 2 * s3 + end) / (h3 * h3);
++
++	std::array<double, kInputs.size()> values;
++	for (unsigned int i = 1; i < kInputs.size(); i++) {
++		const double x = static_cast<double>(kInputs[i]) / kInputs.back();
++		const double q = x - x2;
++		const double y = x <= x1 ? x * gain : knee + q * (start + q * (b + q * c));
++		const double value = std::clamp<double>(std::clamp(y, 0.0, 1.0) / x, 0.0, gain);
++		values[i] = std::pow(value, share) * 4096;
++	}
++	values[0] = values[1];
++
++	Block block{};
++	for (unsigned int i = 0; i < VFE170_TONE_SEGMENTS; i++) {
++		const int width = kInputs[i + 1] - kInputs[i];
++		const double rise = (values[i + 1] - values[i]) * 256;
++		block.base[i] = static_cast<uint32_t>(values[i]) & 0x3ffff;
++		block.slope[i] = (rise + (rise >= 0 ? width : -width) / 2.0) / width;
++	}
++
++	return block;
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/tone_curve.h b/src/ipa/vfe170/tone_curve.h
+new file mode 100644
+index 0000000..90ab744
+--- /dev/null
++++ b/src/ipa/vfe170/tone_curve.h
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Gain by the luminance for the dynamic range compression
++ */
++
++#pragma once
++
++#include <array>
++
++#include <linux/media/qcom/vfe170-config.h>
++
++#include "libcamera/internal/value_node.h"
++
++#include "range_table.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++class ToneCurve
++{
++public:
++	using Block = struct vfe170_params_tone_mapping;
++
++	int init(const ValueNode &tuningData);
++	bool empty() const { return knees_.empty(); }
++
++	Block block(double sceneIndex, double compression, double darkGain) const;
++
++private:
++	/* Output at the knee, share of the gain for the dark pixels to apply */
++	ValueTable<2> knees_;
++	double share_ = 1.0;
++};
 +
 +} /* namespace ipa::vfe170 */
 +
@@ -9899,10 +10219,10 @@ index 0000000..25d4be3
 +};
 diff --git a/test/vfe170/meson.build b/test/vfe170/meson.build
 new file mode 100644
-index 0000000..937eb2d
+index 0000000..1a122e0
 --- /dev/null
 +++ b/test/vfe170/meson.build
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,33 @@
 +# SPDX-License-Identifier: CC0-1.0
 +
 +if 'vfe170' not in enabled_ipa_names
@@ -9911,7 +10231,7 @@ index 0000000..937eb2d
 +
 +vfe170_ipa_dir = meson.project_source_root() / 'src/ipa/vfe170'
 +
-+foreach name : ['focus', 'regulation']
++foreach name : ['focus', 'regulation', 'tone']
 +    exe = executable('vfe170-' + name,
 +                     [name + '.cpp', vfe170_ipa_sources],
 +                     dependencies : [libcamera_private, libipa_dep],
@@ -9924,6 +10244,10 @@ index 0000000..937eb2d
 +test('vfe170-focus', vfe170_focus,
 +     args : [meson.current_source_dir() / 'focus.yaml',
 +             meson.current_source_dir() / 'phase.yaml'],
++     suite : 'vfe170', is_parallel : false)
++
++test('vfe170-tone', vfe170_tone,
++     args : meson.current_source_dir() / 'tone.yaml',
 +     suite : 'vfe170', is_parallel : false)
 +
 +# With the values that belong to no module
@@ -10241,3 +10565,118 @@ index 0000000..a1f723a
 +		return TestFail;
 +	return RegulationTest(argv[1], argv[2]).execute();
 +}
+diff --git a/test/vfe170/tone.cpp b/test/vfe170/tone.cpp
+new file mode 100644
+index 0000000..4a72fc8
+--- /dev/null
++++ b/test/vfe170/tone.cpp
+@@ -0,0 +1,90 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * vfe170 IPA: gain by the luminance for the dynamic range compression
++ */
++
++#include <cmath>
++#include <iostream>
++#include <string>
++
++#include <libcamera/base/file.h>
++
++#include "libcamera/internal/yaml_parser.h"
++
++#include "vfe170/tone_curve.h"
++
++#include "test.h"
++
++using namespace libcamera;
++using namespace libcamera::ipa::vfe170;
++
++#define CHECK(condition)                                                                           \
++	do {                                                                                       \
++		if (!(condition)) {                                                                \
++			std::cerr << __func__ << ":" << __LINE__ << ": " #condition << std::endl; \
++			return TestFail;                                                           \
++		}                                                                                  \
++	} while (0)
++
++class ToneTest : public Test
++{
++public:
++	ToneTest(const std::string &tuning)
++		: tuning_(tuning)
++	{
++	}
++
++protected:
++	int run() override
++	{
++		static constexpr double kUnity = 4096;
++
++		File file(tuning_);
++		CHECK(file.open(File::OpenModeFlag::ReadOnly));
++		const std::unique_ptr<ValueNode> data = YamlParser::parse(file);
++		CHECK(data);
++
++		ToneCurve curve;
++		CHECK(!curve.init((*data)["whole"]) && !curve.empty());
++
++		/* Nothing to compress */
++		ToneCurve::Block block = curve.block(100, 1.0, 1.0);
++		for (unsigned int i = 0; i < VFE170_TONE_SEGMENTS; i++)
++			CHECK(std::abs(block.base[i] - kUnity) <= 1 && std::abs(block.slope[i]) <= 1);
++
++		/* The whole gain in the dark, none at the top, no jump and no rise */
++		for (double compression : { 1.5, 4.0, 10.0 }) {
++			block = curve.block(100, compression, 1.0);
++			std::cout << "compression " << compression << ": " << block.base[0] / kUnity
++				  << " to " << block.base[VFE170_TONE_SEGMENTS - 1] / kUnity << std::endl;
++			CHECK(std::abs(block.base[0] / kUnity / compression - 1) < 0.02);
++			CHECK(block.base[VFE170_TONE_SEGMENTS - 1] / kUnity < 1.1);
++			for (unsigned int i = 1; i < VFE170_TONE_SEGMENTS; i++)
++				CHECK(block.base[i] <= block.base[i - 1] && block.slope[i] <= 1);
++		}
++
++		/* The dark pixels get more where the knees allow for it */
++		CHECK(curve.block(100, 2.0, 2.0).base[0] > curve.block(100, 2.0, 1.0).base[0] * 1.4);
++		CHECK(curve.block(500, 2.0, 2.0).base[0] == curve.block(500, 2.0, 1.0).base[0]);
++
++		/* A share of the gain */
++		ToneCurve half;
++		CHECK(!half.init((*data)["half"]));
++		CHECK(std::abs(half.block(100, 4.0, 1.0).base[0] / kUnity - 2.0) < 0.05);
++
++		ToneCurve wrong;
++		CHECK(wrong.init((*data)["wrong"]));
++
++		return TestPass;
++	}
++
++private:
++	std::string tuning_;
++};
++
++int main(int argc, char *argv[])
++{
++	if (argc < 2)
++		return TestFail;
++	return ToneTest(argv[1]).execute();
++}
+diff --git a/test/vfe170/tone.yaml b/test/vfe170/tone.yaml
+new file mode 100644
+index 0000000..b5b21d9
+--- /dev/null
++++ b/test/vfe170/tone.yaml
+@@ -0,0 +1,13 @@
++# SPDX-License-Identifier: CC0-1.0
++%YAML 1.1
++---
++# Made-up values for the tests, of no camera module
++whole:
++  knees: [ [ 0, 200, 0.3, 0.5 ], [ 400, 1000, 0.2, 0 ] ]
++half:
++  knees: [ [ 0, 1000, 0.3, 0 ] ]
++  share: 0.5
++wrong:
++  knees: [ [ 0, 1000, 0.3, 0 ] ]
++  share: 1.5
++...
