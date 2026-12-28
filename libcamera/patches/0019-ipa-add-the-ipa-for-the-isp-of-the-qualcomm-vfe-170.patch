@@ -7889,10 +7889,10 @@ index 0000000..2718792
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/locus_awb.cpp b/src/ipa/vfe170/locus_awb.cpp
 new file mode 100644
-index 0000000..37b62a2
+index 0000000..86d91ef
 --- /dev/null
 +++ b/src/ipa/vfe170/locus_awb.cpp
-@@ -0,0 +1,953 @@
+@@ -0,0 +1,971 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * White balance along the locus of the light sources
@@ -8321,9 +8321,24 @@ index 0000000..37b62a2
 + * Weights of a region
 + */
 +
-+double LocusAwb::illuminantWeight(double index, double kelvin) const
++LocusAwb::Weights::Weights(const LocusAwb &awb, double index)
++	: illuminant_(awb.illuminantWeights_.at(index)),
++	  distance_(awb.distanceWeights_.at(index))
 +{
-+	return interpolate(illuminantWeights_, index, kelvin)[0];
++	for (const SpecialPoint &p : awb.special_) {
++		const double weight = interpolate(p.index, index)[0];
++		if (weight > 0.0)
++			special_.emplace_back(&p, weight);
++	}
++}
++
++double LocusAwb::Weights::operator()(const Region &region) const
++{
++	const double weight = interpolate<1>(illuminant_, region.temperature.kelvin)[0];
++	if (weight == 0.0)
++		return 0.0;
++
++	return weight * std::max(byDistance(region.temperature), bySpecialPoints(region.point));
 +}
 +
 +/*
@@ -8332,7 +8347,7 @@ index 0000000..37b62a2
 + * each one before they are mixed: the start of the last row above the locus,
 + * the end of the second one below it. The first table tells the number of rows.
 + */
-+double LocusAwb::distanceWeight(double index, const Temperature &t) const
++double LocusAwb::Weights::byDistance(const Temperature &t) const
 +{
 +	auto reach = [&](const ValueTable<1> &table, std::size_t rows) {
 +		const auto &r = table.rows();
@@ -8359,22 +8374,20 @@ index 0000000..37b62a2
 +		       interpolate(b, t.distance * reachB / mean)[0] * mix.share;
 +	};
 +
-+	const auto mix = distanceWeights_.at(index);
-+	double result = weight(mix.a->value) * (1.0 - mix.share);
-+	if (mix.share > 0.0)
-+		result += weight(mix.b->value) * mix.share;
++	double result = weight(distance_.a->value) * (1.0 - distance_.share);
++	if (distance_.share > 0.0)
++		result += weight(distance_.b->value) * distance_.share;
 +
 +	return result;
 +}
 +
-+double LocusAwb::specialWeight(double index, const ColourPoint &region) const
++double LocusAwb::Weights::bySpecialPoints(const ColourPoint &point) const
 +{
 +	double result = 0.0;
 +
-+	for (const SpecialPoint &p : special_)
++	for (const auto &[p, weight] : special_)
 +		result = std::max(result,
-+				  interpolate(p.distance, distance(p.point, region))[0] *
-+					  interpolate(p.index, index)[0]);
++				  interpolate(p->distance, distance(p->point, point))[0] * weight);
 +
 +	return result;
 +}
@@ -8395,30 +8408,42 @@ index 0000000..37b62a2
 +	return v;
 +}
 +
-+bool LocusAwb::inside(Zone::Shape shape, const std::array<double, 6> &corners,
-+		      const ColourPoint &region, double kelvin)
++LocusAwb::Area::Area(Zone::Shape shape, const std::array<double, 6> &corners)
++	: shape_(shape)
 +{
-+	if (shape == Zone::Shape::Temperature)
-+		return kelvin >= corners[0] && kelvin <= corners[1];
-+
 +	const ColourPoint a{ corners[0], corners[1] };
 +	const ColourPoint b{ corners[2], corners[3] };
-+
-+	/* The upper left and the lower right corner */
-+	if (shape == Zone::Shape::Rectangle)
-+		return region.rg >= a.rg && region.rg <= b.rg &&
-+		       region.bg <= a.bg && region.bg >= b.bg;
-+
 +	const ColourPoint c{ corners[4], corners[5] };
-+	const double ux = b.rg - a.rg, uy = b.bg - a.bg;
-+	const double vx = c.rg - a.rg, vy = c.bg - a.bg;
-+	const double px = region.rg - a.rg, py = region.bg - a.bg;
-+	const double det = ux * vy - uy * vx;
-+	if (det == 0.0)
++
++	switch (shape) {
++	case Zone::Shape::Temperature:
++		min_.rg = corners[0];
++		max_.rg = corners[1];
++		break;
++	case Zone::Shape::Rectangle:
++		/* The upper left and the lower right corner */
++		min_ = { a.rg, b.bg };
++		max_ = { b.rg, a.bg };
++		break;
++	case Zone::Shape::Triangle:
++		min_ = { std::min({ a.rg, b.rg, c.rg }), std::min({ a.bg, b.bg, c.bg }) };
++		max_ = { std::max({ a.rg, b.rg, c.rg }), std::max({ a.bg, b.bg, c.bg }) };
++		corner_ = a;
++		u_ = { b.rg - a.rg, b.bg - a.bg };
++		v_ = { c.rg - a.rg, c.bg - a.bg };
++		det_ = u_.rg * v_.bg - u_.bg * v_.rg;
++		break;
++	}
++}
++
++bool LocusAwb::Area::inTriangle(const ColourPoint &point) const
++{
++	if (det_ == 0.0)
 +		return false;
 +
-+	const double u = (px * vy - py * vx) / det;
-+	const double v = (py * ux - px * uy) / det;
++	const double x = point.rg - corner_.rg, y = point.bg - corner_.bg;
++	const double u = (x * v_.bg - y * v_.rg) / det_;
++	const double v = (y * u_.rg - x * u_.bg) / det_;
 +	return u > 0.0 && v > 0.0 && u + v < 1.0;
 +}
 +
@@ -8428,37 +8453,37 @@ index 0000000..37b62a2
 + * estimate. All but the ranges of temperatures also take the regions that do not
 + * count.
 + */
-+std::vector<ColourPoint> LocusAwb::exclude(std::span<const ColourPoint> regions,
-+					   std::span<const ColourPoint> unusable,
-+					   unsigned int count, double index,
-+					   const MixedCounts &last, MixedCounts *counts) const
++void LocusAwb::exclude(std::vector<Region> *regions, std::span<const ColourPoint> unusable,
++		       unsigned int count, double index, const MixedCounts &last,
++		       MixedCounts *counts) const
 +{
 +	auto corners = [&](Zone::Shape shape, const std::array<double, 6> &v) {
 +		return shape == Zone::Shape::Temperature ? v : scaleCorners(v);
 +	};
 +
-+	std::vector<std::array<double, 6>> zones;
++	std::vector<Area> areas;
 +	for (const Zone &zone : mixedZones_)
-+		zones.push_back(corners(zone.shape, interpolate(zone.corners, index)));
++		areas.emplace_back(zone.shape, corners(zone.shape, interpolate(zone.corners, index)));
 +
 +	*counts = {};
-+	auto countRegion = [&](const ColourPoint &region, bool usable) {
-+		const double kelvin = temperature(region).kelvin;
-+		std::array<bool, kMixedGroups> member{};
-+		for (std::size_t z = 0; z < zones.size(); z++) {
++	auto countRegion = [&](const ColourPoint &point, std::optional<double> kelvin) {
++		unsigned int member = 0;
++		for (std::size_t z = 0; z < areas.size(); z++) {
 +			const Zone &zone = mixedZones_[z];
-+			if ((usable || zone.shape != Zone::Shape::Temperature) &&
-+			    inside(zone.shape, zones[z], region, kelvin))
-+				member[zone.group] = true;
++			const unsigned int group = 1 << zone.group;
++			if (member & group || (!kelvin && zone.shape == Zone::Shape::Temperature) ||
++			    !areas[z].contains(point, kelvin.value_or(0.0)))
++				continue;
++
++			member |= group;
++			(*counts)[zone.group]++;
 +		}
-+		for (unsigned int g = 0; g < kMixedGroups; g++)
-+			(*counts)[g] += member[g];
 +	};
 +
-+	for (const ColourPoint &region : regions)
-+		countRegion(region, true);
-+	for (const ColourPoint &region : unusable)
-+		countRegion(region, false);
++	for (const Region &region : *regions)
++		countRegion(region.point, region.temperature.kelvin);
++	for (const ColourPoint &point : unusable)
++		countRegion(point, std::nullopt);
 +
 +	auto value = [&](unsigned int trigger) {
 +		return trigger == Exclusion::kIndex  ? index
@@ -8466,33 +8491,27 @@ index 0000000..37b62a2
 +						     : static_cast<double>(last[trigger]) / count;
 +	};
 +
-+	std::vector<std::array<double, 6>> excluded;
++	std::vector<Area> excluded;
 +	for (const Exclusion &e : exclusions_)
-+		excluded.push_back(corners(e.shape, interpolate(e.corners, value(e.x), value(e.y))));
++		excluded.emplace_back(e.shape, corners(e.shape, interpolate(e.corners, value(e.x),
++									    value(e.y))));
 +
-+	std::vector<ColourPoint> result;
-+	for (const ColourPoint &region : regions) {
-+		const double kelvin = temperature(region).kelvin;
-+		bool out = false;
-+		for (std::size_t i = 0; i < excluded.size() && !out; i++)
-+			out = inside(exclusions_[i].shape, excluded[i], region, kelvin);
-+		if (!out)
-+			result.push_back(region);
-+	}
-+
-+	return result;
++	std::erase_if(*regions, [&](const Region &region) {
++		return std::any_of(excluded.begin(), excluded.end(), [&](const Area &area) {
++			return area.contains(region.point, region.temperature.kelvin);
++		});
++	});
 +}
 +
 +LocusAwb::SceneResult LocusAwb::evaluate(const Scene &scene,
-+					 std::span<const ColourPoint> regions,
-+					 std::span<const RegionState> states,
++					 std::span<const Region> regions,
 +					 unsigned int total, Triggers &t) const
 +{
-+	std::vector<std::array<double, 6>> corners;
++	std::vector<Area> areas;
 +	/* Those of temperatures get the factor of the module as well */
 +	for (const Zone &zone : scene.zones) {
 +		const auto v = interpolate(zone.corners, t[Index]);
-+		corners.push_back(scene.reference ? scaleCorners(v) : v);
++		areas.emplace_back(zone.shape, scene.reference ? scaleCorners(v) : v);
 +	}
 +
 +	std::array<ColourPoint, kZoneGroups> mean{};
@@ -8502,21 +8521,21 @@ index 0000000..37b62a2
 +	 * A region counts once per group, also when several zones contain it. A
 +	 * range of temperatures only takes regions with a weight.
 +	 */
-+	for (std::size_t i = 0; i < regions.size(); i++) {
-+		std::array<bool, kZoneGroups> member{};
-+		for (std::size_t z = 0; z < scene.zones.size(); z++) {
++	for (const Region &region : regions) {
++		unsigned int member = 0;
++		for (std::size_t z = 0; z < areas.size(); z++) {
 +			const Zone &zone = scene.zones[z];
-+			if (zone.shape == Zone::Shape::Temperature && !states[i].used)
++			const unsigned int group = 1 << zone.group;
++			if (member & group ||
++			    (zone.shape == Zone::Shape::Temperature && !region.used))
 +				continue;
-+			bool &m = member[zone.group];
-+			m = m || inside(zone.shape, corners[z], regions[i], states[i].kelvin);
-+		}
-+		for (unsigned int g = 0; g < kZoneGroups; g++) {
-+			if (!member[g])
++			if (!areas[z].contains(region.point, region.temperature.kelvin))
 +				continue;
-+			mean[g].rg += regions[i].rg;
-+			mean[g].bg += regions[i].bg;
-+			count[g]++;
++
++			member |= group;
++			mean[zone.group].rg += region.point.rg;
++			mean[zone.group].bg += region.point.bg;
++			count[zone.group]++;
 +		}
 +	}
 +
@@ -8605,26 +8624,25 @@ index 0000000..37b62a2
 +	if (!count)
 +		return result;
 +
-+	std::vector<ColourPoint> remaining;
-+	if (!exclusions_.empty()) {
-+		remaining = exclude(regions, unusable, count, index, mixed, &result.mixed);
-+		regions = remaining;
-+	}
++	std::vector<Region> candidates;
++	candidates.reserve(regions.size());
++	for (const ColourPoint &point : regions)
++		candidates.push_back({ point, temperature(point), false });
 +
-+	std::vector<RegionState> states(regions.size());
++	if (!exclusions_.empty())
++		exclude(&candidates, unusable, count, index, mixed, &result.mixed);
++
++	const Weights weights(*this, index);
 +	double total = 0.0;
 +	unsigned int used = 0;
 +
-+	for (std::size_t i = 0; i < regions.size(); i++) {
-+		const Temperature t = temperature(regions[i]);
-+		const double w = illuminantWeight(index, t.kelvin) *
-+				 std::max(distanceWeight(index, t),
-+					  specialWeight(index, regions[i]));
-+		result.average.rg += w * regions[i].rg;
-+		result.average.bg += w * regions[i].bg;
++	for (Region &region : candidates) {
++		const double w = weights(region);
++		result.average.rg += w * region.point.rg;
++		result.average.bg += w * region.point.bg;
 +		total += w;
-+		used += w > 0.0;
-+		states[i] = { t.kelvin, w > 0.0 };
++		region.used = w > 0.0;
++		used += region.used;
 +	}
 +
 +	if (total > 0.0) {
@@ -8647,7 +8665,7 @@ index 0000000..37b62a2
 +		result.confidence *= c.table.at(triggers)[0];
 +
 +	for (const Scene &scene : scenes_)
-+		result.scenes.push_back(evaluate(scene, regions, states, count, triggers));
++		result.scenes.push_back(evaluate(scene, candidates, count, triggers));
 +
 +	/* Mix the targets of the scenes, the most certain ones first */
 +	double sum = 0.0;
@@ -8848,10 +8866,10 @@ index 0000000..37b62a2
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/locus_awb.h b/src/ipa/vfe170/locus_awb.h
 new file mode 100644
-index 0000000..924ce03
+index 0000000..0a78e59
 --- /dev/null
 +++ b/src/ipa/vfe170/locus_awb.h
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,286 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * White balance along the locus of the light sources
@@ -8993,6 +9011,38 @@ index 0000000..924ce03
 +		ValueTable<6> corners;
 +	};
 +
++	/* A zone with the corners for the current triggers */
++	class Area
++	{
++	public:
++		Area(Zone::Shape shape, const std::array<double, 6> &corners);
++
++		bool contains(const ColourPoint &point, double kelvin) const
++		{
++			if (shape_ == Zone::Shape::Temperature)
++				return kelvin >= min_.rg && kelvin <= max_.rg;
++
++			if (point.rg < min_.rg || point.rg > max_.rg ||
++			    point.bg < min_.bg || point.bg > max_.bg)
++				return false;
++
++			return shape_ == Zone::Shape::Rectangle || inTriangle(point);
++		}
++
++	private:
++		bool inTriangle(const ColourPoint &point) const;
++
++		Zone::Shape shape_;
++		/* The range of the temperatures in rg */
++		ColourPoint min_;
++		ColourPoint max_;
++		/* A corner and the edges from there to the others */
++		ColourPoint corner_;
++		ColourPoint u_;
++		ColourPoint v_;
++		double det_ = 0.0;
++	};
++
 +	struct Exclusion {
 +		static constexpr unsigned int kIndex = kMixedGroups;
 +		static constexpr unsigned int kNone = kMixedGroups + 1;
@@ -9024,10 +9074,28 @@ index 0000000..924ce03
 +		TriggerTable<2> point;
 +	};
 +
-+	struct RegionState {
-+		double kelvin;
++	struct Region {
++		ColourPoint point;
++		Temperature temperature;
 +		/* It has got a weight */
 +		bool used;
++	};
++
++	/* The weights of the regions at an exposure index */
++	class Weights
++	{
++	public:
++		Weights(const LocusAwb &awb, double index);
++
++		double operator()(const Region &region) const;
++
++	private:
++		double byDistance(const Temperature &t) const;
++		double bySpecialPoints(const ColourPoint &point) const;
++
++		RangeTable<ValueTable<1>>::Mix illuminant_;
++		RangeTable<RangeTable<ValueTable<1>>>::Mix distance_;
++		std::vector<std::pair<const SpecialPoint *, double>> special_;
 +	};
 +
 +	struct Vertex {
@@ -9057,19 +9125,12 @@ index 0000000..924ce03
 +	bool parseScene(const ValueNode &node);
 +	bool parseFineTuning(const ValueNode &node);
 +
-+	double illuminantWeight(double index, double kelvin) const;
-+	double distanceWeight(double index, const Temperature &t) const;
-+	double specialWeight(double index, const ColourPoint &region) const;
 +	std::array<double, 6> scaleCorners(const std::array<double, 6> &corners) const;
-+	std::vector<ColourPoint> exclude(std::span<const ColourPoint> regions,
-+					 std::span<const ColourPoint> unusable,
-+					 unsigned int count, double index,
-+					 const MixedCounts &last, MixedCounts *counts) const;
-+	static bool inside(Zone::Shape shape, const std::array<double, 6> &corners,
-+			   const ColourPoint &region, double kelvin);
-+	SceneResult evaluate(const Scene &scene, std::span<const ColourPoint> regions,
-+			     std::span<const RegionState> states, unsigned int total,
-+			     Triggers &triggers) const;
++	void exclude(std::vector<Region> *regions, std::span<const ColourPoint> unusable,
++		     unsigned int count, double index, const MixedCounts &last,
++		     MixedCounts *counts) const;
++	SceneResult evaluate(const Scene &scene, std::span<const Region> regions,
++			     unsigned int total, Triggers &triggers) const;
 +	Position locate(const ColourPoint &q) const;
 +	std::array<double, 3> fineTuning(const ColourPoint &point, double index) const;
 +
@@ -9875,10 +9936,10 @@ index 0000000..829099c
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/range_table.h b/src/ipa/vfe170/range_table.h
 new file mode 100644
-index 0000000..6538481
+index 0000000..0749f1c
 --- /dev/null
 +++ b/src/ipa/vfe170/range_table.h
-@@ -0,0 +1,216 @@
+@@ -0,0 +1,222 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Tables selected by ranges of a trigger, such as the exposure index
@@ -9978,11 +10039,10 @@ index 0000000..6538481
 +	return result;
 +}
 +
++/* With the rows for the first trigger found already, for many of the second one */
 +template<std::size_t N>
-+std::array<double, N> interpolate(const RangeTable<ValueTable<N>> &table,
-+				  double x, double y)
++std::array<double, N> interpolate(const typename RangeTable<ValueTable<N>>::Mix &mix, double y)
 +{
-+	const auto mix = table.at(x);
 +	std::array<double, N> result = interpolate(mix.a->value, y);
 +
 +	if (mix.share > 0.0) {
@@ -9992,6 +10052,13 @@ index 0000000..6538481
 +	}
 +
 +	return result;
++}
++
++template<std::size_t N>
++std::array<double, N> interpolate(const RangeTable<ValueTable<N>> &table,
++				  double x, double y)
++{
++	return interpolate<N>(table.at(x), y);
 +}
 +
 +std::optional<std::vector<double>> parseNumbers(const ValueNode &node, std::size_t count);
