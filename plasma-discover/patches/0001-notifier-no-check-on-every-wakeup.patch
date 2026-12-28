@@ -1,0 +1,135 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 05:10:00 +0100
+Subject: [PATCH] notifier: no check for updates on every wakeup, only one at a time
+Description:
+ The PackageKit notifier asked for the list of updates whenever the
+ network state changed. The network goes away and comes back with every
+ sleep of the system, and each request was a new transaction. PackageKit
+ runs them one after the other, about a second each: on a phone that
+ wakes up every minute for a moment they queued up behind each other, and
+ the next longer wakeup ran the whole queue with one core busy. The
+ requests also kept the PackageKit daemon from quitting.
+ .
+ Ask only once at a time and check again afterwards if there was another
+ request meanwhile. A change of the network state asks only when the
+ system came online and the last check is more than an hour old; the list
+ comes from the package cache, a refreshed cache is announced separately.
+ .
+ The check after a wakeup used a timer of its own for each wakeup. Timers
+ stand still during the sleep, so they piled up as well: use one timer.
+Forwarded: no
+License: GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/libdiscover/backends/PackageKitBackend/PackageKitNotifier.cpp b/libdiscover/backends/PackageKitBackend/PackageKitNotifier.cpp
+index 4b512c8..30b899e 100644
+--- a/libdiscover/backends/PackageKitBackend/PackageKitNotifier.cpp
++++ b/libdiscover/backends/PackageKitBackend/PackageKitNotifier.cpp
+@@ -200,7 +200,7 @@ void PackageKitNotifier::recheckSystemUpdateNeeded()
+     static bool first = true;
+     if (first) {
+         // PKQt will Q_EMIT these signals when it starts (bug?) and would trigger the system recheck before we've ever checked at all
+-        connect(PackageKit::Daemon::global(), &PackageKit::Daemon::networkStateChanged, this, &PackageKitNotifier::recheckSystemUpdateNeeded);
++        connect(PackageKit::Daemon::global(), &PackageKit::Daemon::networkStateChanged, this, &PackageKitNotifier::networkStateChanged);
+         connect(PackageKit::Daemon::global(), &PackageKit::Daemon::isRunningChanged, this, &PackageKitNotifier::recheckSystemUpdateNeeded);
+         first = false;
+     }
+@@ -215,9 +215,42 @@ void PackageKitNotifier::recheckSystemUpdateNeeded()
+ 
+ void PackageKitNotifier::recheckSystemUpdate()
+ {
+-    if (PackageKit::Daemon::global()->isRunning() && !PackageKit::Daemon::global()->offline()->upgradeTriggered()) {
+-        PackageKit::Daemon::getUpdates();
++    if (!PackageKit::Daemon::global()->isRunning() || PackageKit::Daemon::global()->offline()->upgradeTriggered()) {
++        return;
++    }
++
++    // PackageKit runs one transaction after the other: a check requested while one is pending
++    // would only queue up behind it. Check once more when it is done instead.
++    if (m_updatesCheck) {
++        m_recheckAfterCheck = true;
++        return;
++    }
++
++    m_updatesCheck = PackageKit::Daemon::getUpdates();
++    connect(m_updatesCheck, &PackageKit::Transaction::finished, this, [this](PackageKit::Transaction::Exit exit) {
++        m_updatesCheck.clear();
++        if (exit == PackageKit::Transaction::ExitSuccess) {
++            m_lastCheck = QDateTime::currentDateTimeUtc();
++        }
++        if (m_recheckAfterCheck) {
++            m_recheckAfterCheck = false;
++            m_recheckTimer->start();
++        }
++    });
++}
++
++void PackageKitNotifier::networkStateChanged()
++{
++    // The network goes away and comes back with every sleep of the system, on a phone up to every minute.
++    // The list of updates comes from the package cache and does not depend on it, so an earlier
++    // check stays valid; a refreshed cache is announced by updatesChanged.
++    if (PackageKit::Daemon::global()->networkState() <= PackageKit::Daemon::NetworkOffline) {
++        return;
++    }
++    if (m_lastCheck.isValid() && m_lastCheck.secsTo(QDateTime::currentDateTimeUtc()) < std::chrono::seconds(1h).count()) {
++        return;
+     }
++    recheckSystemUpdateNeeded();
+ }
+ 
+ void PackageKitNotifier::setupGetUpdatesTransaction(PackageKit::Transaction *trans)
+diff --git a/libdiscover/backends/PackageKitBackend/PackageKitNotifier.h b/libdiscover/backends/PackageKitBackend/PackageKitNotifier.h
+index ff7f94d..7b81691 100644
+--- a/libdiscover/backends/PackageKitBackend/PackageKitNotifier.h
++++ b/libdiscover/backends/PackageKitBackend/PackageKitNotifier.h
+@@ -8,6 +8,7 @@
+ #include <AppStreamQt/pool.h>
+ #include <BackendNotifierModule.h>
+ #include <PackageKit/Transaction>
++#include <QDateTime>
+ #include <QPointer>
+ #include <QVariantList>
+ #include <functional>
+@@ -44,6 +45,7 @@ private Q_SLOTS:
+ private:
+     void nowNeedsReboot();
+     void recheckSystemUpdate();
++    void networkStateChanged();
+     void checkOfflineUpdates();
+     void setupGetUpdatesTransaction(PackageKit::Transaction *transaction);
+     QProcess *checkAptVariable(const QString &aptconfig, const QLatin1String &varname, const std::function<void(const QStringView &val)> &func);
+@@ -54,6 +56,9 @@ private:
+     bool m_hasDistUpgrade;
+     QPointer<PackageKit::Transaction> m_refresher;
+     QTimer *m_recheckTimer;
++    QPointer<PackageKit::Transaction> m_updatesCheck;
++    bool m_recheckAfterCheck = false;
++    QDateTime m_lastCheck;
+ 
+     QHash<QString, PackageKit::Transaction *> m_transactions;
+     std::unique_ptr<AppStream::Pool> m_appdata;
+diff --git a/notifier/DiscoverNotifier.cpp b/notifier/DiscoverNotifier.cpp
+index 0a1488a..47ad503 100644
+--- a/notifier/DiscoverNotifier.cpp
++++ b/notifier/DiscoverNotifier.cpp
+@@ -99,10 +99,16 @@ DiscoverNotifier::DiscoverNotifier(const std::chrono::seconds &checkDelay, QObje
+                                                            QStringLiteral("/org/freedesktop/login1"),
+                                                            QDBusConnection::systemBus(),
+                                                            this);
+-    connect(login1, &OrgFreedesktopLogin1ManagerInterface::PrepareForSleep, this, [this, checkDelay](bool sleeping) {
++    // One timer for all wakeups: it stands still while the system sleeps, a timer of its own for each
++    // short wakeup would pile up and expire one after the other later
++    auto wakeupCheck = new QTimer(this);
++    wakeupCheck->setSingleShot(true);
++    wakeupCheck->setInterval(checkDelay);
++    connect(wakeupCheck, &QTimer::timeout, this, &DiscoverNotifier::recheckSystemUpdateNeeded);
++    connect(login1, &OrgFreedesktopLogin1ManagerInterface::PrepareForSleep, this, [this, wakeupCheck](bool sleeping) {
+         // if we just woke up and have not checked in the notification interval
+-        if (!sleeping && m_lastUpdate.secsTo(QDateTime::currentDateTimeUtc()) > m_settings->requiredNotificationInterval()) {
+-            QTimer::singleShot(checkDelay, this, &DiscoverNotifier::recheckSystemUpdateNeeded);
++        if (!sleeping && !wakeupCheck->isActive() && m_lastUpdate.secsTo(QDateTime::currentDateTimeUtc()) > m_settings->requiredNotificationInterval()) {
++            wakeupCheck->start();
+         }
+     });
+ 
