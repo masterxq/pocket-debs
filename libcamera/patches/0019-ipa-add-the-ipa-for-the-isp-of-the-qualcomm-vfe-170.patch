@@ -895,10 +895,10 @@ index cb555bc..7111074 100644
      'mtkisp50':   'mtkisp50',
 diff --git a/src/ipa/vfe170/algorithms/af.cpp b/src/ipa/vfe170/algorithms/af.cpp
 new file mode 100644
-index 0000000..24a0b34
+index 0000000..e2eec3c
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/af.cpp
-@@ -0,0 +1,477 @@
+@@ -0,0 +1,479 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Autofocus with the focus statistics
@@ -1317,6 +1317,8 @@ index 0000000..24a0b34
 +
 +	input.cells = agc.cells;
 +	input.gain = sensor.analogueGain * sensor.digitalGain;
++	input.dark = dark_;
++	input.video = context.configuration.use == StreamUseVideo;
 +
 +	/* Bv = Av + Tv - Sv, with a sensitivity of ISO 100 at a gain of 1 */
 +	const double time = std::max(sensor.exposureTime.get<std::ratio<1>>(), 1e-6);
@@ -5070,10 +5072,10 @@ index 0000000..b172ae4
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/focus_model.cpp b/src/ipa/vfe170/focus_model.cpp
 new file mode 100644
-index 0000000..e0697bb
+index 0000000..3555d97
 --- /dev/null
 +++ b/src/ipa/vfe170/focus_model.cpp
-@@ -0,0 +1,890 @@
+@@ -0,0 +1,911 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Focus from phase detection and contrast
@@ -5248,17 +5250,20 @@ index 0000000..e0697bb
 + *   phase difference and the way for a pixel then are integers.
 + * - scale: factor for the phase difference, negative to turn its sign
 + * - confidenceScale: factor for the confidence the sensor gives, up to 1023
-+ * - minConfidence: least confidence by the gain in dB, points
-+ * - soft: [range, share], within this range above the least confidence the way
-+ *   rises from the share to the whole one. While the lens moves the least
-+ *   confidence is lower by the range.
++ * - minConfidence: limit of the confidence by the gain in dB, points
++ * - distant: [from, factor, limit], from this distance on the limit of the
++ *   confidence is higher by the factor, larger distances are not reliable
++ * - soft: [range, share], while the lens moves the limit of the confidence is
++ *   lower by the range, within which the way rises from the share to the whole
++ *   one.
 + * - share: part of the way to go at once by the distance, points
 + * - noise: factor for the tolerance by the gain in dB, points
 + * - tolerance: distance in positions that is left to the fine search
 + * - fineStep: step of the fine search in positions
 + * - minFrames, holdFrames: frames of a phase that is good before the fine
 + *   search and frames without a reliable one before the search by contrast
-+ * - reverse: factor for the way after the direction changed
++ * - reverse: factor for the way in a video after the direction changed
++ * - maxReversals: changes of the direction before the search by contrast
 + *
 + * With "learn" the moves of the lens correct the ways of the fields. A move
 + * counts from a position with a large phase difference to one with a small one,
@@ -5314,6 +5319,9 @@ index 0000000..e0697bb
 +	minFrames_ = node["minFrames"].get<uint32_t>(2);
 +	holdFrames_ = node["holdFrames"].get<uint32_t>(4);
 +	reverse_ = node["reverse"].get<double>(0.5);
++	maxReversals_ = node["maxReversals"].get<uint32_t>(2);
++	if (node.contains("distant") && !parseArray(node["distant"], &distant_))
++		return invalid("limits of the distance");
 +
 +	if (!minConfidence_.parse(node["minConfidence"]) || !share_.parse(node["share"]) ||
 +	    !noise_.parse(node["noise"]) || !parseArray(node["soft"], &soft_) || soft_[0] <= 0.0 ||
@@ -5467,31 +5475,46 @@ index 0000000..e0697bb
 +	return std::min(1023, static_cast<int>(raw * confidenceScale_));
 +}
 +
-+bool PhaseModel::valid(double confidence, double gain, bool running) const
++int PhaseModel::leastConfidence(double gain, bool running) const
 +{
-+	return confidence >= minConfidence_(decibels(gain)) - (running ? soft_[0] : 0.0);
++	const int least = minConfidence_(decibels(gain));
++	return running ? std::max(least - soft_[0], 0.0) : least;
++}
++
++bool PhaseModel::valid(double confidence, int defocus, double gain, bool running) const
++{
++	const int distance = std::abs(defocus);
++	int least = leastConfidence(gain, running);
++	if (distance > distant_[0])
++		least *= distant_[1];
++	return confidence > least && distance <= distant_[2];
 +}
 +
 +std::optional<PhaseModel::Step> PhaseModel::step(int position, int defocus, double gain,
-+						 double confidence, bool running, double factor) const
++						 double confidence, unsigned int frame,
++						 double factor) const
 +{
++	const bool running = frame > 1;
++	if (!valid(confidence, defocus, gain, running))
++		return std::nullopt;
++
++	/* At its ends the lens cannot go any farther */
 +	if ((position <= 0 && defocus < 0) || (position >= travel_->last() && defocus > 0))
 +		defocus = 0;
 +
-+	if (!valid(confidence, gain, running))
-+		return std::nullopt;
-+
-+	const double least = minConfidence_(decibels(gain)) - (running ? soft_[0] : 0.0);
 +	double share = share_(std::abs(defocus)) * factor;
-+	if (confidence < least + soft_[0])
++	const int least = leastConfidence(gain, running);
++	if (running && confidence < least + soft_[0])
 +		share *= soft_[1] + (1 - soft_[1]) / soft_[0] * (confidence - least);
 +
 +	const int way = defocus * share + 0.5;
++	const int target = position + way;
 +	const int tolerance = std::max<int>(tolerance_, tolerance_ * travel_->depth(position) *
 +								noise_(decibels(gain)) + 0.5);
++	const bool close = std::abs(defocus) - std::abs(way) < tolerance ||
++			   target <= 0 || target >= travel_->last();
 +
-+	return Step{ travel_->clamp(position + way),
-+		     std::abs(defocus) - std::abs(way) < tolerance, tolerance };
++	return Step{ travel_->clamp(target), frame >= minFrames_ && close, tolerance };
 +}
 +
 +/* The positions around the one the phase detection tells */
@@ -5966,10 +5989,10 @@ index 0000000..e0697bb
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/focus_model.h b/src/ipa/vfe170/focus_model.h
 new file mode 100644
-index 0000000..1e4c6a6
+index 0000000..2be5e13
 --- /dev/null
 +++ b/src/ipa/vfe170/focus_model.h
-@@ -0,0 +1,256 @@
+@@ -0,0 +1,263 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Focus from phase detection and contrast
@@ -6047,15 +6070,18 @@ index 0000000..1e4c6a6
 +	/* Correct the map with the moves of the lens, for every frame */
 +	void learn(int position, double phase, double confidence, double x, double y);
 +	double confidence(double raw) const;
-+	bool valid(double confidence, double gain, bool running) const;
-+	/* The next position, none when the phase is not reliable */
++	bool valid(double confidence, int defocus, double gain, bool running) const;
++	/*
++	 * The next position in the @frame of a move, from 1, none when the phase
++	 * is not reliable
++	 */
 +	std::optional<Step> step(int position, int defocus, double gain, double confidence,
-+				 bool running, double factor = 1.0) const;
++				 unsigned int frame, double factor = 1.0) const;
 +	Range fineRange(int position, int defocus, double gain) const;
 +
-+	unsigned int minFrames() const { return minFrames_; }
 +	unsigned int holdFrames() const { return holdFrames_; }
 +	double reverse() const { return reverse_; }
++	unsigned int maxReversals() const { return maxReversals_; }
 +
 +private:
 +	/* The last ways per pixel in a field, towards the near and the far end */
@@ -6071,6 +6097,7 @@ index 0000000..1e4c6a6
 +	enum class Move { None, Running, Done };
 +
 +	double sensitivity(double x, double y) const;
++	int leastConfidence(double gain, bool running) const;
 +	unsigned int field(double x, double y) const;
 +	static int median(const std::array<int, 5> &ways);
 +	void endMove(Move state);
@@ -6104,6 +6131,8 @@ index 0000000..1e4c6a6
 +	double scale_ = 1.0;
 +	double confidenceScale_ = 1.0;
 +	PointTable minConfidence_;
++	/* Defocus from which on more confidence is needed, its factor, limit */
++	std::array<double, 3> distant_{ 1e9, 1.0, 1e9 };
 +	std::array<double, 2> soft_{};
 +	PointTable share_;
 +	PointTable noise_;
@@ -6112,6 +6141,7 @@ index 0000000..1e4c6a6
 +	unsigned int minFrames_ = 0;
 +	unsigned int holdFrames_ = 0;
 +	double reverse_ = 1.0;
++	unsigned int maxReversals_ = 0;
 +};
 +
 +/* The vertex of the parabola through the best sample and its neighbours */
@@ -6228,10 +6258,10 @@ index 0000000..1e4c6a6
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/focus_regulator.cpp b/src/ipa/vfe170/focus_regulator.cpp
 new file mode 100644
-index 0000000..294825b
+index 0000000..8030786
 --- /dev/null
 +++ b/src/ipa/vfe170/focus_regulator.cpp
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,318 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Autofocus with phase detection and contrast
@@ -6354,11 +6384,12 @@ index 0000000..294825b
 +{
 +	position_ = travel_.position(*lensCode_);
 +
-+	if (defocus_ && phaseModel_.valid(confidence_, input_.gain, false)) {
++	if (defocus_ && phaseModel_.valid(confidence_, *defocus_, input_.gain, false)) {
 +		stage_ = Stage::Track;
 +		trackFrames_ = 0;
 +		heldFrames_ = 0;
 +		lastDefocus_ = 0;
++		reversals_ = 0;
 +		factor_ = 1.0;
 +		track();
 +		return;
@@ -6371,7 +6402,7 @@ index 0000000..294825b
 +void FocusRegulator::track()
 +{
 +	const auto step = defocus_ ? phaseModel_.step(position_, *defocus_, input_.gain, confidence_,
-+						      trackFrames_ > 0, factor_)
++						      trackFrames_ + 1, factor_)
 +				   : std::nullopt;
 +
 +	LOG(Vfe170FocusRegulator, Debug)
@@ -6390,14 +6421,22 @@ index 0000000..294825b
 +	heldFrames_ = 0;
 +	trackFrames_++;
 +
-+	if ((step->done && trackFrames_ >= phaseModel_.minFrames()) || trackFrames_ >= kMaxTrack) {
++	if (step->done || trackFrames_ >= kMaxTrack) {
 +		startFine(*defocus_);
 +		return;
 +	}
 +
-+	/* Around the target smaller moves keep the lens from swinging */
-+	if (lastDefocus_ * *defocus_ < 0)
-+		factor_ = phaseModel_.reverse();
++	/* A phase that keeps changing its sign does not lead anywhere */
++	if (lastDefocus_ * *defocus_ < 0) {
++		if (++reversals_ > phaseModel_.maxReversals() && !input_.dark) {
++			stage_ = Stage::Search;
++			moveTo(scan_.start(position_, input_.brightness, first_));
++			return;
++		}
++		/* Smaller moves disturb a video less */
++		if (input_.video)
++			factor_ = phaseModel_.reverse();
++	}
 +	lastDefocus_ = *defocus_;
 +	moveTo(step->position);
 +}
@@ -6486,7 +6525,7 @@ index 0000000..294825b
 +		bool blurred = false;
 +		if (hasPhase_) {
 +			const bool valid = defocus_ &&
-+					   phaseModel_.valid(confidence_, input_.gain, false);
++					   phaseModel_.valid(confidence_, *defocus_, input_.gain, false);
 +			const int position = travel_.position(*lensCode_);
 +			/* At its ends the lens cannot go any farther */
 +			const bool blocked = valid && ((position <= 0 && *defocus_ < 0) ||
@@ -6543,10 +6582,10 @@ index 0000000..294825b
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/focus_regulator.h b/src/ipa/vfe170/focus_regulator.h
 new file mode 100644
-index 0000000..7eb2799
+index 0000000..e4e573d
 --- /dev/null
 +++ b/src/ipa/vfe170/focus_regulator.h
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,109 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Autofocus with phase detection and contrast
@@ -6579,6 +6618,9 @@ index 0000000..7eb2799
 +
 +		FocusCells cells;
 +		double gain;
++		/* Noise makes the phase jump */
++		bool dark;
++		bool video;
 +		/* Brightness of the scene in the APEX system */
 +		double brightness;
 +		std::optional<Phase> phase;
@@ -6638,6 +6680,7 @@ index 0000000..7eb2799
 +	unsigned int trackFrames_ = 0;
 +	unsigned int heldFrames_ = 0;
 +	int lastDefocus_ = 0;
++	unsigned int reversals_ = 0;
 +	double factor_ = 1.0;
 +
 +	PhaseModel::Range range_{};
