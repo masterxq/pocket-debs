@@ -1,0 +1,386 @@
+From: pocket-debs
+Date: Mon, 28 Dec 2026 12:00:00 +0100
+Subject: [PATCH] ipa: mtkisp50: agc: Let the modes decide about manual values
+Description:
+ AeEnable is shorthand for ExposureTimeMode and AnalogueGainMode, which
+ Camera sets from it. The regulation took AeEnable false as a state of its
+ own that holds the exposure: applications that send it next to manual modes,
+ or make only one of the two manual, got neither their values nor a
+ regulation. With one of the two manual, the other one now takes the whole
+ correction. What is kept from the regulation keeps its digital gain. Values
+ sent while their mode is automatic are ignored, as the controls define it.
+Forwarded: no
+License: LGPL-2.1-or-later, GPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/src/ipa/mtkisp50/algorithms/agc.cpp b/src/ipa/mtkisp50/algorithms/agc.cpp
+index d40a743..55cce02 100644
+--- a/src/ipa/mtkisp50/algorithms/agc.cpp
++++ b/src/ipa/mtkisp50/algorithms/agc.cpp
+@@ -792,7 +792,8 @@ void Agc::applyManual(IPAContext &context, IPAFrameContext &frameContext)
+ 		frameContext.sensor.exposure = *exposureLines_;
+ 	if (manualGain_ && gainValue_)
+ 		frameContext.sensor.gain = *gainValue_;
+-	if (manualExposure_ && manualGain_)
++	/* What is kept from the regulation keeps its digital gain */
++	if (manualExposure_ && manualGain_ && exposureRequested_ && gainRequested_)
+ 		context.activeState.agc.digitalGain = 1.0;
+ 
+ 	frameContext.sensor.exposure = std::clamp(frameContext.sensor.exposure, agc.exposureMin,
+@@ -847,7 +848,8 @@ void Agc::updateExposure(IPAContext &context, IPAFrameContext &frameContext, dou
+ /*
+  * Apply the whole factor in one statistics frame: the stages of the order
+  * described in regulate() take their share one after the other, each up to
+- * its limit, the digital gain last (first when going down).
++ * its limit, the digital gain last (first when going down). A manual exposure
++ * time or gain takes no share.
+  */
+ void Agc::regulateCascade(IPAContext &context, IPAFrameContext &frameContext, double factor)
+ {
+@@ -859,7 +861,7 @@ void Agc::regulateCascade(IPAContext &context, IPAFrameContext &frameContext, do
+ 	const int32_t expLimit = exposureLimit(context, exposure);
+ 
+ 	auto moveExposure = [&](int32_t limit) {
+-		if (rest == 1.0 || exposure <= 0)
++		if (rest == 1.0 || exposure <= 0 || manualExposure_)
+ 			return;
+ 		const double wanted = exposure * rest;
+ 		const int32_t next = rest > 1.0
+@@ -884,20 +886,23 @@ void Agc::regulateCascade(IPAContext &context, IPAFrameContext &frameContext, do
+ 	if (factor > 1.0) {
+ 		if (exposure < agc.exposureMax)
+ 			moveExposure(agc.exposureMax);
+-		if (again < agc.extensionGain)
++		if (again < agc.extensionGain && !manualGain_)
+ 			moveGain(again, agc.extensionGain);
+ 		moveExposure(expLimit);
+-		moveGain(again, agc.againMax);
++		if (!manualGain_)
++			moveGain(again, agc.againMax);
+ 		if (maxDigitalGain_ > 1.0)
+ 			moveGain(digitalGain, maxDigitalGain_);
+ 	} else {
+ 		moveGain(digitalGain, 1.0);
+-		if (exposure > agc.exposureMax)
++		if (exposure > agc.exposureMax && !manualGain_)
+ 			moveGain(again, std::max(agc.extensionGain, agc.againMin));
+ 		moveExposure(agc.exposureMax);
+-		moveGain(again, agc.again10);
++		if (!manualGain_)
++			moveGain(again, agc.again10);
+ 		moveExposure(agc.exposureMin);
+-		moveGain(again, agc.againMin);
++		if (!manualGain_)
++			moveGain(again, agc.againMin);
+ 	}
+ 
+ 	exposure = std::clamp(exposure, agc.exposureMin, expLimit);
+@@ -958,7 +963,8 @@ void Agc::regulate(IPAContext &context, IPAFrameContext &frameContext, double er
+ 	const float factor = static_cast<float>(stepFactor(error));
+ 	const int32_t expLimit = exposureLimit(context, exposure);
+ 
+-	if (exposureSpeed_) {
++	/* With one of the two manual the other one takes the whole factor */
++	if (exposureSpeed_ || manualExposure_ || manualGain_) {
+ 		regulateCascade(context, frameContext, factor);
+ 		LOG(IPAMtkIsp50Exposure, Debug)
+ 			<< "error " << error << " factor " << factor
+@@ -1202,37 +1208,42 @@ void Agc::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t fram
+ {
+ 	const auto &agc = context.configuration.agc;
+ 
+-	if (const auto &v = controls.get(controls::AeEnable))
+-		aeEnable_ = *v;
+ 	/*
+-	 * A switch to manual without a value keeps the value of the moment
+-	 * (AeEnable false arrives as both modes manual).
++	 * Camera has turned AeEnable into the two modes. A switch to manual
++	 * without a value keeps the value of the moment, before the first
++	 * frame the one of the sensor. A value while its mode is automatic is
++	 * ignored.
+ 	 */
+ 	if (const auto &v = controls.get(controls::ExposureTimeMode)) {
+ 		const bool manual = *v == controls::ExposureTimeModeManual;
+-		if (manual && !manualExposure_ && !controls.contains(controls::ExposureTime.id()))
+-			exposureLines_ = context.activeState.agc.exposure;
++		if (manual && !manualExposure_) {
++			exposureLines_.reset();
++			exposureRequested_ = false;
++			if (context.activeState.agc.valid)
++				exposureLines_ = context.activeState.agc.exposure;
++		}
+ 		manualExposure_ = manual;
+ 	}
+ 	if (const auto &v = controls.get(controls::AnalogueGainMode)) {
+ 		const bool manual = *v == controls::AnalogueGainModeManual;
+-		if (manual && !manualGain_ && !controls.contains(controls::AnalogueGain.id()))
+-			gainValue_ = context.activeState.agc.again;
++		if (manual && !manualGain_) {
++			gainValue_.reset();
++			gainRequested_ = false;
++			if (context.activeState.agc.valid)
++				gainValue_ = context.activeState.agc.again;
++		}
+ 		manualGain_ = manual;
+ 	}
+ 
+-	if (const auto &v = controls.get(controls::ExposureTime)) {
+-		if (agc.lineDuration > utils::Duration(0))
+-			exposureLines_ = static_cast<int32_t>(std::lround(
+-				std::chrono::duration<double, std::micro>(*v) / agc.lineDuration));
+-		/* An exposure time without its mode: manual, as rkisp1 */
+-		if (!controls.contains(controls::ExposureTimeMode.id()))
+-			manualExposure_ = true;
++	if (const auto &v = controls.get(controls::ExposureTime);
++	    v && manualExposure_ && agc.lineDuration > utils::Duration(0)) {
++		exposureLines_ = static_cast<int32_t>(std::lround(
++			std::chrono::duration<double, std::micro>(*v) / agc.lineDuration));
++		exposureRequested_ = true;
+ 	}
+-	if (const auto &v = controls.get(controls::AnalogueGain)) {
++	if (const auto &v = controls.get(controls::AnalogueGain); v && manualGain_) {
+ 		gainValue_ = *v;
+-		if (!controls.contains(controls::AnalogueGainMode.id()))
+-			manualGain_ = true;
++		gainRequested_ = true;
+ 	}
+ 
+ 	if (const auto &v = controls.get(controls::ExposureValue))
+@@ -1332,7 +1343,8 @@ void Agc::process(IPAContext &context,
+ 	metadata.set(controls::AnalogueGain, frameContext.sensor.gain);
+ 	metadata.set(controls::DigitalGain, static_cast<float>(frameContext.digitalGain));
+ 	/* State of the regulation that led to the values of this frame */
+-	metadata.set(controls::AeEnable, aeEnable_);
++	const bool regulated = !(manualExposure_ && manualGain_);
++	metadata.set(controls::AeEnable, regulated);
+ 	metadata.set(controls::ExposureTimeMode,
+ 		     manualExposure_ ? controls::ExposureTimeModeManual : controls::ExposureTimeModeAuto);
+ 	metadata.set(controls::AnalogueGainMode,
+@@ -1342,7 +1354,6 @@ void Agc::process(IPAContext &context,
+ 	if (zoneMetering_)
+ 		metadata.set(controls::AeMeteringMode, meteringMode_);
+ 
+-	const bool regulated = aeEnable_ && !(manualExposure_ && manualGain_);
+ 	metadata.set(controls::AeState,
+ 		     !regulated ? controls::AeStateIdle
+ 		     : context.activeState.agc.valid &&
+@@ -1350,16 +1361,6 @@ void Agc::process(IPAContext &context,
+ 			     ? controls::AeStateConverged
+ 			     : controls::AeStateSearching);
+ 
+-	if (!regulated && context.activeState.agc.valid) {
+-		/* Manual or held: no regulation, the values stay */
+-		frameContext.sensor.exposure = context.activeState.agc.exposure;
+-		frameContext.sensor.gain = context.activeState.agc.again;
+-		if (aeEnable_)
+-			applyManual(context, frameContext);
+-		context.activeState.agc.converging = false;
+-		return;
+-	}
+-
+ 	if (!context.activeState.agc.valid) {
+ 		/*
+ 		 * Init active-state from sensor values in case updateExposure()
+@@ -1370,6 +1371,22 @@ void Agc::process(IPAContext &context,
+ 		context.activeState.agc.valid = true;
+ 	}
+ 
++	/* The program starts anew from the frame when it takes over again */
++	const bool program = programs_[0] && !manualExposure_ && !manualGain_;
++	if (!program) {
++		total_ = 0.0;
++		programTime_ = 0.0;
++	}
++
++	if (!regulated) {
++		/* Both manual: no regulation, the values stay */
++		frameContext.sensor.exposure = context.activeState.agc.exposure;
++		frameContext.sensor.gain = context.activeState.agc.again;
++		applyManual(context, frameContext);
++		context.activeState.agc.converging = false;
++		return;
++	}
++
+ 	if (!stats->valid) {
+ 		/*
+ 		 * Use the new exposure and gain values calculated the last time
+@@ -1377,17 +1394,21 @@ void Agc::process(IPAContext &context,
+ 		 */
+ 		frameContext.sensor.exposure = context.activeState.agc.exposure;
+ 		frameContext.sensor.gain = context.activeState.agc.again;
++		if (manualExposure_ || manualGain_)
++			applyManual(context, frameContext);
+ 		return;
+ 	}
+ 
+-	const bool program = programs_[0] && !manualExposure_ && !manualGain_;
+-	if (afFrameRate_ && !program)
++	if (afFrameRate_ && !program && !manualExposure_ && !manualGain_)
+ 		rebalanceForAf(context, frameContext);
+ 
+ 	if (zoneMetering_) {
+ 		const double metered = zoneMean(context, stats);
+-		if (metered < 0.0)
++		if (metered < 0.0) {
++			if (manualExposure_ || manualGain_)
++				applyManual(context, frameContext);
+ 			return;
++		}
+ 
+ 		if (program) {
+ 			regulateProgram(context, frameContext, stats, metered);
+@@ -1485,7 +1506,7 @@ void Agc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 	const double aFrame = taken ? frameContext.sensor.gain : state.again;
+ 	double digitalGain = state.digitalGain;
+ 
+-	const bool regulated = aeEnable_ && !(manualExposure_ && manualGain_);
++	const bool regulated = !(manualExposure_ && manualGain_);
+ 	if (regulated && state.valid && tFrame > 0.0 && aFrame > 0.0) {
+ 		const double tSet = utils::Duration(agc.lineDuration * state.exposure).get<std::micro>();
+ 		digitalGain = std::clamp(tSet * state.again * state.digitalGain / (tFrame * aFrame),
+diff --git a/src/ipa/mtkisp50/algorithms/agc.h b/src/ipa/mtkisp50/algorithms/agc.h
+index 71d4043..afefa48 100644
+--- a/src/ipa/mtkisp50/algorithms/agc.h
++++ b/src/ipa/mtkisp50/algorithms/agc.h
+@@ -130,11 +130,13 @@ private:
+ 	double highlightStops_ = 0.0;
+ 
+ 	/* Controls */
+-	bool aeEnable_ = true;
+ 	bool manualExposure_ = false;
+ 	bool manualGain_ = false;
+ 	std::optional<int32_t> exposureLines_;
+ 	std::optional<double> gainValue_;
++	/* Given by the application, not kept from the regulation */
++	bool exposureRequested_ = false;
++	bool gainRequested_ = false;
+ 	double exposureValue_ = 0.0;
+ 	controls::AeMeteringModeEnum meteringMode_ = controls::AeMeteringModeCentreWeighted;
+ 	std::optional<utils::Duration> minFrameDuration_;
+diff --git a/test/mtkisp50/agc.cpp b/test/mtkisp50/agc.cpp
+index 3bd6e22..dd321ae 100644
+--- a/test/mtkisp50/agc.cpp
++++ b/test/mtkisp50/agc.cpp
+@@ -374,12 +374,122 @@ protected:
+ 		return TestPass;
+ 	}
+ 
++	/*
++	 * Manual exposure time and gain, each alone and both, with the older
++	 * switch next to the modes as applications send it
++	 */
++	int testManual()
++	{
++		Sim sim;
++		if (sim.init() || sim.configure(kBinned))
++			return fail("manual: init");
++
++		const auto &agc = sim.ctx().configuration.agc;
++		const double target = 0.18 * (255.0 - kBlack);
++		auto level = [&]() { return sim.brightness * sim.exposure() * sim.gain(); };
++		auto lines = [&](int32_t us) {
++			return static_cast<int32_t>(std::lround(std::chrono::duration<double, std::micro>(us) /
++								agc.lineDuration));
++		};
++		auto close = [](double a, double b) { return std::abs(a / b - 1.0) < 0.1; };
++		auto modes = [](bool exposure, bool gain) {
++			ControlList c(controls::controls);
++			c.set(controls::ExposureTimeMode, exposure ? controls::ExposureTimeModeManual
++								   : controls::ExposureTimeModeAuto);
++			c.set(controls::AnalogueGainMode, gain ? controls::AnalogueGainModeManual
++							       : controls::AnalogueGainModeAuto);
++			c.set(controls::AeEnable, !exposure && !gain);
++			return c;
++		};
++		auto run = [&](const ControlList *request, unsigned int frames) {
++			ControlList md = sim.frame(request);
++			while (frames--)
++				md = sim.frame();
++			return md;
++		};
++		auto state = [&](const char *what) {
++			return fail(std::string("manual: ") + what + ", exposure " +
++				    std::to_string(sim.exposure()) + ", gain " +
++				    std::to_string(sim.gain()) + ", level " + std::to_string(level()));
++		};
++
++		/* In reach of the regulation with a gain of 4 at the longest exposure */
++		sim.brightness = target / (kBinned.exposureMax * 4.0);
++		run(nullptr, 200);
++		if (!close(level(), target))
++			return state("automatic");
++		const int32_t autoExposure = sim.exposure();
++		const double autoGain = sim.gain();
++
++		/* Values without their modes change nothing */
++		ControlList values(controls::controls);
++		values.set(controls::ExposureTime, 2000);
++		values.set(controls::AnalogueGain, 2.0f);
++		run(&values, 20);
++		if (!close(sim.exposure(), autoExposure) || !close(sim.gain(), autoGain))
++			return state("values while automatic");
++
++		/* Both, applied at once, whatever the scene */
++		ControlList both = modes(true, true);
++		both.set(controls::ExposureTime, 2000);
++		both.set(controls::AnalogueGain, 2.0f);
++		sim.frame(&both);
++		if (sim.exposure() != lines(2000) || sim.gain() != 2.0)
++			return state("both");
++		sim.brightness *= 4;
++		ControlList md = run(nullptr, 50);
++		if (sim.exposure() != lines(2000) || sim.gain() != 2.0 ||
++		    md.get(controls::AeState).value_or(-1) != controls::AeStateIdle ||
++		    std::abs(md.get(controls::ExposureTime).value_or(0) - 2000) > 6)
++			return state("both, another scene");
++		sim.brightness /= 4;
++
++		/* The time alone: the gain follows */
++		ControlList time = modes(true, false);
++		time.set(controls::ExposureTime, 20000);
++		run(&time, 100);
++		if (sim.exposure() != lines(20000) || !close(level(), target))
++			return state("exposure time alone");
++
++		/* The gain alone: the time follows */
++		ControlList gain = modes(false, true);
++		gain.set(controls::AnalogueGain, 8.0f);
++		run(&gain, 100);
++		if (sim.gain() != 8.0 || !close(level(), target))
++			return state("gain alone");
++
++		/* Automatic again: from there on, whatever the scene */
++		ControlList automatic = modes(false, false);
++		sim.brightness /= 2;
++		run(&automatic, 200);
++		sim.brightness *= 2;
++		run(nullptr, 200);
++		if (!close(level(), target))
++			return state("automatic again");
++
++		/* Manual without values: what was regulated stays */
++		const int32_t heldExposure = sim.exposure();
++		const double heldGain = sim.gain();
++		ControlList hold = modes(true, true);
++		sim.frame(&hold);
++		sim.brightness *= 4;
++		run(nullptr, 50);
++		if (sim.exposure() != heldExposure || sim.gain() != heldGain)
++			return state("held");
++
++		return TestPass;
++	}
++
+ 	int run() override
+ 	{
+ 		int ret = testFrameLength();
+ 		if (ret != TestPass)
+ 			return ret;
+ 
++		ret = testManual();
++		if (ret != TestPass)
++			return ret;
++
+ 		ret = testDark(kFull, "full");
+ 		if (ret != TestPass)
+ 			return ret;
