@@ -1468,10 +1468,10 @@ index 0000000..b9310ae
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
 new file mode 100644
-index 0000000..42ac2ae
+index 0000000..2f9ac46
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/agc.cpp
-@@ -0,0 +1,578 @@
+@@ -0,0 +1,580 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure time and gain
@@ -1500,6 +1500,9 @@ index 0000000..42ac2ae
 +
 +/* Longest frame of a video without limits of the application */
 +static constexpr utils::Duration kVideoFrameDuration = 1.0s / 30;
++
++/* Samples above count as saturated, 13 bit */
++static constexpr uint16_t kSaturated = 7648;
 +
 +/* Settings to remember until the statistics show them */
 +static constexpr unsigned int kSettings = 8;
@@ -1725,8 +1728,7 @@ index 0000000..42ac2ae
 +
 +	struct vfe170_params_grid_stats stats{};
 +	stats.grid = grid(size, kColumns, kRows);
-+	/* Saturated samples count as well */
-+	stats.grid.max_level = 8191;
++	stats.grid.max_level = kSaturated;
 +	stats_.send(params, stats);
 +
 +	struct vfe170_params_hist_stats histogram{};
@@ -1827,8 +1829,10 @@ index 0000000..42ac2ae
 +{
 +	const auto &sensor = context.configuration.sensor;
 +
-+	return std::max<utils::Duration>(maxFrameDuration_ - sensor.exposureMargin * sensor.lineDuration,
-+					 sensor.exposureMin * sensor.lineDuration);
++	const utils::Duration longest =
++		std::min<utils::Duration>(maxFrameDuration_ - sensor.exposureMargin * sensor.lineDuration,
++					  model_.maxTime());
++	return std::max<utils::Duration>(longest, sensor.exposureMin * sensor.lineDuration);
 +}
 +
 +/* The lowest and the highest index the table and the sensor allow for */
@@ -1856,20 +1860,18 @@ index 0000000..42ac2ae
 +	const int height = context.configuration.size.height;
 +	auto &state = context.activeState.agc;
 +
-+	const ExposureModel::Exposure exposure = model_.exposure(regulator_.current().sensor);
-+	const double total = exposure.gain * (exposure.time / 1.0us);
-+
 +	const utils::Duration minTime = sensor.exposureMin * sensor.lineDuration;
 +	const utils::Duration margin = sensor.exposureMargin * sensor.lineDuration;
 +	const utils::Duration maxTime = maxExposureTime(context);
++	const ExposureModel::Exposure exposure =
++		model_.sensorExposure(regulator_.current(), maxTime, flicker_);
++	const double total = exposure.gain * (exposure.time / 1.0us);
 +
 +	utils::Duration time = exposure.time;
 +	if (manualTime_) {
 +		time = *manualTime_;
-+	} else {
-+		if (manualGain_)
-+			time = total / std::max(*manualGain_, 1e-3) * 1us;
-+		time = std::min(time, maxTime);
++	} else if (manualGain_) {
++		time = std::min<utils::Duration>(total / std::max(*manualGain_, 1e-3) * 1us, maxTime);
 +		if (flicker_ > 0s && time >= flicker_) {
 +			double periods = std::round(time / flicker_);
 +			if (periods * flicker_ > maxTime)
@@ -4385,10 +4387,10 @@ index 0000000..1f0ecab
 +...
 diff --git a/src/ipa/vfe170/exposure_model.cpp b/src/ipa/vfe170/exposure_model.cpp
 new file mode 100644
-index 0000000..04a86a3
+index 0000000..08ef860
 --- /dev/null
 +++ b/src/ipa/vfe170/exposure_model.cpp
-@@ -0,0 +1,626 @@
+@@ -0,0 +1,681 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure from the brightness of the image on a logarithmic scale
@@ -4422,8 +4424,8 @@ index 0000000..04a86a3
 +constexpr double kMaxRegionLevel = 220.0;
 +constexpr double kDarkLevel = 8.0;
 +constexpr double kBrightLevel = 215.0;
-+/* Of the samples of the statistics */
-+constexpr double kFullScale = 8191.0;
++/* The samples of the statistics have got 13 bit */
++constexpr double kFullScale = 8192.0;
 +constexpr double kMaxCompression = 16.0;
 +constexpr double kMaxDarkGain = 2.0;
 +
@@ -4617,7 +4619,7 @@ index 0000000..04a86a3
 +		return std::nullopt;
 +
 +	const double black = blackLevel / 2;
-+	const double scale = 256.0 / (kFullScale + 1 - black);
++	const double scale = 256.0 / (kFullScale - black);
 +	const double samples = grid.width * grid.height / 4.0;
 +	/* A colour takes this many samples that are not saturated */
 +	const double least = std::floor(samples / 10);
@@ -4631,10 +4633,10 @@ index 0000000..04a86a3
 +			continue;
 +
 +		const struct vfe170_grid_region &r = stats.region[i];
-+		/* The samples left out are saturated */
++		/* The samples left out are above the limit */
 +		auto mean = [&](unsigned int channel) {
 +			const double missing = std::max(samples - r.count[channel], 0.0);
-+			return std::max((r.sum[channel] + missing * kFullScale) / samples - black,
++			return std::max((r.sum[channel] + missing * grid.max_level) / samples - black,
 +					0.0) * scale;
 +		};
 +		const double red = mean(VFE170_GRID_R);
@@ -5012,15 +5014,70 @@ index 0000000..04a86a3
 +	return { point.gain * gain, point.time * std::max(1.0, ratio / gain) };
 +}
 +
++/* Multiples of half a period of the mains supply, the product does not change */
++static ExposureModel::Exposure withoutFlicker(const ExposureModel::Exposure &exposure,
++					      utils::Duration maxTime, utils::Duration flicker)
++{
++	/* Slightly shorter times do not show it */
++	static constexpr double kShare = 0.97;
++
++	if (flicker <= 0s || exposure.time <= flicker * kShare)
++		return exposure;
++
++	const double total = exposure.gain * (exposure.time / 1us);
++	const utils::Duration below = std::floor(exposure.time / flicker) * flicker;
++	const utils::Duration above = below + flicker;
++	const bool shorter = below > 0s && below <= maxTime;
++	const bool longer = above <= maxTime && total / (above / 1us) >= 1.0;
++	if (!shorter && !longer)
++		return exposure;
++
++	const utils::Duration time =
++		longer && (!shorter || above - exposure.time <= exposure.time - below) ? above : below;
++	return { total / (time / 1us), time };
++}
++
++/**
++ * \brief The gain and time for the sensor
++ * \param[in] exposures The exposures to set
++ * \param[in] maxTime The longest time the frame rate allows for
++ * \param[in] flicker Half a period of the mains supply, 0 to ignore it
++ *
++ * The table holds the time for the normal exposure. To save the bright pixels
++ * the gain gets lower first and the time only when there is none left, which
++ * keeps the noise low.
++ */
++ExposureModel::Exposure ExposureModel::sensorExposure(const Exposures &exposures,
++						      utils::Duration maxTime,
++						      utils::Duration flicker) const
++{
++	Exposure normal = exposure(exposures.normal);
++	if (normal.time > maxTime) {
++		normal.gain *= normal.time / maxTime;
++		normal.time = maxTime;
++	}
++	normal = withoutFlicker(normal, maxTime, flicker);
++
++	const double lower = std::min(exposures.normal - exposures.sensor,
++				      exposures.normal - minIndex());
++	if (lower <= 0.0)
++		return normal;
++
++	const double factor = ratio(lower);
++	return withoutFlicker({ std::max(1.0, normal.gain / factor),
++				normal.time / std::max(1.0, factor / normal.gain) },
++			      maxTime, flicker);
++}
++
 +} /* namespace ipa::vfe170 */
 +
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/exposure_model.h b/src/ipa/vfe170/exposure_model.h
 new file mode 100644
-index 0000000..478a176
+index 0000000..9766817
 --- /dev/null
 +++ b/src/ipa/vfe170/exposure_model.h
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,194 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Exposure from the brightness of the image on a logarithmic scale
@@ -5141,10 +5198,13 @@ index 0000000..478a176
 +	Exposures exposures(double index, double luma, const Target &target,
 +			    utils::Duration flicker) const;
 +	Exposure exposure(double index) const;
++	Exposure sensorExposure(const Exposures &exposures, utils::Duration maxTime,
++				utils::Duration flicker) const;
 +
 +	const Cells &centreWeights() const { return centreWeights_; }
 +	double minIndex() const { return table_.front().index; }
 +	double maxIndex() const { return table_.back().index; }
++	utils::Duration maxTime() const { return table_.back().time; }
 +
 +private:
 +	/* Weight of regions from one level to another in the mean */
