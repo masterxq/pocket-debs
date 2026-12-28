@@ -895,10 +895,10 @@ index cb555bc..7111074 100644
      'mtkisp50':   'mtkisp50',
 diff --git a/src/ipa/vfe170/algorithms/af.cpp b/src/ipa/vfe170/algorithms/af.cpp
 new file mode 100644
-index 0000000..e2eec3c
+index 0000000..ca51502
 --- /dev/null
 +++ b/src/ipa/vfe170/algorithms/af.cpp
-@@ -0,0 +1,479 @@
+@@ -0,0 +1,478 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Autofocus with the focus statistics
@@ -1317,7 +1317,6 @@ index 0000000..e2eec3c
 +
 +	input.cells = agc.cells;
 +	input.gain = sensor.analogueGain * sensor.digitalGain;
-+	input.dark = dark_;
 +	input.video = context.configuration.use == StreamUseVideo;
 +
 +	/* Bv = Av + Tv - Sv, with a sensitivity of ISO 100 at a gain of 1 */
@@ -5072,10 +5071,10 @@ index 0000000..b172ae4
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/focus_model.cpp b/src/ipa/vfe170/focus_model.cpp
 new file mode 100644
-index 0000000..3555d97
+index 0000000..9a7c4ff
 --- /dev/null
 +++ b/src/ipa/vfe170/focus_model.cpp
-@@ -0,0 +1,911 @@
+@@ -0,0 +1,929 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Focus from phase detection and contrast
@@ -5263,7 +5262,10 @@ index 0000000..3555d97
 + * - minFrames, holdFrames: frames of a phase that is good before the fine
 + *   search and frames without a reliable one before the search by contrast
 + * - reverse: factor for the way in a video after the direction changed
-+ * - maxReversals: changes of the direction before the search by contrast
++ * - maxReversals: changes of the direction before the search by contrast, but
++ *   not from the gain "lowLight" on
++ * - steadiness: distance of the last three targets to the lens that ends the move
++ *   in a video
 + *
 + * With "learn" the moves of the lens correct the ways of the fields. A move
 + * counts from a position with a large phase difference to one with a small one,
@@ -5320,6 +5322,8 @@ index 0000000..3555d97
 +	holdFrames_ = node["holdFrames"].get<uint32_t>(4);
 +	reverse_ = node["reverse"].get<double>(0.5);
 +	maxReversals_ = node["maxReversals"].get<uint32_t>(2);
++	lowLight_ = node["lowLight"].get<double>(8.0);
++	steadiness_ = node["steadiness"].get<double>(8.0);
 +	if (node.contains("distant") && !parseArray(node["distant"], &distant_))
 +		return invalid("limits of the distance");
 +
@@ -5517,6 +5521,11 @@ index 0000000..3555d97
 +	return Step{ travel_->clamp(target), frame >= minFrames_ && close, tolerance };
 +}
 +
++int PhaseModel::steadiness(double gain) const
++{
++	return steadiness_ * noise_(decibels(gain));
++}
++
 +/* The positions around the one the phase detection tells */
 +PhaseModel::Range PhaseModel::fineRange(int position, int defocus, double gain) const
 +{
@@ -5573,6 +5582,7 @@ index 0000000..3555d97
 + * - clear, clearDark: [up, down], changes of a clear peak
 + * - nearEnd: last change that still tells a peak at the near end
 + * - backOff: steps to go back before the start of a search
++ * - countFirst: the first image of a search counts
 + */
 +int LensScan::init(const ValueNode &tuningData, const LensTravel *travel)
 +{
@@ -5609,6 +5619,7 @@ index 0000000..3555d97
 +	darkBelow_ = node["darkBelow"].get<double>(0.0);
 +	nearEnd_ = node["nearEnd"].get<double>(1.0);
 +	backOff_ = node["backOff"].get<uint32_t>(1);
++	countFirst_ = node["countFirst"].get<bool>(false);
 +
 +	return 0;
 +}
@@ -5628,11 +5639,11 @@ index 0000000..3555d97
 +	return steps[4];
 +}
 +
-+/* The mean of the steps here and at the next position */
-+int LensScan::step(int position, int direction, bool fine) const
++/* @count times the mean of the steps here and as many coarse steps away */
++int LensScan::step(int position, int direction, bool fine, int count) const
 +{
-+	const int here = zoneStep(position, fine);
-+	return (here + zoneStep(travel_->clamp(position + direction * here), fine)) >> 1;
++	const int next = travel_->clamp(position + direction * count * zoneStep(position, false));
++	return ((zoneStep(position, fine) + zoneStep(next, fine)) >> 1) * count;
 +}
 +
 +void LensScan::clear()
@@ -5641,11 +5652,11 @@ index 0000000..3555d97
 +	values_.clear();
 +	directions_.clear();
 +	ratios_.clear();
-+	frames_ = 0;
 +	restless_ = 0;
 +	falls_ = 0;
 +	pattern_ = false;
 +	best_ = 0;
++	skip_ = true;
 +}
 +
 +int LensScan::start(int position, double brightness, bool first)
@@ -5665,23 +5676,23 @@ index 0000000..3555d97
 +			level_ += brightness > brightness_[i];
 +	}
 +
-+	const int back = backOff_;
 +	if (first) {
 +		direction_ = -1;
 +		position = zones_[9];
 +	} else if (position < zones_[2]) {
 +		direction_ = 1;
-+		position = zones_[0] - back * step(zones_[0], -1);
++		position = zones_[0] - step(zones_[0], -1, false, backOff_);
 +	} else if (position <= zones_[8]) {
 +		direction_ = 1;
-+		position -= back * step(position, -1);
++		position -= step(position, -1, false, backOff_);
 +	} else {
 +		direction_ = -1;
-+		position += back * step(position, 1);
++		position += step(position, 1, false, backOff_);
 +	}
 +
 +	position_ = start_ = travel_->clamp(position);
 +	clear();
++	skip_ = !countFirst_;
 +
 +	return position_;
 +}
@@ -5713,8 +5724,10 @@ index 0000000..3555d97
 +int LensScan::next(double sharpness)
 +{
 +	/* The image of the first position may still show the move */
-+	if (++frames_ == 1)
++	if (skip_) {
++		skip_ = false;
 +		return advance();
++	}
 +
 +	Direction direction = Direction::None;
 +	double ratio = 0.0;
@@ -5873,8 +5886,7 @@ index 0000000..3555d97
 +int LensScan::turn()
 +{
 +	const int best = positions_[best_];
-+	position_ = travel_->clamp(best + direction_ * static_cast<int>(backOff_) *
-+						  step(best, direction_));
++	position_ = travel_->clamp(best + direction_ * step(best, direction_, false, backOff_));
 +	direction_ = -direction_;
 +	turns_++;
 +	clear();
@@ -5894,14 +5906,19 @@ index 0000000..3555d97
 +
 +	const int before = i ? std::abs(positions_[i - 1] - best) : 0;
 +	const int behind = i + 1 < positions_.size() ? std::abs(positions_[i + 1] - best) : 0;
-+	const int from = travel_->clamp(best + direction_ * (behind + step(positions_.back(),
-+									   direction_, true)));
++	const int last = positions_.back();
++	const int from = travel_->clamp(best + direction_ * (behind + step(last, direction_, true)));
 +	fineEnd_ = travel_->clamp(best - direction_ * before);
 +	direction_ = -direction_;
 +	fine_ = true;
 +	clear();
-+	/* The first image does not count */
-+	position_ = travel_->clamp(from - direction_ * step(from, direction_, true));
++	/* The first image does not count. From an end the lens goes back inside. */
++	position_ = from - direction_ * step(from, direction_, true);
++	if (last <= 0)
++		position_ = last + std::abs(position_ - last);
++	else if (last >= travel_->last())
++		position_ = last - std::abs(position_ - last);
++	position_ = travel_->clamp(position_);
 +
 +	return position_;
 +}
@@ -5989,10 +6006,10 @@ index 0000000..3555d97
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/focus_model.h b/src/ipa/vfe170/focus_model.h
 new file mode 100644
-index 0000000..2be5e13
+index 0000000..ec2d813
 --- /dev/null
 +++ b/src/ipa/vfe170/focus_model.h
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,270 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Focus from phase detection and contrast
@@ -6082,6 +6099,9 @@ index 0000000..2be5e13
 +	unsigned int holdFrames() const { return holdFrames_; }
 +	double reverse() const { return reverse_; }
 +	unsigned int maxReversals() const { return maxReversals_; }
++	bool lowLight(double gain) const { return gain >= lowLight_; }
++	/* How close to each other the targets in a video have to be */
++	int steadiness(double gain) const;
 +
 +private:
 +	/* The last ways per pixel in a field, towards the near and the far end */
@@ -6142,6 +6162,8 @@ index 0000000..2be5e13
 +	unsigned int holdFrames_ = 0;
 +	double reverse_ = 1.0;
 +	unsigned int maxReversals_ = 0;
++	double lowLight_ = 0.0;
++	double steadiness_ = 0.0;
 +};
 +
 +/* The vertex of the parabola through the best sample and its neighbours */
@@ -6170,7 +6192,7 @@ index 0000000..2be5e13
 +	enum class Decision { None, Onward, FallingOnly, Peak };
 +
 +	int zoneStep(int position, bool fine) const;
-+	int step(int position, int direction, bool fine = false) const;
++	int step(int position, int direction, bool fine = false, int count = 1) const;
 +	int advance();
 +	int end(int position, bool found);
 +	int vertex() const;
@@ -6188,6 +6210,8 @@ index 0000000..2be5e13
 +	double darkBelow_ = 0.0;
 +	std::array<double, kLevels - 1> brightness_{};
 +	unsigned int backOff_ = 1;
++	/* The first image of a search counts, there was no move before */
++	bool countFirst_ = false;
 +	/* Limits by the brightness of the ratio to the best sharpness */
 +	Levels twoFalling_{};
 +	Levels riseAndFall_{};
@@ -6206,6 +6230,7 @@ index 0000000..2be5e13
 +	unsigned int level_ = 0;
 +	bool first_ = false;
 +	bool fine_ = false;
++	bool skip_ = true;
 +	bool finished_ = false;
 +	bool found_ = false;
 +	int direction_ = 1;
@@ -6215,7 +6240,6 @@ index 0000000..2be5e13
 +	unsigned int turns_ = 0;
 +
 +	/* Of the current run */
-+	unsigned int frames_ = 0;
 +	unsigned int restless_ = 0;
 +	unsigned int falls_ = 0;
 +	bool pattern_ = false;
@@ -6258,10 +6282,10 @@ index 0000000..2be5e13
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/focus_regulator.cpp b/src/ipa/vfe170/focus_regulator.cpp
 new file mode 100644
-index 0000000..8030786
+index 0000000..ec405b3
 --- /dev/null
 +++ b/src/ipa/vfe170/focus_regulator.cpp
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,346 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Autofocus with phase detection and contrast
@@ -6271,6 +6295,7 @@ index 0000000..8030786
 +
 +#include <algorithm>
 +#include <cmath>
++#include <numeric>
 +#include <vector>
 +
 +#include <libcamera/base/log.h>
@@ -6390,6 +6415,7 @@ index 0000000..8030786
 +		heldFrames_ = 0;
 +		lastDefocus_ = 0;
 +		reversals_ = 0;
++		targets_.clear();
 +		factor_ = 1.0;
 +		track();
 +		return;
@@ -6397,6 +6423,25 @@ index 0000000..8030786
 +
 +	stage_ = Stage::Search;
 +	moveTo(scan_.start(position_, input_.brightness, first_));
++}
++
++/* The mean of the last targets, once they agree with the position of the lens */
++std::optional<int> FocusRegulator::steadyTarget(const PhaseModel::Step &step)
++{
++	static constexpr unsigned int kTargets = 3;
++
++	if (targets_.empty() && !(step.done && std::abs(*defocus_) <= step.tolerance))
++		return std::nullopt;
++
++	targets_.push_back(travel_.clamp(position_ + *defocus_));
++	if (targets_.size() < kTargets)
++		return std::nullopt;
++
++	const int mean = std::accumulate(targets_.end() - kTargets, targets_.end(), 0) /
++			 static_cast<int>(kTargets);
++	if (std::abs(mean - step.position) > phaseModel_.steadiness(input_.gain))
++		return std::nullopt;
++	return mean;
 +}
 +
 +void FocusRegulator::track()
@@ -6421,20 +6466,27 @@ index 0000000..8030786
 +	heldFrames_ = 0;
 +	trackFrames_++;
 +
-+	if (step->done || trackFrames_ >= kMaxTrack) {
-+		startFine(*defocus_);
++	std::optional<int> target;
++	if (input_.video)
++		target = steadyTarget(*step);
++	else if (step->done)
++		target = position_ + *defocus_;
++	if (!target && trackFrames_ >= kMaxTrack)
++		target = position_ + *defocus_;
++	if (target) {
++		startFine(*target - position_);
 +		return;
 +	}
 +
 +	/* A phase that keeps changing its sign does not lead anywhere */
 +	if (lastDefocus_ * *defocus_ < 0) {
-+		if (++reversals_ > phaseModel_.maxReversals() && !input_.dark) {
++		if (++reversals_ > phaseModel_.maxReversals() && !phaseModel_.lowLight(input_.gain)) {
 +			stage_ = Stage::Search;
 +			moveTo(scan_.start(position_, input_.brightness, first_));
 +			return;
 +		}
 +		/* Smaller moves disturb a video less */
-+		if (input_.video)
++		if (input_.video && reversals_ > 1)
 +			factor_ = phaseModel_.reverse();
 +	}
 +	lastDefocus_ = *defocus_;
@@ -6582,10 +6634,10 @@ index 0000000..8030786
 +} /* namespace libcamera */
 diff --git a/src/ipa/vfe170/focus_regulator.h b/src/ipa/vfe170/focus_regulator.h
 new file mode 100644
-index 0000000..e4e573d
+index 0000000..a00c13b
 --- /dev/null
 +++ b/src/ipa/vfe170/focus_regulator.h
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,110 @@
 +/* SPDX-License-Identifier: LGPL-2.1-or-later */
 +/*
 + * Autofocus with phase detection and contrast
@@ -6618,8 +6670,6 @@ index 0000000..e4e573d
 +
 +		FocusCells cells;
 +		double gain;
-+		/* Noise makes the phase jump */
-+		bool dark;
 +		bool video;
 +		/* Brightness of the scene in the APEX system */
 +		double brightness;
@@ -6651,6 +6701,7 @@ index 0000000..e4e573d
 +	void moveTo(int position);
 +	void finish(int position, bool found);
 +	void track();
++	std::optional<int> steadyTarget(const PhaseModel::Step &step);
 +	void startFine(int defocus);
 +	void fine(double sharpness);
 +
@@ -6682,6 +6733,8 @@ index 0000000..e4e573d
 +	int lastDefocus_ = 0;
 +	unsigned int reversals_ = 0;
 +	double factor_ = 1.0;
++	/* The targets in a video once the lens is close */
++	std::vector<int> targets_;
 +
 +	PhaseModel::Range range_{};
 +	std::map<int, double> samples_;
