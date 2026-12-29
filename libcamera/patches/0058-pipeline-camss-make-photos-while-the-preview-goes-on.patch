@@ -1,0 +1,2327 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] pipeline: camss: Make photos while the preview goes on
+Description:
+ Until now a photo needed a session of its own in the still image role, and
+ the preview stopped for it. With the BPS and the second context of the IPE
+ a raw image of the running session can make the photo: offer a second
+ processed stream for that.
+ .
+ The raw images circulate in buffers of the pipeline handler. A photo takes
+ the next one whose statistics are complete, with the flash the first one
+ that was lit, so that the results and the parameters of its frame are
+ known. The BPS turns it into the input for the IPE, whose parameters come
+ from the values for still images and the settings of that frame.
+ .
+ A photo may take several raw images, the IPA tells how many. For now it is
+ always one.
+ .
+ Requests complete in order. Applications that go on showing images during
+ a photo take them from Camera::bufferCompleted and queue more requests.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/include/libcamera/ipa/vfe170.mojom b/include/libcamera/ipa/vfe170.mojom
+index b760c18..dac17ad 100644
+--- a/include/libcamera/ipa/vfe170.mojom
++++ b/include/libcamera/ipa/vfe170.mojom
+@@ -25,6 +25,17 @@ enum FlashLight {
+ 	FlashLightFull = 2,
+ };
+ 
++/* A photo made of raw images while the camera goes on */
++struct StillInfo {
++	/* The size of the raw image, empty without photos */
++	libcamera.Size input;
++	/* The part of it in the photo, and the size of that */
++	libcamera.Size crop;
++	libcamera.Size output;
++	bool rec709;
++	bool limitedRange;
++};
++
+ struct IPAConfigInfo {
+ 	libcamera.IPACameraSensorInfo sensorInfo;
+ 	libcamera.ControlInfoMap sensorControls;
+@@ -40,6 +51,7 @@ struct IPAConfigInfo {
+ 	libcamera.Size ipeInput;
+ 	libcamera.Size ipeCrop;
+ 	libcamera.Size ipeOutput;
++	StillInfo still;
+ };
+ 
+ struct StartResult {
+@@ -91,6 +103,18 @@ interface IPAVfe170Interface {
+ 	/* The parameters of the IPE for a frame of the ISP */
+ 	[async] computeIpeParams(uint32 sequence, uint32 bufferId,
+ 				 libcamera.ControlList sensorControls);
++	/*
++	 * Photos, by an identifier of the pipeline handler: planStill() tells what
++	 * to take, addStillFrame() which frame of the ISP a raw image belongs to, in
++	 * order. Then follow the parameters of the BPS for each of them and of the
++	 * passes through the IPE. endStill() comes in any case.
++	 */
++	[async] planStill(uint32 still);
++	[async] addStillFrame(uint32 still, uint32 sequence,
++			      libcamera.ControlList sensorControls);
++	[async] computeBpsParams(uint32 still, uint32 index, uint32 bufferId);
++	[async] computeStillParams(uint32 still, uint32 pass, uint32 bufferId);
++	[async] endStill(uint32 still);
+ 	/*
+ 	 * The light for one frame in relation to the one for metering, 1 when both
+ 	 * get the current asked for
+@@ -111,6 +135,9 @@ interface IPAVfe170EventInterface {
+ 		 uint32 exposureTime, uint32 frameDuration);
+ 	paramsComputed(uint32 bufferId, uint32 bytesused);
+ 	ipeParamsComputed(uint32 bufferId, uint32 bytesused);
++	stillPlanned(uint32 still, uint32 frames);
++	bpsParamsComputed(uint32 bufferId, uint32 bytesused);
++	stillParamsComputed(uint32 bufferId, uint32 bytesused);
+ 	statsProcessed(uint32 sequence, uint32 bufferId,
+ 		       libcamera.ControlList metadata);
+ };
+diff --git a/include/linux/videodev2.h b/include/linux/videodev2.h
+index 46f06dd..9c946d5 100644
+--- a/include/linux/videodev2.h
++++ b/include/linux/videodev2.h
+@@ -794,6 +794,7 @@ struct v4l2_pix_format {
+ #define V4L2_PIX_FMT_QC08C    v4l2_fourcc('Q', '0', '8', 'C') /* Qualcomm 8-bit compressed */
+ #define V4L2_PIX_FMT_QC10C    v4l2_fourcc('Q', '1', '0', 'C') /* Qualcomm 10-bit compressed */
+ #define V4L2_PIX_FMT_QCOM_P010_DS v4l2_fourcc('Q', 'P', 'D', 'S') /* Qualcomm P010 and two reduced images */
++#define V4L2_PIX_FMT_QCOM_P010_DS64 v4l2_fourcc('Q', 'P', 'D', '6') /* Qualcomm P010 and three reduced images */
+ #define V4L2_PIX_FMT_AJPG     v4l2_fourcc('A', 'J', 'P', 'G') /* Aspeed JPEG */
+ #define V4L2_PIX_FMT_HEXTILE  v4l2_fourcc('H', 'X', 'T', 'L') /* Hextile compressed */
+ 
+diff --git a/src/ipa/vfe170/algorithms/algorithm.h b/src/ipa/vfe170/algorithms/algorithm.h
+index 184ca7f..016ee5c 100644
+--- a/src/ipa/vfe170/algorithms/algorithm.h
++++ b/src/ipa/vfe170/algorithms/algorithm.h
+@@ -31,6 +31,25 @@ public:
+ 	{
+ 	}
+ 
++	/*
++	 * The parameters of the BPS for a raw image of a photo, the frame of which the
++	 * VFE has processed with @frameContext
++	 */
++	virtual void prepareBps([[maybe_unused]] IPAContext &context,
++				[[maybe_unused]] const IPAFrameContext &frameContext,
++				[[maybe_unused]] Bps170Params *params)
++	{
++	}
++
++	/*
++	 * Work out what the IPE needs of the values in @frameContext again, which is
++	 * for a photo now
++	 */
++	virtual void prepareStill([[maybe_unused]] IPAContext &context,
++				  [[maybe_unused]] IPAFrameContext &frameContext)
++	{
++	}
++
+ 	/* The camera stops, the state stays for the next session */
+ 	virtual void stop([[maybe_unused]] IPAContext &context) {}
+ 
+diff --git a/src/ipa/vfe170/algorithms/colour.cpp b/src/ipa/vfe170/algorithms/colour.cpp
+index 0a75998..4de15af 100644
+--- a/src/ipa/vfe170/algorithms/colour.cpp
++++ b/src/ipa/vfe170/algorithms/colour.cpp
+@@ -84,8 +84,8 @@ void Ccm::queueRequest([[maybe_unused]] IPAContext &context,
+ 	}
+ }
+ 
+-void Ccm::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+-		  IPAFrameContext &frameContext, Vfe170Params *params)
++/* The matrix and the offsets behind it for a scene */
++Ccm::Values Ccm::matrix(const Scene &scene) const
+ {
+ 	Values values{ 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0 };
+ 
+@@ -93,16 +93,33 @@ void Ccm::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		std::copy_n(manual_->begin(), 9, values.begin());
+ 	} else if (!regions_.empty()) {
+ 		values.fill(0.0);
+-		regions_.forEach(frameContext.scene, [&](const Values &v, double weight) {
++		regions_.forEach(scene, [&](const Values &v, double weight) {
+ 			for (unsigned int i = 0; i < v.size(); i++)
+ 				values[i] += weight * v[i];
+ 		});
+ 	}
+ 
++	return values;
++}
++
++void Ccm::store(const Values &values, IPAFrameContext &frameContext)
++{
+ 	std::copy_n(values.begin(), 9, frameContext.ccm.begin());
+ 	std::copy_n(values.begin() + 9, 3, frameContext.colourOffset.begin());
++}
++
++void Ccm::prepareStill([[maybe_unused]] IPAContext &context, IPAFrameContext &frameContext)
++{
++	store(matrix(frameContext.scene), frameContext);
++}
++
++void Ccm::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
++		  IPAFrameContext &frameContext, Vfe170Params *params)
++{
++	const Values values = matrix(frameContext.scene);
++	store(values, frameContext);
+ 
+-	if (context.configuration.ipe.colours) {
++	if (context.configuration.ipeColours) {
+ 		sender_.disable(params);
+ 		return;
+ 	}
+@@ -128,7 +145,7 @@ void Ccm::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ void Ccm::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
+ 		     Ipe170Params *params)
+ {
+-	if (!context.configuration.ipe.colours)
++	if (!context.configuration.ipeColours)
+ 		return;
+ 
+ 	struct ipe170_params_color_correction block{};
+@@ -192,14 +209,14 @@ void ToneMapping::prepare(IPAContext &context, [[maybe_unused]] const uint32_t f
+ 	}
+ 
+ 	frameContext.gain = curve_.curve(frameContext.scene, context.activeState.agc.darkGain,
+-					 context.configuration.ipe.colours);
++					 context.configuration.ipeColours);
+ 	sender_.send(params, ToneCurve::block(*frameContext.gain));
+ }
+ 
+ void ToneMapping::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
+ 			     Ipe170Params *params)
+ {
+-	if (!context.configuration.ipe.colours)
++	if (!context.configuration.ipeColours)
+ 		return;
+ 
+ 	struct ipe170_params_local_tone_mapping block;
+@@ -298,14 +315,14 @@ void Gamma::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t fr
+ 	state.contrast = controls.get(controls::Contrast).value_or(state.contrast);
+ }
+ 
+-void Gamma::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+-		    IPAFrameContext &frameContext, Vfe170Params *params)
++/* The curve for a scene with the settings of the application */
++Gamma::Curve Gamma::curveFor(const IPAContext &context, const Scene &scene) const
+ {
+ 	const auto &state = context.activeState;
+ 	Curve curve{};
+ 
+ 	if (!regions_.empty()) {
+-		regions_.forEach(frameContext.scene, [&](const Curve &c, double weight) {
++		regions_.forEach(scene, [&](const Curve &c, double weight) {
+ 			for (unsigned int i = 0; i < c.size(); i++)
+ 				curve[i] += weight * c[i];
+ 		});
+@@ -323,7 +340,21 @@ void Gamma::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 			y = (y - 512) * state.contrast + 512 + state.brightness * 512;
+ 	}
+ 
+-	if (context.configuration.ipe.colours) {
++	return curve;
++}
++
++void Gamma::prepareStill(IPAContext &context, IPAFrameContext &frameContext)
++{
++	if (frameContext.curve)
++		frameContext.curve = std::make_shared<const Curve>(curveFor(context, frameContext.scene));
++}
++
++void Gamma::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
++		    IPAFrameContext &frameContext, Vfe170Params *params)
++{
++	const Curve curve = curveFor(context, frameContext.scene);
++
++	if (context.configuration.ipeColours) {
+ 		sender_.send(params, flat_);
+ 		frameContext.curve = std::make_shared<const Curve>(curve);
+ 	} else {
+@@ -334,7 +365,7 @@ void Gamma::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ void Gamma::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
+ 		       Ipe170Params *params)
+ {
+-	if (!context.configuration.ipe.colours || !frameContext.curve)
++	if (!context.configuration.ipeColours || !frameContext.curve)
+ 		return;
+ 
+ 	struct ipe170_params_gamma block{};
+@@ -402,7 +433,7 @@ void ColorConversion::prepare(IPAContext &context, [[maybe_unused]] const uint32
+ 			      Vfe170Params *params)
+ {
+ 	/* What the IPE gets is always the same */
+-	const bool ipe = context.configuration.ipe.colours;
++	const bool ipe = context.configuration.ipeColours;
+ 	const bool limited = limited_ && !ipe;
+ 	const auto &[kr, kb] = rec709_ && !ipe ? kRec709 : kRec601;
+ 	const double kg = 1.0 - kr - kb;
+@@ -431,7 +462,7 @@ void ColorConversion::prepare(IPAContext &context, [[maybe_unused]] const uint32
+ void ColorConversion::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
+ 				 Ipe170Params *params)
+ {
+-	if (!context.configuration.ipe.colours)
++	if (!context.configuration.ipeColours)
+ 		return;
+ 
+ 	struct ipe170_params_yuv_to_rgb input{};
+@@ -448,7 +479,7 @@ void ColorConversion::prepareIpe(IPAContext &context, const IPAFrameContext &fra
+ 	if (!regions_.empty())
+ 		values = valuesAt(regions_, frameContext.scene);
+ 
+-	if (rec709_) {
++	if (frameContext.image.rec709) {
+ 		const auto &[r, b] = kRec709;
+ 		values.luma[0] *= r / kr;
+ 		values.luma[1] *= (1 - r - b) / (1 - kr - kb);
+@@ -459,11 +490,12 @@ void ColorConversion::prepareIpe(IPAContext &context, const IPAFrameContext &fra
+ 		}
+ 	}
+ 
+-	const float luma = limited_ ? 219.0f / 255.0f : 1.0f;
+-	const float chroma = (limited_ ? 224.0f / 255.0f : 1.0f) * context.activeState.saturation;
++	const bool limited = frameContext.image.limitedRange;
++	const float luma = limited ? 219.0f / 255.0f : 1.0f;
++	const float chroma = (limited ? 224.0f / 255.0f : 1.0f) * context.activeState.saturation;
+ 	for (float &value : values.luma)
+ 		value *= luma;
+-	values.lumaOffset = values.lumaOffset * luma + (limited_ ? 64 : 0);
++	values.lumaOffset = values.lumaOffset * luma + (limited ? 64 : 0);
+ 	for (unsigned int i : { 0, 1, 4, 5 })
+ 		values.chroma[i] *= chroma;
+ 
+diff --git a/src/ipa/vfe170/algorithms/colour.h b/src/ipa/vfe170/algorithms/colour.h
+index 792ecbc..b02ad17 100644
+--- a/src/ipa/vfe170/algorithms/colour.h
++++ b/src/ipa/vfe170/algorithms/colour.h
+@@ -30,6 +30,7 @@ public:
+ 		     IPAFrameContext &frameContext, Vfe170Params *params) override;
+ 	void prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
+ 			Ipe170Params *params) override;
++	void prepareStill(IPAContext &context, IPAFrameContext &frameContext) override;
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext, const Vfe170Stats *stats,
+ 		     ControlList &metadata) override;
+@@ -39,6 +40,8 @@ private:
+ 	using Values = std::array<double, 12>;
+ 
+ 	static std::optional<Values> parseValues(const ValueNode &region);
++	Values matrix(const Scene &scene) const;
++	static void store(const Values &values, IPAFrameContext &frameContext);
+ 
+ 	UseTable<Values> regions_;
+ 	std::optional<std::array<float, 9>> manual_;
+@@ -75,6 +78,7 @@ public:
+ 		     IPAFrameContext &frameContext, Vfe170Params *params) override;
+ 	void prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
+ 			Ipe170Params *params) override;
++	void prepareStill(IPAContext &context, IPAFrameContext &frameContext) override;
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext, const Vfe170Stats *stats,
+ 		     ControlList &metadata) override;
+@@ -84,6 +88,7 @@ private:
+ 	using Curve = std::array<float, IPE170_GAMMA_POINTS>;
+ 
+ 	static std::optional<Curve> parseCurve(const ValueNode &region);
++	Curve curveFor(const IPAContext &context, const Scene &scene) const;
+ 	static struct vfe170_params_gamma vfeBlock(const Curve &curve);
+ 
+ 	UseTable<Curve> regions_;
+diff --git a/src/ipa/vfe170/algorithms/ipe.cpp b/src/ipa/vfe170/algorithms/ipe.cpp
+index ce72c81..73794f4 100644
+--- a/src/ipa/vfe170/algorithms/ipe.cpp
++++ b/src/ipa/vfe170/algorithms/ipe.cpp
+@@ -89,8 +89,8 @@ int IpeNoiseReduction::init(IPAContext &context, const ValueNode &tuningData)
+ 	return 0;
+ }
+ 
+-void IpeNoiseReduction::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
+-				   Ipe170Params *params)
++void IpeNoiseReduction::prepareIpe([[maybe_unused]] IPAContext &context,
++				   const IPAFrameContext &frameContext, Ipe170Params *params)
+ {
+ 	const Scene scene = frameContext.gainScene(true);
+ 	if (!regions_.applies(scene)) {
+@@ -106,7 +106,7 @@ void IpeNoiseReduction::prepareIpe(IPAContext &context, const IPAFrameContext &f
+ 			stages[i].add(values[i], share.weight, share.nearest);
+ 	});
+ 
+-	const Size &size = context.configuration.ipe.size;
++	const Size &size = frameContext.image.size;
+ 	const auto send = [&](unsigned int stage, auto &sender) {
+ 		struct ipe170_params_noise_reduction block{};
+ 		noiseReduction(stages[stage].value(), stage, stages.size(), size.width, size.height, &block);
+@@ -139,8 +139,8 @@ int IpeTemporalFilter::init([[maybe_unused]] IPAContext &context, const ValueNod
+ 	return 0;
+ }
+ 
+-void IpeTemporalFilter::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
+-				   Ipe170Params *params)
++void IpeTemporalFilter::prepareIpe([[maybe_unused]] IPAContext &context,
++				   const IPAFrameContext &frameContext, Ipe170Params *params)
+ {
+ 	/* The filter mixes in the result of the noise reduction */
+ 	const Scene scene = frameContext.gainScene(true);
+@@ -161,7 +161,7 @@ void IpeTemporalFilter::prepareIpe(IPAContext &context, const IPAFrameContext &f
+ 		}
+ 	});
+ 
+-	const Size &size = context.configuration.ipe.size;
++	const Size &size = frameContext.image.size;
+ 	const auto send = [&](unsigned int stage, auto &sender) {
+ 		struct ipe170_params_temporal_filter block{};
+ 		TemporalStage values = stages[stage].value();
+@@ -238,7 +238,7 @@ int ColorTable::init([[maybe_unused]] IPAContext &context, const ValueNode &tuni
+ void ColorTable::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
+ 			    Ipe170Params *params)
+ {
+-	if (!regions_.applies(frameContext.scene) || !context.configuration.ipe.colours)
++	if (!regions_.applies(frameContext.scene) || !context.configuration.ipeColours)
+ 		return;
+ 
+ 	struct ipe170_params_color_table block{};
+@@ -263,8 +263,8 @@ int Sharpening::init([[maybe_unused]] IPAContext &context, const ValueNode &tuni
+ 	return 0;
+ }
+ 
+-void Sharpening::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
+-			    Ipe170Params *params)
++void Sharpening::prepareIpe([[maybe_unused]] IPAContext &context,
++			    const IPAFrameContext &frameContext, Ipe170Params *params)
+ {
+ 	const Scene scene = frameContext.gainScene();
+ 	if (!regions_.applies(scene)) {
+@@ -272,7 +272,7 @@ void Sharpening::prepareIpe(IPAContext &context, const IPAFrameContext &frameCon
+ 		return;
+ 	}
+ 
+-	const Size &size = context.configuration.ipe.size;
++	const Size &size = frameContext.image.size;
+ 	struct ipe170_params_sharpening block{};
+ 	sharpening(valuesAt(regions_, scene), size.width, size.height, &block);
+ 	sender_.send(params, block);
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index c4f9cbc..4c05bb8 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -33,6 +33,18 @@ namespace libcamera {
+ 
+ namespace ipa::vfe170 {
+ 
++/* What the IPE makes of an image */
++struct ImageSetup {
++	StreamUse use;
++	/* The size of its input, null without the IPE */
++	Size size;
++	/* The factor the image gets smaller by, with that of the VFE */
++	double scale;
++	/* Encoding of the images for the application */
++	bool rec709;
++	bool limitedRange;
++};
++
+ struct IPASessionConfiguration {
+ 	/* Size of the image the sensor sends */
+ 	Size size;
+@@ -64,18 +76,11 @@ struct IPASessionConfiguration {
+ 	 */
+ 	bool compression;
+ 
+-	/* The IPE behind the VFE */
+-	struct {
+-		/* It does the colours, the VFE leaves them alone */
+-		bool colours;
+-		/* Its input, and the factor it makes that smaller by */
+-		Size size;
+-		double scale;
+-	} ipe;
+-
+-	/* Encoding of the images for the application */
+-	bool rec709;
+-	bool limitedRange;
++	/* The IPE does the colours, the VFE leaves them alone */
++	bool ipeColours;
++	/* The images of the stream, and the photos beside it */
++	ImageSetup image;
++	ImageSetup still;
+ };
+ 
+ /*
+@@ -153,6 +158,7 @@ struct SensorState {
+ /* The parameters a frame was processed with */
+ struct IPAFrameContext {
+ 	Scene scene{};
++	ImageSetup image{};
+ 	std::array<double, 3> gains{ 1.0, 1.0, 1.0 };
+ 	double kelvin = 0.0;
+ 	/* Of the dynamic range, see ToneMapping */
+@@ -250,7 +256,7 @@ struct IPAContext {
+ 
+ 	Scene scene() const
+ 	{
+-		return { configuration.use, configuration.size, configuration.ipe.scale,
++		return { configuration.use, configuration.size, configuration.image.scale,
+ 			 activeState.agc.compression, activeState.agc.index,
+ 			 activeState.awb.kelvin, activeState.flash.firing };
+ 	}
+diff --git a/src/ipa/vfe170/params.h b/src/ipa/vfe170/params.h
+index cd7071f..5ad8c37 100644
+--- a/src/ipa/vfe170/params.h
++++ b/src/ipa/vfe170/params.h
+@@ -55,6 +55,10 @@ enum class IpeBlock : uint16_t {
+ 	TemporalFilterDs16,
+ };
+ 
++/* Of the BPS, which makes an image of a raw one */
++enum class BpsBlock : uint16_t {
++};
++
+ enum class StatsBlock : uint16_t {
+ 	Awb,
+ 	Ae,
+@@ -72,6 +76,10 @@ template<IpeBlock B>
+ struct ipe_block_type {
+ };
+ 
++template<BpsBlock B>
++struct bps_block_type {
++};
++
+ template<StatsBlock B>
+ struct stats_block_type {
+ };
+@@ -133,6 +141,13 @@ struct ipe_traits {
+ 	using id_to_details = ipe_block_type<Id>;
+ };
+ 
++struct bps_traits {
++	using id_type = BpsBlock;
++
++	template<id_type Id>
++	using id_to_details = bps_block_type<Id>;
++};
++
+ struct params_traits {
+ 	using id_type = ParamsBlock;
+ 
+@@ -168,25 +183,41 @@ public:
+ 	}
+ 
+ 	bool all() const { return all_; }
++	bool alone() const { return false; }
+ 	bool empty() const { return bytesused() <= offsetof(struct v4l2_isp_params_buffer, data); }
+ 
+ private:
+ 	bool all_;
+ };
+ 
+-/* As for the VFE */
++/*
++ * As for the VFE. The parameters of a photo go to another context of the IPE: with
++ * @alone all blocks are there and it does not count what was sent last.
++ */
+ class Ipe170Params : public V4L2Params<details::ipe_traits>
+ {
+ public:
+-	Ipe170Params(std::span<uint8_t> data, bool all)
+-		: V4L2Params(data, V4L2_ISP_PARAMS_VERSION_V1), all_(all)
++	Ipe170Params(std::span<uint8_t> data, bool all, bool alone = false)
++		: V4L2Params(data, V4L2_ISP_PARAMS_VERSION_V1), all_(all || alone), alone_(alone)
+ 	{
+ 	}
+ 
+ 	bool all() const { return all_; }
++	bool alone() const { return alone_; }
+ 
+ private:
+ 	bool all_;
++	bool alone_;
++};
++
++/* Always for one image of a photo, with all blocks */
++class Bps170Params : public V4L2Params<details::bps_traits>
++{
++public:
++	Bps170Params(std::span<uint8_t> data)
++		: V4L2Params(data, V4L2_ISP_PARAMS_VERSION_V1)
++	{
++	}
+ };
+ 
+ class Vfe170Stats : public V4L2Stats<details::stats_traits>
+@@ -234,9 +265,11 @@ public:
+ 		    !memcmp(payload(*last_), payload(value), kSize))
+ 			return;
+ 
+-		last_ = value;
+-		flags_ = flags;
+-		disabled_ = false;
++		if (!params->alone()) {
++			last_ = value;
++			flags_ = flags;
++			disabled_ = false;
++		}
+ 		auto block = params->template block<Id>();
+ 		block->header.flags |= flags;
+ 		memcpy(reinterpret_cast<uint8_t *>(&*block) + kHeader, payload(value), kSize);
+@@ -248,8 +281,10 @@ public:
+ 		if (!params->all() && disabled_)
+ 			return;
+ 
+-		last_.reset();
+-		disabled_ = true;
++		if (!params->alone()) {
++			last_.reset();
++			disabled_ = true;
++		}
+ 		params->template block<Id>().setEnabled(false);
+ 	}
+ 
+diff --git a/src/ipa/vfe170/vfe170.cpp b/src/ipa/vfe170/vfe170.cpp
+index 5f41ad9..ad94301 100644
+--- a/src/ipa/vfe170/vfe170.cpp
++++ b/src/ipa/vfe170/vfe170.cpp
+@@ -69,6 +69,12 @@ public:
+ 			  const ControlList &sensorControls, FlashLight light) override;
+ 	void computeIpeParams(uint32_t sequence, uint32_t bufferId,
+ 			      const ControlList &sensorControls) override;
++	void planStill(uint32_t still) override;
++	void addStillFrame(uint32_t still, uint32_t sequence,
++			   const ControlList &sensorControls) override;
++	void computeBpsParams(uint32_t still, uint32_t index, uint32_t bufferId) override;
++	void computeStillParams(uint32_t still, uint32_t pass, uint32_t bufferId) override;
++	void endStill(uint32_t still) override;
+ 	void flashLimited(double share) override;
+ 
+ protected:
+@@ -95,6 +101,8 @@ private:
+ 	std::map<uint32_t, IPAFrameContext> queued_;
+ 	/* The parameters of the frames from a sequence number on */
+ 	std::map<uint32_t, IPAFrameContext> applied_;
++	/* The frames of the photos in progress */
++	std::map<uint32_t, std::vector<IPAFrameContext>> stills_;
+ 	uint32_t sequence_ = 0;
+ 	/* The ISP and the IPE start without any settings */
+ 	bool all_ = true;
+@@ -273,16 +281,26 @@ int IPAVfe170::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCon
+ 		return std::min(static_cast<double>(from.width) / to.width,
+ 				static_cast<double>(from.height) / to.height);
+ 	};
+-	auto &ipe = context_.configuration.ipe;
+-	ipe.size = configInfo.ipeInput;
+-	ipe.scale = ipe.size.isNull() ? 1.0
+-				      : scale(configInfo.ipeCrop, configInfo.ipeOutput) *
+-						scale(configInfo.sensorInfo.outputSize, ipe.size);
++	auto &config = context_.configuration;
++	const Size &input = configInfo.ipeInput;
++	config.image = {
++		configInfo.use, input,
++		input.isNull() ? 1.0
++			       : scale(configInfo.ipeCrop, configInfo.ipeOutput) *
++					 scale(configInfo.sensorInfo.outputSize, input),
++		configInfo.rec709, configInfo.limitedRange,
++	};
++	const StillInfo &still = configInfo.still;
++	config.still = {
++		StreamUse::StreamUseStill, still.input,
++		still.input.isNull() ? 1.0 : scale(still.crop, still.output),
++		still.rec709, still.limitedRange,
++	};
+ 	/* The local tone mapping undoes the flat curve, and works on noise reduced images */
+-	ipe.colours = !ipe.size.isNull() && context_.tuned.localToneMapping &&
+-		      context_.tuned.flatGamma;
++	config.ipeColours = !input.isNull() && context_.tuned.localToneMapping &&
++			    context_.tuned.flatGamma;
+ 	context_.configuration.compression = context_.tuned.toneCurve &&
+-					     (ipe.colours || context_.tuned.wholeToneCurve);
++					     (config.ipeColours || context_.tuned.wholeToneCurve);
+ 
+ 	for (const auto &algo : algorithms()) {
+ 		ret = algo->configure(context_, configInfo);
+@@ -353,6 +371,7 @@ void IPAVfe170::start(const ControlList &controls, uint32_t paramsBufferId,
+ {
+ 	queued_.clear();
+ 	applied_.clear();
++	stills_.clear();
+ 	sequence_ = 0;
+ 	all_ = true;
+ 	ipeAll_ = true;
+@@ -415,6 +434,7 @@ uint32_t IPAVfe170::fillParams(uint32_t bufferId)
+ 	IPAFrameContext &frameContext = queued_[bufferId];
+ 	frameContext = {};
+ 	frameContext.scene = context_.scene();
++	frameContext.image = context_.configuration.image;
+ 	all_ = false;
+ 
+ 	for (const auto &algo : algorithms())
+@@ -528,6 +548,67 @@ void IPAVfe170::computeIpeParams(uint32_t sequence, uint32_t bufferId,
+ 	ipeParamsComputed.emit(bufferId, params.bytesused());
+ }
+ 
++void IPAVfe170::planStill(uint32_t still)
++{
++	stills_[still] = {};
++	stillPlanned.emit(still, 1);
++}
++
++/*
++ * The photo gets the settings of its frame, so that it looks like the image the
++ * application shows for it, but with the values for photos
++ */
++void IPAVfe170::addStillFrame(uint32_t still, uint32_t sequence,
++			      const ControlList &sensorControls)
++{
++	const auto it = stills_.find(still);
++	if (it == stills_.end())
++		return;
++
++	IPAFrameContext frameContext = this->frameContext(sequence, sensorControls);
++	frameContext.image = context_.configuration.still;
++	frameContext.scene.use = frameContext.image.use;
++	frameContext.scene.scale = frameContext.image.scale;
++	for (const auto &algo : algorithms())
++		static_cast<vfe170::Algorithm *>(algo.get())->prepareStill(context_, frameContext);
++
++	it->second.push_back(std::move(frameContext));
++}
++
++void IPAVfe170::computeBpsParams(uint32_t still, uint32_t index, uint32_t bufferId)
++{
++	const auto it = stills_.find(still);
++	if (it == stills_.end() || index >= it->second.size())
++		return;
++
++	Bps170Params params(buffers_.at(bufferId).planes()[0]);
++	for (const auto &algo : algorithms())
++		static_cast<vfe170::Algorithm *>(algo.get())
++			->prepareBps(context_, it->second[index], &params);
++
++	bpsParamsComputed.emit(bufferId, params.bytesused());
++}
++
++void IPAVfe170::computeStillParams(uint32_t still, [[maybe_unused]] uint32_t pass,
++				   uint32_t bufferId)
++{
++	const auto it = stills_.find(still);
++	if (it == stills_.end() || it->second.empty())
++		return;
++
++	Ipe170Params params(buffers_.at(bufferId).planes()[0], true, true);
++	for (const auto &algo : algorithms())
++		static_cast<vfe170::Algorithm *>(algo.get())
++			->prepareIpe(context_, it->second[0], &params);
++
++	stillParamsComputed.emit(bufferId, params.bytesused());
++}
++
++void IPAVfe170::endStill(uint32_t still)
++{
++	stills_.erase(still);
++}
++
+ } /* namespace ipa::vfe170 */
+ 
+ /*
+diff --git a/src/libcamera/pipeline/camss/camss.cpp b/src/libcamera/pipeline/camss/camss.cpp
+index 3453004..6fbfffb 100644
+--- a/src/libcamera/pipeline/camss/camss.cpp
++++ b/src/libcamera/pipeline/camss/camss.cpp
+@@ -53,6 +53,7 @@
+ #include "libcamera/internal/v4l2_videodevice.h"
+ 
+ #include "frame_flash.h"
++#include "still_processor.h"
+ 
+ namespace libcamera {
+ 
+@@ -73,10 +74,22 @@ constexpr unsigned int kIspPadStats = 3;
+ 
+ constexpr unsigned int kMinBufferCount = 4;
+ constexpr unsigned int kInternalBufferCount = 4;
+-constexpr unsigned int kMaxQueuedRequests = 16;
++/*
++ * Requests complete in order, so the ones behind a photo wait for it. An application
++ * shows their images before with Camera::bufferCompleted and needs some more.
++ */
++constexpr unsigned int kMaxQueuedRequests = 32;
+ /* Images on their way from the ISP to the IPE, which are large */
+ constexpr unsigned int kIpeBufferCount = 4;
+ 
++/* Raw images for photos, some are being written or wait for their statistics */
++constexpr unsigned int kRawBufferCount = 6;
++/* A photo with the flash is taken without it when it does not come */
++constexpr unsigned int kMaxFlashWait = 60;
++constexpr unsigned int kMaxRawWaiting = 2;
++/* The ones that are left keep the sensor going */
++constexpr unsigned int kMaxStillFrames = kRawBufferCount - 4;
++
+ /* The scaler only makes the image smaller, up to this factor */
+ constexpr unsigned int kMaxDownscale = 8;
+ /* GPUs and displays want this */
+@@ -166,6 +179,10 @@ public:
+ 		std::optional<uint64_t> rawTimestamp;
+ 		/* The buffer of the processed image is with the driver */
+ 		bool imageQueued = false;
++		/* The photo that is not complete yet */
++		std::optional<unsigned int> still;
++		/* The results of the frame the photo shows */
++		std::optional<ControlList> stillMetadata;
+ 	};
+ 
+ 	CamssCameraData(PipelineHandler *pipe)
+@@ -196,6 +213,10 @@ public:
+ 	void ipeInputReady(FrameBuffer *buffer);
+ 	void ipeParamsReady(FrameBuffer *buffer);
+ 	void processFrames();
++	void rawFrameReady(FrameBuffer *buffer);
++	void releaseRaw(FrameBuffer *buffer);
++	int queueStill(Pending *pending, FrameBuffer *output);
++	void stillDone(unsigned int id, FrameBuffer *output, FrameMetadata::Status status);
+ 	void setLensControls(const ControlList &controls);
+ 	void setFlash(ipa::vfe170::FlashAction action, uint32_t milliamps,
+ 		      uint32_t frameMilliamps, uint32_t exposureTime,
+@@ -215,7 +236,14 @@ public:
+ 
+ 	Stream videoStream_;
+ 	Stream rawStream_;
++	/* Photos made of raw images, while the processed images go on */
++	Stream stillStream_;
+ 	bool videoActive_ = false;
++	bool stillActive_ = false;
++	/* The devices for the photos have taken their formats */
++	bool stillReady_ = false;
++	/* The devices for the photos run */
++	bool stillStarted_ = false;
+ 	bool rawActive_ = false;
+ 	/* The node the data for the phase differences arrives on */
+ 	V4L2VideoDevice *phaseVideo_ = nullptr;
+@@ -225,6 +253,7 @@ public:
+ 	/* What configureImages() needs */
+ 	std::optional<StreamConfiguration> videoConfig_;
+ 	std::optional<StreamConfiguration> rawConfig_;
++	std::optional<StreamConfiguration> stillConfig_;
+ 	ipa::vfe170::StreamUse use_ = ipa::vfe170::StreamUsePreview;
+ 	/* The IPE makes the processed images out of the ones of the ISP */
+ 	bool ipeActive_ = false;
+@@ -232,6 +261,8 @@ public:
+ 	std::vector<std::unique_ptr<FrameBuffer>> paramsBuffers_;
+ 	std::vector<std::unique_ptr<FrameBuffer>> statsBuffers_;
+ 	std::vector<std::unique_ptr<FrameBuffer>> phaseBuffers_;
++	/* For photos, without a use of them for the phase */
++	std::vector<std::unique_ptr<FrameBuffer>> rawBuffers_;
+ 	std::vector<std::unique_ptr<FrameBuffer>> ispImages_;
+ 	std::vector<std::unique_ptr<FrameBuffer>> ipeParamsBuffers_;
+ 	std::vector<unsigned int> ipaBufferIds_;
+@@ -262,6 +293,8 @@ private:
+ 	void paramsComputed(uint32_t bufferId, uint32_t bytesused);
+ 	void statsProcessed(uint32_t sequence, uint32_t bufferId, const ControlList &metadata);
+ 	void ipeParamsComputed(uint32_t bufferId, uint32_t bytesused);
++	void bpsParamsComputed(uint32_t bufferId, uint32_t bytesused);
++	void stillParamsComputed(uint32_t bufferId, uint32_t bytesused);
+ 
+ 	/* Parameters are being computed or on their way to the ISP */
+ 	bool paramsInFlight_ = false;
+@@ -289,6 +322,26 @@ private:
+ 	void countIpeErrors(bool error);
+ 	void failImage(Pending *pending);
+ 	std::map<uint32_t, IpeJob> ipeJobs_;
++
++	/* A photo that waits for its raw images */
++	struct Still {
++		unsigned int id;
++		Request *request;
++		FrameBuffer *output;
++		bool flash;
++		/* How many images it takes, 0 until the IPA tells */
++		unsigned int frames = 0;
++		unsigned int waited = 0;
++		std::vector<FrameBuffer *> raws;
++	};
++	void stillPlanned(uint32_t id, uint32_t frames);
++	void offerRaw(FrameBuffer *buffer, const Result &result);
++	Pending *findPending(const Request *request);
++	std::deque<Still> stills_;
++	/* Raw images whose statistics are still to come */
++	std::deque<FrameBuffer *> rawImagesReady_;
++	unsigned int nextStill_ = 0;
++
+ 	/* The IPE did not take a buffer, the images of this session fail from there on */
+ 	bool ipeStopped_ = false;
+ };
+@@ -336,6 +389,8 @@ public:
+ 	void stopDevice(Camera *camera) override;
+ 	int queueRequestDevice(Camera *camera, Request *request) override;
+ 
++	bool stillAvailable(const CamssCameraData &data) const;
++
+ 	/* Whether images of the sensor of this size can go through the IPE */
+ 	bool ipeAvailable(const CamssCameraData &data, ipa::vfe170::StreamUse use,
+ 			  const Size &size) const;
+@@ -349,6 +404,8 @@ public:
+ 	std::unique_ptr<V4L2VideoDevice> ipeInput_;
+ 	std::unique_ptr<V4L2VideoDevice> ipeOutput_;
+ 	std::unique_ptr<V4L2VideoDevice> ipeParams_;
++	/* Not set without the BPS or a second context of the IPE */
++	std::unique_ptr<StillProcessor> stillProcessor_;
+ 	/* Images since the last good one, kMaxIpeErrors when it does not start at all */
+ 	unsigned int ipeErrors_ = 0;
+ 
+@@ -365,8 +422,6 @@ private:
+ 	bool setupPhase(const CamssCameraData::SensorMode &mode);
+ 	bool setupRawPhase(const CamssCameraData::SensorMode &mode, unsigned int stride);
+ 	unsigned int rawStride(const CamssCameraData::SensorMode &mode);
+-	int setVideoFormat(V4L2VideoDevice *video, const V4L2PixelFormat &fourcc,
+-			   const Size &size, unsigned int stride);
+ 	int setScaling(const CamssCameraData::Scaling &scaling);
+ 	bool setupIpe(const Size &input, const StreamConfiguration &output);
+ 	int configureImages(CamssCameraData *data, bool useIpe);
+@@ -386,6 +441,11 @@ private:
+ 	void ipeOutputReady(FrameBuffer *buffer);
+ 	void ipeParamsReady(FrameBuffer *buffer);
+ 
++	void bpsParamsNeeded(unsigned int still, unsigned int index, uint32_t bufferId);
++	void stillParamsNeeded(unsigned int still, unsigned int pass, uint32_t bufferId);
++	void rawDone(FrameBuffer *buffer);
++	void photoDone(unsigned int still, FrameBuffer *output, FrameMetadata::Status status);
++
+ 	bool matchIpe(DeviceEnumerator *enumerator);
+ 	std::vector<V4L2VideoDevice *> ipeNodes() const
+ 	{
+@@ -550,6 +610,9 @@ int CamssCameraData::loadIPA()
+ 	ipa_->paramsComputed.connect(this, &CamssCameraData::paramsComputed);
+ 	ipa_->statsProcessed.connect(this, &CamssCameraData::statsProcessed);
+ 	ipa_->ipeParamsComputed.connect(this, &CamssCameraData::ipeParamsComputed);
++	ipa_->stillPlanned.connect(this, &CamssCameraData::stillPlanned);
++	ipa_->bpsParamsComputed.connect(this, &CamssCameraData::bpsParamsComputed);
++	ipa_->stillParamsComputed.connect(this, &CamssCameraData::stillParamsComputed);
+ 
+ 	IPACameraSensorInfo sensorInfo{};
+ 	int ret = sensor_->sensorInfo(&sensorInfo);
+@@ -706,6 +769,8 @@ void CamssCameraData::start()
+ 	waitingPhase_ = nullptr;
+ 	phaseInUse_.clear();
+ 	ispImagesReady_.clear();
++	rawImagesReady_.clear();
++	stills_.clear();
+ 	ipeJobs_.clear();
+ 	ipeStopped_ = false;
+ 	delayedControls_->reset();
+@@ -882,6 +947,43 @@ void CamssCameraData::releasePhase(FrameBuffer *buffer)
+ 	phaseVideo_->queueBuffer(buffer);
+ }
+ 
++/*
++ * A raw image for photos only. It belongs to the frame whose statistics are complete
++ * at the same time, which may come before or after it.
++ */
++void CamssCameraData::rawFrameReady(FrameBuffer *buffer)
++{
++	const FrameMetadata &metadata = buffer->metadata();
++
++	if (!running_ || metadata.status == FrameMetadata::FrameCancelled)
++		return;
++
++	if (metadata.status == FrameMetadata::FrameError) {
++		releaseRaw(buffer);
++		return;
++	}
++
++	Pending raw{};
++	raw.timestamp = metadata.timestamp;
++	const Result *result = findResult(raw);
++	if (result) {
++		offerRaw(buffer, *result);
++		return;
++	}
++
++	rawImagesReady_.push_back(buffer);
++	if (rawImagesReady_.size() > kMaxRawWaiting) {
++		releaseRaw(rawImagesReady_.front());
++		rawImagesReady_.pop_front();
++	}
++}
++
++void CamssCameraData::releaseRaw(FrameBuffer *buffer)
++{
++	if (running_)
++		pipe()->raw_->queueBuffer(buffer);
++}
++
+ void CamssCameraData::processStats(FrameBuffer *buffer, FrameBuffer *phase)
+ {
+ 	const FrameMetadata &metadata = buffer->metadata();
+@@ -916,8 +1018,21 @@ void CamssCameraData::statsProcessed(uint32_t sequence, uint32_t bufferId,
+ 		results_.pop_front();
+ 
+ 	const auto phase = phaseInUse_.extract(bufferId);
+-	if (!phase.empty())
+-		releasePhase(phase.mapped());
++	if (!phase.empty()) {
++		if (stillActive_ && phaseVideo_ == pipe()->raw_.get())
++			offerRaw(phase.mapped(), results_.back());
++		else
++			releasePhase(phase.mapped());
++	}
++	while (!rawImagesReady_.empty() &&
++	       rawImagesReady_.front()->metadata().timestamp < timestamp + kMaxDistanceNs) {
++		FrameBuffer *raw = rawImagesReady_.front();
++		rawImagesReady_.pop_front();
++		if (raw->metadata().timestamp + kMaxDistanceNs > timestamp)
++			offerRaw(raw, results_.back());
++		else
++			releaseRaw(raw);
++	}
+ 	pipe()->stats_->queueBuffer(buffersById_.at(bufferId));
+ 	/*
+ 	 * The ISP takes one set of parameters per frame. If a late one has got the
+@@ -935,9 +1050,7 @@ void CamssCameraData::imageReady(FrameBuffer *buffer)
+ 	const FrameMetadata &metadata = buffer->metadata();
+ 	const FrameBuffer *image = request->findBuffer(&videoStream_);
+ 
+-	const auto pending = std::find_if(pending_.begin(), pending_.end(),
+-					  [&](const Pending &p) { return p.request == request; });
+-	ASSERT(pending != pending_.end());
++	Pending *pending = findPending(request);
+ 
+ 	if (metadata.status == FrameMetadata::FrameCancelled)
+ 		pending->cancelled = true;
+@@ -1075,9 +1188,7 @@ void CamssCameraData::ipeParamsComputed(uint32_t bufferId, uint32_t bytesused)
+ 	FrameBuffer *params = buffersById_.at(bufferId);
+ 	params->_d()->metadata().planes()[0].bytesused = bytesused;
+ 
+-	const auto pending = std::find_if(pending_.begin(), pending_.end(),
+-					  [&](const Pending &p) { return p.request == request; });
+-	ASSERT(pending != pending_.end());
++	Pending *pending = findPending(request);
+ 
+ 	/* The IPE begins when it has got all three */
+ 	const bool taken = !ipeStopped_ && !pipe()->ipeParams_->queueBuffer(params) &&
+@@ -1095,7 +1206,7 @@ void CamssCameraData::ipeParamsComputed(uint32_t bufferId, uint32_t bytesused)
+ 		pipe()->ipeErrors_ = kMaxIpeErrors;
+ 		pipe()->image_->queueBuffer(image);
+ 	}
+-	failImage(&*pending);
++	failImage(pending);
+ 	completeRequests();
+ }
+ 
+@@ -1114,6 +1225,110 @@ void CamssCameraData::ipeParamsReady(FrameBuffer *buffer)
+ 	processFrames();
+ }
+ 
++CamssCameraData::Pending *CamssCameraData::findPending(const Request *request)
++{
++	const auto pending = std::find_if(pending_.begin(), pending_.end(),
++					  [&](const Pending &p) { return p.request == request; });
++	ASSERT(pending != pending_.end());
++	return &*pending;
++}
++
++/*
++ * Photos: the next frames whose raw images are complete make one, with the flash
++ * the first one it has lit. The sensor and the ISP go on as they are.
++ */
++int CamssCameraData::queueStill(Pending *pending, FrameBuffer *output)
++{
++	if (!stillStarted_)
++		return -ENODEV;
++
++	Still still{};
++	still.id = nextStill_++;
++	still.request = pending->request;
++	still.output = output;
++	still.flash = pending->request->controls().get(controls::draft::FlashMode) ==
++		      controls::draft::FlashModeFlash;
++	pending->still = still.id;
++	stills_.push_back(still);
++	ipa_->planStill(still.id);
++
++	return 0;
++}
++
++void CamssCameraData::stillPlanned(uint32_t id, uint32_t frames)
++{
++	for (Still &still : stills_) {
++		if (still.id == id)
++			still.frames = std::clamp(frames, 1U, kMaxStillFrames);
++	}
++}
++
++/* A raw image whose frame is known, for the photo it may be for */
++void CamssCameraData::offerRaw(FrameBuffer *buffer, const Result &result)
++{
++	if (stills_.empty() || !stills_.front().frames) {
++		releaseRaw(buffer);
++		return;
++	}
++
++	Still &still = stills_.front();
++	const bool lit = result.metadata.get(controls::draft::FlashMode) ==
++			 controls::draft::FlashModeFlash;
++	if (still.flash && !lit && still.raws.empty() && ++still.waited <= kMaxFlashWait) {
++		releaseRaw(buffer);
++		return;
++	}
++
++	if (still.raws.empty()) {
++		Pending *pending = findPending(still.request);
++		pending->stillMetadata = result.metadata;
++		pending->stillMetadata->set(controls::SensorTimestamp,
++					    static_cast<int64_t>(result.timestamp));
++		LOG(Camss, Debug)
++			<< "Photo " << still.id << " of " << still.frames << " images from frame "
++			<< result.sequence << (lit ? " with the flash" : "");
++	}
++	still.raws.push_back(buffer);
++	ipa_->addStillFrame(still.id, result.sequence, delayedControls_->get(result.sequence));
++	if (still.raws.size() < still.frames)
++		return;
++
++	const StillProcessor::Photo photo{ still.id, still.raws, still.output };
++	stills_.pop_front();
++	pipe()->stillProcessor_->process(photo);
++}
++
++void CamssCameraData::bpsParamsComputed(uint32_t bufferId, uint32_t bytesused)
++{
++	if (stillStarted_)
++		pipe()->stillProcessor_->bpsParamsComputed(bufferId, bytesused);
++}
++
++void CamssCameraData::stillParamsComputed(uint32_t bufferId, uint32_t bytesused)
++{
++	if (stillStarted_)
++		pipe()->stillProcessor_->ipeParamsComputed(bufferId, bytesused);
++}
++
++void CamssCameraData::stillDone(unsigned int id, FrameBuffer *output, FrameMetadata::Status status)
++{
++	const auto pending = std::find_if(pending_.begin(), pending_.end(),
++					  [&](const Pending &p) { return p.still == id; });
++	if (!running_ || pending == pending_.end())
++		return;
++
++	if (status != FrameMetadata::FrameSuccess)
++		LOG(Camss, Error) << "Photo " << id << " failed";
++
++	/* For the application a cancelled buffer is the end of the stream */
++	if (status != FrameMetadata::FrameSuccess)
++		output->_d()->metadata().status = FrameMetadata::FrameError;
++	pending->still.reset();
++	ipa_->endStill(id);
++	pipe()->completeBuffer(pending->request, output);
++	completeRequests();
++}
++
+ /*
+  * The results of the frame in a request. The raw path does not know the number
+  * of the frame, but its buffers are completed together with the statistics.
+@@ -1145,7 +1360,11 @@ void CamssCameraData::completeRequests()
+ 		if (request->hasPendingBuffers())
+ 			return;
+ 
+-		if (!pending.cancelled) {
++		if (!pending.cancelled && pending.stillMetadata) {
++			ControlList &metadata = request->_d()->metadata();
++			metadata.merge(*pending.stillMetadata);
++			metadata.set(controls::ScalerCrop, scalerCrop_);
++		} else if (!pending.cancelled) {
+ 			const Result *result = findResult(pending);
+ 			if (!result) {
+ 				/* The results are still to come */
+@@ -1185,6 +1404,12 @@ void CamssCameraData::cancelRequests()
+ 			image->_d()->cancel();
+ 			pipe()->completeBuffer(pending.request, image);
+ 		}
++		if (pending.still) {
++			pending.still.reset();
++			FrameBuffer *output = pending.request->findBuffer(&stillStream_);
++			output->_d()->cancel();
++			pipe()->completeBuffer(pending.request, output);
++		}
+ 	}
+ 
+ 	completeRequests();
+@@ -1260,18 +1485,25 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
+ 		status = Adjusted;
+ 	}
+ 
+-	/* One processed and one raw stream */
++	/*
++	 * One processed stream, and beside it a raw one or, where the devices for it
++	 * are there, another processed one for photos. That is the larger one.
++	 */
+ 	const StreamConfiguration *processed = nullptr;
+ 	const StreamConfiguration *raw = nullptr;
++	const StreamConfiguration *still = nullptr;
++	const bool hasRaw = std::any_of(config_.begin(), config_.end(), [](const auto &cfg) {
++		return isRaw(cfg.pixelFormat);
++	});
++	unsigned int left[2] = { data_->pipe()->stillAvailable(*data_) && !hasRaw ? 2U : 1U, 1U };
+ 	std::vector<StreamConfiguration> streams;
+ 	for (StreamConfiguration &cfg : config_) {
+ 		const bool rawStream = isRaw(cfg.pixelFormat);
+-		if (std::any_of(streams.begin(), streams.end(), [&](const auto &other) {
+-			    return isRaw(other.pixelFormat) == rawStream;
+-		    })) {
++		if (!left[rawStream]) {
+ 			status = Adjusted;
+ 			continue;
+ 		}
++		left[rawStream]--;
+ 
+ 		if (!rawStream) {
+ 			const Size size = cfg.size.alignedDownTo(2, 2).expandedTo(kMinSize)
+@@ -1284,8 +1516,17 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
+ 	}
+ 	config_ = streams;
+ 
+-	for (const StreamConfiguration &cfg : config_)
+-		(isRaw(cfg.pixelFormat) ? raw : processed) = &cfg;
++	for (const StreamConfiguration &cfg : config_) {
++		if (isRaw(cfg.pixelFormat))
++			raw = &cfg;
++		else if (!processed)
++			processed = &cfg;
++		else
++			still = &cfg;
++	}
++	if (still && processed->size.width * processed->size.height >
++			     still->size.width * still->size.height)
++		std::swap(processed, still);
+ 
+ 	/* A mode the application asks for goes first, then the raw image */
+ 	if (sensorConfig) {
+@@ -1298,6 +1539,13 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
+ 		}
+ 	} else if (raw) {
+ 		mode_ = data_->findRawMode(raw->size);
++	} else if (still) {
++		/* The photos are made of the raw image, the largest one it takes */
++		mode_ = data_->findPreviewMode(processed->size);
++		if (!mode_)
++			mode_ = data_->findMode(still->size);
++		if (!mode_)
++			mode_ = data_->findRawMode(still->size);
+ 	} else {
+ 		mode_ = role_ == StreamRole::Viewfinder &&
+ 					data_->pipe()->ipeAvailable(*data_, ipa::vfe170::StreamUsePreview,
+@@ -1314,9 +1562,13 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
+ 		const bool rawStream = isRaw(cfg.pixelFormat);
+ 		if ((rawStream ? validateRaw(cfg) : validateProcessed(cfg)) == Adjusted)
+ 			status = Adjusted;
++		if (&cfg == still)
++			cfg.setStream(&data_->stillStream_);
+ 
+-		if (cfg.bufferCount < kMinBufferCount) {
+-			cfg.bufferCount = kMinBufferCount;
++		/* Photos come one at a time */
++		const unsigned int count = &cfg == still ? 1 : kMinBufferCount;
++		if (cfg.bufferCount < count) {
++			cfg.bufferCount = count;
+ 			status = Adjusted;
+ 		}
+ 
+@@ -1348,13 +1600,20 @@ PipelineHandlerCamss::generateConfiguration(Camera *camera, std::span<const Stre
+ 		return config;
+ 
+ 	const Size maxSize = data->maxProcessedSize();
+-	std::set<bool> used;
++	std::set<StreamRole> used;
++	const auto kind = [&](StreamRole role) {
++		return role == StreamRole::Raw ||
++				       (role == StreamRole::StillCapture && roles.size() == 2 &&
++					stillAvailable(*data))
++			       ? role
++			       : StreamRole::Viewfinder;
++	};
+ 
+ 	for (const StreamRole role : roles) {
+ 		std::map<PixelFormat, std::vector<SizeRange>> formats;
+ 
+-		if (!used.insert(role == StreamRole::Raw).second) {
+-			LOG(Camss, Debug) << "One processed and one raw stream at most";
++		if (!used.insert(kind(role)).second || used.size() > 2) {
++			LOG(Camss, Debug) << "No streams for these roles at once";
+ 			return nullptr;
+ 		}
+ 
+@@ -1377,7 +1636,9 @@ PipelineHandlerCamss::generateConfiguration(Camera *camera, std::span<const Stre
+ 		StreamConfiguration cfg{ StreamFormats{ formats } };
+ 		cfg.pixelFormat = kProcessedFormat;
+ 		cfg.bufferCount = kMinBufferCount;
+-		config->role_ = role;
++		/* A photo beside a viewfinder or a video does not change their tuning */
++		if (role != StreamRole::StillCapture || roles.size() == 1 || used.count(StreamRole::Raw))
++			config->role_ = role;
+ 
+ 		if (role == StreamRole::StillCapture) {
+ 			cfg.size = maxSize;
+@@ -1417,7 +1678,7 @@ int PipelineHandlerCamss::setupLinks(const CamssCameraData &data)
+ 		ret = link(data.csiphy_, 1, "msm_csid0", 0);
+ 	if (!ret)
+ 		ret = link("msm_csid0", kCsidPadPix, "msm_vfe0_pix", kIspPadSink);
+-	if (!ret && data.rawActive_)
++	if (!ret && (data.rawActive_ || data.stillActive_))
+ 		ret = link("msm_csid0", kCsidPadRaw, "msm_vfe0_rdi0", 0);
+ 	if (!ret)
+ 		ret = link("msm_vfe0_pix_params", 0, "msm_vfe0_pix", kIspPadParams);
+@@ -1434,7 +1695,7 @@ int PipelineHandlerCamss::setSinkFormats(const CamssCameraData &data,
+ 	std::vector<V4L2Subdevice *> subdevs{
+ 		csiphys_.at(data.csiphy_).get(), csid_.get(), isp_.get(),
+ 	};
+-	if (data.rawActive_)
++	if (data.rawActive_ || data.stillActive_)
+ 		subdevs.push_back(rawSubdev_.get());
+ 
+ 	for (V4L2Subdevice *subdev : subdevs) {
+@@ -1484,25 +1745,6 @@ bool PipelineHandlerCamss::setupPhase(const CamssCameraData::SensorMode &mode)
+ 	       capture.fourcc == V4L2PixelFormat(V4L2_META_FMT_GENERIC_CSI2_10);
+ }
+ 
+-int PipelineHandlerCamss::setVideoFormat(V4L2VideoDevice *video, const V4L2PixelFormat &fourcc,
+-					 const Size &size, unsigned int stride)
+-{
+-	V4L2DeviceFormat format;
+-	format.fourcc = fourcc;
+-	format.size = size;
+-	format.planesCount = 1;
+-	format.planes[0].bpl = stride;
+-
+-	int ret = video->setFormat(&format);
+-	if (ret)
+-		return ret;
+-
+-	return format.fourcc == fourcc && format.size == size &&
+-			       format.planes[0].bpl == stride
+-		       ? 0
+-		       : -EINVAL;
+-}
+-
+ /* The IPE takes the whole image in 10 bit, together with smaller copies of it */
+ bool PipelineHandlerCamss::setupIpe(const Size &input, const StreamConfiguration &output)
+ {
+@@ -1583,9 +1825,17 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
+ 
+ 	data->videoConfig_.reset();
+ 	data->rawConfig_.reset();
+-	for (const StreamConfiguration &cfg : *config)
+-		(cfg.stream() == &data->rawStream_ ? data->rawConfig_ : data->videoConfig_) = cfg;
++	data->stillConfig_.reset();
++	for (const StreamConfiguration &cfg : *config) {
++		if (cfg.stream() == &data->rawStream_)
++			data->rawConfig_ = cfg;
++		else if (cfg.stream() == &data->stillStream_)
++			data->stillConfig_ = cfg;
++		else
++			data->videoConfig_ = cfg;
++	}
+ 	data->videoActive_ = data->videoConfig_.has_value();
++	data->stillActive_ = data->stillConfig_.has_value();
+ 	data->rawActive_ = data->rawConfig_.has_value();
+ 	data->use_ = config->role_ == StreamRole::StillCapture	   ? ipa::vfe170::StreamUseStill
+ 		     : config->role_ == StreamRole::VideoRecording ? ipa::vfe170::StreamUseVideo
+@@ -1618,6 +1868,13 @@ bool PipelineHandlerCamss::ipeAvailable(const CamssCameraData &data, ipa::vfe170
+ 	return ipeInput_ && ipeErrors_ < kMaxIpeErrors && data.ipa_->usesIpe(use, size);
+ }
+ 
++/* Whether photos can be made while the processed images go on */
++bool PipelineHandlerCamss::stillAvailable(const CamssCameraData &data) const
++{
++	return stillProcessor_ &&
++	       ipeAvailable(data, ipa::vfe170::StreamUseStill, data.maxProcessedSize());
++}
++
+ /* The way of the images behind the sensor, and the IPA for it */
+ int PipelineHandlerCamss::configureImages(CamssCameraData *data, bool useIpe)
+ {
+@@ -1699,6 +1956,24 @@ int PipelineHandlerCamss::configureImages(CamssCameraData *data, bool useIpe)
+ 	/* The buffers of the application are not for the IPA */
+ 	configInfo.rawStride = raw ? 0 : rawStride(mode);
+ 
++	/* The BPS leaves the colours to the IPE, as the VFE has to do for the same settings */
++	const std::optional<StreamConfiguration> &still = data->stillConfig_;
++	data->stillReady_ = still && data->ipeActive_ &&
++			    !setVideoFormat(raw_.get(), raw_->toV4L2PixelFormat(mode.rawFormat),
++					    mode.format.size, configInfo.rawStride) &&
++			    stillProcessor_->configure(raw_->toV4L2PixelFormat(mode.rawFormat),
++						       mode.format.size, configInfo.rawStride,
++						       *still);
++	if (data->stillReady_) {
++		configInfo.still.input = mode.format.size;
++		configInfo.still.crop = mode.format.size.boundedToAspectRatio(still->size);
++		configInfo.still.output = still->size;
++		configInfo.still.rec709 = still->colorSpace->ycbcrEncoding ==
++					  ColorSpace::YcbcrEncoding::Rec709;
++		configInfo.still.limitedRange = still->colorSpace->range ==
++						ColorSpace::Range::Limited;
++	}
++
+ 	bool rawPhase = false;
+ 	ret = data->ipa_->configure(configInfo, &data->ipaControls_, &rawPhase);
+ 	if (ret) {
+@@ -1729,6 +2004,9 @@ int PipelineHandlerCamss::exportFrameBuffers(Camera *camera, Stream *stream,
+ 					     std::vector<std::unique_ptr<FrameBuffer>> *buffers)
+ {
+ 	const CamssCameraData *data = cameraData(camera);
++	if (stream == &data->stillStream_)
++		return stillProcessor_->exportBuffers(stream->configuration().bufferCount, buffers);
++
+ 	V4L2VideoDevice *video = stream == &data->rawStream_ ? raw_.get()
+ 				 : data->ipeActive_	     ? ipeOutput_.get()
+ 							     : image_.get();
+@@ -1747,7 +2025,15 @@ int PipelineHandlerCamss::allocateBuffers(CamssCameraData &data)
+ 		return ret;
+ 
+ 	if (data.phaseVideo_) {
+-		ret = data.phaseVideo_->allocateBuffers(kInternalBufferCount, &data.phaseBuffers_);
++		const bool forStills = data.stillReady_ && data.phaseVideo_ == raw_.get();
++		ret = data.phaseVideo_->allocateBuffers(forStills ? kRawBufferCount : kInternalBufferCount,
++							&data.phaseBuffers_);
++		if (ret < 0)
++			return ret;
++	}
++
++	if (data.stillReady_ && data.phaseVideo_ != raw_.get()) {
++		ret = raw_->allocateBuffers(kRawBufferCount, &data.rawBuffers_);
+ 		if (ret < 0)
+ 			return ret;
+ 	}
+@@ -1758,9 +2044,16 @@ int PipelineHandlerCamss::allocateBuffers(CamssCameraData &data)
+ 			return ret;
+ 	}
+ 
++	std::vector<const std::vector<std::unique_ptr<FrameBuffer>> *> all{
++		&data.paramsBuffers_, &data.statsBuffers_, &data.phaseBuffers_, &data.ipeParamsBuffers_
++	};
++	if (data.stillStarted_) {
++		all.push_back(&stillProcessor_->bpsParams());
++		all.push_back(&stillProcessor_->ipeParams());
++	}
++
+ 	std::vector<IPABuffer> ipaBuffers;
+-	for (const auto *buffers : { &data.paramsBuffers_, &data.statsBuffers_, &data.phaseBuffers_,
+-				     &data.ipeParamsBuffers_ }) {
++	for (const auto *buffers : all) {
+ 		for (const auto &buffer : *buffers) {
+ 			const unsigned int id = ipaBuffers.size() + 1;
+ 			const std::span<const FrameBuffer::Plane> planes = buffer->planes();
+@@ -1792,6 +2085,7 @@ void PipelineHandlerCamss::freeBuffers(CamssCameraData &data)
+ 	data.paramsBuffers_.clear();
+ 	data.statsBuffers_.clear();
+ 	data.phaseBuffers_.clear();
++	data.rawBuffers_.clear();
+ 	data.ipeParamsBuffers_.clear();
+ 
+ 	if (params_->releaseBuffers())
+@@ -1800,6 +2094,11 @@ void PipelineHandlerCamss::freeBuffers(CamssCameraData &data)
+ 		LOG(Camss, Error) << "Failed to release the statistics buffers";
+ 	if (data.phaseVideo_ && data.phaseVideo_->releaseBuffers())
+ 		LOG(Camss, Error) << "Failed to release the phase buffers";
++	if (data.stillReady_ && data.phaseVideo_ != raw_.get() && raw_->releaseBuffers())
++		LOG(Camss, Error) << "Failed to release the raw buffers";
++	if (data.stillStarted_)
++		stillProcessor_->release();
++	data.stillStarted_ = false;
+ 	if (data.ipeActive_ && ipeParams_->releaseBuffers())
+ 		LOG(Camss, Error) << "Failed to release the parameters buffers of the IPE";
+ }
+@@ -1874,6 +2173,11 @@ int PipelineHandlerCamss::startStreams(Camera *camera, const ControlList *contro
+ 		cleanup += [&]() { raw_->releaseBuffers(); };
+ 	}
+ 
++	/* Without the devices for them the photos fail, but nothing else */
++	data->stillStarted_ = data->stillReady_ &&
++			      !stillProcessor_->allocate(kRawBufferCount,
++							 data->stillStream_.configuration().bufferCount);
++
+ 	cleanup += [&]() { freeBuffers(*data); };
+ 	ret = allocateBuffers(*data);
+ 	if (ret)
+@@ -1921,6 +2225,8 @@ int PipelineHandlerCamss::startStreams(Camera *camera, const ControlList *contro
+ 			for (V4L2VideoDevice *node : ipeNodes())
+ 				node->streamOff();
+ 		}
++		if (data->stillStarted_)
++			stillProcessor_->stop();
+ 	};
+ 
+ 	/* The IPE starts first, its firmware takes a moment */
+@@ -1937,6 +2243,17 @@ int PipelineHandlerCamss::startStreams(Camera *camera, const ControlList *contro
+ 		}
+ 	}
+ 
++	if (data->stillStarted_ && stillProcessor_->start()) {
++		LOG(Camss, Error) << "Failed to start the devices for photos";
++		stillProcessor_->release();
++		data->stillStarted_ = false;
++	}
++	for (const auto &buffer : data->rawBuffers_) {
++		ret = raw_->queueBuffer(buffer.get());
++		if (ret)
++			return ret;
++	}
++
+ 	params->_d()->metadata().planes()[0].bytesused = result.paramsBytes;
+ 	ret = params_->queueBuffer(params);
+ 	if (ret)
+@@ -1978,7 +2295,7 @@ int PipelineHandlerCamss::startStreams(Camera *camera, const ControlList *contro
+ 				return ret;
+ 		}
+ 	}
+-	if (data->rawActive_ || data->phaseVideo_ == raw_.get())
++	if (data->rawActive_ || data->stillReady_ || data->phaseVideo_ == raw_.get())
+ 		nodes.push_back(raw_.get());
+ 	nodes.push_back(image_.get());
+ 	for (V4L2VideoDevice *node : nodes) {
+@@ -2003,7 +2320,7 @@ void PipelineHandlerCamss::stopDevice(Camera *camera)
+ 	data->flash_->turnOff();
+ 
+ 	image_->streamOff();
+-	if (data->rawActive_)
++	if (data->rawActive_ || data->stillReady_)
+ 		raw_->streamOff();
+ 	if (data->phaseVideo_)
+ 		data->phaseVideo_->streamOff();
+@@ -2013,6 +2330,8 @@ void PipelineHandlerCamss::stopDevice(Camera *camera)
+ 		for (V4L2VideoDevice *node : ipeNodes())
+ 			node->streamOff();
+ 	}
++	if (data->stillStarted_)
++		stillProcessor_->stop();
+ 
+ 	data->ipa_->stop();
+ 	data->cancelRequests();
+@@ -2037,6 +2356,9 @@ int PipelineHandlerCamss::queueRequestDevice(Camera *camera, Request *request)
+ 	data->pending_.push_back(pending);
+ 
+ 	for (const auto &[stream, buffer] : request->buffers()) {
++		if (stream == &data->stillStream_)
++			continue;
++
+ 		/* The one for the IPE follows when there is an image for it */
+ 		if (data->ipeActive_ && stream == &data->videoStream_)
+ 			continue;
+@@ -2049,6 +2371,12 @@ int PipelineHandlerCamss::queueRequestDevice(Camera *camera, Request *request)
+ 		}
+ 	}
+ 
++	FrameBuffer *still = request->findBuffer(&data->stillStream_);
++	if (still && data->queueStill(&data->pending_.back(), still)) {
++		still->_d()->metadata().status = FrameMetadata::FrameError;
++		completeBuffer(request, still);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -2096,6 +2424,8 @@ void PipelineHandlerCamss::rawReady(FrameBuffer *buffer)
+ 	CamssCameraData *data = cameraData(activeCamera_);
+ 	if (data->phaseVideo_ == raw_.get())
+ 		data->phaseReady(buffer);
++	else if (data->stillReady_)
++		data->rawFrameReady(buffer);
+ 	else
+ 		data->imageReady(buffer);
+ }
+@@ -2118,6 +2448,33 @@ void PipelineHandlerCamss::phaseReady(FrameBuffer *buffer)
+ 		cameraData(activeCamera_)->phaseReady(buffer);
+ }
+ 
++void PipelineHandlerCamss::bpsParamsNeeded(unsigned int still, unsigned int index,
++					   uint32_t bufferId)
++{
++	if (activeCamera_)
++		cameraData(activeCamera_)->ipa_->computeBpsParams(still, index, bufferId);
++}
++
++void PipelineHandlerCamss::stillParamsNeeded(unsigned int still, unsigned int pass,
++					     uint32_t bufferId)
++{
++	if (activeCamera_)
++		cameraData(activeCamera_)->ipa_->computeStillParams(still, pass, bufferId);
++}
++
++void PipelineHandlerCamss::rawDone(FrameBuffer *buffer)
++{
++	if (activeCamera_)
++		cameraData(activeCamera_)->releaseRaw(buffer);
++}
++
++void PipelineHandlerCamss::photoDone(unsigned int still, FrameBuffer *output,
++				     FrameMetadata::Status status)
++{
++	if (activeCamera_)
++		cameraData(activeCamera_)->stillDone(still, output, status);
++}
++
+ /* -----------------------------------------------------------------------------
+  * Match
+  */
+@@ -2149,7 +2506,7 @@ int PipelineHandlerCamss::createCamera(MediaEntity *sensor)
+ 	if (ret)
+ 		return ret;
+ 
+-	std::set<Stream *> streams{ &data->videoStream_, &data->rawStream_ };
++	std::set<Stream *> streams{ &data->videoStream_, &data->rawStream_, &data->stillStream_ };
+ 	const std::string id = data->sensor_->id();
+ 	registerCamera(Camera::create(std::move(data), id, streams));
+ 
+@@ -2240,6 +2597,14 @@ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
+ 	if (!matchIpe(enumerator))
+ 		LOG(Camss, Info) << "No image processing engine, the ISP makes the images alone";
+ 
++	stillProcessor_ = StillProcessor::create(this, enumerator);
++	if (stillProcessor_) {
++		stillProcessor_->bpsParamsNeeded.connect(this, &PipelineHandlerCamss::bpsParamsNeeded);
++		stillProcessor_->ipeParamsNeeded.connect(this, &PipelineHandlerCamss::stillParamsNeeded);
++		stillProcessor_->rawDone.connect(this, &PipelineHandlerCamss::rawDone);
++		stillProcessor_->photoDone.connect(this, &PipelineHandlerCamss::photoDone);
++	}
++
+ 	bool registered = false;
+ 	for (MediaEntity *entity : media_->locateEntities(MEDIA_ENT_F_CAM_SENSOR)) {
+ 		if (!createCamera(entity))
+diff --git a/src/libcamera/pipeline/camss/meson.build b/src/libcamera/pipeline/camss/meson.build
+index 06c7781..58bc9db 100644
+--- a/src/libcamera/pipeline/camss/meson.build
++++ b/src/libcamera/pipeline/camss/meson.build
+@@ -3,4 +3,5 @@
+ libcamera_internal_sources += files([
+     'camss.cpp',
+     'frame_flash.cpp',
++    'still_processor.cpp',
+ ])
+diff --git a/src/libcamera/pipeline/camss/still_processor.cpp b/src/libcamera/pipeline/camss/still_processor.cpp
+new file mode 100644
+index 0000000..36f3ac2
+--- /dev/null
++++ b/src/libcamera/pipeline/camss/still_processor.cpp
+@@ -0,0 +1,443 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Photos out of raw images, by the BPS and the IPE of the SDM845
++ *
++ * The BPS turns each raw image into a YCbCr one with 10 bit and smaller copies
++ * of it, which the second context of the IPE makes the photo of. The first one
++ * works for the viewfinder meanwhile.
++ *
++ * Input, output and parameters of a device make a job in the order they are
++ * queued in.
++ */
++
++#include "still_processor.h"
++
++#include <algorithm>
++
++#include <linux/videodev2.h>
++
++#include <libcamera/base/log.h>
++#include <libcamera/base/utils.h>
++
++#include "libcamera/internal/device_enumerator.h"
++#include "libcamera/internal/framebuffer.h"
++#include "libcamera/internal/media_device.h"
++#include "libcamera/internal/pipeline_handler.h"
++
++namespace libcamera {
++
++LOG_DECLARE_CATEGORY(Camss)
++
++namespace {
++
++/* Images between the BPS and the IPE, of about 1.5 times the size in 16 bit */
++constexpr unsigned int kImageCount = 2;
++constexpr unsigned int kParamsCount = 2;
++constexpr unsigned int kStrideAlignment = 128;
++
++} /* namespace */
++
++int setVideoFormat(V4L2VideoDevice *video, const V4L2PixelFormat &fourcc,
++		   const Size &size, unsigned int stride)
++{
++	V4L2DeviceFormat format;
++	format.fourcc = fourcc;
++	format.size = size;
++	format.planesCount = 1;
++	format.planes[0].bpl = stride;
++
++	int ret = video->setFormat(&format);
++	if (ret)
++		return ret;
++
++	return format.fourcc == fourcc && format.size == size &&
++			       format.planes[0].bpl == stride
++		       ? 0
++		       : -EINVAL;
++}
++
++StillProcessor::StillProcessor(std::shared_ptr<MediaDevice> bps, std::shared_ptr<MediaDevice> ipe)
++	: bpsMedia_(std::move(bps)), ipeMedia_(std::move(ipe))
++{
++}
++
++StillProcessor::~StillProcessor() = default;
++
++/* Null when the drivers do not have what it takes */
++std::unique_ptr<StillProcessor> StillProcessor::create(PipelineHandler *pipe,
++						       DeviceEnumerator *enumerator)
++{
++	DeviceMatch bpsMatch("qcom-bps");
++	bpsMatch.add("qcom-bps-input");
++	bpsMatch.add("qcom-bps-output");
++	bpsMatch.add("qcom-bps-params");
++	DeviceMatch ipeMatch("qcom-ipe-offline");
++	ipeMatch.add("qcom-ipe-offline-input");
++	ipeMatch.add("qcom-ipe-offline-output0");
++	ipeMatch.add("qcom-ipe-offline-params");
++
++	std::shared_ptr<MediaDevice> bps = pipe->acquireMediaDevice(enumerator, bpsMatch);
++	if (!bps)
++		return nullptr;
++	std::shared_ptr<MediaDevice> ipe = pipe->acquireMediaDevice(enumerator, ipeMatch);
++	if (!ipe)
++		return nullptr;
++
++	std::unique_ptr<StillProcessor> processor(new StillProcessor(std::move(bps), std::move(ipe)));
++	return processor->open() ? std::move(processor) : nullptr;
++}
++
++std::vector<V4L2VideoDevice *> StillProcessor::nodes() const
++{
++	return { bpsParams_.get(), bpsInput_.get(), bpsOutput_.get(),
++		 ipeParams_.get(), ipeInput_.get(), ipeOutput_.get() };
++}
++
++bool StillProcessor::open()
++{
++	bpsInput_ = V4L2VideoDevice::fromEntityName(bpsMedia_.get(), "qcom-bps-input");
++	bpsOutput_ = V4L2VideoDevice::fromEntityName(bpsMedia_.get(), "qcom-bps-output");
++	bpsParams_ = V4L2VideoDevice::fromEntityName(bpsMedia_.get(), "qcom-bps-params");
++	ipeInput_ = V4L2VideoDevice::fromEntityName(ipeMedia_.get(), "qcom-ipe-offline-input");
++	ipeOutput_ = V4L2VideoDevice::fromEntityName(ipeMedia_.get(), "qcom-ipe-offline-output0");
++	ipeParams_ = V4L2VideoDevice::fromEntityName(ipeMedia_.get(), "qcom-ipe-offline-params");
++	for (V4L2VideoDevice *node : nodes()) {
++		if (!node || node->open() < 0)
++			return false;
++	}
++
++	bpsInput_->bufferReady.connect(this, &StillProcessor::bpsInputReady);
++	bpsOutput_->bufferReady.connect(this, &StillProcessor::bpsOutputReady);
++	bpsParams_->bufferReady.connect(this, &StillProcessor::bpsParamsReady);
++	ipeInput_->bufferReady.connect(this, &StillProcessor::ipeInputReady);
++	ipeOutput_->bufferReady.connect(this, &StillProcessor::ipeOutputReady);
++	ipeParams_->bufferReady.connect(this, &StillProcessor::ipeParamsReady);
++
++	return true;
++}
++
++bool StillProcessor::configure(const V4L2PixelFormat &raw, const Size &size, unsigned int stride,
++			       const StreamConfiguration &output)
++{
++	const V4L2PixelFormat fourcc(V4L2_PIX_FMT_QCOM_P010_DS64);
++	const unsigned int imageStride = utils::alignUp(size.width * 2, kStrideAlignment);
++
++	if (setVideoFormat(bpsInput_.get(), raw, size, stride) ||
++	    setVideoFormat(bpsOutput_.get(), fourcc, size, imageStride) ||
++	    setVideoFormat(ipeInput_.get(), fourcc, size, imageStride) ||
++	    setVideoFormat(ipeOutput_.get(), ipeOutput_->toV4L2PixelFormat(output.pixelFormat),
++			   output.size, output.stride)) {
++		LOG(Camss, Warning)
++			<< "No photos of " << output.size << " out of raw images of " << size;
++		return false;
++	}
++
++	return true;
++}
++
++int StillProcessor::exportBuffers(unsigned int count,
++				  std::vector<std::unique_ptr<FrameBuffer>> *buffers)
++{
++	return ipeOutput_->exportBuffers(count, buffers);
++}
++
++int StillProcessor::allocate(unsigned int rawCount, unsigned int outputCount)
++{
++	int ret = bpsInput_->importBuffers(rawCount);
++	if (ret >= 0)
++		ret = bpsOutput_->allocateBuffers(kImageCount, &images_);
++	if (ret >= 0)
++		ret = bpsParams_->allocateBuffers(kParamsCount, &bpsParamsBuffers_);
++	if (ret >= 0)
++		ret = ipeInput_->importBuffers(kImageCount);
++	if (ret >= 0)
++		ret = ipeOutput_->importBuffers(outputCount);
++	if (ret >= 0)
++		ret = ipeParams_->allocateBuffers(kParamsCount, &ipeParamsBuffers_);
++	if (ret < 0) {
++		release();
++		return ret;
++	}
++
++	for (const auto &buffer : images_)
++		freeImages_.push(buffer.get());
++	for (const auto &buffer : bpsParamsBuffers_)
++		freeBpsParams_.push(buffer.get());
++	for (const auto &buffer : ipeParamsBuffers_)
++		freeIpeParams_.push(buffer.get());
++
++	return 0;
++}
++
++int StillProcessor::start()
++{
++	stopped_ = false;
++	running_ = true;
++
++	for (V4L2VideoDevice *node : nodes()) {
++		int ret = node->streamOn();
++		if (ret) {
++			stop();
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++/* What is not done yet does not come back, not even with an error */
++void StillProcessor::stop()
++{
++	running_ = false;
++	for (V4L2VideoDevice *node : nodes())
++		node->streamOff();
++
++	jobs_.clear();
++	bpsJobs_.clear();
++	ipeJobs_.clear();
++	developing_.clear();
++	finishing_.clear();
++}
++
++void StillProcessor::release()
++{
++	freeImages_ = {};
++	freeBpsParams_ = {};
++	freeIpeParams_ = {};
++	images_.clear();
++	bpsParamsBuffers_.clear();
++	ipeParamsBuffers_.clear();
++	for (V4L2VideoDevice *node : nodes())
++		node->releaseBuffers();
++}
++
++StillProcessor::Job *StillProcessor::findJob(unsigned int id)
++{
++	const auto job = std::find_if(jobs_.begin(), jobs_.end(),
++				      [&](const Job &j) { return j.photo.id == id; });
++	return job == jobs_.end() ? nullptr : &*job;
++}
++
++void StillProcessor::process(const Photo &photo)
++{
++	Job job;
++	job.photo = photo;
++	job.images.resize(photo.raws.size());
++	jobs_.push_back(std::move(job));
++
++	if (!running_ || stopped_)
++		fail(&jobs_.back());
++	else
++		schedule();
++}
++
++/* The next raw image and the next photo start as soon as there are buffers */
++void StillProcessor::schedule()
++{
++	if (!running_ || stopped_)
++		return;
++
++	for (Job &job : jobs_) {
++		while (!job.failed && job.begun < job.photo.raws.size()) {
++			if (freeImages_.empty() || freeBpsParams_.empty())
++				break;
++
++			FrameBuffer *params = freeBpsParams_.front();
++			freeBpsParams_.pop();
++			bpsJobs_[params->cookie()] = { job.photo.id, job.begun, freeImages_.front() };
++			freeImages_.pop();
++			bpsParamsNeeded.emit(job.photo.id, job.begun++, params->cookie());
++		}
++
++		/* The images of a photo must not wait for the ones of the next */
++		if (!job.failed && job.begun < job.photo.raws.size())
++			break;
++	}
++
++	for (Job &job : jobs_) {
++		if (job.failed || job.finishing || job.developed < job.photo.raws.size())
++			continue;
++		if (freeIpeParams_.empty())
++			break;
++
++		FrameBuffer *params = freeIpeParams_.front();
++		freeIpeParams_.pop();
++		job.finishing = true;
++		ipeJobs_[params->cookie()] = job.photo.id;
++		ipeParamsNeeded.emit(job.photo.id, 0, params->cookie());
++	}
++}
++
++void StillProcessor::bpsParamsComputed(uint32_t bufferId, uint32_t bytesused)
++{
++	const auto entry = bpsJobs_.extract(bufferId);
++	if (!running_ || entry.empty())
++		return;
++
++	const Raw raw = entry.mapped();
++	const auto params = std::find_if(bpsParamsBuffers_.begin(), bpsParamsBuffers_.end(),
++					 [&](const auto &b) { return b->cookie() == bufferId; });
++	Job *job = findJob(raw.id);
++	if (!job || job->failed || stopped_) {
++		freeBpsParams_.push(params->get());
++		freeImages_.push(raw.image);
++		if (job && !job->failed)
++			fail(job);
++		schedule();
++		return;
++	}
++
++	(*params)->_d()->metadata().planes()[0].bytesused = bytesused;
++	FrameBuffer *&input = job->photo.raws[raw.index];
++	bool failed = bpsParams_->queueBuffer(params->get()) || bpsInput_->queueBuffer(input);
++	/* The image is not free until the device gives it back */
++	if (!failed)
++		input = nullptr;
++	if (failed || bpsOutput_->queueBuffer(raw.image)) {
++		stopFailed();
++		return;
++	}
++
++	developing_[raw.image] = raw;
++}
++
++void StillProcessor::ipeParamsComputed(uint32_t bufferId, uint32_t bytesused)
++{
++	const auto entry = ipeJobs_.extract(bufferId);
++	if (!running_ || entry.empty())
++		return;
++
++	const auto params = std::find_if(ipeParamsBuffers_.begin(), ipeParamsBuffers_.end(),
++					 [&](const auto &b) { return b->cookie() == bufferId; });
++	Job *job = findJob(entry.mapped());
++	if (!job || job->failed || stopped_) {
++		freeIpeParams_.push(params->get());
++		if (job && !job->failed)
++			fail(job);
++		schedule();
++		return;
++	}
++
++	(*params)->_d()->metadata().planes()[0].bytesused = bytesused;
++	if (ipeParams_->queueBuffer(params->get()) || ipeInput_->queueBuffer(job->images[0]) ||
++	    ipeOutput_->queueBuffer(job->photo.output)) {
++		stopFailed();
++		return;
++	}
++
++	job->images[0] = nullptr;
++	finishing_[job->photo.output] = job->photo.id;
++}
++
++/*
++ * The buffers a device has got already would go with the wrong ones of the next
++ * job. All photos that are not at the IPE yet fail.
++ */
++void StillProcessor::stopFailed()
++{
++	LOG(Camss, Error) << "Failed to queue a buffer for a photo";
++	stopped_ = true;
++
++	std::vector<unsigned int> ids;
++	for (const Job &job : jobs_) {
++		if (!finishing_.count(job.photo.output))
++			ids.push_back(job.photo.id);
++	}
++	for (unsigned int id : ids) {
++		if (Job *job = findJob(id))
++			fail(job);
++	}
++}
++
++/* End a photo that is not at the IPE. The BPS may still work for it. */
++void StillProcessor::fail(Job *job)
++{
++	job->failed = true;
++	for (FrameBuffer *raw : job->photo.raws) {
++		if (raw)
++			rawDone.emit(raw);
++	}
++	finish(job->photo.id, FrameMetadata::FrameError);
++}
++
++void StillProcessor::finish(unsigned int id, FrameMetadata::Status status)
++{
++	const auto job = std::find_if(jobs_.begin(), jobs_.end(),
++				      [&](const Job &j) { return j.photo.id == id; });
++	if (job == jobs_.end())
++		return;
++
++	for (FrameBuffer *image : job->images) {
++		if (image)
++			freeImages_.push(image);
++	}
++	FrameBuffer *output = job->photo.output;
++	jobs_.erase(job);
++	photoDone.emit(id, output, status);
++}
++
++void StillProcessor::bpsInputReady(FrameBuffer *buffer)
++{
++	if (running_)
++		rawDone.emit(buffer);
++}
++
++void StillProcessor::bpsOutputReady(FrameBuffer *buffer)
++{
++	const auto entry = developing_.extract(buffer);
++	if (!running_ || entry.empty())
++		return;
++
++	const Raw &raw = entry.mapped();
++	Job *job = findJob(raw.id);
++	if (!job) {
++		freeImages_.push(buffer);
++	} else if (buffer->metadata().status != FrameMetadata::FrameSuccess) {
++		freeImages_.push(buffer);
++		fail(job);
++	} else {
++		job->images[raw.index] = buffer;
++		job->developed++;
++	}
++
++	schedule();
++}
++
++void StillProcessor::bpsParamsReady(FrameBuffer *buffer)
++{
++	if (!running_)
++		return;
++
++	freeBpsParams_.push(buffer);
++	schedule();
++}
++
++void StillProcessor::ipeInputReady(FrameBuffer *buffer)
++{
++	if (!running_)
++		return;
++
++	freeImages_.push(buffer);
++	schedule();
++}
++
++void StillProcessor::ipeOutputReady(FrameBuffer *buffer)
++{
++	const auto entry = finishing_.extract(buffer);
++	if (!running_ || entry.empty())
++		return;
++
++	finish(entry.mapped(), buffer->metadata().status);
++	schedule();
++}
++
++void StillProcessor::ipeParamsReady(FrameBuffer *buffer)
++{
++	if (!running_)
++		return;
++
++	freeIpeParams_.push(buffer);
++	schedule();
++}
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/pipeline/camss/still_processor.h b/src/libcamera/pipeline/camss/still_processor.h
+new file mode 100644
+index 0000000..f65c33e
+--- /dev/null
++++ b/src/libcamera/pipeline/camss/still_processor.h
+@@ -0,0 +1,133 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Photos out of raw images, by the BPS and the IPE of the SDM845
++ */
++
++#pragma once
++
++#include <deque>
++#include <map>
++#include <memory>
++#include <queue>
++#include <stdint.h>
++#include <vector>
++
++#include <libcamera/base/object.h>
++#include <libcamera/base/signal.h>
++
++#include <libcamera/framebuffer.h>
++#include <libcamera/geometry.h>
++#include <libcamera/stream.h>
++
++#include "libcamera/internal/v4l2_videodevice.h"
++
++namespace libcamera {
++
++class DeviceEnumerator;
++class MediaDevice;
++class PipelineHandler;
++
++/* Set a format that has to be taken as it is */
++int setVideoFormat(V4L2VideoDevice *video, const V4L2PixelFormat &fourcc,
++		   const Size &size, unsigned int stride);
++
++class StillProcessor : public Object
++{
++public:
++	/* A number of raw images that make a photo */
++	struct Photo {
++		unsigned int id;
++		std::vector<FrameBuffer *> raws;
++		FrameBuffer *output;
++	};
++
++	static std::unique_ptr<StillProcessor> create(PipelineHandler *pipe,
++						      DeviceEnumerator *enumerator);
++	~StillProcessor();
++
++	bool configure(const V4L2PixelFormat &raw, const Size &size, unsigned int stride,
++		       const StreamConfiguration &output);
++	int exportBuffers(unsigned int count, std::vector<std::unique_ptr<FrameBuffer>> *buffers);
++
++	int allocate(unsigned int rawCount, unsigned int outputCount);
++	int start();
++	void stop();
++	void release();
++
++	/* The parameter buffers for the IPA, their cookies tell them apart */
++	const std::vector<std::unique_ptr<FrameBuffer>> &bpsParams() const { return bpsParamsBuffers_; }
++	const std::vector<std::unique_ptr<FrameBuffer>> &ipeParams() const { return ipeParamsBuffers_; }
++
++	void process(const Photo &photo);
++	void bpsParamsComputed(uint32_t bufferId, uint32_t bytesused);
++	void ipeParamsComputed(uint32_t bufferId, uint32_t bytesused);
++
++	/* The parameters for an image of a photo, and for the photo */
++	Signal<unsigned int, unsigned int, uint32_t> bpsParamsNeeded;
++	Signal<unsigned int, unsigned int, uint32_t> ipeParamsNeeded;
++	Signal<FrameBuffer *> rawDone;
++	Signal<unsigned int, FrameBuffer *, FrameMetadata::Status> photoDone;
++
++private:
++	struct Job {
++		Photo photo;
++		/* The images of the BPS, in the order of the raw ones */
++		std::vector<FrameBuffer *> images;
++		/* Raw images the parameters have been asked for */
++		unsigned int begun = 0;
++		unsigned int developed = 0;
++		bool failed = false;
++		bool finishing = false;
++	};
++	struct Raw {
++		unsigned int id;
++		unsigned int index;
++		FrameBuffer *image;
++	};
++
++	StillProcessor(std::shared_ptr<MediaDevice> bps, std::shared_ptr<MediaDevice> ipe);
++	bool open();
++	std::vector<V4L2VideoDevice *> nodes() const;
++
++	Job *findJob(unsigned int id);
++	void schedule();
++	void fail(Job *job);
++	void finish(unsigned int id, FrameMetadata::Status status);
++	void stopFailed();
++
++	void bpsInputReady(FrameBuffer *buffer);
++	void bpsOutputReady(FrameBuffer *buffer);
++	void bpsParamsReady(FrameBuffer *buffer);
++	void ipeInputReady(FrameBuffer *buffer);
++	void ipeOutputReady(FrameBuffer *buffer);
++	void ipeParamsReady(FrameBuffer *buffer);
++
++	std::shared_ptr<MediaDevice> bpsMedia_;
++	std::shared_ptr<MediaDevice> ipeMedia_;
++	std::unique_ptr<V4L2VideoDevice> bpsInput_;
++	std::unique_ptr<V4L2VideoDevice> bpsOutput_;
++	std::unique_ptr<V4L2VideoDevice> bpsParams_;
++	std::unique_ptr<V4L2VideoDevice> ipeInput_;
++	std::unique_ptr<V4L2VideoDevice> ipeOutput_;
++	std::unique_ptr<V4L2VideoDevice> ipeParams_;
++
++	std::vector<std::unique_ptr<FrameBuffer>> images_;
++	std::vector<std::unique_ptr<FrameBuffer>> bpsParamsBuffers_;
++	std::vector<std::unique_ptr<FrameBuffer>> ipeParamsBuffers_;
++	std::queue<FrameBuffer *> freeImages_;
++	std::queue<FrameBuffer *> freeBpsParams_;
++	std::queue<FrameBuffer *> freeIpeParams_;
++
++	std::deque<Job> jobs_;
++	/* What the parameters belong to that the IPA computes */
++	std::map<uint32_t, Raw> bpsJobs_;
++	std::map<uint32_t, unsigned int> ipeJobs_;
++	/* What is with the hardware, by the output */
++	std::map<FrameBuffer *, Raw> developing_;
++	std::map<FrameBuffer *, unsigned int> finishing_;
++	bool running_ = false;
++	/* A device did not take a buffer, the rest of the session goes without it */
++	bool stopped_ = false;
++};
++
++} /* namespace libcamera */
+diff --git a/test/vfe170/compression.cpp b/test/vfe170/compression.cpp
+index 428ed94..a93cb72 100644
+--- a/test/vfe170/compression.cpp
++++ b/test/vfe170/compression.cpp
+@@ -159,6 +159,25 @@ protected:
+ 		CHECK(std::abs(session(*alone, StreamUsePreview) / normal - 1) < 0.04);
+ 		CHECK(!alone->ipeActive && gain(*alone) == 1.0);
+ 
++		/* A photo beside the preview gets all blocks and changes nothing for that */
++		CHECK(!both->configure(StreamUsePreview, { 1296, 970 }) && !both->start());
++		for (unsigned int i = 0; i < 60; i++)
++			both->run();
++		const Isp::Blocks first = both->image();
++		CHECK(first.size() > 6 && both->image().empty());
++		const Isp::Blocks photo = both->photo();
++		for (const auto &[type, block] : first)
++			CHECK(photo.count(type));
++		/* This tuning reduces the noise in the preview only */
++		const auto off = [](const Isp::Blocks &blocks) {
++			const auto &block = blocks.at(IPE170_PARAMS_NOISE_REDUCTION);
++			return !!(reinterpret_cast<const struct v4l2_isp_block_header *>(block.data())->flags &
++				  V4L2_ISP_PARAMS_FL_BLOCK_DISABLE);
++		};
++		CHECK(!off(first) && off(photo));
++		CHECK(both->image().empty());
++		both->stop();
++
+ 		/* A curve for all of it needs no IPE */
+ 		const auto whole = open(tuning(true, "1"), false);
+ 		CHECK(whole);
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index c8b48d6..ebd1d17 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -15,6 +15,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include <linux/media/qcom/ipe170-config.h>
+ #include <linux/media/qcom/vfe170-config.h>
+ #include <linux/v4l2-controls.h>
+ 
+@@ -38,6 +39,7 @@ public:
+ 	static constexpr uint32_t kParamsId = 1;
+ 	static constexpr uint32_t kStatsId = 2;
+ 	static constexpr uint32_t kPhaseId = 3;
++	static constexpr uint32_t kIpeId = 4;
+ 	static constexpr unsigned int kDelay = 2;
+ 	/* 14 bit */
+ 	static constexpr double kBlack = 1024.0;
+@@ -74,6 +76,8 @@ public:
+ 		ipa_->setFlash.connect(this, &Isp::setFlash);
+ 		ipa_->paramsComputed.connect(this, &Isp::paramsComputed);
+ 		ipa_->statsProcessed.connect(this, &Isp::statsProcessed);
++		ipa_->ipeParamsComputed.connect(this, &Isp::ipeParamsComputed);
++		ipa_->stillParamsComputed.connect(this, &Isp::ipeParamsComputed);
+ 	}
+ 
+ 	int init()
+@@ -84,6 +88,7 @@ public:
+ 		addBuffer(kStatsId, sizeof(struct v4l2_isp_params_buffer) + VFE170_STATS_MAX_SIZE);
+ 
+ 		addBuffer(kPhaseId, 2 * 3240);
++		addBuffer(kIpeId, sizeof(struct v4l2_isp_params_buffer) + IPE170_PARAMS_MAX_SIZE);
+ 
+ 		std::vector<IPABuffer> buffers;
+ 		for (const auto &[id, buffer] : buffers_)
+@@ -103,8 +108,10 @@ public:
+ 		config.sensorControls = sensorControls();
+ 		config.use = use;
+ 		ipeActive = hasIpe && ipa_->usesIpe(use, size);
+-		if (ipeActive)
++		if (ipeActive) {
+ 			config.ipeInput = config.ipeCrop = config.ipeOutput = size;
++			config.still = { size, size, size, false, false };
++		}
+ 		bool rawPhase;
+ 		return ipa_->configure(config, &controls, &rawPhase);
+ 	}
+@@ -136,6 +143,25 @@ public:
+ 
+ 	void queue(const libcamera::ControlList &request) { ipa_->queueRequest(request); }
+ 
++	using Blocks = std::map<uint16_t, std::vector<uint8_t>>;
++
++	/* The parameters of the IPE for the image of the last frame */
++	const Blocks &image()
++	{
++		ipa_->computeIpeParams(frame - 1, kIpeId, {});
++		return ipeBlocks_;
++	}
++
++	/* The ones for a photo of it */
++	const Blocks &photo()
++	{
++		ipa_->planStill(1);
++		ipa_->addStillFrame(1, frame - 1, {});
++		ipa_->computeStillParams(1, 0, kIpeId);
++		ipa_->endStill(1);
++		return ipeBlocks_;
++	}
++
+ 	/* Expose and process a frame */
+ 	const libcamera::ControlList &run()
+ 	{
+@@ -333,14 +359,25 @@ private:
+ 
+ 	void applyParams(uint32_t bytes)
+ 	{
+-		const auto *buffer = reinterpret_cast<const struct v4l2_isp_params_buffer *>(data(kParamsId));
+ 		if (bytes)
+ 			paramsBuffers++;
++		readBlocks(kParamsId, bytes, &blocks);
++	}
++
++	void ipeParamsComputed(uint32_t id, uint32_t bytes)
++	{
++		ipeBlocks_.clear();
++		readBlocks(id, bytes, &ipeBlocks_);
++	}
++
++	void readBlocks(uint32_t id, uint32_t bytes, Blocks *result)
++	{
++		const auto *buffer = reinterpret_cast<const struct v4l2_isp_params_buffer *>(data(id));
+ 		for (size_t offset = 0; bytes && offset < buffer->data_size;) {
+ 			struct v4l2_isp_block_header header;
+ 			memcpy(&header, buffer->data + offset, sizeof(header));
+-			blocks[header.type].assign(buffer->data + offset,
+-						   buffer->data + offset + header.size);
++			(*result)[header.type].assign(buffer->data + offset,
++						      buffer->data + offset + header.size);
+ 			offset += header.size;
+ 		}
+ 	}
+@@ -521,6 +558,7 @@ private:
+ 	libcamera::ControlIdMap idMap_;
+ 	std::map<uint32_t, std::unique_ptr<libcamera::FrameBuffer>> buffers_;
+ 	std::map<uint32_t, libcamera::MappedFrameBuffer> maps_;
++	Blocks ipeBlocks_;
+ 	Settings current_;
+ 	std::map<uint32_t, Settings> settings_;
+ 

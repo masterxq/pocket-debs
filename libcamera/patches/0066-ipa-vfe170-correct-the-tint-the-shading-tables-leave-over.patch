@@ -1,0 +1,716 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Correct the tint the shading tables leave over
+Description:
+ The lens shading tables are made for a few kinds of light, with others the
+ corners of the image get a tint. Estimate it from the statistics of the
+ white balance: the colour of the scene changes at edges, the tint changes
+ everywhere a bit and the same around the centre. Correct it together with
+ the shading, and keep what was corrected with each frame.
+ .
+ "tintless" in the tuning of LensShading turns this on.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/src/ipa/vfe170/algorithms/lens_shading.cpp b/src/ipa/vfe170/algorithms/lens_shading.cpp
+index 85e73a5..809c35f 100644
+--- a/src/ipa/vfe170/algorithms/lens_shading.cpp
++++ b/src/ipa/vfe170/algorithms/lens_shading.cpp
+@@ -30,6 +30,9 @@ namespace ipa::vfe170::algorithms {
+  * "reference" and "module" are pictures of a plain surface, taken with the
+  * module the tables belong to and the one in use, in the format of the tables.
+  * The gains are multiplied by the ratio of the reference to the module.
++ *
++ * With "tintless" the tint that is left over is estimated from the images and
++ * corrected as well, see Tintless.
+  */
+ 
+ namespace {
+@@ -37,6 +40,9 @@ namespace {
+ constexpr double kMinGain = 1.0;
+ constexpr double kMaxGain = 7.9;
+ 
++/* The light changes slowly, an estimate every few frames is enough */
++constexpr unsigned int kTintInterval = 4;
++
+ unsigned int divRoundUp(unsigned int a, unsigned int b)
+ {
+ 	return (a + b - 1) / b;
+@@ -191,6 +197,9 @@ int LensShading::init([[maybe_unused]] IPAContext &context, const ValueNode &tun
+ 		return -EINVAL;
+ 	}
+ 
++	if (tuningData["tintless"].get<bool>(false))
++		tintless_.emplace();
++
+ 	if (tuningData.contains("module")) {
+ 		Table module, reference;
+ 		if (!parseTable(tuningData["module"], &module) ||
+@@ -227,6 +236,9 @@ int LensShading::configure(IPAContext &context,
+ 	const Rectangle &crop = context.sensorInfo.analogCrop;
+ 
+ 	nodes_.clear();
++	frame_.reset();
++	if (tintless_)
++		tintless_->reset();
+ 	if (tables_.empty())
+ 		return 0;
+ 
+@@ -250,12 +262,21 @@ int LensShading::configure(IPAContext &context,
+ 	for (const Table &table : tables_)
+ 		nodes_.push_back(resample(table, size, full, left, top));
+ 
++	const double diagonal2 = 1.0 * size.width * size.width + 1.0 * size.height * size.height;
++	for (unsigned int i = 0; i < kNodes; i++) {
++		/* The cells are in pixels of a channel, the middle node is at the centre */
++		const double x = 2.0 * cells_.width *
++				 (static_cast<int>(i % VFE170_LSC_COLUMNS) - static_cast<int>(VFE170_LSC_COLUMNS / 2));
++		const double y = 2.0 * cells_.height *
++				 (static_cast<int>(i / VFE170_LSC_COLUMNS) - static_cast<int>(VFE170_LSC_ROWS / 2));
++		distances_[i] = 4 * (x * x + y * y) / diagonal2;
++	}
++
+ 	return 0;
+ }
+ 
+ void LensShading::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+-			  [[maybe_unused]] IPAFrameContext &frameContext,
+-			  Vfe170Params *params)
++			  IPAFrameContext &frameContext, Vfe170Params *params)
+ {
+ 	if (nodes_.empty())
+ 		return;
+@@ -268,6 +289,14 @@ void LensShading::prepare(IPAContext &context, [[maybe_unused]] const uint32_t f
+ 		}
+ 	});
+ 
++	if (tintless_) {
++		frameContext.tint = tintless_->correction();
++		for (unsigned int i = 0; i < kNodes; i++) {
++			gains[VFE170_CH_R][i] *= frameContext.tint.gain(0, distances_[i]);
++			gains[VFE170_CH_B][i] *= frameContext.tint.gain(1, distances_[i]);
++		}
++	}
++
+ 	struct vfe170_params_lens_shading block{};
+ 	block.cell_width = cells_.width;
+ 	block.cell_height = cells_.height;
+@@ -280,6 +309,48 @@ void LensShading::prepare(IPAContext &context, [[maybe_unused]] const uint32_t f
+ 	sender_.send(params, block);
+ }
+ 
++void LensShading::process(IPAContext &context, const uint32_t frame,
++			  IPAFrameContext &frameContext, const Vfe170Stats *stats,
++			  [[maybe_unused]] ControlList &metadata)
++{
++	if (!tintless_ || nodes_.empty() || frame % kTintInterval || !stats)
++		return;
++
++	/* The flash lights the centre more than the corners, and in its own colour */
++	if (context.activeState.flash.active || frameContext.light != FlashLightNone)
++		return;
++
++	/* The statistics of the white balance are behind the correction of the shading */
++	const auto *grid = stats->block<StatsBlock::Awb>();
++	if (grid)
++		frame_ = { *grid, frameContext.tint };
++}
++
++void LensShading::background(IPAContext &context)
++{
++	if (frame_)
++		tintless_->process(frame_->stats, context.configuration.size, frame_->applied);
++	frame_.reset();
++}
++
++void LensShading::stop([[maybe_unused]] IPAContext &context)
++{
++	frame_.reset();
++	if (tintless_)
++		tintless_->reset();
++}
++
++void LensShading::record([[maybe_unused]] const IPAContext &context, Decisions *decisions) const
++{
++	if (!tintless_)
++		return;
++
++	const TintCorrection tint = tintless_->correction();
++	Decisions out;
++	out.add("red", tint.factors[0]).add("blue", tint.factors[1]);
++	decisions->add("tint", out);
++}
++
+ REGISTER_IPA_ALGORITHM(LensShading, "LensShading")
+ 
+ } /* namespace ipa::vfe170::algorithms */
+diff --git a/src/ipa/vfe170/algorithms/lens_shading.h b/src/ipa/vfe170/algorithms/lens_shading.h
+index 6ee7f8a..7b2d0c1 100644
+--- a/src/ipa/vfe170/algorithms/lens_shading.h
++++ b/src/ipa/vfe170/algorithms/lens_shading.h
+@@ -6,9 +6,11 @@
+ #pragma once
+ 
+ #include <array>
++#include <optional>
+ #include <vector>
+ 
+ #include "../range_table.h"
++#include "../tintless.h"
+ #include "../use_table.h"
+ 
+ #include "algorithm.h"
+@@ -43,6 +45,11 @@ public:
+ 	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
+ 	void prepare(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext, Vfe170Params *params) override;
++	void process(IPAContext &context, const uint32_t frame, IPAFrameContext &frameContext,
++		     const Vfe170Stats *stats, ControlList &metadata) override;
++	void background(IPAContext &context) override;
++	void stop(IPAContext &context) override;
++	void record(const IPAContext &context, Decisions *decisions) const override;
+ 
+ private:
+ 	static bool parseTable(const ValueNode &node, Table *table);
+@@ -52,6 +59,15 @@ private:
+ 	std::vector<Table> nodes_;
+ 	UseTable<unsigned int> regions_;
+ 	Cells cells_;
++	/* Square of the distance of the nodes from the centre, 1 in the corners */
++	std::array<double, kNodes> distances_{};
++	std::optional<Tintless> tintless_;
++	/* A frame to look at in the background */
++	struct Frame {
++		struct vfe170_stats_grid stats;
++		TintCorrection applied;
++	};
++	std::optional<Frame> frame_;
+ 	BlockSender<ParamsBlock::LensShading> sender_;
+ };
+ 
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index b8e90e5..77f9bdf 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -27,6 +27,7 @@
+ #include "locus_awb.h"
+ #include "motion.h"
+ #include "phase_data.h"
++#include "tintless.h"
+ #include "tone_curve.h"
+ #include "use_table.h"
+ 
+@@ -171,6 +172,8 @@ struct IPAFrameContext {
+ 	ImageSetup image{};
+ 	std::array<double, 3> gains{ 1.0, 1.0, 1.0 };
+ 	double kelvin = 0.0;
++	/* On top of the tables of the lens shading */
++	TintCorrection tint;
+ 	/* Of the dynamic range, see ToneMapping */
+ 	double compression = 1.0;
+ 	std::array<float, 9> ccm{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+diff --git a/src/ipa/vfe170/meson.build b/src/ipa/vfe170/meson.build
+index e07bab3..4a919c1 100644
+--- a/src/ipa/vfe170/meson.build
++++ b/src/ipa/vfe170/meson.build
+@@ -23,6 +23,7 @@ vfe170_ipa_sources = files([
+     'phase_data.cpp',
+     'phase_pixels.cpp',
+     'range_table.cpp',
++    'tintless.cpp',
+     'tone_curve.cpp',
+     'vfe170.cpp',
+ ])
+diff --git a/src/ipa/vfe170/tintless.cpp b/src/ipa/vfe170/tintless.cpp
+new file mode 100644
+index 0000000..abbc4bf
+--- /dev/null
++++ b/src/ipa/vfe170/tintless.cpp
+@@ -0,0 +1,221 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * What the lens shading correction leaves over of the colour
++ */
++
++#include "tintless.h"
++
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/**
++ * \class Tintless
++ * \brief Remove the tint of the corners that depends on the light and the module
++ *
++ * The tables of the lens shading correction are made for a few kinds of light.
++ * With others the corners get a tint. It changes slowly from the centre to the
++ * corners, whereas the colours of the scene change at edges and are the same in
++ * between. So look at the change of the colour from one region of the statistics
++ * to the next: most of the changes are small, and what they have in common is
++ * the tint. Large changes belong to the scene and do not count.
++ *
++ * Only what is the same all around the centre is corrected, a scene can be
++ * redder on one side.
++ */
++
++namespace {
++
++constexpr unsigned int kPowers = TintCorrection::kPowers;
++constexpr double kFullScale = 16383.0;
++
++/* Share of the pixels that have to be usable, and lowest level (14 bit) */
++constexpr double kMinShare = 0.5;
++constexpr double kMinLevel = 64.0;
++constexpr unsigned int kMinSteps = 200;
++
++constexpr unsigned int kPasses = 12;
++/* Change that is taken for the scene at first, and what is always noise */
++constexpr double kFirstLimit = 0.05;
++constexpr double kNoise = 0.002;
++/* The noise of a region is a part of the changes on all sides */
++constexpr double kDependence = 300.0;
++/* Expected size of the factors, without evidence they stay smaller */
++constexpr double kExpected = 0.1;
++/* Largest correction in the corners as a logarithm */
++constexpr double kMaxCorrection = 0.5;
++/* Share of a new estimate after the first one */
++constexpr double kSpeed = 0.2;
++
++using Matrix = std::array<std::array<double, kPowers + 1>, kPowers>;
++
++/* Gaussian elimination, the matrix is positive definite */
++std::array<double, kPowers> solve(Matrix m)
++{
++	std::array<double, kPowers> result{};
++
++	for (unsigned int i = 0; i < kPowers; i++) {
++		for (unsigned int j = i + 1; j < kPowers; j++) {
++			const double factor = m[j][i] / m[i][i];
++			for (unsigned int k = i; k <= kPowers; k++)
++				m[j][k] -= factor * m[i][k];
++		}
++	}
++	for (int i = kPowers - 1; i >= 0; i--) {
++		result[i] = m[i][kPowers];
++		for (unsigned int k = i + 1; k < kPowers; k++)
++			result[i] -= m[i][k] * result[k];
++		result[i] /= m[i][i];
++	}
++
++	return result;
++}
++
++std::array<double, kPowers> powers(double distance2)
++{
++	return { distance2, distance2 * distance2, distance2 * distance2 * distance2 };
++}
++
++} /* namespace */
++
++double TintCorrection::gain(unsigned int colour, double distance2) const
++{
++	const std::array<double, kPowers> p = powers(distance2);
++	double sum = 0.0;
++	for (unsigned int i = 0; i < kPowers; i++)
++		sum += factors[colour][i] * p[i];
++	return std::exp(std::clamp(sum, -kMaxCorrection, kMaxCorrection));
++}
++
++void Tintless::reset()
++{
++	correction_.reset();
++}
++
++std::array<double, kPowers> Tintless::fit(std::span<const Step> steps)
++{
++	std::array<double, kPowers> factors{};
++	std::vector<double> errors(steps.size());
++	double limit = kFirstLimit;
++
++	for (unsigned int pass = 0; pass < kPasses; pass++) {
++		for (size_t i = 0; i < steps.size(); i++) {
++			errors[i] = steps[i].change;
++			for (unsigned int k = 0; k < kPowers; k++)
++				errors[i] -= factors[k] * steps[i].powers[k];
++		}
++
++		std::vector<double> sizes(errors.size());
++		std::transform(errors.begin(), errors.end(), sizes.begin(),
++			       [](double e) { return std::abs(e); });
++		std::nth_element(sizes.begin(), sizes.begin() + sizes.size() / 2, sizes.end());
++		const double noise = std::max(1.5 * sizes[sizes.size() / 2], kNoise);
++
++		/* Become stricter from pass to pass */
++		limit = std::max(limit * 0.7, 2 * noise);
++
++		Matrix m{};
++		for (size_t i = 0; i < steps.size(); i++) {
++			const double ratio = errors[i] / limit;
++			const double weight = 1.0 / std::pow(1.0 + ratio * ratio, 2) /
++					      (noise * noise * kDependence);
++			for (unsigned int j = 0; j < kPowers; j++) {
++				for (unsigned int k = 0; k < kPowers; k++)
++					m[j][k] += weight * steps[i].powers[j] * steps[i].powers[k];
++				m[j][kPowers] += weight * steps[i].powers[j] * steps[i].change;
++			}
++		}
++		for (unsigned int j = 0; j < kPowers; j++)
++			m[j][j] += 1.0 / (kExpected * kExpected);
++
++		factors = solve(m);
++	}
++
++	return factors;
++}
++
++void Tintless::process(const struct vfe170_stats_grid &stats, const Size &size,
++		       const TintCorrection &applied)
++{
++	struct Region {
++		bool valid = false;
++		std::array<double, kPowers> powers;
++		/* Logarithm of red and blue over green without the last correction */
++		std::array<double, 2> colour;
++	};
++
++	const struct vfe170_grid &grid = stats.grid;
++	const unsigned int columns = grid.columns;
++	const unsigned int rows = grid.rows;
++	if (!columns || !rows || columns * rows > VFE170_GRID_MAX_REGIONS || size.isNull())
++		return;
++
++	const double minCount = grid.width * grid.height / 4 * kMinShare;
++	std::vector<Region> regions(columns * rows);
++	for (unsigned int i = 0; i < regions.size(); i++) {
++		const struct vfe170_grid_region &r = stats.region[i];
++		std::array<double, VFE170_GRID_NUM_CH> level;
++		bool valid = true;
++		for (unsigned int c = 0; c < level.size(); c++) {
++			level[c] = r.count[c] ? static_cast<double>(r.sum[c]) / r.count[c] : 0.0;
++			valid &= r.count[c] >= minCount && level[c] >= kMinLevel &&
++				 level[c] < kFullScale;
++		}
++		if (!valid)
++			continue;
++
++		const double x = grid.left + (i % columns + 0.5) * grid.width - size.width / 2.0;
++		const double y = grid.top + (i / columns + 0.5) * grid.height - size.height / 2.0;
++		const double distance2 = 4 * (x * x + y * y) /
++					 (static_cast<double>(size.width) * size.width +
++					  static_cast<double>(size.height) * size.height);
++		const double green = (level[VFE170_GRID_GR] + level[VFE170_GRID_GB]) / 2;
++		regions[i] = {
++			true, powers(distance2),
++			{ std::log(level[VFE170_GRID_R] / green / applied.gain(0, distance2)),
++			  std::log(level[VFE170_GRID_B] / green / applied.gain(1, distance2)) }
++		};
++	}
++
++	TintCorrection result;
++	for (unsigned int colour = 0; colour < 2; colour++) {
++		std::vector<Step> steps;
++		auto add = [&](const Region &a, const Region &b) {
++			if (!a.valid || !b.valid)
++				return;
++			Step &step = steps.emplace_back();
++			for (unsigned int k = 0; k < kPowers; k++)
++				step.powers[k] = b.powers[k] - a.powers[k];
++			/* The correction is to go the other way */
++			step.change = a.colour[colour] - b.colour[colour];
++		};
++		for (unsigned int i = 0; i < regions.size(); i++) {
++			if (i % columns + 1 < columns)
++				add(regions[i], regions[i + 1]);
++			if (i + columns < regions.size())
++				add(regions[i], regions[i + columns]);
++		}
++		/* Too dark or too bright, the last result stays */
++		if (steps.size() < kMinSteps)
++			return;
++		result.factors[colour] = fit(steps);
++	}
++
++	if (!correction_) {
++		correction_ = result;
++		return;
++	}
++	for (unsigned int colour = 0; colour < 2; colour++) {
++		for (unsigned int k = 0; k < kPowers; k++)
++			correction_->factors[colour][k] +=
++				kSpeed * (result.factors[colour][k] - correction_->factors[colour][k]);
++	}
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/tintless.h b/src/ipa/vfe170/tintless.h
+new file mode 100644
+index 0000000..d6bbc09
+--- /dev/null
++++ b/src/ipa/vfe170/tintless.h
+@@ -0,0 +1,65 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * What the lens shading correction leaves over of the colour
++ */
++
++#pragma once
++
++#include <array>
++#include <optional>
++#include <span>
++
++#include <linux/media/qcom/vfe170-config.h>
++
++#include <libcamera/geometry.h>
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/*
++ * Gains for red and blue over green that depend on the distance from the centre:
++ * the logarithm is the sum of the powers r^2, r^4 and r^6 with these factors. In
++ * the corners r is 1.
++ */
++struct TintCorrection {
++	static constexpr unsigned int kPowers = 3;
++
++	std::array<std::array<double, kPowers>, 2> factors{};
++
++	/* Of red (0) or blue (1) for the square of the distance */
++	double gain(unsigned int colour, double distance2) const;
++};
++
++class Tintless
++{
++public:
++	/* Forget what the frames so far have shown */
++	void reset();
++
++	/*
++	 * Take in the statistics of the white balance of an image of @size, whose
++	 * shading was corrected with @applied in addition to the tables
++	 */
++	void process(const struct vfe170_stats_grid &stats, const Size &size,
++		     const TintCorrection &applied);
++
++	/* What to correct in the next image */
++	TintCorrection correction() const { return correction_.value_or(TintCorrection{}); }
++
++private:
++	/* Two regions side by side */
++	struct Step {
++		/* Change of the powers of the distance, and of the colour */
++		std::array<double, TintCorrection::kPowers> powers;
++		double change;
++	};
++
++	static std::array<double, TintCorrection::kPowers> fit(std::span<const Step> steps);
++
++	std::optional<TintCorrection> correction_;
++};
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index a5656f6..ae4a833 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -221,6 +221,11 @@ public:
+ 	bool canCorrect = true;
+ 	/* Part of the light the lens loses in the corners */
+ 	double falloff = 0.0;
++	/*
++	 * What the lens does to red and blue in the corners, as a logarithm. The
++	 * parameters of the shading correct it.
++	 */
++	std::array<double, 2> tint{};
+ 	/* For FrameRecorder */
+ 	std::string recordFile;
+ 	/* The driver gives all statistics */
+@@ -255,6 +260,34 @@ public:
+ 					    last.left + last.width - first.left,
+ 					    last.top + last.height - first.top);
+ 	}
++	/* The tint of a colour behind the correction of the shading, as a logarithm */
++	double tintLeft(unsigned int colour, double x, double y) const
++	{
++		if (colour == 1)
++			return 0.0;
++
++		const double dx = (x - 0.5) * size_.width;
++		const double dy = (y - 0.5) * size_.height;
++		const double lens = tint[colour / 2] * 4 * (dx * dx + dy * dy) /
++				    (1.0 * size_.width * size_.width + 1.0 * size_.height * size_.height);
++		const auto *lsc = params<struct vfe170_params_lens_shading>(VFE170_PARAMS_LENS_SHADING);
++		if (!lsc)
++			return lens;
++
++		const double column = dx / 2 / lsc->cell_width + VFE170_LSC_COLUMNS / 2;
++		const double row = dy / 2 / lsc->cell_height + VFE170_LSC_ROWS / 2;
++		const unsigned int i = row;
++		const unsigned int j = column;
++		const double v = row - i;
++		const double u = column - j;
++		auto gain = [&](unsigned int channel) {
++			const auto &g = lsc->gain[channel];
++			return (g[i][j] * (1 - u) + g[i][j + 1] * u) * (1 - v) +
++			       (g[i + 1][j] * (1 - u) + g[i + 1][j + 1] * u) * v;
++		};
++		return lens + std::log(gain(colour ? VFE170_CH_B : VFE170_CH_R) / gain(VFE170_CH_GR));
++	}
++
+ 	/* Milliamperes in the last frame */
+ 	double milliamps() const { return milliamps_; }
+ 
+@@ -507,7 +540,9 @@ private:
+ 								   std::pow(y - 0.5, 2));
+ 				bool saturated = false;
+ 				for (unsigned int c = 0; c < 4; c++) {
+-					const double l = level(kColours[c], x, y);
++					double l = level(kColours[c], x, y);
++					if (corrected)
++						l *= std::exp(tintLeft(kColours[c], x, y));
+ 					/* The black level is gone and the range filled again */
+ 					const unsigned int value =
+ 						corrected ? l * kWhite / (kWhite - kBlack)
+diff --git a/test/vfe170/meson.build b/test/vfe170/meson.build
+index 4db8cde..de96b77 100644
+--- a/test/vfe170/meson.build
++++ b/test/vfe170/meson.build
+@@ -7,7 +7,7 @@ endif
+ vfe170_ipa_dir = meson.project_source_root() / 'src/ipa/vfe170'
+ 
+ foreach name : ['compression', 'correction', 'flash', 'focus', 'light', 'motion',
+-                'regulation', 'table', 'tone']
++                'regulation', 'shading', 'table', 'tone']
+     exe = executable('vfe170-' + name,
+                      [name + '.cpp', vfe170_ipa_sources],
+                      dependencies : [libcamera_private, libipa_dep],
+@@ -41,6 +41,10 @@ test('vfe170-light', vfe170_light,
+ test('vfe170-motion', vfe170_motion,
+      suite : 'vfe170', is_parallel : false)
+ 
++test('vfe170-shading', vfe170_shading,
++     args : meson.current_source_dir() / 'shading.yaml',
++     suite : 'vfe170', is_parallel : false)
++
+ test('vfe170-table', vfe170_table,
+      args : meson.current_source_dir() / 'table.yaml',
+      suite : 'vfe170', is_parallel : false)
+diff --git a/test/vfe170/shading.cpp b/test/vfe170/shading.cpp
+new file mode 100644
+index 0000000..60fa777
+--- /dev/null
++++ b/test/vfe170/shading.cpp
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * vfe170 IPA: tint that the tables of the lens shading leave over
++ */
++
++#include <cmath>
++#include <iostream>
++#include <string>
++
++#include "isp.h"
++#include "test.h"
++
++using namespace libcamera;
++
++#define CHECK(condition)                                                                           \
++	do {                                                                                       \
++		if (!(condition)) {                                                                \
++			std::cerr << __func__ << ":" << __LINE__ << ": " #condition << std::endl; \
++			return TestFail;                                                           \
++		}                                                                                  \
++	} while (0)
++
++class ShadingTest : public Test
++{
++public:
++	ShadingTest(const std::string &tuning)
++		: tuning_(tuning)
++	{
++	}
++
++protected:
++	/* The largest tint in the corners after a number of frames */
++	static double left(Isp &isp, unsigned int frames)
++	{
++		for (unsigned int i = 0; i < frames; i++)
++			isp.run();
++		return std::max(std::abs(isp.tintLeft(0, 0.01, 0.01)),
++				std::abs(isp.tintLeft(2, 0.01, 0.01)));
++	}
++
++	int run() override
++	{
++		Isp isp("imx376", tuning_, false);
++		CHECK(!isp.init());
++		CHECK(!isp.configure(ipa::vfe170::StreamUsePreview, { 2592, 1940 }));
++
++		/* A plain surface */
++		isp.tint = { -0.08, 0.05 };
++		CHECK(!isp.start());
++		CHECK(left(isp, 100) < 0.01);
++
++		/* It does not run away over time, and follows another light */
++		CHECK(left(isp, 1000) < 0.01);
++		isp.tint = { 0.05, -0.1 };
++		CHECK(left(isp, 200) < 0.01);
++		isp.stop();
++
++		/* Too dark to tell, nothing is corrected */
++		isp.scene.light = { 0.0, 0.0, 0.0 };
++		CHECK(!isp.start());
++		CHECK(std::abs(left(isp, 50) - 0.1 * 0.96) < 0.01);
++		isp.stop();
++
++		return TestPass;
++	}
++
++private:
++	std::string tuning_;
++};
++
++int main(int argc, char **argv)
++{
++	if (argc != 2)
++		return TestFail;
++
++	return ShadingTest(argv[1]).execute();
++}
+diff --git a/test/vfe170/shading.yaml b/test/vfe170/shading.yaml
+new file mode 100644
+index 0000000..ae0e9c1
+--- /dev/null
++++ b/test/vfe170/shading.yaml
+@@ -0,0 +1,19 @@
++# SPDX-License-Identifier: CC0-1.0
++%YAML 1.1
++---
++version: 1
++# Made-up values for the tests, of no camera module
++algorithms:
++  - Agc:
++  - Awb:
++  - LensShading:
++      tintless: true
++      tables:
++        flat:
++          - [ 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 ]
++          - [ 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 ]
++          - [ 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 ]
++          - [ 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2 ]
++      regions:
++        - { index: [ 0, 1000 ], ct: [ 0, 20000 ], table: flat }
++...
