@@ -1859,10 +1859,10 @@ index 0ac3b6e..2059a0d 100644
          NULL);
      g_array_unref (aid);
 diff --git a/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c b/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
-index fa19bd4..7d6e65f 100644
+index fa19bd4..e56d9a4 100644
 --- a/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
 +++ b/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
-@@ -24,9 +24,668 @@
+@@ -24,9 +24,739 @@
  #include "ModemManager.h"
  #include "mm-log.h"
  #include "mm-iface-modem.h"
@@ -1882,8 +1882,6 @@ index fa19bd4..7d6e65f 100644
 +struct _MMBroadbandModemQmiQcomSocPrivate {
 +    /* The connection being set up owns the data subscription */
 +    gboolean data_claimed;
-+    /* The modem already switched data to this SIM for the next connection */
-+    gboolean data_switched;
 +    /* Out of service while the other SIM keeps the radio on */
 +    gboolean sim_off;
 +    /* Power change in progress */
@@ -1974,13 +1972,21 @@ index fa19bd4..7d6e65f 100644
 + * one first. */
 +
 +/* DSD messages without support in libqmi */
-+#define DSD_SWITCH_DDS                  0x004E
-+#define DSD_SWITCH_DDS_TLV_SUBSCRIPTION 0x01
-+#define DSD_SWITCH_DDS_IND_TLV_RESULT   0x01
-+#define DSD_SWITCH_DDS_IND_ALLOWED      0
++#define DSD_INDICATION_REGISTER              0x0038
++#define DSD_INDICATION_REGISTER_TLV_DDS      0x18
++#define DSD_SWITCH_DDS                       0x004E
++#define DSD_SWITCH_DDS_TLV_SUBSCRIPTION      0x01
++#define DSD_SWITCH_DDS_TLV_TYPE              0x10
++#define DSD_SWITCH_DDS_TYPE_PERMANENT        0
++#define DSD_SWITCH_DDS_IND_TLV_RESULT        0x01
++#define DSD_SWITCH_DDS_IND_ALLOWED           0
++#define DSD_GET_CURRENT_DDS                  0x004F
++#define DSD_GET_CURRENT_DDS_TLV_SUBSCRIPTION 0x10
++#define DSD_CURRENT_DDS_IND                  0x0050
++#define DSD_CURRENT_DDS_IND_TLV_SUBSCRIPTION 0x01
 +
 +#define DATA_RELEASE_TIMEOUT_MS 10000
-+#define DATA_SWITCH_TIMEOUT_MS  10000
++#define DATA_SWITCH_TIMEOUT_MS  17000
 +#define DATA_ATTACH_TIMEOUT_MS  20000
 +#define DATA_POLL_INTERVAL_MS   250
 +#define DATA_ATTACH_INTERVAL_MS 1000
@@ -1992,8 +1998,7 @@ index fa19bd4..7d6e65f 100644
 +    gulong     indication_id;
 +    guint      timeout_id;
 +    guint      waited_ms;
-+    /* Before the connection itself starts */
-+    gboolean   ahead;
++    gboolean   confirmed;
 +} PrepareDataContext;
 +
 +static void
@@ -2068,7 +2073,6 @@ index fa19bd4..7d6e65f 100644
 +    }
 +
 +    self->priv->data_claimed = TRUE;
-+    self->priv->data_switched = ctx->ahead;
 +    g_task_return_boolean (task, TRUE);
 +    g_object_unref (task);
 +}
@@ -2104,48 +2108,87 @@ index fa19bd4..7d6e65f 100644
 +}
 +
 +static gboolean
++read_u32 (QmiMessage *message,
++          guint8      type,
++          guint32    *value)
++{
++    gsize init_offset;
++    gsize offset = 0;
++
++    init_offset = qmi_message_tlv_read_init (message, type, NULL, NULL);
++    return (init_offset &&
++            qmi_message_tlv_read_guint32 (message, init_offset, &offset, QMI_ENDIAN_LITTLE, value, NULL));
++}
++
++static void
++write_u32 (QmiMessage *message,
++           guint8      type,
++           guint32     value)
++{
++    gsize tlv;
++
++    tlv = qmi_message_tlv_write_init (message, type, NULL);
++    qmi_message_tlv_write_guint32 (message, QMI_ENDIAN_LITTLE, value, NULL);
++    qmi_message_tlv_write_complete (message, tlv, NULL);
++}
++
++static void
++switch_dds_failed (GTask  *task,
++                   GError *error)
++{
++    prepare_data_context_stop_waiting (g_task_get_task_data (task));
++    g_prefix_error (&error, "Couldn't switch data to this SIM: ");
++    g_task_return_error (task, error);
++    g_object_unref (task);
++}
++
++static gboolean
 +switch_dds_timeout_cb (GTask *task)
 +{
 +    PrepareDataContext *ctx;
 +
 +    ctx = g_task_get_task_data (task);
 +    ctx->timeout_id = 0;
-+    mm_obj_warn (g_task_get_source_object (task), "no result of the data subscription switch, going on");
-+    prepare_data_switched (task);
++    switch_dds_failed (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_TIMEOUT,
++                                          ctx->confirmed ? "no report of the new data SIM" : "no result"));
 +    return G_SOURCE_REMOVE;
 +}
 +
++/* The modem first reports whether it accepts the switch, then the new data
++ * subscription; the data path of this one is ready with the latter. */
 +static void
 +switch_dds_indication_cb (QmiDevice  *device,
 +                          QmiMessage *message,
 +                          GTask      *task)
 +{
 +    MMBroadbandModemQmiQcomSoc *self;
-+    gsize                       init_offset;
-+    gsize                       offset = 0;
-+    guint32                     result = G_MAXUINT32;
++    PrepareDataContext         *ctx;
++    guint32                     value = G_MAXUINT32;
 +
-+    if (qmi_message_get_service (message) != QMI_SERVICE_DSD ||
-+        qmi_message_get_message_id (message) != DSD_SWITCH_DDS)
++    if (qmi_message_get_service (message) != QMI_SERVICE_DSD)
 +        return;
 +
 +    self = g_task_get_source_object (task);
++    ctx  = g_task_get_task_data (task);
 +
-+    init_offset = qmi_message_tlv_read_init (message, DSD_SWITCH_DDS_IND_TLV_RESULT, NULL, NULL);
-+    if (init_offset)
-+        qmi_message_tlv_read_guint32 (message, init_offset, &offset, QMI_ENDIAN_LITTLE, &result, NULL);
-+
-+    if (result != DSD_SWITCH_DDS_IND_ALLOWED) {
-+        prepare_data_context_stop_waiting (g_task_get_task_data (task));
-+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
-+                                 "The modem refused to switch data to SIM %u (%u)",
-+                                 get_subscription (self), result);
-+        g_object_unref (task);
++    if (qmi_message_get_message_id (message) == DSD_CURRENT_DDS_IND) {
++        if (!read_u32 (message, DSD_CURRENT_DDS_IND_TLV_SUBSCRIPTION, &value) || value != get_subscription (self))
++            return;
++        mm_obj_msg (self, "SIM %u is the data SIM now", value);
++        prepare_data_switched (task);
 +        return;
 +    }
 +
-+    mm_obj_msg (self, "SIM %u is the data SIM now", get_subscription (self));
-+    prepare_data_switched (task);
++    if (qmi_message_get_message_id (message) != DSD_SWITCH_DDS || ctx->confirmed)
++        return;
++    read_u32 (message, DSD_SWITCH_DDS_IND_TLV_RESULT, &value);
++    if (value != DSD_SWITCH_DDS_IND_ALLOWED) {
++        switch_dds_failed (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "refused by the modem (%u)", value));
++        return;
++    }
++    ctx->confirmed = TRUE;
++    g_source_remove (ctx->timeout_id);
++    ctx->timeout_id = g_timeout_add (DATA_SWITCH_TIMEOUT_MS, (GSourceFunc) switch_dds_timeout_cb, task);
 +}
 +
 +static void
@@ -2154,29 +2197,81 @@ index fa19bd4..7d6e65f 100644
 +                  GTask        *task)
 +{
 +    g_autoptr(QmiMessage)  reply = NULL;
-+    g_autoptr(GError)      error = NULL;
++    GError                *error = NULL;
 +    PrepareDataContext    *ctx;
 +
 +    ctx = g_task_get_task_data (task);
 +
++    /* The indications complete the switch, they may have been first */
 +    reply = mm_port_qmi_command_finish (port, res, &error);
 +    if (!reply) {
-+        /* Already the data subscription */
-+        if (g_error_matches (error, QMI_PROTOCOL_ERROR, QMI_PROTOCOL_ERROR_NO_EFFECT)) {
-+            if (ctx->indication_id)
-+                prepare_data_switched (task);
-+            g_object_unref (task);
-+            return;
-+        }
-+        if (ctx->indication_id) {
-+            prepare_data_context_stop_waiting (ctx);
-+            g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
-+                                     "Couldn't switch data to this SIM: %s", error->message);
-+            g_object_unref (task);
-+        }
++        if (ctx->indication_id)
++            switch_dds_failed (task, g_steal_pointer (&error));
++        g_clear_error (&error);
 +    }
-+    /* The result comes with an indication, which may have been first */
 +    g_object_unref (task);
++}
++
++static void
++register_dds_ready (MMPortQmi    *port,
++                    GAsyncResult *res,
++                    GTask        *task)
++{
++    MMBroadbandModemQmiQcomSoc *self;
++    PrepareDataContext         *ctx;
++    g_autoptr(QmiMessage)       reply = NULL;
++    g_autoptr(QmiMessage)       message = NULL;
++    g_autoptr(GError)           error = NULL;
++
++    self = g_task_get_source_object (task);
++    ctx  = g_task_get_task_data (task);
++
++    reply = mm_port_qmi_command_finish (port, res, &error);
++    if (!reply)
++        mm_obj_dbg (self, "couldn't register for the data subscription: %s", error->message);
++
++    ctx->indication_id = g_signal_connect (ctx->device, QMI_DEVICE_SIGNAL_INDICATION,
++                                           G_CALLBACK (switch_dds_indication_cb), task);
++    ctx->timeout_id = g_timeout_add (DATA_SWITCH_TIMEOUT_MS, (GSourceFunc) switch_dds_timeout_cb, task);
++
++    message = mm_port_qmi_message_new (ctx->dsd, DSD_SWITCH_DDS);
++    write_u32 (message, DSD_SWITCH_DDS_TLV_SUBSCRIPTION, get_subscription (self));
++    write_u32 (message, DSD_SWITCH_DDS_TLV_TYPE, DSD_SWITCH_DDS_TYPE_PERMANENT);
++
++    /* The reply and the indications each hold the task */
++    mm_port_qmi_command (ctx->port, message, 10, NULL,
++                         (GAsyncReadyCallback) switch_dds_ready, g_object_ref (task));
++}
++
++static void
++get_current_dds_ready (MMPortQmi    *port,
++                       GAsyncResult *res,
++                       GTask        *task)
++{
++    MMBroadbandModemQmiQcomSoc *self;
++    PrepareDataContext         *ctx;
++    g_autoptr(QmiMessage)       reply = NULL;
++    g_autoptr(QmiMessage)       message = NULL;
++    g_autoptr(GError)           error = NULL;
++    guint32                     current = 0;
++    gsize                       tlv;
++
++    self = g_task_get_source_object (task);
++    ctx  = g_task_get_task_data (task);
++
++    reply = mm_port_qmi_command_finish (port, res, &error);
++    if (!reply)
++        mm_obj_dbg (self, "couldn't get the data subscription: %s", error->message);
++    else if (read_u32 (reply, DSD_GET_CURRENT_DDS_TLV_SUBSCRIPTION, &current) && current == get_subscription (self)) {
++        prepare_data_switched (task);
++        return;
++    }
++
++    message = mm_port_qmi_message_new (ctx->dsd, DSD_INDICATION_REGISTER);
++    tlv = qmi_message_tlv_write_init (message, DSD_INDICATION_REGISTER_TLV_DDS, NULL);
++    qmi_message_tlv_write_guint8 (message, TRUE, NULL);
++    qmi_message_tlv_write_complete (message, tlv, NULL);
++    mm_port_qmi_command (ctx->port, message, 10, NULL, (GAsyncReadyCallback) register_dds_ready, task);
 +}
 +
 +static void
@@ -2186,7 +2281,6 @@ index fa19bd4..7d6e65f 100644
 +    PrepareDataContext         *ctx;
 +    QmiClient                  *client;
 +    g_autoptr(QmiMessage)       message = NULL;
-+    gsize                       tlv;
 +
 +    self = g_task_get_source_object (task);
 +    ctx  = g_task_get_task_data (task);
@@ -2202,18 +2296,8 @@ index fa19bd4..7d6e65f 100644
 +    ctx->dsd = g_object_ref (client);
 +    ctx->device = g_object_ref (mm_port_qmi_peek_device (ctx->port));
 +
-+    ctx->indication_id = g_signal_connect (ctx->device, QMI_DEVICE_SIGNAL_INDICATION,
-+                                           G_CALLBACK (switch_dds_indication_cb), task);
-+    ctx->timeout_id = g_timeout_add (DATA_SWITCH_TIMEOUT_MS, (GSourceFunc) switch_dds_timeout_cb, task);
-+
-+    message = mm_port_qmi_message_new (ctx->dsd, DSD_SWITCH_DDS);
-+    tlv = qmi_message_tlv_write_init (message, DSD_SWITCH_DDS_TLV_SUBSCRIPTION, NULL);
-+    qmi_message_tlv_write_guint32 (message, QMI_ENDIAN_LITTLE, get_subscription (self), NULL);
-+    qmi_message_tlv_write_complete (message, tlv, NULL);
-+
-+    /* The reply and the indication each hold the task */
-+    mm_port_qmi_command (ctx->port, message, 10, NULL,
-+                         (GAsyncReadyCallback) switch_dds_ready, g_object_ref (task));
++    message = mm_port_qmi_message_new (ctx->dsd, DSD_GET_CURRENT_DDS);
++    mm_port_qmi_command (ctx->port, message, 10, NULL, (GAsyncReadyCallback) get_current_dds_ready, task);
 +}
 +
 +static gboolean
@@ -2247,28 +2331,17 @@ index fa19bd4..7d6e65f 100644
 +
 +    /* From here on the connection of the other modem has to wait */
 +    self->priv->data_claimed = TRUE;
-+    if (sibling)
-+        sibling->priv->data_switched = FALSE;
-+    if (self->priv->data_switched && !ctx->ahead) {
-+        self->priv->data_switched = FALSE;
-+        g_task_return_boolean (task, TRUE);
-+        g_object_unref (task);
-+        return G_SOURCE_REMOVE;
-+    }
-+    self->priv->data_switched = FALSE;
 +    prepare_data_switch (task);
 +    return G_SOURCE_REMOVE;
 +}
 +
 +static void
 +prepare_data (MMBroadbandModemQmiQcomSoc *self,
-+              gboolean                    ahead,
 +              GCancellable               *cancellable,
 +              GAsyncReadyCallback         callback,
 +              gpointer                    user_data)
 +{
-+    PrepareDataContext *ctx;
-+    GTask              *task;
++    GTask *task;
 +
 +    task = g_task_new (self, cancellable, callback, user_data);
 +
@@ -2286,9 +2359,7 @@ index fa19bd4..7d6e65f 100644
 +        return;
 +    }
 +
-+    ctx = g_slice_new0 (PrepareDataContext);
-+    ctx->ahead = ahead;
-+    g_task_set_task_data (task, ctx, (GDestroyNotify) prepare_data_context_free);
++    g_task_set_task_data (task, g_slice_new0 (PrepareDataContext), (GDestroyNotify) prepare_data_context_free);
 +    prepare_data_wait_released (task);
 +}
 +
@@ -2298,7 +2369,7 @@ index fa19bd4..7d6e65f 100644
 +                           GAsyncReadyCallback  callback,
 +                           gpointer             user_data)
 +{
-+    prepare_data (MM_BROADBAND_MODEM_QMI_QCOM_SOC (self), FALSE, cancellable, callback, user_data);
++    prepare_data (MM_BROADBAND_MODEM_QMI_QCOM_SOC (self), cancellable, callback, user_data);
 +}
 +
 +/* The SIM without data may be registered for calls only: waiting for its attach
@@ -2309,7 +2380,7 @@ index fa19bd4..7d6e65f 100644
 +                        GAsyncReadyCallback  callback,
 +                        gpointer             user_data)
 +{
-+    prepare_data (MM_BROADBAND_MODEM_QMI_QCOM_SOC (self), TRUE, cancellable, callback, user_data);
++    prepare_data (MM_BROADBAND_MODEM_QMI_QCOM_SOC (self), cancellable, callback, user_data);
 +}
 +
 +static gboolean
@@ -2532,7 +2603,7 @@ index fa19bd4..7d6e65f 100644
  
  /*****************************************************************************/
  
-@@ -167,6 +826,35 @@ mm_broadband_modem_qmi_qcom_soc_new (const gchar  *device,
+@@ -167,6 +897,35 @@ mm_broadband_modem_qmi_qcom_soc_new (const gchar  *device,
  static void
  mm_broadband_modem_qmi_qcom_soc_init (MMBroadbandModemQmiQcomSoc *self)
  {
@@ -2568,7 +2639,7 @@ index fa19bd4..7d6e65f 100644
  }
  
  static void
-@@ -174,5 +862,9 @@ mm_broadband_modem_qmi_qcom_soc_class_init (MMBroadbandModemQmiQcomSocClass *kla
+@@ -174,5 +933,9 @@ mm_broadband_modem_qmi_qcom_soc_class_init (MMBroadbandModemQmiQcomSocClass *kla
  {
      MMBroadbandModemQmiClass *broadband_modem_qmi_class = MM_BROADBAND_MODEM_QMI_CLASS (klass);
  
