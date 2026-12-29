@@ -1,0 +1,474 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 10:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Compare the phase in the focus window
+Description:
+ The IMX519 measures the phase difference in the middle third of the image, so
+ that a window elsewhere had to do with the search by contrast. Newer drivers let
+ choose the area. Set it to the window, and to the middle without one.
+ .
+ The area takes effect some frames later. DelayedControls tells which one belongs
+ to a frame, and the phase of another one is not used. A search waits for it.
+ .
+ Without the control everything stays as it was.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/src/ipa/vfe170/algorithms/af.cpp b/src/ipa/vfe170/algorithms/af.cpp
+index 7688c58..9583ab0 100644
+--- a/src/ipa/vfe170/algorithms/af.cpp
++++ b/src/ipa/vfe170/algorithms/af.cpp
+@@ -25,8 +25,12 @@ static constexpr unsigned int kMinPart = 8;
+ static constexpr unsigned int kRightMargin = 12;
+ static constexpr unsigned int kBottomMargin = 4;
+ 
+-/* The part of the image in each direction the sensor compares the phase in */
+-static constexpr double kPhaseArea = 1.0 / 3.0;
++/*
++ * The part of the image in each direction the sensor compares the phase in
++ * without a window, and the least one with a window
++ */
++static constexpr unsigned int kPhaseArea = 3;
++static constexpr unsigned int kLeastPhaseArea = 6;
+ 
+ /**
+  * \class Af
+@@ -54,7 +58,9 @@ static constexpr double kPhaseArea = 1.0 / 3.0;
+  * brightness ("levelWeights", points). Parts with "minSamples" samples or less
+  * above the threshold do not count. "minSize" is the least size of the region
+  * and "aperture" the f-number of the lens. "phasePixels" are those of
+- * PhasePixels, without it the phase differences come from the sensor.
++ * PhasePixels, without it the phase differences come from the sensor. Those are
++ * of the middle of the image unless the sensor lets choose the area. A window
++ * then gets the phase, too.
+  */
+ int Af::init(IPAContext &context, const ValueNode &tuningData)
+ {
+@@ -221,6 +227,7 @@ int Af::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &con
+ 
+ 	af_->configure(context.sensorInfo);
+ 	region_ = {};
++	phaseArea_ = {};
+ 	context.configuration.rawPhase = regulator_ && phasePixels_ &&
+ 					 context.configuration.rawStride &&
+ 					 context.configuration.size == phasePixels_->size();
+@@ -263,6 +270,9 @@ void Af::stop(IPAContext &context)
+ {
+ 	waiting_.reset();
+ 	context.activeState.af = {};
++	/* The sensor may not have got the last area any more */
++	region_ = {};
++	phaseArea_ = {};
+ }
+ 
+ void Af::setRegion(const Size &size, const Rectangle &region)
+@@ -293,6 +303,24 @@ void Af::setRegion(const Size &size, const Rectangle &region)
+ 	}
+ }
+ 
++/* The sensor compares the phase in the window, otherwise in the middle */
++void Af::setPhaseArea(IPAContext &context)
++{
++	if (!context.configuration.hasPhaseArea)
++		return;
++
++	const Size &size = context.configuration.size;
++	const Rectangle image(size);
++	const Size least = size / kLeastPhaseArea;
++	const Rectangle area = window_ ? area_.size().expandedTo(least).centeredTo(area_.center()).enclosedIn(image)
++				       : (size / kPhaseArea).centeredTo(image.center());
++	if (area == phaseArea_)
++		return;
++
++	phaseArea_ = area;
++	context.outputs.phaseArea = area;
++}
++
+ void Af::prepare(IPAContext &context, const uint32_t frame,
+ 		 [[maybe_unused]] IPAFrameContext &frameContext, Vfe170Params *params)
+ {
+@@ -315,6 +343,7 @@ void Af::prepare(IPAContext &context, const uint32_t frame,
+ 		dark_ = dark;
+ 		window_ = request.window;
+ 		setRegion(context.configuration.size, region);
++		setPhaseArea(context);
+ 	}
+ 	if (block_.num_regions)
+ 		sender_.send(params, block_);
+@@ -450,7 +479,14 @@ void Af::setInput(const IPAContext &context, const SensorState &sensor)
+ 	input.brightness = 2 * std::log2(aperture_) - std::log2(time) -
+ 			   std::log2(0.3 * 100 * std::max(input.gain, 1e-3));
+ 
+-	const Point centre = region_.center();
++	/*
++	 * The phase of another area says nothing about the region, and the one
++	 * asked for takes some frames.
++	 */
++	const bool chosen = context.configuration.hasPhaseArea;
++	const Point centre = chosen ? phaseArea_.center() : region_.center();
++	input.phasePending = chosen && sensor.phaseArea != phaseArea_;
++
+ 	std::optional<PhaseData> phase = context.phase;
+ 	if (context.configuration.rawPhase && !area_.isNull())
+ 		phase = phasePixels_->measure(context.raw, context.configuration.rawStride, area_);
+@@ -470,10 +506,11 @@ void Af::setInput(const IPAContext &context, const SensorState &sensor)
+ 		input.y = (crop.y - active.y + y * crop.height) / active.height;
+ 	}
+ 
+-	/* The sensor gives the phase of the middle of the image only */
+-	const bool central = std::abs(x - 0.5) < kPhaseArea / 2 && std::abs(y - 0.5) < kPhaseArea / 2;
+-	if (phase && (central || phase->region)) {
+-			input.phase = { phase->difference, phase->confidence };
++	/* Without a choice it is the one of the middle of the image */
++	const bool central = std::abs(x - 0.5) < 0.5 / kPhaseArea && std::abs(y - 0.5) < 0.5 / kPhaseArea;
++	const bool matching = chosen ? !input.phasePending : central;
++	if (phase && (matching || phase->region)) {
++		input.phase = { phase->difference, phase->confidence };
+ 		LOG(Vfe170Af, Debug) << "Phase " << phase->difference << " pixels, confidence "
+ 				     << phase->confidence;
+ 	}
+diff --git a/src/ipa/vfe170/algorithms/af.h b/src/ipa/vfe170/algorithms/af.h
+index 2d958d6..3d20340 100644
+--- a/src/ipa/vfe170/algorithms/af.h
++++ b/src/ipa/vfe170/algorithms/af.h
+@@ -43,6 +43,7 @@ private:
+ 
+ 	int parseFilter(const ValueNode &node, Block *block);
+ 	void setRegion(const Size &size, const Rectangle &region);
++	void setPhaseArea(IPAContext &context);
+ 	std::optional<AfMeasurement> measure(const Vfe170Stats &stats, double blackLevel) const;
+ 	std::optional<AfMeasurement> measureWeighted(const struct vfe170_stats_focus &focus) const;
+ 	void setInput(const IPAContext &context, const SensorState &sensor);
+@@ -73,6 +74,8 @@ private:
+ 	Rectangle region_;
+ 	/* The one measured */
+ 	Rectangle area_;
++	/* The one the sensor is to compare the phase in, null when it is fixed */
++	Rectangle phaseArea_;
+ 	bool window_ = false;
+ 	Block block_{};
+ 	BlockSender<ParamsBlock::FocusStats> sender_;
+diff --git a/src/ipa/vfe170/focus_regulator.cpp b/src/ipa/vfe170/focus_regulator.cpp
+index fa3231e..b800fd3 100644
+--- a/src/ipa/vfe170/focus_regulator.cpp
++++ b/src/ipa/vfe170/focus_regulator.cpp
+@@ -455,11 +455,13 @@ void FocusRegulator::update(const AfMeasurement &m, bool exposureSteady)
+ 	case Stage::Start: {
+ 		/*
+ 		 * While the exposure still moves so does the sharpness, and a dark
+-		 * picture has no phase yet. Only a reliable phase needs no wait.
++		 * picture has no phase yet. Only a reliable phase needs no wait. A new
++		 * area for the phase takes some frames.
+ 		 */
+ 		const bool phase = defocus_ &&
+ 				   phaseModel_.valid(confidence_, *defocus_, input_.gain, false);
+-		if (!phase && steadyFrames_ < kSteadyFrames && ++waited_ < kMaxWait)
++		if (!phase && (steadyFrames_ < kSteadyFrames || input_.phasePending) &&
++		    ++waited_ < kMaxWait)
+ 			return;
+ 		begin();
+ 		break;
+diff --git a/src/ipa/vfe170/focus_regulator.h b/src/ipa/vfe170/focus_regulator.h
+index f47550a..53bd03b 100644
+--- a/src/ipa/vfe170/focus_regulator.h
++++ b/src/ipa/vfe170/focus_regulator.h
+@@ -33,6 +33,8 @@ public:
+ 		/* Brightness of the scene in the APEX system */
+ 		double brightness;
+ 		std::optional<Phase> phase;
++		/* The sensor does not yet compare the phase where it is asked to */
++		bool phasePending;
+ 		/* The place of the phase as a part of the image */
+ 		double x;
+ 		double y;
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index c250922..10751a0 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -36,6 +36,8 @@ struct IPASessionConfiguration {
+ 	unsigned int rawStride;
+ 	/* The autofocus wants the raw image */
+ 	bool rawPhase;
++	/* The sensor lets choose the area it compares the phase in */
++	bool hasPhaseArea;
+ 
+ 	struct {
+ 		utils::Duration lineDuration;
+@@ -115,6 +117,8 @@ struct SensorState {
+ 	double analogueGain;
+ 	double digitalGain;
+ 	utils::Duration frameDuration;
++	/* Where the sensor compares the phase, null when it does not tell */
++	Rectangle phaseArea;
+ };
+ 
+ /* The parameters a frame was processed with */
+@@ -150,6 +154,7 @@ struct Outputs {
+ 	};
+ 
+ 	std::optional<Sensor> sensor;
++	std::optional<Rectangle> phaseArea;
+ 	std::optional<int32_t> lens;
+ 	std::optional<Flash> flash;
+ };
+diff --git a/src/ipa/vfe170/vfe170.cpp b/src/ipa/vfe170/vfe170.cpp
+index 6ec1fb3..28dcbc9 100644
+--- a/src/ipa/vfe170/vfe170.cpp
++++ b/src/ipa/vfe170/vfe170.cpp
+@@ -160,6 +160,8 @@ int IPAVfe170::setSensor(const IPACameraSensorInfo &sensorInfo,
+ 	IPASessionConfiguration &config = context_.configuration;
+ 	config.size = sensorInfo.outputSize;
+ 
++	config.hasPhaseArea = sensorControls.find(V4L2_CID_IMX519_PHASE_AREA) != sensorControls.end();
++
+ 	auto &sensor = config.sensor;
+ 	sensor.lineDuration = sensorInfo.minLineLength * 1.0s / sensorInfo.pixelRate;
+ 	sensor.exposureMin = std::max(exposure.min().get<int32_t>(), 1);
+@@ -267,6 +269,10 @@ ControlList IPAVfe170::takeSensorControls()
+ 			controls.set(V4L2_CID_DIGITAL_GAIN, sensor.digitalGain);
+ 		context_.outputs.sensor.reset();
+ 	}
++	if (context_.outputs.phaseArea) {
++		controls.set(V4L2_CID_IMX519_PHASE_AREA, *context_.outputs.phaseArea);
++		context_.outputs.phaseArea.reset();
++	}
+ 
+ 	return controls;
+ }
+@@ -285,7 +291,7 @@ ControlList IPAVfe170::takeLensControls()
+ 
+ void IPAVfe170::sendOutputs()
+ {
+-	if (context_.outputs.sensor)
++	if (context_.outputs.sensor || context_.outputs.phaseArea)
+ 		setSensorControls.emit(takeSensorControls());
+ 	if (context_.outputs.lens)
+ 		setLensControls.emit(takeLensControls());
+@@ -315,9 +321,10 @@ void IPAVfe170::start(const ControlList &controls, uint32_t paramsBufferId,
+ 		algo->queueRequest(context_, 0, frameContext, controls);
+ 
+ 	result->ret = 0;
++	/* It works out the area for the phase, too */
++	result->paramsBytes = fillParams(paramsBufferId);
+ 	result->sensorControls = takeSensorControls();
+ 	result->lensControls = takeLensControls();
+-	result->paramsBytes = fillParams(paramsBufferId);
+ }
+ 
+ /* The pipeline handler turns off the flash itself */
+@@ -401,6 +408,9 @@ SensorState IPAVfe170::sensorState(const ControlList &controls) const
+ 	const ControlValue &vblank = controls.get(V4L2_CID_VBLANK);
+ 	SensorState state{};
+ 
++	if (controls.contains(V4L2_CID_IMX519_PHASE_AREA))
++		state.phaseArea = controls.get(V4L2_CID_IMX519_PHASE_AREA).get<Rectangle>();
++
+ 	state.digitalGain = 1.0;
+ 	if (exposure.isNone() || gain.isNone())
+ 		return state;
+diff --git a/src/libcamera/pipeline/camss/camss.cpp b/src/libcamera/pipeline/camss/camss.cpp
+index 471de97..c27ac0c 100644
+--- a/src/libcamera/pipeline/camss/camss.cpp
++++ b/src/libcamera/pipeline/camss/camss.cpp
+@@ -112,6 +112,9 @@ const std::map<std::string, unsigned int> kPhaseLines{
+ 	{ "imx519", 2 },
+ };
+ 
++/* Frames until the sensor compares the phase in the area set */
++constexpr unsigned int kPhaseAreaDelay = 2;
++
+ bool isRaw(const PixelFormat &format)
+ {
+ 	return PixelFormatInfo::info(format).colourEncoding ==
+@@ -396,6 +399,8 @@ int CamssCameraData::init(MediaEntity *sensor, const std::string &csiphy)
+ 	const ControlInfoMap &controls = sensor_->controls();
+ 	if (controls.find(V4L2_CID_DIGITAL_GAIN) != controls.end())
+ 		params[V4L2_CID_DIGITAL_GAIN] = { delays.gainDelay, false };
++	if (controls.find(V4L2_CID_IMX519_PHASE_AREA) != controls.end())
++		params[V4L2_CID_IMX519_PHASE_AREA] = { kPhaseAreaDelay, false };
+ 	delayedControls_ = std::make_unique<DelayedControls>(sensor_->device(), params);
+ 
+ 	int ret = loadIPA();
+diff --git a/test/vfe170/focus.cpp b/test/vfe170/focus.cpp
+index 76ea6b1..26f567b 100644
+--- a/test/vfe170/focus.cpp
++++ b/test/vfe170/focus.cpp
+@@ -160,6 +160,68 @@ protected:
+ 		return TestPass;
+ 	}
+ 
++	/* The frames until the lens is sharp in a window that differs from the middle */
++	unsigned int focusWindow(Isp &isp, const Rectangle &window)
++	{
++		isp.scene.phaseWindow = window;
++		isp.scene.lens = 700;
++		isp.scene.lensAround = 300;
++		ControlList request(controls::controls);
++		request.set(controls::AfMetering, controls::AfMeteringWindows);
++		request.set(controls::AfWindows, std::span<const Rectangle>(&window, 1));
++		isp.queue(request);
++		unsigned int frames = 1;
++		while (isp.run().get(controls::AfState) != controls::AfStateFocused && frames < 200)
++			frames++;
++		std::cout << "window " << window << ": focused after " << frames << " frames at "
++			  << isp.lensPosition << ", phase of " << isp.phaseArea() << std::endl;
++		return frames;
++	}
++
++	int testWindow()
++	{
++		const Rectangle window(200, 200, 500, 400);
++		std::array<unsigned int, 2> frames;
++
++		for (const bool choice : { false, true }) {
++			Isp isp("imx519", tuning_, true);
++			isp.hasPhaseArea = choice;
++			isp.scene.phase = 40;
++			isp.scene.lens = 300;
++			CHECK(!isp.init() && !isp.configure(StreamUsePreview, { 2592, 1940 }) && !isp.start());
++			for (unsigned int i = 0; i < 60; i++)
++				isp.run();
++			CHECK(std::abs(isp.lensPosition - 300) < 25);
++			const Rectangle middle = isp.phaseArea();
++			CHECK(!choice || middle == Rectangle(864, 647, 864, 646));
++
++			frames[choice] = focusWindow(isp, window);
++			CHECK(frames[choice] < 120 && std::abs(isp.lensPosition - 700) < 25);
++			if (!choice)
++				continue;
++			CHECK(isp.phaseArea().boundedTo(window) == window);
++
++			/* A small one is too little for the phase, and it stays in the image */
++			focusWindow(isp, { 2580, 1930, 12, 10 });
++			CHECK(isp.phaseArea() == Rectangle(2160, 1617, 432, 323));
++
++			/* The next session gets the area again, the middle without a window */
++			isp.stop();
++			CHECK(!isp.start());
++			isp.run();
++			CHECK(isp.phaseArea() == Rectangle(2160, 1617, 432, 323));
++			ControlList request(controls::controls);
++			request.set(controls::AfMetering, controls::AfMeteringAuto);
++			isp.queue(request);
++			for (unsigned int i = 0; i < 6; i++)
++				isp.run();
++			CHECK(isp.phaseArea() == middle);
++		}
++		CHECK(frames[1] < frames[0]);
++
++		return TestPass;
++	}
++
+ 	int run() override
+ 	{
+ 		File file(phase_);
+@@ -223,6 +285,10 @@ protected:
+ 				return TestFail;
+ 		}
+ 
++		isp_.scene.phase = 40;
++		if (testWindow())
++			return TestFail;
++
+ 		/* Without a reliable phase the contrast has to do, once the picture changes */
+ 		isp_.scene.confidence = 5;
+ 		isp_.scene.lens = 450;
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index a9fcc81..9bc05cb 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -51,6 +51,10 @@ public:
+ 		double lens = 600.0;
+ 		/* Units of the lens for a phase difference of one pixel, 0 without phase */
+ 		double phase = 0.0;
++		/* The same for the parts of the image outside of phaseWindow */
++		double lensAround = 600.0;
++		/* What the lens position is about, null for the whole image */
++		libcamera::Rectangle phaseWindow;
+ 		/* Distance of the phase zero from the sharpest image */
+ 		double phaseOffset = 0.0;
+ 		/* Confidence of the phase as the sensor tells it */
+@@ -156,6 +160,8 @@ public:
+ 		sensor.set(V4L2_CID_ANALOGUE_GAIN, current_.gain);
+ 		sensor.set(V4L2_CID_DIGITAL_GAIN, current_.digitalGain);
+ 		sensor.set(V4L2_CID_VBLANK, current_.vblank);
++		if (hasPhaseArea)
++			sensor.set(V4L2_CID_IMX519_PHASE_AREA, current_.phaseArea);
+ 		exposure = current_.total();
+ 		ipa_->processStats(frame, kStatsId, scene.phase != 0.0 ? kPhaseId : 0, sensor, light);
+ 		frame++;
+@@ -182,6 +188,8 @@ public:
+ 	bool canCorrect = true;
+ 	/* Part of the light the lens loses in the corners */
+ 	double falloff = 0.0;
++	/* The sensor lets choose the area of the phase */
++	bool hasPhaseArea = false;
+ 	bool hasFlash = false;
+ 	/* A pulse ends early */
+ 	bool flashFails = false;
+@@ -191,6 +199,7 @@ public:
+ 	bool flashOn() const { return steady_; }
+ 	/* Pulses fired */
+ 	unsigned int pulses = 0;
++	const libcamera::Rectangle &phaseArea() const { return current_.phaseArea; }
+ 	/* Milliamperes in the last frame */
+ 	double milliamps() const { return milliamps_; }
+ 
+@@ -211,6 +220,7 @@ private:
+ 		int32_t gain = 0;
+ 		int32_t digitalGain = 256;
+ 		int32_t vblank = 100;
++		libcamera::Rectangle phaseArea;
+ 
+ 		double total() const
+ 		{
+@@ -228,6 +238,8 @@ private:
+ 			if (!list.get(id).isNone())
+ 				*field = list.get(id).get<int32_t>();
+ 		}
++		if (list.contains(V4L2_CID_IMX519_PHASE_AREA))
++			settings->phaseArea = list.get(V4L2_CID_IMX519_PHASE_AREA).get<libcamera::Rectangle>();
+ 	}
+ 
+ 	libcamera::IPACameraSensorInfo sensorInfo() const
+@@ -245,13 +257,14 @@ private:
+ 		return info;
+ 	}
+ 
+-	const libcamera::ControlId *id(uint32_t number)
++	const libcamera::ControlId *id(uint32_t number,
++				       libcamera::ControlType type = libcamera::ControlTypeInteger32)
+ 	{
+ 		using namespace libcamera;
+ 		auto &id = ids_[number];
+ 		if (!id) {
+ 			id = std::make_unique<ControlId>(number, "Control " + std::to_string(number),
+-							 "v4l2", ControlTypeInteger32,
++							 "v4l2", type,
+ 							 ControlId::Direction::In);
+ 			idMap_[number] = id.get();
+ 		}
+@@ -267,6 +280,9 @@ private:
+ 		map.emplace(id(V4L2_CID_ANALOGUE_GAIN), ControlInfo(0, 960, 0));
+ 		map.emplace(id(V4L2_CID_DIGITAL_GAIN), ControlInfo(256, 4095, 256));
+ 		map.emplace(id(V4L2_CID_VBLANK), ControlInfo(40, 65535 - height, 1000));
++		if (hasPhaseArea)
++			map.emplace(id(V4L2_CID_IMX519_PHASE_AREA, ControlTypeRectangle),
++				    ControlInfo(Rectangle(), Rectangle(), Rectangle()));
+ 		return ControlInfoMap(std::move(map), idMap_);
+ 	}
+ 
+@@ -378,7 +394,12 @@ private:
+ 	/* As the IMX519 sends it: bytes in 10 bit pixels, a header of 10 bytes */
+ 	void fillPhase()
+ 	{
+-		const int difference = std::clamp<int>(std::lround((lensPosition - scene.lens -
++		const libcamera::Rectangle middle = (size_ / 3).centeredTo(libcamera::Rectangle(size_).center());
++		const libcamera::Rectangle &area = hasPhaseArea ? current_.phaseArea : middle;
++		const libcamera::Rectangle &window = scene.phaseWindow;
++		const double target = window.isNull() || area.boundedTo(window) == window ? scene.lens
++									       : scene.lensAround;
++		const int difference = std::clamp<int>(std::lround((lensPosition - target -
+ 								    scene.phaseOffset) /
+ 								   scene.phase * 16),
+ 						       -1024, 1023);
