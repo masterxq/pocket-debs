@@ -23,6 +23,9 @@
 #   ./bau.sh holen <quelle...>|alle|image [--trotzdem]
 #                                                  fertige Pakete aus der CI (GitHub Actions, Artefakt je Paket, gh)
 #                                                  pruefen und ins Repo legen, statt sie zu bauen
+#   ./bau.sh build-deps <quelle>                  the recipes <quelle> builds on (BAUT_AUF, also indirect ones) in
+#                                                  their current state into the repo: from the CI (holen), built only
+#                                                  when there is no artifact of that state
 #   ./bau.sh ccache <quelle>                      Compiler-Cache aus dem neuesten Artefakt ccache-<quelle> eines
 #                                                  CI-Laufs dieses Repositorys nach $PAKETE_OUT/ccache/<quelle>/ (gh)
 #   ./bau.sh einlegen <ordner...>                 Ergebnisordner (PAKETE_ERGEBNIS oder ein CI-Artefakt) ins Repo
@@ -265,6 +268,10 @@ git_holen() {   # git_holen <ziel>: <ziel>/<quelle>_<upstream>.orig.tar.xz aus C
 			| xz -6 -T1 > "$1/$f.part"
 		git -C "$g" archive --format=tar -o "$1/${QUELLE}_$UPSTREAM_FASSUNG.packaging.tar" "$COMMIT" -- debian \
 			|| fehler "$QUELLE: commit ${COMMIT:0:7} has no debian/ (NATIVE_TO_QUILT)"
+	elif [ "$PAKETIERUNG" = eigen ] && [ -n "$(git -C "$g" ls-tree "$COMMIT" debian)" ]; then
+		# packaging of our own: a debian/ of the upstream source stays out of the orig tarball
+		git -C "$g" archive --format=tar --prefix="$QUELLE-$UPSTREAM_FASSUNG/" "$COMMIT" -- . ':(exclude)debian' \
+			| xz -6 -T1 > "$1/$f.part"
 	else
 		git -C "$g" archive --format=tar --prefix="$QUELLE-$UPSTREAM_FASSUNG/" "$COMMIT" | xz -6 -T1 > "$1/$f.part"
 	fi
@@ -578,6 +585,17 @@ holen() {   # holen <quelle> <trotzdem 0|1>
 	log "$name: aus Lauf $run (Artefakt $art)"
 	ins_repo "$O/ci/$name"
 	find "$O/ci/$name" -delete
+}
+
+# Without this the build of a recipe with BAUT_AUF stops in a fresh $PAKETE_OUT.
+build_deps() {   # build_deps <quelle>
+	local q rc
+	for q in $(reihenfolge $(baut_auf_alle "$1")); do
+		if ( lade_conf "$q"; im_repo "$(schluessel)" ); then echo "$q: in the repo"; continue; fi
+		# not "( holen ) || ( bau )": that would switch off set -e inside holen
+		set +e; ( set -e; holen "$q" 0 ); rc=$?; set -e
+		[ $rc = 0 ] || ( bau "$q" 0 )
+	done
 }
 
 ccache_holen() {   # ccache_holen <quelle>: neuester Compiler-Cache aus der CI; ohne Artefakt bleibt der lokale
@@ -910,6 +928,13 @@ case "$CMD" in
 		command -v gh > /dev/null || fehler "holen braucht die GitHub-CLI gh (angemeldet)"
 		images
 		for q in $qs; do ( holen "$q" "$trotzdem" ); done
+		;;
+	build-deps)
+		[ $# = 1 ] || hilfe
+		command -v gh > /dev/null || fehler "build-deps braucht die GitHub-CLI gh (angemeldet)"
+		lade_conf "$1"
+		images
+		build_deps "$QUELLE"
 		;;
 	ccache)
 		[ $# = 1 ] || hilfe
