@@ -1,0 +1,153 @@
+From: pocket-debs
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] pipeline: camss: Set the flash before the frame it is for
+Description:
+ The current and the timeout of the LEDs were set right before the strobe.
+ A driver that limits the current to what the battery can supply reads the
+ fuel gauge for every LED at that point, which takes up to 30 ms on the
+ OnePlus 6. The light went on after the exposure had started, no frame got
+ the whole of it, and applications were given frames without the flash.
+ .
+ Set the pulse when the flash is requested and calculate the start after
+ that, so that only the strobe itself is left to do at that time. Include
+ the time the strobe takes in the pulse.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/src/libcamera/pipeline/camss/frame_flash.cpp b/src/libcamera/pipeline/camss/frame_flash.cpp
+index b804407..cde9765 100644
+--- a/src/libcamera/pipeline/camss/frame_flash.cpp
++++ b/src/libcamera/pipeline/camss/frame_flash.cpp
+@@ -21,8 +21,8 @@ namespace {
+ 
+ /* The light goes on before the exposure and off after it by this time */
+ constexpr utils::Duration kMargin = 3ms;
+-/* What it takes to turn on the light */
+-constexpr utils::Duration kLead = 2ms;
++/* What it takes at most to turn on the light once the pulse has been set */
++constexpr utils::Duration kLead = 3ms;
+ /* The hardware ends a pulse that has not been ended within this time */
+ constexpr utils::Duration kTimeoutMargin = 5ms;
+ constexpr utils::Duration kTimeoutStep = 10ms;
+@@ -84,12 +84,13 @@ bool FrameFlash::setPulse(uint32_t milliamps, utils::Duration timeout)
+ 	return true;
+ }
+ 
+-/* All LEDs are set before the first one turns on, they share the battery */
+-bool FrameFlash::strobe(utils::Duration timeout)
++/*
++ * Start the pulse set before. All LEDs are set before the first one turns on, they
++ * share the battery. Setting them takes long, as drivers may ask the fuel gauge
++ * for what the battery can supply.
++ */
++bool FrameFlash::strobe()
+ {
+-	if (!setPulse(milliamps_, timeout))
+-		return false;
+-
+ 	for (const auto &flash : flashes_) {
+ 		if (flash->strobe()) {
+ 			LOG(Camss, Error) << "Failed to turn on the flash";
+@@ -127,7 +128,7 @@ std::optional<double> FrameFlash::turnOnSteady(uint32_t milliamps, uint32_t fram
+ 		return std::nullopt;
+ 
+ 	const std::optional<double> frame = share();
+-	if (!strobe(kSteadyPulse))
++	if (!setPulse(milliamps, kSteadyPulse) || !strobe())
+ 		return std::nullopt;
+ 	const std::optional<double> steady = share();
+ 
+@@ -141,6 +142,12 @@ std::optional<double> FrameFlash::turnOnSteady(uint32_t milliamps, uint32_t fram
+ 	return *frame / *steady;
+ }
+ 
++/* From the start of turning on the light to its end */
++utils::Duration FrameFlash::pulseLength(const Frames &frames)
++{
++	return kLead + kMargin + frames.exposure + kMargin;
++}
++
+ /*
+  * The time to turn on the light for the next frame it can still cover from the
+  * start to the end
+@@ -148,11 +155,11 @@ std::optional<double> FrameFlash::turnOnSteady(uint32_t milliamps, uint32_t fram
+ std::optional<FrameFlash::TimePoint> FrameFlash::pulseStart(const Frames &frames, TimePoint now)
+ {
+ 	if (frames.duration <= 0s || frames.exposure <= 0s ||
+-	    frames.exposure + 2 * kMargin > kMaxPulse)
++	    pulseLength(frames) > kMaxPulse)
+ 		return std::nullopt;
+ 
+-	const TimePoint first = after(frames.end, -frames.exposure - kMargin);
+-	const utils::Duration late = after(now, kLead) - first;
++	const TimePoint first = after(frames.end, kMargin - pulseLength(frames));
++	const utils::Duration late = now - first;
+ 	const double count = std::max(std::ceil(late / frames.duration), 0.0);
+ 
+ 	return after(first, count * frames.duration);
+@@ -163,7 +170,11 @@ void FrameFlash::lightFrame(uint32_t milliamps, const Frames &frames)
+ {
+ 	turnOff();
+ 	milliamps_ = milliamps;
+-	if (!open())
++
++	const utils::Duration length = pulseLength(frames);
++	const utils::Duration limit =
++		std::ceil((length + kTimeoutMargin) / kTimeoutStep) * kTimeoutStep;
++	if (!open() || !setPulse(milliamps, limit))
+ 		return;
+ 
+ 	const std::optional<TimePoint> start = pulseStart(frames, utils::clock::now());
+@@ -173,7 +184,7 @@ void FrameFlash::lightFrame(uint32_t milliamps, const Frames &frames)
+ 		return;
+ 	}
+ 
+-	pulse_ = frames.exposure + 2 * kMargin;
++	pulse_ = length;
+ 	timer_.start(*start);
+ }
+ 
+@@ -183,11 +194,8 @@ void FrameFlash::timeout()
+ 
+ 	if (pulse_) {
+ 		const utils::Duration length = *pulse_;
+-		const utils::Duration limit =
+-			std::ceil((length + kTimeoutMargin) / kTimeoutStep) * kTimeoutStep;
+-
+ 		pulse_.reset();
+-		if (!strobe(limit))
++		if (!strobe())
+ 			return;
+ 
+ 		const TimePoint on = utils::clock::now();
+@@ -201,7 +209,7 @@ void FrameFlash::timeout()
+ 	}
+ 
+ 	if (steadySince_ && now - *steadySince_ < kMaxSteady) {
+-		if (strobe(kSteadyPulse))
++		if (strobe())
+ 			timer_.start(after(now, kSteadyRenewal));
+ 		return;
+ 	}
+diff --git a/src/libcamera/pipeline/camss/frame_flash.h b/src/libcamera/pipeline/camss/frame_flash.h
+index 089b77e..f2e81b4 100644
+--- a/src/libcamera/pipeline/camss/frame_flash.h
++++ b/src/libcamera/pipeline/camss/frame_flash.h
+@@ -46,6 +46,7 @@ public:
+ 
+ 	ipa::vfe170::FlashLight during(TimePoint start, TimePoint end) const;
+ 
++	static utils::Duration pulseLength(const Frames &frames);
+ 	static std::optional<TimePoint> pulseStart(const Frames &frames, TimePoint now);
+ 
+ private:
+@@ -58,7 +59,7 @@ private:
+ 
+ 	bool open();
+ 	bool setPulse(uint32_t milliamps, utils::Duration timeout);
+-	bool strobe(utils::Duration timeout);
++	bool strobe();
+ 	std::optional<double> share() const;
+ 	void timeout();
+ 
