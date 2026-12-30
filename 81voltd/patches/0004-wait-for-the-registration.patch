@@ -1,0 +1,164 @@
+From: pocket-debs
+Date: Wed, 30 Dec 2026 19:51:07 +0100
+Subject: [PATCH] modem: wait for the registration, compare bearers of the same modem only
+Description:
+ After a restart of ModemManager the firmware asks for connections before the modem
+ is enabled. A bearer connected then left the modem object connected but not
+ enabled, and its registration was never read. Create the bearers once the modem
+ is registered.
+ .
+ A change of the bearer list of one modem removed the connections of the other
+ one. Take the QRTR node in the name of the port as it comes.
+Forwarded: no
+License: GPL-2.0-or-later
+Last-Update: 2026-12-30
+---
+diff --git a/qvd-modem.c b/qvd-modem.c
+index 7411c6f..a21a396 100644
+--- a/qvd-modem.c
++++ b/qvd-modem.c
+@@ -163,6 +163,52 @@ static gboolean is_bearer_listed(QVDConnection *conn, GVariant *bearers)
+ 	return matched;
+ }
+ 
++/*
++ * After a restart of ModemManager the firmware may still be registered and ask
++ * for connections while ModemManager has not enabled the modem yet. A bearer
++ * connected then leaves the modem object in a connected state without being
++ * enabled, so wait for the registration.
++ */
++static gboolean modem_is_ready(QVDModem *ctx, guint32 sub_id)
++{
++	MMModem *modem = ctx->modems[sub_id - 1];
++
++	return modem != NULL && mm_modem_get_state(modem) >= MM_MODEM_STATE_REGISTERED;
++}
++
++static void start_pending_bearers(QVDModem *ctx, guint32 sub_id)
++{
++	struct qvd_pending_bearer *pending;
++	guint i;
++
++	if (!modem_is_ready(ctx, sub_id))
++		return;
++
++	for (i = 0; i < ctx->pending_bearers->len;) {
++		pending = ctx->pending_bearers->pdata[i];
++		if (pending->sub_id != sub_id) {
++			i++;
++			continue;
++		}
++
++		mm_modem_create_bearer(ctx->modems[sub_id - 1], pending->props, NULL,
++				       create_bearer_ready, pending->task);
++		g_object_unref(pending->props);
++		g_ptr_array_remove_index(ctx->pending_bearers, i);
++	}
++}
++
++static void on_modem_state_changed(MMModem *modem, GParamSpec *pspec, gpointer data)
++{
++	QVDModem *ctx = QVD_MODEM(data);
++	guint i;
++
++	for (i = 0; i < N_SUBSCRIPTIONS; i++) {
++		if (ctx->modems[i] == modem)
++			start_pending_bearers(ctx, i + 1);
++	}
++}
++
+ static void on_modem_props_changed(GDBusProxy *modem,
+ 				   GVariant *changed,
+ 				   char **invalidated,
+@@ -195,6 +241,9 @@ static void on_modem_props_changed(GDBusProxy *modem,
+ 		config = k;
+ 		conn = QVD_CONNECTION(v);
+ 
++		if (MM_MODEM(modem) != ctx->modems[config->sub_id - 1])
++			continue;
++
+ 		if (!is_bearer_listed(conn, prop)) {
+ 			g_signal_emit(ctx, modem_signals[ADDR_CHANGED], 0,
+ 				      QVD_CONNECTION(v), config->ip_type, NULL);
+@@ -221,23 +270,16 @@ static guint32 modem_subscription(MMModem *modem)
+ 		return 0;
+ 
+ 	for (i = 0; i < n_ports; i++) {
+-		if (ports[i].type != MM_MODEM_PORT_TYPE_QMI)
++		if (ports[i].type != MM_MODEM_PORT_TYPE_QMI
++		 || !g_str_has_prefix(ports[i].name, "qrtr"))
+ 			continue;
+-		if (!strcmp(ports[i].name, "qrtr0"))
+-			return 1;
+-		if (!strcmp(ports[i].name, "qrtr0-sim2"))
+-			return 2;
++
++		return g_str_has_suffix(ports[i].name, "-sim2") ? 2 : 1;
+ 	}
+ 
+ 	return 0;
+ }
+ 
+-static void start_create_bearer(QVDModem *ctx, MMModem *modem,
+-				MMBearerProperties *props, GTask *task)
+-{
+-	mm_modem_create_bearer(modem, props, NULL, create_bearer_ready, task);
+-}
+-
+ static void delete_stale_bearer_ready(GObject *obj, GAsyncResult *res, gpointer data)
+ {
+ 	g_autoptr(GError) err = NULL;
+@@ -286,9 +328,7 @@ static void list_stale_bearers_ready(GObject *obj, GAsyncResult *res, gpointer d
+ static void add_modem(QVDModem *ctx, MMObject *object)
+ {
+ 	g_autoptr(MMModem) modem = NULL;
+-	struct qvd_pending_bearer *pending;
+ 	guint32 sub_id;
+-	guint i;
+ 
+ 	modem = mm_object_get_modem(object);
+ 	if (modem == NULL)
+@@ -309,19 +349,11 @@ static void add_modem(QVDModem *ctx, MMObject *object)
+ 	ctx->modems[sub_id - 1] = g_object_ref(modem);
+ 	g_signal_connect(modem, "g-properties-changed",
+ 			 G_CALLBACK(on_modem_props_changed), ctx);
++	g_signal_connect(modem, "notify::state",
++			 G_CALLBACK(on_modem_state_changed), ctx);
+ 	mm_modem_list_bearers(modem, NULL, list_stale_bearers_ready, g_object_ref(ctx));
+ 
+-	for (i = 0; i < ctx->pending_bearers->len;) {
+-		pending = ctx->pending_bearers->pdata[i];
+-		if (pending->sub_id != sub_id) {
+-			i++;
+-			continue;
+-		}
+-
+-		start_create_bearer(ctx, modem, pending->props, pending->task);
+-		g_object_unref(pending->props);
+-		g_ptr_array_remove_index(ctx->pending_bearers, i);
+-	}
++	start_pending_bearers(ctx, sub_id);
+ }
+ 
+ static void on_object_added(GDBusObjectManager *manager,
+@@ -536,8 +568,8 @@ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
+ 
+ 		g_task_set_task_data(task, g_object_ref(conn), g_object_unref);
+ 
+-		if (ctx->modems[sub_id - 1] == NULL) {
+-			g_warning("Deferring connection until ModemManager has the modem of subscription %u\n", sub_id);
++		if (!modem_is_ready(ctx, sub_id)) {
++			g_info("Deferring connection until the modem of subscription %u is registered\n", sub_id);
+ 
+ 			pending = g_malloc(sizeof(*pending));
+ 			pending->props = props;
+@@ -546,7 +578,8 @@ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
+ 
+ 			g_ptr_array_add(ctx->pending_bearers, pending);
+ 		} else {
+-			start_create_bearer(ctx, ctx->modems[sub_id - 1], props, task);
++			mm_modem_create_bearer(ctx->modems[sub_id - 1], props, NULL,
++					       create_bearer_ready, task);
+ 			g_object_unref(props);
+ 		}
+ 	} else {
