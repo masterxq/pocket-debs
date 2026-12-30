@@ -1,0 +1,397 @@
+/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * Replies and reports of the MediaTek modem of the MT6785, see
+ * mm-modem-helpers-mtk-eccci.h.
+ *
+ * Based on mm-plugin-mtk-ccci from plinius-mainline (GPL-2.0-or-later).
+ * Copyright (C) 2026 Jan Benedikt <karagos01@gmail.com>
+ * Copyright (C) 2026 lisbon port
+ */
+
+#include <config.h>
+
+#include <stdlib.h>
+#include <string.h>
+
+#include <gio/gio.h>
+
+#include <ModemManager.h>
+#define _LIBMM_INSIDE_MM
+#include <libmm-glib.h>
+
+#include "mm-modem-helpers.h"
+#include "mm-modem-helpers-mtk-eccci.h"
+
+/*****************************************************************************/
+/* Addresses */
+
+/* Number of leading one bits of a contiguous netmask, 0 if not one */
+static guint
+mask_to_prefix (const guint8 *mask,
+                guint         len)
+{
+    guint    prefix = 0, i;
+    gboolean zero = FALSE;
+
+    for (i = 0; i < len * 8; i++) {
+        gboolean bit = (mask[i / 8] >> (7 - i % 8)) & 1;
+
+        if (bit && zero)
+            return 0;
+        if (bit)
+            prefix++;
+        else
+            zero = TRUE;
+    }
+    return prefix;
+}
+
+/* "FE:80:0:..." with 16 bytes: the notation of the interface reports, no regular IPv6 one */
+static GInetAddress *
+address_from_hex_bytes (const gchar *s)
+{
+    g_auto(GStrv) parts = g_strsplit (s, ":", -1);
+    guint8        bytes[16];
+    guint         i;
+
+    if (g_strv_length (parts) != 16)
+        return NULL;
+    for (i = 0; i < 16; i++) {
+        gchar  *end;
+        gulong  v;
+
+        if (!g_ascii_isxdigit (parts[i][0]))
+            return NULL;
+        v = strtoul (parts[i], &end, 16);
+        if (*end || v > 255)
+            return NULL;
+        bytes[i] = (guint8) v;
+    }
+    return g_inet_address_new_from_bytes (bytes, G_SOCKET_FAMILY_IPV6);
+}
+
+gboolean
+mm_mtk_eccci_parse_address (const gchar  *field,
+                            gchar       **out_v4,
+                            guint        *out_v4_prefix,
+                            gchar       **out_v6)
+{
+    g_autofree gchar        *s = NULL;
+    g_auto(GStrv)            parts = NULL;
+    g_autoptr(GInetAddress)  a = NULL;
+    guint8                   bytes[32];
+    guint                    n, i;
+    gboolean                 any = FALSE;
+
+    if (!field)
+        return FALSE;
+    s = g_strdup (field);
+    g_strstrip (s);
+    mm_strip_quotes (s);
+    g_strstrip (s);
+    if (!s[0])
+        return FALSE;
+
+    if (strchr (s, ':')) {
+        a = g_inet_address_new_from_string (s);
+        if (!a)
+            a = address_from_hex_bytes (s);
+        if (!a || g_inet_address_get_family (a) != G_SOCKET_FAMILY_IPV6 || g_inet_address_get_is_any (a))
+            return FALSE;
+        if (out_v6)
+            *out_v6 = g_inet_address_to_string (a);
+        return TRUE;
+    }
+
+    parts = g_strsplit (s, ".", -1);
+    n = g_strv_length (parts);
+    if (n != 4 && n != 8 && n != 16 && n != 32)
+        return FALSE;
+    for (i = 0; i < n; i++) {
+        gchar  *end;
+        gulong  v;
+
+        v = strtoul (parts[i], &end, 10);
+        if (end == parts[i] || *end || v > 255)
+            return FALSE;
+        bytes[i] = (guint8) v;
+    }
+
+    if (n == 4 || n == 8) {
+        for (i = 0; i < 4; i++)
+            any |= (bytes[i] != 0);
+        if (!any)
+            return FALSE;
+        a = g_inet_address_new_from_bytes (bytes, G_SOCKET_FAMILY_IPV4);
+        if (out_v4)
+            *out_v4 = g_inet_address_to_string (a);
+        if (out_v4_prefix && n == 8)
+            *out_v4_prefix = mask_to_prefix (&bytes[4], 4);
+        return TRUE;
+    }
+
+    for (i = 0; i < 16; i++)
+        any |= (bytes[i] != 0);
+    if (!any)
+        return FALSE;
+    a = g_inet_address_new_from_bytes (bytes, G_SOCKET_FAMILY_IPV6);
+    if (out_v6)
+        *out_v6 = g_inet_address_to_string (a);
+    return TRUE;
+}
+
+/* Prefix and interface identifier; FALSE: no address with an identifier */
+static gboolean
+split_ipv6 (const gchar *str,
+            guint8      *bytes,
+            gboolean    *global)
+{
+    static const guint8     zero[8] = { 0 };
+    g_autoptr(GInetAddress) address = NULL;
+
+    address = g_inet_address_new_from_string (str);
+    if (!address || g_inet_address_get_family (address) != G_SOCKET_FAMILY_IPV6)
+        return FALSE;
+    memcpy (bytes, g_inet_address_to_bytes (address), 16);
+    *global = !g_inet_address_get_is_link_local (address) && memcmp (bytes, zero, 8) != 0;
+    return memcmp (bytes + 8, zero, 8) != 0;
+}
+
+/* -1: nothing to compare */
+static gint
+same_ipv6 (const gchar *a,
+           const gchar *b)
+{
+    guint8   a_bytes[16], b_bytes[16];
+    gboolean a_global, b_global;
+
+    if (!split_ipv6 (a, a_bytes, &a_global) || !split_ipv6 (b, b_bytes, &b_global))
+        return -1;
+    if (memcmp (a_bytes + 8, b_bytes + 8, 8) != 0)
+        return 0;
+    return !a_global || !b_global || memcmp (a_bytes, b_bytes, 8) == 0;
+}
+
+MMMtkEccciAddresses
+mm_mtk_eccci_compare_addresses (const gchar *a_v4,
+                                const gchar *a_v6,
+                                const gchar *b_v4,
+                                const gchar *b_v6)
+{
+    MMMtkEccciAddresses result = MM_MTK_ECCCI_ADDRESSES_UNKNOWN;
+
+    if (a_v4 && b_v4) {
+        if (!g_str_equal (a_v4, b_v4))
+            return MM_MTK_ECCCI_ADDRESSES_DIFFERENT;
+        result = MM_MTK_ECCCI_ADDRESSES_SAME;
+    }
+    if (a_v6 && b_v6) {
+        gint same = same_ipv6 (a_v6, b_v6);
+
+        if (same == 0)
+            return MM_MTK_ECCCI_ADDRESSES_DIFFERENT;
+        if (same > 0)
+            result = MM_MTK_ECCCI_ADDRESSES_SAME;
+    }
+    return result;
+}
+
+void
+mm_mtk_eccci_parse_eif_addresses (const gchar  *fields,
+                                  gchar       **out_v4,
+                                  gchar       **out_v6)
+{
+    g_auto(GStrv) parts = g_strsplit (fields, ",", -1);
+    guint         i;
+
+    *out_v4 = NULL;
+    *out_v6 = NULL;
+    for (i = 0; parts[i]; i++) {
+        g_autofree gchar *v4 = NULL;
+        g_autofree gchar *v6 = NULL;
+
+        if (!mm_mtk_eccci_parse_address (parts[i], &v4, NULL, &v6))
+            continue;
+        if (v4 && !*out_v4)
+            *out_v4 = g_steal_pointer (&v4);
+        if (v6 && !*out_v6)
+            *out_v6 = g_steal_pointer (&v6);
+    }
+}
+
+/*****************************************************************************/
+/* PDN details */
+
+GStrv
+mm_mtk_eccci_split_fields (const gchar *line,
+                           const gchar *tag)
+{
+    GStrv fields;
+    guint i;
+
+    fields = g_strsplit (mm_strip_tag (line, tag), ",", -1);
+    for (i = 0; fields[i]; i++) {
+        g_strstrip (fields[i]);
+        mm_strip_quotes (fields[i]);
+        g_strstrip (fields[i]);
+    }
+    return fields;
+}
+
+static void
+add_server (GPtrArray   *v4_list,
+            GPtrArray   *v6_list,
+            const gchar *field)
+{
+    g_autofree gchar *v4 = NULL;
+    g_autofree gchar *v6 = NULL;
+
+    if (!mm_mtk_eccci_parse_address (field, &v4, NULL, &v6))
+        return;
+    if (v4 && !g_ptr_array_find_with_equal_func (v4_list, v4, g_str_equal, NULL))
+        g_ptr_array_add (v4_list, g_steal_pointer (&v4));
+    if (v6 && !g_ptr_array_find_with_equal_func (v6_list, v6, g_str_equal, NULL))
+        g_ptr_array_add (v6_list, g_steal_pointer (&v6));
+}
+
+MMMtkEccciPdnDetails *
+mm_mtk_eccci_pdn_details_new (const gchar *response,
+                              guint        cid)
+{
+    MMMtkEccciPdnDetails *details = g_new0 (MMMtkEccciPdnDetails, 1);
+    g_auto(GStrv)         lines = NULL;
+    guint                 i;
+
+    details->dns4 = g_ptr_array_new_with_free_func (g_free);
+    details->dns6 = g_ptr_array_new_with_free_func (g_free);
+    details->pcscf4 = g_ptr_array_new_with_free_func (g_free);
+    details->pcscf6 = g_ptr_array_new_with_free_func (g_free);
+    details->signalling = -1;
+
+    /*
+     * Parsed here instead of with mm_3gpp_parse_cgcontrdp_response(), which
+     * takes an IPv4 address without mask for the pre-9.4.0 layout (separate
+     * mask field) and then shifts gateway and servers by one, and does not
+     * know the P-CSCF. Here the old layout is only assumed when the field
+     * after a plain IPv4 address really is a netmask.
+     */
+    lines = g_strsplit_set (response, "\r\n", -1);
+    for (i = 0; lines[i]; i++) {
+        g_auto(GStrv)     fields = NULL;
+        g_autofree gchar *v4 = NULL;
+        g_autofree gchar *v6 = NULL;
+        guint             n, id, off = 0, prefix = 0;
+
+        if (!g_str_has_prefix (lines[i], "+CGCONTRDP:"))
+            continue;
+        fields = mm_mtk_eccci_split_fields (lines[i], "+CGCONTRDP:");
+        n = g_strv_length (fields);
+        if (!n || !mm_get_uint_from_str (fields[0], &id) || id != cid)
+            continue;
+        details->lines++;
+
+        if (n > 2 && fields[2][0]) {
+            if (!details->apn)
+                details->apn = g_strdup (fields[2]);
+            else if (g_ascii_strcasecmp (details->apn, fields[2]) != 0)
+                details->apn_differs = TRUE;
+        }
+        if (n > 3)
+            mm_mtk_eccci_parse_address (fields[3], &v4, &prefix, &v6);
+        if (n > 4 && v4 && !prefix && g_str_has_prefix (fields[4], "255.")) {
+            g_autofree gchar *with_mask = g_strdup_printf ("%s.%s", v4, fields[4]);
+
+            if (mm_mtk_eccci_parse_address (with_mask, NULL, &prefix, NULL) && prefix)
+                off = 1;
+        }
+        if (v4 && !details->ipv4) {
+            details->ipv4 = g_steal_pointer (&v4);
+            details->ipv4_prefix = prefix;
+        }
+        if (v6 && !details->ipv6)
+            details->ipv6 = g_steal_pointer (&v6);
+        if (n > 4 + off && !details->ipv4_gateway)
+            mm_mtk_eccci_parse_address (fields[4 + off], &details->ipv4_gateway, NULL, NULL);
+        if (n > 5 + off)
+            add_server (details->dns4, details->dns6, fields[5 + off]);
+        if (n > 6 + off)
+            add_server (details->dns4, details->dns6, fields[6 + off]);
+        if (n > 7 + off)
+            add_server (details->pcscf4, details->pcscf6, fields[7 + off]);
+        if (n > 8 + off)
+            add_server (details->pcscf4, details->pcscf6, fields[8 + off]);
+        if (n > 9 + off && mm_get_uint_from_str (fields[9 + off], &id) && id <= 1)
+            details->signalling = (gint) id;
+    }
+    return details;
+}
+
+void
+mm_mtk_eccci_pdn_details_free (MMMtkEccciPdnDetails *details)
+{
+    g_free (details->apn);
+    g_free (details->ipv4);
+    g_free (details->ipv4_gateway);
+    g_free (details->ipv6);
+    g_ptr_array_unref (details->dns4);
+    g_ptr_array_unref (details->dns6);
+    g_ptr_array_unref (details->pcscf4);
+    g_ptr_array_unref (details->pcscf6);
+    g_free (details);
+}
+
+gboolean
+mm_mtk_eccci_apn_matches (const gchar *apn,
+                          const gchar *reported)
+{
+    const gchar *suffix;
+
+    if (!mm_3gpp_cmp_apn_name (apn, reported))
+        return FALSE;
+    suffix = reported + strlen (apn);
+    return !*suffix || g_regex_match_simple ("^[.]mnc[0-9]{3}[.]mcc[0-9]{3}[.]gprs$",
+                                             suffix, G_REGEX_CASELESS, 0);
+}
+
+/*****************************************************************************/
+/* IMS registration */
+
+/* Bit of <features> in 3GPP TS 27.007: voice (MMTEL) over the packet domain */
+#define CIREG_FEATURE_VOICE 0x1
+
+gboolean
+mm_mtk_eccci_parse_cireg_response (const gchar    *response,
+                                   MMMtkEccciIms  *registered,
+                                   MMMtkEccciIms  *voice,
+                                   GError        **error)
+{
+    g_autoptr(GRegex)     r = NULL;
+    g_autoptr(GMatchInfo) match_info = NULL;
+    g_autofree gchar     *features = NULL;
+    guint                 value = 0;
+
+    *registered = MM_MTK_ECCCI_IMS_UNKNOWN;
+    *voice = MM_MTK_ECCCI_IMS_UNKNOWN;
+
+    /* exactly one complete reply, anything else says nothing */
+    r = g_regex_new ("^\\s*\\+CIREG:[ \\t]*[0-2][ \\t]*,[ \\t]*([01])[ \\t]*"
+                     "(?:,[ \\t]*\"?([0-9a-fA-F]{1,8})\"?[ \\t]*)?\\s*$", G_REGEX_RAW, 0, NULL);
+    g_assert (r);
+    if (!g_regex_match (r, response, 0, &match_info) ||
+        !mm_get_uint_from_match_info (match_info, 1, &value)) {
+        g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                             "couldn't parse the IMS registration");
+        return FALSE;
+    }
+    if (!value) {
+        *registered = MM_MTK_ECCCI_IMS_NO;
+        *voice = MM_MTK_ECCCI_IMS_NO;
+        return TRUE;
+    }
+    *registered = MM_MTK_ECCCI_IMS_YES;
+    features = g_match_info_fetch (match_info, 2);
+    if (features && features[0])
+        *voice = (strtoul (features, NULL, 16) & CIREG_FEATURE_VOICE) ? MM_MTK_ECCCI_IMS_YES : MM_MTK_ECCCI_IMS_NO;
+    return TRUE;
+}
