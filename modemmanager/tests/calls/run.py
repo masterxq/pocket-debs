@@ -248,6 +248,8 @@ class Failed(Exception):
 
 
 class Bench:
+    device_id = "mtk-eccci-sim2"    # the SIM without the data role: no net ports
+
     def __init__(self, build, name, verbose, keep):
         self.dir = tempfile.mkdtemp(prefix="mm-calls-")
         self.build, self.keep, self.name, self.verbose = build, keep, name, verbose
@@ -279,7 +281,7 @@ class Bench:
             env={**os.environ, "DBUS_SESSION_BUS_ADDRESS": self.address}, stdout=self.mmlog, stderr=self.mmlog))
         self.wait(self.owned, "ModemManager on the bus")
         self.request("/org/freedesktop/ModemManager1", MM + ".Test", "SetProfile",
-                     GLib.Variant("(ssas)", ("mtk-eccci-sim2", "mtk-eccci", self.modem.names)))
+                     GLib.Variant("(ssas)", (self.device_id, "mtk-eccci", self.modem.names)))
         self.wait(self.object, "modem object", 60)
         self.wait(lambda: self.prop(self.path, MM + ".Modem", "State") == 3, "modem initialized", 60)
         self.request(self.path, MM + ".Modem", "Enable", GLib.Variant("(b)", (True,)))
@@ -426,12 +428,8 @@ class Bench:
 
     def close(self):
         for p in reversed(self.procs):
-            p.terminate()
-            try:
-                p.wait(10)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
+            p.kill()    # an orderly end would wait 10 s for the modem, which does not answer any more
+            p.wait()
         self.mmlog.close()
         self.modem.service.stop()
         self.modem.service.close()

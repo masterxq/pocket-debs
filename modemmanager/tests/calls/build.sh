@@ -20,6 +20,10 @@ cp -r "$recipe/dateien/." "$dir/src/"
 # modem object of a SIM without the data role does without net ports.
 grep -q '"/virtual/%s", id' "$dir/src/src/mm-base-manager.c"
 sed -i 's|"/virtual/%s", id|"%s", id|' "$dir/src/src/mm-base-manager.c"
+# Net ports in the test profile, for the bearers: a virtual port named ccmni<n> is one.
+grep -q ' port = base_modem_create_virtual_port (self, name);' "$dir/src/src/mm-base-modem.c"
+sed -i 's|port = base_modem_create_virtual_port (self, name);|port = (g_str_has_prefix (name, "ccmni") ? base_modem_create_net_port : base_modem_create_virtual_port) (self, name);|' \
+	"$dir/src/src/mm-base-modem.c"
 ${MESON:-meson} setup "$dir/build" "$dir/src" --prefix="$dir/inst" --auto-features=disabled \
 	-Dudev=false -Dudevdir="$dir/inst/udev" -Dsystemdsystemunitdir=no -Dsystemd_suspend_resume=false \
 	-Dsystemd_journal=false -Dpolkit=no -Dqmi=false -Dmbim=false -Dqrtr=false -Dintrospection=false -Dman=false \
