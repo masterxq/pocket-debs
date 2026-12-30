@@ -1,0 +1,156 @@
+Description: qcom-soc: voice over LTE
+ The firmware of the modem has its own IMS client. It registers when the modem
+ configuration has settings for the network of the SIM card. The plugin selects
+ the configuration for the SIM card and its wish, see mm-ims-qcom-soc.c.
+ .
+ qcom-soc: the IMS interface is implemented, the carrier config step of the
+ initialization brings the configuration into the modem before it is enabled.
+ .
+ broadband-modem-qmi: another modem configuration can have another number of
+ the attach profile; it can be read again.
+Author: pocket-debs
+Forwarded: no
+Last-Update: 2026-12-30
+License: GPL-2.0-or-later
+---
+--- a/src/mm-broadband-modem-qmi.c
++++ b/src/mm-broadband-modem-qmi.c
+@@ -11842,6 +11842,12 @@
+     load_initial_eps_bearer_get_profile_settings (task);
+ }
+ 
++void
++mm_broadband_modem_qmi_forget_attach_pdn (MMBroadbandModemQmi *self)
++{
++    self->priv->default_attach_pdn = 0;
++}
++
+ static void
+ modem_3gpp_load_initial_eps_bearer_settings (MMIfaceModem3gpp    *_self,
+                                              GAsyncReadyCallback  callback,
+@@ -11852,8 +11858,8 @@
+ 
+     task = g_task_new (self, NULL, callback, user_data);
+ 
+-    /* Default attach PDN is assumed to never change during runtime
+-     * (we don't change it) so just load it the first time */
++    /* Only a new modem configuration changes the default attach PDN, see
++     * mm_broadband_modem_qmi_forget_attach_pdn() */
+     if (!self->priv->default_attach_pdn) {
+         QmiClient *client;
+         GError    *error = NULL;
+--- a/src/mm-broadband-modem-qmi.h
++++ b/src/mm-broadband-modem-qmi.h
+@@ -74,4 +74,8 @@
+                                                           MMQmiDataEndpoint    *out_endpoint,
+                                                           GError              **error);
+ 
++/* The number of the attach profile is read again the next time the initial EPS
++ * bearer settings are loaded */
++void mm_broadband_modem_qmi_forget_attach_pdn (MMBroadbandModemQmi *self);
++
+ #endif /* MM_BROADBAND_MODEM_QMI_H */
+--- a/src/plugins/meson.build
++++ b/src/plugins/meson.build
+@@ -827,6 +827,7 @@
+ 
+   sources = files(
+     'qcom-soc/mm-broadband-modem-qmi-qcom-soc.c',
++    'qcom-soc/mm-ims-qcom-soc.c',
+     'qcom-soc/mm-plugin-qcom-soc.c',
+   )
+ 
+--- a/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
++++ b/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
+@@ -30,6 +30,7 @@
+ #include "mm-errors-types.h"
+ #include "mm-shared-qmi.h"
+ #include "mm-broadband-modem-qmi-qcom-soc.h"
++#include "mm-ims-qcom-soc.h"
+ 
+ static void iface_modem_init      (MMIfaceModemInterface     *iface);
+ static void iface_modem_3gpp_init (MMIfaceModem3gppInterface *iface);
+@@ -48,7 +49,8 @@
+ G_DEFINE_TYPE_EXTENDED (MMBroadbandModemQmiQcomSoc, mm_broadband_modem_qmi_qcom_soc, MM_TYPE_BROADBAND_MODEM_QMI, 0,
+                         G_ADD_PRIVATE (MMBroadbandModemQmiQcomSoc)
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init)
+-                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP, iface_modem_3gpp_init))
++                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP, iface_modem_3gpp_init)
++                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_IMS, mm_ims_qcom_soc_iface_init))
+ 
+ /*****************************************************************************/
+ /* The two modems of a dual SIM SoC (one per subscription) share the radio and
+@@ -84,6 +86,12 @@
+     return NULL;
+ }
+ 
++MMBroadbandModemQmiQcomSoc *
++mm_broadband_modem_qmi_qcom_soc_peek_sibling (MMBroadbandModemQmiQcomSoc *self)
++{
++    return peek_sibling (self);
++}
++
+ static gboolean
+ modem_is_enabled (MMBroadbandModemQmiQcomSoc *self)
+ {
+@@ -994,6 +1002,9 @@
+                                      guint16       vendor_id,
+                                      guint16       product_id)
+ {
++    g_autofree gchar *ims_networks = NULL;
++
++    ims_networks = mm_ims_qcom_soc_dup_networks_file ();
+     return g_object_new (MM_TYPE_BROADBAND_MODEM_QMI_QCOM_SOC,
+                          MM_BASE_MODEM_DEVICE,     device,
+                          MM_BASE_MODEM_PHYSDEV,    physdev,
+@@ -1005,6 +1016,8 @@
+                          MM_BASE_MODEM_DATA_NET_SUPPORTED, TRUE,
+                          MM_BASE_MODEM_DATA_TTY_SUPPORTED, FALSE,
+                          MM_IFACE_MODEM_SIM_HOT_SWAP_SUPPORTED, TRUE,
++                         /* Without this setup_carrier_config() is not called */
++                         MM_IFACE_MODEM_CARRIER_CONFIG_MAPPING, ims_networks,
+                          NULL);
+ }
+ 
+@@ -1023,11 +1036,31 @@
+     G_OBJECT_CLASS (mm_broadband_modem_qmi_qcom_soc_parent_class)->dispose (object);
+ }
+ 
++static gboolean
++setup_carrier_config_finish (MMIfaceModem  *self,
++                             GAsyncResult  *res,
++                             GError       **error)
++{
++    return mm_ims_qcom_soc_setup_finish (MM_BROADBAND_MODEM_QMI_QCOM_SOC (self), res, error);
++}
++
++static void
++setup_carrier_config (MMIfaceModem        *self,
++                      const gchar         *imsi,
++                      const gchar         *carrier_config_mapping,
++                      GAsyncReadyCallback  callback,
++                      gpointer             user_data)
++{
++    mm_ims_qcom_soc_setup (MM_BROADBAND_MODEM_QMI_QCOM_SOC (self), imsi, callback, user_data);
++}
++
+ static void
+ iface_modem_init (MMIfaceModemInterface *iface)
+ {
+     iface_modem_parent = g_type_interface_peek_parent (iface);
+ 
++    iface->setup_carrier_config = setup_carrier_config;
++    iface->setup_carrier_config_finish = setup_carrier_config_finish;
+     iface->load_power_state_finish = load_power_state_finish;
+     iface->modem_power_up = modem_power_up;
+     iface->modem_power_up_finish = modem_power_finish;
+--- a/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.h
++++ b/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.h
+@@ -47,4 +47,7 @@
+                                                                  guint16       vendor_id,
+                                                                  guint16       product_id);
+ 
++/* The modem object of the other SIM of the same modem, NULL if there is none */
++MMBroadbandModemQmiQcomSoc *mm_broadband_modem_qmi_qcom_soc_peek_sibling (MMBroadbandModemQmiQcomSoc *self);
++
+ #endif /* MM_BROADBAND_MODEM_QMI_QCOM_SOC_H */
