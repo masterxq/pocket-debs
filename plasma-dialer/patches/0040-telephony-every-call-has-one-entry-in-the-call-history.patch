@@ -1,0 +1,223 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:22:03 +0100
+Subject: [PATCH] telephony: every call has one entry in the call history
+Description:
+ - A call whose modem or ModemManager goes away had no entry. The modem daemon now reports its end, so it also counts
+   as a missed call if it was still ringing.
+ - Such a call can go on. When ModemManager finds it on the modem again, it keeps its start and its duration, and its
+   end replaces the first entry. It was listed as a call of its own without a duration, an incoming one as missed.
+ - The duration also counts for a call that is active when the modem daemon starts.
+ - The end of a call that is reported twice gives one entry. The start of a call is passed in milliseconds as well, to
+   tell two calls apart that begin within a second.
+Forwarded: no
+License: LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-30
+---
+diff --git a/kde-telephony-daemon/src/call-history-database.cpp b/kde-telephony-daemon/src/call-history-database.cpp
+index 03ffc27..e71981b 100644
+--- a/kde-telephony-daemon/src/call-history-database.cpp
++++ b/kde-telephony-daemon/src/call-history-database.cpp
+@@ -85,6 +85,15 @@ DialerTypes::CallDataVector CallHistoryDatabase::fetchCalls()
+ 
+ void CallHistoryDatabase::addCall(const DialerTypes::CallData &callData)
+ {
++    // A call has one entry: a later end replaces an earlier one, e.g. if the call went on after ModemManager was gone.
++    QSqlQuery removeEarlier(m_database);
++    removeEarlier.prepare(
++        QStringLiteral("DELETE FROM History WHERE startedAt = :startedAt AND direction = :direction AND communicationWith IS :communicationWith"));
++    removeEarlier.bindValue(QStringLiteral(":startedAt"), callData.startedAt);
++    removeEarlier.bindValue(QStringLiteral(":direction"), static_cast<int>(callData.direction));
++    removeEarlier.bindValue(QStringLiteral(":communicationWith"), callData.communicationWith);
++    exec(removeEarlier);
++
+     QSqlQuery putCall(m_database);
+     putCall.prepare(
+         QStringLiteral("INSERT INTO History "
+diff --git a/kde-telephony-meta/meta-types/include/kTelephonyMetaTypes/dialer-types.h b/kde-telephony-meta/meta-types/include/kTelephonyMetaTypes/dialer-types.h
+index 9680521..17cc209 100644
+--- a/kde-telephony-meta/meta-types/include/kTelephonyMetaTypes/dialer-types.h
++++ b/kde-telephony-meta/meta-types/include/kTelephonyMetaTypes/dialer-types.h
+@@ -105,6 +105,8 @@ struct QDBusCallDataMarshal<CallData> {
+         dict.insert(QStringLiteral("stateReason"), static_cast<int>(source.stateReason));
+         dict.insert(QStringLiteral("callAttemptDuration"), source.callAttemptDuration);
+         dict.insert(QStringLiteral("startedAt"), source.startedAt.toSecsSinceEpoch());
++        // tells two calls apart that begin within a second
++        dict.insert(QStringLiteral("startedAtMSecs"), source.startedAt.toMSecsSinceEpoch());
+         dict.insert(QStringLiteral("duration"), source.duration);
+ 
+         argument.beginStructure();
+@@ -132,6 +134,9 @@ struct QDBusCallDataMarshal<CallData> {
+ 
+         source.callAttemptDuration = dict.value(QStringLiteral("callAttemptDuration"), 0).toInt();
+         source.startedAt = QDateTime::fromSecsSinceEpoch((uint)dict.value(QStringLiteral("startedAt"), 0).toLongLong());
++        if (const qint64 msecs = dict.value(QStringLiteral("startedAtMSecs"), 0).toLongLong()) {
++            source.startedAt = QDateTime::fromMSecsSinceEpoch(msecs);
++        }
+         source.duration = dict.value(QStringLiteral("duration"), 0).toInt();
+ 
+         return argument;
+diff --git a/modem-daemon/src/call-object.cpp b/modem-daemon/src/call-object.cpp
+index 1a31a74..b87731a 100644
+--- a/modem-daemon/src/call-object.cpp
++++ b/modem-daemon/src/call-object.cpp
+@@ -113,6 +113,10 @@ void CallObject::setDirection(const DialerTypes::CallDirection &direction)
+ void CallObject::setState(const DialerTypes::CallState &state)
+ {
+     m_callData.state = state;
++    // found while it goes on, e.g. after a restart
++    if (state == DialerTypes::CallState::Active || state == DialerTypes::CallState::Held) {
++        m_callTimer.start();
++    }
+ }
+ 
+ void CallObject::setStateReason(const DialerTypes::CallStateReason &stateReason)
+diff --git a/modem-daemon/src/mm-modem-controller.cpp b/modem-daemon/src/mm-modem-controller.cpp
+index b3de23b..c892c21 100644
+--- a/modem-daemon/src/mm-modem-controller.cpp
++++ b/modem-daemon/src/mm-modem-controller.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "mm-modem-controller.h"
+ 
++#include <algorithm>
++
+ #include <QDBusConnection>
+ #include <QDBusMessage>
+ #include <QDBusPendingCallWatcher>
+@@ -251,7 +253,10 @@ DialerTypes::CallData ModemManagerController::getCall(const QString &deviceUni,
+ 
+ void ModemManagerController::deleteCall(const QString &deviceUni, const QString &callUni)
+ {
+-    Q_UNUSED(deviceUni) // TODO: improve deviceUni getter
++    if (!getVoiceCallObject(deviceUni, callUni)) {
++        // gone with its modem, the path may belong to another call already
++        return;
++    }
+     for (const QSharedPointer<ModemManager::ModemDevice> &modemDevice : ModemManager::modemDevices()) {
+         const auto voiceInterface = this->voiceInterface(modemDevice);
+         if (voiceInterface.isNull()) {
+@@ -403,8 +408,7 @@ void ModemManagerController::addModem(const QSharedPointer<ModemManager::ModemDe
+             initAddedCall(device, call);
+         });
+         connect(voice, &ModemManager::ModemVoice::callDeleted, modemContext, [this, deviceUni](const QString &callUni) {
+-            removeCall(callUni);
+-            Q_EMIT callDeleted(deviceUni, callUni);
++            onCallGone(deviceUni, callUni);
+         });
+     }
+ 
+@@ -445,14 +449,66 @@ void ModemManagerController::removeModem(const QString &deviceUni)
+     const auto calls = m_calls;
+     for (CallObject *callObject : calls) {
+         if (callObject->parent() == modemContext) {
+-            const QString callUni = callObject->id();
+-            removeCall(callUni);
+-            Q_EMIT callDeleted(deviceUni, callUni);
++            onCallGone(deviceUni, callObject->id());
+         }
+     }
+     delete modemContext;
+ }
+ 
++void ModemManagerController::onCallGone(const QString &deviceUni, const QString &callUni)
++{
++    CallObject *callObject = getVoiceCallObject(deviceUni, callUni);
++    // a call in the state unknown was never placed
++    const bool lost = callObject && callObject->state() != DialerTypes::CallState::Terminated && callObject->state() != DialerTypes::CallState::Unknown;
++    if (lost) {
++        DialerTypes::CallData callData = voiceCallData(callObject);
++        const bool answered = callData.state == DialerTypes::CallState::Active || callData.state == DialerTypes::CallState::Held;
++        callData.state = DialerTypes::CallState::Terminated;
++        callData.stateReason = DialerTypes::CallStateReason::Unknown;
++        m_lostCalls.append({callData, answered, QDateTime::currentDateTime()});
++        removeCall(callUni);
++        Q_EMIT callStateChanged(callData);
++    } else {
++        removeCall(callUni);
++    }
++    Q_EMIT callDeleted(deviceUni, callUni);
++}
++
++void ModemManagerController::continueLostCall(CallObject *callObject)
++{
++    // ModemManager is back within a minute or two; nothing rings longer than a minute
++    constexpr int answeredLimit = 5 * 60;
++    constexpr int unansweredLimit = 60;
++    const QDateTime now = QDateTime::currentDateTime();
++    m_lostCalls.removeIf([&now](const LostCall &lost) {
++        return lost.lostAt.secsTo(now) > (lost.answered ? answeredLimit : unansweredLimit);
++    });
++
++    // A new call is never active when it is first seen, so the number need not be the same: the modem may report it
++    // in another form than it was dialed. A call that is not answered yet could be a new one.
++    const bool answered = callObject->state() == DialerTypes::CallState::Active || callObject->state() == DialerTypes::CallState::Held;
++    const auto find = [this, callObject, answered](bool sameNumber) {
++        return std::find_if(m_lostCalls.begin(), m_lostCalls.end(), [=](const LostCall &lost) {
++            return lost.callData.direction == callObject->direction() && (answered || !lost.answered)
++                && (!sameNumber || lost.callData.communicationWith == callObject->communicationWith());
++        });
++    };
++    auto found = find(true);
++    if (found == m_lostCalls.end() && answered) {
++        found = find(false);
++    }
++    if (found == m_lostCalls.end()) {
++        return;
++    }
++    const LostCall lost = *found;
++    m_lostCalls.erase(found);
++    callObject->setCommunicationWith(lost.callData.communicationWith);
++    callObject->setStartedAt(lost.callData.startedAt);
++    if (lost.answered) {
++        callObject->setDuration(lost.callData.duration + std::max<qint64>(0, lost.lostAt.secsTo(now)));
++    }
++}
++
+ void ModemManagerController::removeCall(const QString &callId)
+ {
+     const auto removed = std::stable_partition(m_calls.begin(), m_calls.end(), [callId](CallObject *callObject) {
+@@ -571,6 +627,9 @@ void ModemManagerController::initAddedCall(const QSharedPointer<ModemManager::Mo
+     auto voiceCallObject = this->voiceCallObject(device, call, m_modemContexts.value(device->uni(), this));
+     // Only a call created here is started here. Any other one is started by the program that created it, or is under way.
+     const bool createdHere = m_createdCalls.remove(call->uni());
++    if (!createdHere && call->state() != MM_CALL_STATE_UNKNOWN && call->state() != MM_CALL_STATE_TERMINATED) {
++        continueLostCall(voiceCallObject);
++    }
+     m_calls.append(voiceCallObject);
+     const QString deviceUni = device->uni();
+     ModemManager::Call *callPtr = call.get();
+diff --git a/modem-daemon/src/mm-modem-controller.h b/modem-daemon/src/mm-modem-controller.h
+index 74ee9b0..9c2804e 100644
+--- a/modem-daemon/src/mm-modem-controller.h
++++ b/modem-daemon/src/mm-modem-controller.h
+@@ -14,7 +14,9 @@
+ #include <ModemManagerQt/ModemVoice>
+ #include <ModemManagerQt/Sms>
+ 
++#include <QDateTime>
+ #include <QHash>
++#include <QList>
+ #include <QSet>
+ 
+ #include "call-object.h"
+@@ -68,8 +70,20 @@ private:
+     // calls created here and not started yet
+     QSet<QString> m_createdCalls;
+ 
++    // A call whose modem went away without telling its end. It may go on: ModemManager finds it on the modem again.
++    struct LostCall {
++        DialerTypes::CallData callData;
++        bool answered;
++        QDateTime lostAt;
++    };
++    QList<LostCall> m_lostCalls;
++    // a call found on the modem is the lost one: it keeps its start and its time
++    void continueLostCall(CallObject *callObject);
++
+     QVector<CallObject *> m_calls;
+     void removeCall(const QString &callId);
++    // the call is gone, with or without an end reported by ModemManager
++    void onCallGone(const QString &deviceUni, const QString &callUni);
+ 
+     QSharedPointer<ModemManager::Modem3gpp> modem3gppInterface(const QSharedPointer<ModemManager::ModemDevice> modemDevice);
+ 
