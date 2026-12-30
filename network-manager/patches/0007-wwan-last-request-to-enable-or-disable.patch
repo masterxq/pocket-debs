@@ -1,0 +1,146 @@
+Description: wwan: the last request to enable or disable the modem counts
+ Airplane mode switched on and off again at once left the modem disabled.
+ NetworkManager asks ModemManager to put a modem in low-power mode after it has
+ disabled it. With a request to enable it already waiting, ModemManager did
+ this after enabling the modem and disabled it again. No low-power mode when a
+ later request is still to be answered.
+ .
+ Requests to ModemManager are worked off one after the other, meanwhile the
+ state of the modem follows the first one. A new request was compared with this
+ state and dropped as already done; compare it with the last request.
+Author: pocket-debs
+Forwarded: no
+Last-Update: 2026-12-30
+License: LGPL-2.1-or-later
+---
+--- a/src/core/devices/wwan/nm-modem-broadband.c
++++ b/src/core/devices/wwan/nm-modem-broadband.c
+@@ -1094,18 +1094,24 @@
+ static void
+ modem_disable_ready(MMModem *modem_iface, GAsyncResult *res, NMModemBroadband *self)
+ {
+-    GError *error = NULL;
++    GError  *error = NULL;
++    gboolean last;
++
++    last = nm_modem_set_mm_enabled_done(NM_MODEM(self));
+ 
+     if (mm_modem_disable_finish(modem_iface, res, &error)) {
+-        /* Once disabled, move to low-power mode */
+-        mm_modem_set_power_state(modem_iface,
+-                                 MM_MODEM_POWER_STATE_LOW,
+-                                 NULL,
+-                                 (GAsyncReadyCallback) set_power_state_low_ready,
+-                                 g_object_ref(self));
++        /* Once disabled, move to low-power mode. Not if the modem is to be enabled
++         * again: ModemManager would do this after that and disable the modem. */
++        if (last)
++            mm_modem_set_power_state(modem_iface,
++                                     MM_MODEM_POWER_STATE_LOW,
++                                     NULL,
++                                     (GAsyncReadyCallback) set_power_state_low_ready,
++                                     g_object_ref(self));
+     } else {
+         _LOGW("failed to disable modem: %s", NM_G_ERROR_MSG(error));
+-        nm_modem_set_prev_state(NM_MODEM(self), "disable failed");
++        if (last)
++            nm_modem_set_prev_state(NM_MODEM(self), "disable failed");
+         g_clear_error(&error);
+     }
+ 
+@@ -1116,11 +1122,15 @@
+ static void
+ modem_enable_ready(MMModem *modem_iface, GAsyncResult *res, NMModemBroadband *self)
+ {
+-    GError *error = NULL;
++    GError  *error = NULL;
++    gboolean last;
++
++    last = nm_modem_set_mm_enabled_done(NM_MODEM(self));
+ 
+     if (!mm_modem_enable_finish(modem_iface, res, &error)) {
+         _LOGW("failed to enable modem: %s", NM_G_ERROR_MSG(error));
+-        nm_modem_set_prev_state(NM_MODEM(self), "enable failed");
++        if (last)
++            nm_modem_set_prev_state(NM_MODEM(self), "enable failed");
+         g_clear_error(&error);
+     }
+ 
+--- a/src/core/devices/wwan/nm-modem.c
++++ b/src/core/devices/wwan/nm-modem.c
+@@ -73,6 +73,8 @@
+     NMModemIPMethod ip6_method;
+     NMModemState    state;
+     NMModemState    prev_state; /* revert to this state if enable/disable fails */
++    guint           mm_enabled_pending; /* requests to enable/disable without a reply */
++    bool            mm_enabled_requested : 1; /* the last one of them */
+     char           *device_id;
+     char           *sim_id;
+     NMModemIPType   ip_types;
+@@ -348,6 +350,25 @@
+         nm_modem_set_state(self, priv->prev_state, reason);
+ }
+ 
++/**
++ * nm_modem_set_mm_enabled_done:
++ * @self: the #NMModem
++ *
++ * To be called by the modem class for the reply to each set_mm_enabled().
++ *
++ * Returns: %TRUE if it was the reply to the last request, %FALSE if a later
++ *   one is still to be answered.
++ */
++gboolean
++nm_modem_set_mm_enabled_done(NMModem *self)
++{
++    NMModemPrivate *priv = NM_MODEM_GET_PRIVATE(self);
++
++    nm_assert(priv->mm_enabled_pending > 0);
++
++    return --priv->mm_enabled_pending == 0;
++}
++
+ void
+ nm_modem_set_mm_enabled(NMModem *self, gboolean enabled)
+ {
+@@ -360,11 +381,17 @@
+         return;
+     }
+ 
+-    if (enabled && priv->state >= NM_MODEM_STATE_ENABLING) {
++    if (priv->mm_enabled_pending > 0) {
++        /* The modem works off the requests one after the other. Until then its state
++         * tells how far it is, not what it ends up with. */
++        if (enabled == priv->mm_enabled_requested) {
++            _LOGD("modem is already being %s", enabled ? "enabled" : "disabled");
++            return;
++        }
++    } else if (enabled && priv->state >= NM_MODEM_STATE_ENABLING) {
+         _LOGD("cannot enable modem: already enabled");
+         return;
+-    }
+-    if (!enabled && priv->state <= NM_MODEM_STATE_DISABLING) {
++    } else if (!enabled && priv->state <= NM_MODEM_STATE_DISABLING) {
+         _LOGD("cannot disable modem: already disabled");
+         return;
+     }
+@@ -382,6 +409,8 @@
+         return;
+     }
+ 
++    priv->mm_enabled_pending++;
++    priv->mm_enabled_requested = enabled;
+     NM_MODEM_GET_CLASS(self)->set_mm_enabled(self, enabled);
+ 
+     /* Pre-empt the state change signal */
+--- a/src/core/devices/wwan/nm-modem.h
++++ b/src/core/devices/wwan/nm-modem.h
+@@ -210,6 +210,8 @@
+ 
+ void nm_modem_set_mm_enabled(NMModem *self, gboolean enabled);
+ 
++gboolean nm_modem_set_mm_enabled_done(NMModem *self);
++
+ NMModemState nm_modem_get_state(NMModem *self);
+ void         nm_modem_set_state(NMModem *self, NMModemState new_state, const char *reason);
+ void         nm_modem_set_prev_state(NMModem *self, const char *reason);

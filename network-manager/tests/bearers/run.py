@@ -337,6 +337,53 @@ def airplane_mode(b):
     b.up(INTERNET)      # the other one is up to its owner
 
 
+def radio(b, *requests):
+    for on in requests:
+        b.set(ROOT, "", "WwanEnabled", GLib.Variant("b", on))
+        pause(0.1)
+
+
+def radio_is(b, on):
+    """And stays so."""
+    def reached():
+        return b.modem.cfun == (1 if on else 4) and \
+            b.prop(b.path, bearers.MM + ".Modem", "State") == (bearers.REGISTERED if on else bearers.DISABLED)
+    b.wait(reached, "radio %s" % ("on" if on else "off"), 15)
+    pause(2)
+    if not reached():
+        raise Failed("radio does not stay %s" % ("on" if on else "off"))
+
+
+def quickly(b, start, *requests):
+    """The first request is held in the modem while the others come in, the last one counts. No autoconnect: a new
+    connection would enable the modem anyway."""
+    if not start:
+        radio(b, False)
+        radio_is(b, False)
+    b.modem.hold.add("+CFUN=1" if requests[0] else "+CLIP=0")
+    radio(b, requests[0])
+    b.wait(lambda: b.modem.held, "change of the radio")
+    radio(b, *requests[1:])
+    b.modem.release()
+    radio_is(b, requests[-1])
+
+
+def airplane_mode_on_and_off(b):
+    quickly(b, True, False, True)
+
+
+def airplane_mode_on_off_and_on(b):
+    quickly(b, True, False, True, False)
+
+
+def airplane_mode_off_and_on(b):
+    quickly(b, False, True, False)
+
+
+def airplane_mode_off_on_and_off(b):
+    quickly(b, False, True, False, True)
+
+
 def sleep(b, on):
     b.dbus(ROOT, NM, "Sleep", GLib.Variant("(b)", (on,)), NM)
 
