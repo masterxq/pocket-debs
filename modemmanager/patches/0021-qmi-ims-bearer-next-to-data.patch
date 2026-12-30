@@ -1,0 +1,349 @@
+Description: qmi: an IMS bearer next to the data connection, also on the other SIM
+ For voice over LTE a second bearer for the IMS APN is connected next to the one
+ to the internet, with two SIMs one on each.
+ .
+ bearer-qmi, qcom-soc: a bearer of the APN type IMS does not make its SIM the one
+ for data, and does not keep the other SIM from getting data. IMS works on both
+ subscriptions at the same time.
+ .
+ bearer-qmi: the two modem objects of a dual SIM modem use the same prefix for
+ the names of their links. libqmi finds free mux ids by these names; with a
+ prefix for each modem both took the same id on the common main interface and
+ the kernel refused the second link (EBUSY).
+ .
+ port-qmi: try to add a link again. libqmi looks up the free mux id before it
+ adds the link, two connections at the same time can choose the same one.
+ .
+ port-qmi: the first connection of a port resets the data interface: it is set
+ down and all its links are deleted. The two modem objects of a dual SIM modem
+ share this interface, so the first connection of one SIM removed the link of
+ the other one. The reset is done only by the first port that sets up the
+ interface; a second port waits for it and keeps the links.
+Author: pocket-debs
+Forwarded: no
+Last-Update: 2026-12-30
+License: GPL-2.0-or-later
+---
+--- a/src/mm-bearer-qmi.c
++++ b/src/mm-bearer-qmi.c
+@@ -32,6 +32,7 @@
+ #include "mm-iface-modem.h"
+ #include "mm-iface-modem-3gpp-profile-manager.h"
+ #include "mm-bearer-qmi.h"
++#include "mm-shared-qmi.h"
+ #include "mm-modem-helpers-qmi.h"
+ #include "mm-port-enums-types.h"
+ #include "mm-log-object.h"
+@@ -2061,7 +2062,9 @@
+         /* fall through */
+ 
+     case CONNECT_STEP_DATA_SUBSCRIPTION:
+-        if (MM_IS_BROADBAND_MODEM_QMI (ctx->modem) &&
++        /* IMS is there on both subscriptions, also on the one without data */
++        if (mm_base_bearer_get_apn_type (MM_BASE_BEARER (self)) != MM_BEARER_APN_TYPE_IMS &&
++            MM_IS_BROADBAND_MODEM_QMI (ctx->modem) &&
+             MM_BROADBAND_MODEM_QMI_GET_CLASS (ctx->modem)->prepare_data_subscription) {
+             MM_BROADBAND_MODEM_QMI_GET_CLASS (ctx->modem)->prepare_data_subscription (
+                 MM_BROADBAND_MODEM_QMI (ctx->modem),
+@@ -2613,8 +2616,13 @@
+             return FALSE;
+         }
+ 
+-        /* The link prefix hint given must be modem-specific */
+-        ctx->link_prefix_hint = g_strdup_printf ("qmapmux%u.", mm_base_modem_get_dbus_id (MM_BASE_MODEM (modem)));
++        /* The link prefix hint given must be modem-specific. The free mux ids are
++         * looked up by the names of the links: two modems on the same main
++         * interface (one per SIM) need the same prefix to see each other's. */
++        if (MM_IS_SHARED_QMI (modem) && mm_shared_qmi_get_subscription (MM_SHARED_QMI (modem)) > 0)
++            ctx->link_prefix_hint = g_strdup ("qmapmux0.");
++        else
++            ctx->link_prefix_hint = g_strdup_printf ("qmapmux%u.", mm_base_modem_get_dbus_id (MM_BASE_MODEM (modem)));
+     }
+ 
+     /* If profile id is given, we'll launch the connection specifying the profile id in use
+--- a/src/mm-port-qmi.c
++++ b/src/mm-port-qmi.c
+@@ -86,8 +86,48 @@
+     GList    *preallocated_links_setup_pending;
+     /* first multiplex setup */
+     gboolean first_multiplex_setup;
++    /* data interface this port has set up for multiplexing */
++    gchar    *multiplex_data;
++    gboolean  multiplex_setup_ongoing;
+ };
+ 
++/* Ports with multiplex_data set. The ports of the different subscriptions of
++ * one modem share the same data interface. */
++static GList *multiplex_ports;
++
++static MMPortQmi *
++multiplex_lookup_other_port (MMPortQmi *self,
++                             MMPort    *data)
++{
++    GList *l;
++
++    for (l = multiplex_ports; l; l = g_list_next (l)) {
++        MMPortQmi *other = l->data;
++
++        if (other != self && !g_strcmp0 (other->priv->multiplex_data, mm_port_get_device (data)))
++            return other;
++    }
++    return NULL;
++}
++
++static void
++multiplex_untrack (MMPortQmi *self)
++{
++    multiplex_ports = g_list_remove (multiplex_ports, self);
++    g_clear_pointer (&self->priv->multiplex_data, g_free);
++    self->priv->multiplex_setup_ongoing = FALSE;
++}
++
++static void
++multiplex_track (MMPortQmi *self,
++                 MMPort    *data)
++{
++    multiplex_untrack (self);
++    self->priv->multiplex_data = g_strdup (mm_port_get_device (data));
++    self->priv->multiplex_setup_ongoing = TRUE;
++    multiplex_ports = g_list_prepend (multiplex_ports, self);
++}
++
+ /*****************************************************************************/
+ 
+ static QmiClient *
+@@ -835,16 +875,21 @@
+ 
+ /*****************************************************************************/
+ 
++#define SETUP_LINK_ATTEMPTS 5
++
+ typedef struct {
+     MMPort *main;
+     gchar  *link_name;
+     guint   mux_id;
++    gchar *link_prefix_hint;
++    guint  n_attempts;
+ } SetupLinkContext;
+ 
+ static void
+ setup_link_context_free (SetupLinkContext *ctx)
+ {
+     g_free (ctx->link_name);
++    g_free (ctx->link_prefix_hint);
+     g_clear_object (&ctx->main);
+     g_slice_free (SetupLinkContext, ctx);
+ }
+@@ -866,6 +911,8 @@
+     return g_steal_pointer (&ctx->link_name);
+ }
+ 
++static void add_rmnet_link (GTask *task);
++
+ static void
+ device_add_link_ready (QmiDevice    *device,
+                        GAsyncResult *res,
+@@ -878,6 +925,15 @@
+ 
+     ctx->link_name = qmi_device_add_link_with_flags_finish (device, res, &ctx->mux_id, &error);
+     if (!ctx->link_name) {
++        /* The first free mux id was looked up before the link got added: another
++         * connection, maybe of the other modem on the same main interface, may
++         * have taken it in the meantime. The next attempt looks it up again. */
++        if (++ctx->n_attempts < SETUP_LINK_ATTEMPTS) {
++            mm_obj_dbg (g_task_get_source_object (task), "adding link failed, trying again: %s", error->message);
++            g_error_free (error);
++            add_rmnet_link (task);
++            return;
++        }
+         g_prefix_error (&error, "failed to add link for device: ");
+         g_task_return_error (task, error);
+     } else
+@@ -983,6 +1039,32 @@
+     return flags;
+ }
+ 
++static void
++add_rmnet_link (GTask *task)
++{
++    MMPortQmi        *self;
++    SetupLinkContext *ctx;
++
++    self = g_task_get_source_object (task);
++    ctx  = g_task_get_task_data (task);
++
++    /* The port may have been closed before another attempt */
++    if (!self->priv->qmi_device) {
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE, "Port is not open");
++        g_object_unref (task);
++        return;
++    }
++
++    qmi_device_add_link_with_flags (self->priv->qmi_device,
++                                    QMI_DEVICE_MUX_ID_AUTOMATIC,
++                                    mm_kernel_device_get_name (mm_port_peek_kernel_device (ctx->main)),
++                                    ctx->link_prefix_hint,
++                                    get_rmnet_device_add_link_flags (self),
++                                    NULL,
++                                    (GAsyncReadyCallback) device_add_link_ready,
++                                    task);
++}
++
+ void
+ mm_port_qmi_setup_link (MMPortQmi           *self,
+                         MMPort              *data,
+@@ -1046,14 +1128,8 @@
+ 
+     /* No preallocated links required and using rmnet, just try to add link in the QmiDevice */
+     if (self->priv->kernel_data_modes & MM_PORT_QMI_KERNEL_DATA_MODE_MUX_RMNET) {
+-        qmi_device_add_link_with_flags (self->priv->qmi_device,
+-                                        QMI_DEVICE_MUX_ID_AUTOMATIC,
+-                                        mm_kernel_device_get_name (mm_port_peek_kernel_device (data)),
+-                                        link_prefix_hint,
+-                                        get_rmnet_device_add_link_flags (self),
+-                                        NULL,
+-                                        (GAsyncReadyCallback) device_add_link_ready,
+-                                        task);
++        ctx->link_prefix_hint = g_strdup (link_prefix_hint);
++        add_rmnet_link (task);
+         return;
+     }
+ 
+@@ -2346,6 +2422,10 @@
+     return g_task_propagate_boolean (G_TASK (res), error);
+ }
+ 
++#define MULTIPLEX_SETUP_WAIT_MS 200
++
++static gboolean setup_data_format_wait_cb (GTask *task);
++
+ static void
+ internal_setup_data_format_ready (MMPortQmi    *self,
+                                   GAsyncResult *res,
+@@ -2360,10 +2440,12 @@
+                                             &self->priv->dap,
+                                             NULL, /* not expected to update */
+                                             NULL, /* not expected to update */
+-                                            &error))
++                                            &error)) {
++        multiplex_untrack (self);
+         g_task_return_error (task, error);
+-    else {
++    } else {
+         self->priv->first_multiplex_setup = FALSE;
++        self->priv->multiplex_setup_ongoing = FALSE;
+         g_task_return_boolean (task, TRUE);
+     }
+     g_object_unref (task);
+@@ -2380,6 +2462,7 @@
+     ctx = g_task_get_task_data (task);
+ 
+     if (!internal_reset_finish (self, res, &error)) {
++        multiplex_untrack (self);
+         g_prefix_error (&error, "Couldn't reset interface before setting up data format: ");
+         g_task_return_error (task, error);
+         g_object_unref (task);
+@@ -2395,6 +2478,60 @@
+                                 task);
+ }
+ 
++static void
++setup_data_format_start (GTask *task)
++{
++    MMPortQmi              *self;
++    SetupDataFormatContext *ctx;
++
++    self = g_task_get_source_object (task);
++    ctx  = g_task_get_task_data (task);
++
++    if (ctx->action == MM_PORT_QMI_SETUP_DATA_FORMAT_ACTION_SET_MULTIPLEX) {
++        MMPortQmi *other;
++
++        other = multiplex_lookup_other_port (self, ctx->data);
++        if (other && other->priv->multiplex_setup_ongoing) {
++            g_autoptr(GSource) source = NULL;
++
++            mm_obj_dbg (self, "waiting for the port of another subscription to set up data interface '%s'",
++                        mm_port_get_device (ctx->data));
++            source = g_timeout_source_new (MULTIPLEX_SETUP_WAIT_MS);
++            g_task_attach_source (task, source, (GSourceFunc) setup_data_format_wait_cb);
++            return;
++        }
++
++        multiplex_track (self, ctx->data);
++
++        /* A reset would remove the links of the other subscription */
++        if (other) {
++            mm_obj_dbg (self, "data interface '%s' already in use by another subscription: not resetting it",
++                        mm_port_get_device (ctx->data));
++            internal_setup_data_format (self,
++                                        ctx->device,
++                                        ctx->data,
++                                        ctx->action,
++                                        (GAsyncReadyCallback)internal_setup_data_format_ready,
++                                        task);
++            return;
++        }
++    } else
++        multiplex_untrack (self);
++
++    internal_reset (self,
++                    ctx->data,
++                    ctx->device,
++                    (GAsyncReadyCallback)setup_data_format_internal_reset_ready,
++                    task);
++}
++
++static gboolean
++setup_data_format_wait_cb (GTask *task)
++{
++    setup_data_format_start (task);
++    return G_SOURCE_REMOVE;
++}
++
+ static guint
+ count_links_setup (MMPortQmi *self,
+                    MMPort    *data)
+@@ -2498,11 +2635,7 @@
+     ctx->action = action;
+     g_task_set_task_data (task, ctx, (GDestroyNotify)setup_data_format_context_free);
+ 
+-    internal_reset (self,
+-                    data,
+-                    ctx->device,
+-                    (GAsyncReadyCallback)setup_data_format_internal_reset_ready,
+-                    task);
++    setup_data_format_start (task);
+ }
+ 
+ /*****************************************************************************/
+@@ -3033,6 +3166,8 @@
+ 
+     self->priv->in_progress = TRUE;
+ 
++    multiplex_untrack (self);
++
+     /* Store device to close in the context */
+     ctx = g_slice_new0 (PortQmiCloseContext);
+     ctx->qmi_device = g_steal_pointer (&self->priv->qmi_device);
+@@ -3157,6 +3292,8 @@
+     MMPortQmi *self = MM_PORT_QMI (object);
+     GList *l;
+ 
++    multiplex_untrack (self);
++
+     /* Deallocate all clients */
+     for (l = self->priv->services; l; l = g_list_next (l)) {
+         ServiceInfo *info = l->data;
+--- a/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
++++ b/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
+@@ -100,6 +100,9 @@
+     MMBroadbandModemQmiQcomSoc *self = data[0];
+     MMBearerStatus              status;
+ 
++    if (mm_base_bearer_get_apn_type (bearer) == MM_BEARER_APN_TYPE_IMS)
++        return;
++
+     status = mm_base_bearer_get_status (bearer);
+     if (status == MM_BEARER_STATUS_CONNECTED ||
+         status == MM_BEARER_STATUS_DISCONNECTING ||
