@@ -1,0 +1,261 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 10:00:00 +0100
+Subject: [PATCH] ipa, pipeline: camss: Let the tuning decide which uses take the IPE
+Description:
+ Photos went without the IPE in all cases. The tables for the noise reduction may
+ have got an empty list for a use and for a size of the image of the sensor, so
+ take that: where it applies the ISP makes the images alone, as without any IPE.
+ The pipeline handler asks for this before it sets up the formats.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/include/libcamera/ipa/vfe170.mojom b/include/libcamera/ipa/vfe170.mojom
+index 660b075..628052c 100644
+--- a/include/libcamera/ipa/vfe170.mojom
++++ b/include/libcamera/ipa/vfe170.mojom
+@@ -56,13 +56,17 @@ struct StartResult {
+  * The IPE only processes the frames for the application.
+  */
+ interface IPAVfe170Interface {
+-	/* ipeTuned: there are values for the IPE, which has got no use otherwise */
+ 	init(libcamera.IPASettings settings,
+ 	     libcamera.IPACameraSensorInfo sensorInfo,
+ 	     libcamera.ControlInfoMap sensorControls,
+ 	     libcamera.ControlInfoMap lensControls,
+ 	     bool hasFlash)
+-		=> (int32 ret, libcamera.ControlInfoMap ipaControls, bool ipeTuned);
++		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
++	/*
++	 * Whether the tuning has got values for the IPE, which has got no use
++	 * otherwise. The size is the one of the image of the sensor.
++	 */
++	usesIpe(StreamUse use, libcamera.Size size) => (bool uses);
+ 	/* rawPhase: the phase differences come from the raw image of the frame */
+ 	configure(IPAConfigInfo configInfo)
+ 		=> (int32 ret, libcamera.ControlInfoMap ipaControls, bool rawPhase);
+diff --git a/src/ipa/vfe170/algorithms/ipe.cpp b/src/ipa/vfe170/algorithms/ipe.cpp
+index 683a616..9a4620e 100644
+--- a/src/ipa/vfe170/algorithms/ipe.cpp
++++ b/src/ipa/vfe170/algorithms/ipe.cpp
+@@ -52,8 +52,8 @@ bool parseStages(const ValueNode &tuningData, UseTable<Stages> *table)
+  *
+  * "regions" lists the values by the gain of the image ("gain") and the colour
+  * temperature. "stages" of a region holds the values of the full size, of a
+- * quarter and of a sixteenth of it, see struct NoiseStage. Without regions the
+- * block is off.
++ * quarter and of a sixteenth of it, see struct NoiseStage. Without regions, and
++ * for uses with an empty list, the images do not go through the IPE at all.
+  */
+ int IpeNoiseReduction::init(IPAContext &context, const ValueNode &tuningData)
+ {
+@@ -64,7 +64,12 @@ int IpeNoiseReduction::init(IPAContext &context, const ValueNode &tuningData)
+ 		LOG(Vfe170Ipe, Error) << "Invalid noise reduction";
+ 		return -EINVAL;
+ 	}
+-	context.tuned.noiseReduction = true;
++	context.tuned.ipe = [this](StreamUse use, const Size &size) {
++		Scene scene{};
++		scene.use = use;
++		scene.size = size;
++		return regions_.applies(scene);
++	};
+ 
+ 	return 0;
+ }
+@@ -121,7 +126,7 @@ void IpeTemporalFilter::prepareIpe(IPAContext &context, const IPAFrameContext &f
+ {
+ 	/* The filter mixes in the result of the noise reduction */
+ 	const Scene scene = frameContext.gainScene(true);
+-	if (!regions_.applies(scene) || !context.tuned.noiseReduction) {
++	if (!regions_.applies(scene)) {
+ 		sender_.disable(params);
+ 		senderDs4_.disable(params);
+ 		senderDs16_.disable(params);
+diff --git a/src/ipa/vfe170/data/README.rst b/src/ipa/vfe170/data/README.rst
+index 9d33782..99b5d30 100644
+--- a/src/ipa/vfe170/data/README.rst
++++ b/src/ipa/vfe170/data/README.rst
+@@ -84,7 +84,8 @@ Image processing engine
+ -----------------------
+ 
+ The IPE takes part when the kernel has got a driver for it and the tuning has got
+-``regions`` for ``IpeNoiseReduction``. The colours move from the VFE to it if there
++``regions`` for ``IpeNoiseReduction``, which may have got an empty list for a use that
++shall do without. The colours move from the VFE to it if there
+ are ``flat`` of ``Gamma`` and ``local`` of ``ToneMapping`` as well. ``ChromaticAberration``
+ and ``Sharpening`` are independent of that, ``ColorTable`` needs the colours in the
+ IPE. The values are the ones of the structures in ``ipe_noise.h``,
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index cbf546a..cc44864 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -7,6 +7,7 @@
+ 
+ #include <array>
+ #include <cmath>
++#include <functional>
+ #include <memory>
+ #include <optional>
+ #include <stdint.h>
+@@ -214,9 +215,10 @@ struct IPAContext {
+ 	/* The current frame itself with rawPhase */
+ 	std::span<const uint8_t> raw;
+ 
+-	/* The tuning has got what the IPE needs for this */
++	/* What the tuning has got values for */
+ 	struct {
+-		bool noiseReduction = false;
++		/* The IPE, by the use and the size of the image of the sensor */
++		std::function<bool(StreamUse, const Size &)> ipe;
+ 		bool localToneMapping = false;
+ 		bool flatGamma = false;
+ 	} tuned;
+diff --git a/src/ipa/vfe170/vfe170.cpp b/src/ipa/vfe170/vfe170.cpp
+index 78e5a2f..955d4e9 100644
+--- a/src/ipa/vfe170/vfe170.cpp
++++ b/src/ipa/vfe170/vfe170.cpp
+@@ -51,7 +51,8 @@ class IPAVfe170 : public IPAVfe170Interface, public Module
+ public:
+ 	int init(const IPASettings &settings, const IPACameraSensorInfo &sensorInfo,
+ 		 const ControlInfoMap &sensorControls, const ControlInfoMap &lensControls,
+-		 bool hasFlash, ControlInfoMap *ipaControls, bool *ipeTuned) override;
++		 bool hasFlash, ControlInfoMap *ipaControls) override;
++	bool usesIpe(StreamUse use, const Size &size) override;
+ 	int configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls,
+ 		      bool *rawPhase) override;
+ 	void start(const ControlList &controls, uint32_t paramsBufferId,
+@@ -198,7 +199,7 @@ ControlInfoMap IPAVfe170::controlInfo() const
+ 
+ int IPAVfe170::init(const IPASettings &settings, const IPACameraSensorInfo &sensorInfo,
+ 		    const ControlInfoMap &sensorControls, const ControlInfoMap &lensControls,
+-		    bool hasFlash, ControlInfoMap *ipaControls, bool *ipeTuned)
++		    bool hasFlash, ControlInfoMap *ipaControls)
+ {
+ 	sensorModel_ = settings.sensorModel;
+ 	context_.camHelper = CameraSensorHelperFactoryBase::create(sensorModel_);
+@@ -236,10 +237,14 @@ int IPAVfe170::init(const IPASettings &settings, const IPACameraSensorInfo &sens
+ 		return ret;
+ 
+ 	*ipaControls = controlInfo();
+-	*ipeTuned = context_.tuned.noiseReduction;
+ 	return 0;
+ }
+ 
++bool IPAVfe170::usesIpe(StreamUse use, const Size &size)
++{
++	return context_.tuned.ipe && context_.tuned.ipe(use, size);
++}
++
+ int IPAVfe170::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls,
+ 			 bool *rawPhase)
+ {
+@@ -261,8 +266,8 @@ int IPAVfe170::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCon
+ 						 static_cast<double>(configInfo.ipeCrop.height) /
+ 							 configInfo.ipeOutput.height);
+ 	/* The local tone mapping undoes the flat curve, and works on noise reduced images */
+-	ipe.colours = !ipe.size.isNull() && context_.tuned.noiseReduction &&
+-		      context_.tuned.localToneMapping && context_.tuned.flatGamma;
++	ipe.colours = !ipe.size.isNull() && context_.tuned.localToneMapping &&
++		      context_.tuned.flatGamma;
+ 
+ 	for (const auto &algo : algorithms()) {
+ 		ret = algo->configure(context_, configInfo);
+diff --git a/src/libcamera/pipeline/camss/camss.cpp b/src/libcamera/pipeline/camss/camss.cpp
+index f14ba9a..61d74cc 100644
+--- a/src/libcamera/pipeline/camss/camss.cpp
++++ b/src/libcamera/pipeline/camss/camss.cpp
+@@ -209,8 +209,6 @@ public:
+ 	const SensorMode *mode_ = nullptr;
+ 	utils::Duration lineDuration_;
+ 	Rectangle scalerCrop_;
+-	/* The tuning has got values for the IPE */
+-	bool ipeTuned_ = false;
+ 	/* The IPE makes the processed images out of the ones of the ISP */
+ 	bool ipeActive_ = false;
+ 
+@@ -485,7 +483,7 @@ int CamssCameraData::loadIPA()
+ 
+ 	ret = ipa_->init({ tuning, sensor_->model() }, sensorInfo, sensor_->controls(),
+ 			 lens ? lens->controls() : ControlInfoMap(), flash_->available(),
+-			 &ipaControls_, &ipeTuned_);
++			 &ipaControls_);
+ 	if (ret)
+ 		LOG(Camss, Error) << "Failed to initialise the IPA";
+ 
+@@ -1453,14 +1451,14 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
+ 				    .translatedBy(mode.crop.topLeft());
+ 	data->properties_.set(properties::ScalerCropMaximum, mode.crop);
+ 
+-	/*
+-	 * The IPE scales and crops if it takes part, in the same way.
+-	 *
+-	 * \todo Use it for photos when the right edge is correct at 4656x3496 and
+-	 * the noise is not amplified any more.
+-	 */
+-	data->ipeActive_ = video && ipeInput_ && data->ipeTuned_ &&
+-			   config->role_ != StreamRole::StillCapture;
++	ipa::vfe170::IPAConfigInfo configInfo;
++	configInfo.use = config->role_ == StreamRole::StillCapture     ? ipa::vfe170::StreamUseStill
++			 : config->role_ == StreamRole::VideoRecording ? ipa::vfe170::StreamUseVideo
++								       : ipa::vfe170::StreamUsePreview;
++
++	/* The IPE scales and crops if it takes part, in the same way */
++	data->ipeActive_ = video && ipeInput_ &&
++			   data->ipa_->usesIpe(configInfo.use, mode.format.size);
+ 	if (data->ipeActive_)
+ 		scaling = CamssCameraData::Scaling{ mode.format.size, Rectangle(mode.format.size) };
+ 	ret = setScaling(*scaling);
+@@ -1491,7 +1489,6 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
+ 			return ret;
+ 	}
+ 
+-	ipa::vfe170::IPAConfigInfo configInfo;
+ 	ret = data->sensor_->sensorInfo(&configInfo.sensorInfo);
+ 	if (ret)
+ 		return ret;
+@@ -1501,9 +1498,6 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
+ 
+ 	const ColorSpace space = video ? *video->colorSpace : ColorSpace::Sycc;
+ 	configInfo.sensorControls = data->sensor_->controls();
+-	configInfo.use = config->role_ == StreamRole::StillCapture     ? ipa::vfe170::StreamUseStill
+-			 : config->role_ == StreamRole::VideoRecording ? ipa::vfe170::StreamUseVideo
+-								       : ipa::vfe170::StreamUsePreview;
+ 	configInfo.rec709 = space.ycbcrEncoding == ColorSpace::YcbcrEncoding::Rec709;
+ 	configInfo.limitedRange = space.range == ColorSpace::Range::Limited;
+ 	if (data->ipeActive_) {
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index 2476b6b..4450003 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -91,9 +91,8 @@ public:
+ 										  buffer->planes().end() });
+ 		ipa_->mapBuffers(buffers);
+ 
+-		bool ipeTuned;
+ 		return ipa_->init({ tuning_, model_ }, sensorInfo(), sensorControls(), lensControls(),
+-				  hasFlash, &controls, &ipeTuned);
++				  hasFlash, &controls);
+ 	}
+ 
+ 	int configure(libcamera::ipa::vfe170::StreamUse use, const libcamera::Size &size)
+@@ -103,6 +102,9 @@ public:
+ 		config.sensorInfo = sensorInfo();
+ 		config.sensorControls = sensorControls();
+ 		config.use = use;
++		ipeActive = hasIpe && ipa_->usesIpe(use, size);
++		if (ipeActive)
++			config.ipeInput = config.ipeCrop = config.ipeOutput = size;
+ 		bool rawPhase;
+ 		return ipa_->configure(config, &controls, &rawPhase);
+ 	}
+@@ -192,6 +194,9 @@ public:
+ 	/* The sensor lets choose the area of the phase */
+ 	bool hasPhaseArea = false;
+ 	bool hasFlash = false;
++	/* There is an IPE, and it takes part */
++	bool hasIpe = false;
++	bool ipeActive = false;
+ 	/* A pulse ends early */
+ 	bool flashFails = false;
+ 	/* The most milliamperes the LEDs get */

@@ -1,0 +1,566 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Work out the motion of the image
+Description:
+ The temporal filter of the IPE blends each image with the one before. When
+ the camera moves it has to know where to find the content. The LRME of the
+ camera subsystem gives vectors for blocks of the image, work out the
+ motion from them that most of the blocks have in common, and how far it is
+ to be trusted.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/src/ipa/vfe170/meson.build b/src/ipa/vfe170/meson.build
+index b03e45d..e07bab3 100644
+--- a/src/ipa/vfe170/meson.build
++++ b/src/ipa/vfe170/meson.build
+@@ -19,6 +19,7 @@ vfe170_ipa_sources = files([
+     'ipe_values.cpp',
+     'light_filter.cpp',
+     'locus_awb.cpp',
++    'motion.cpp',
+     'phase_data.cpp',
+     'phase_pixels.cpp',
+     'range_table.cpp',
+diff --git a/src/ipa/vfe170/motion.cpp b/src/ipa/vfe170/motion.cpp
+new file mode 100644
+index 0000000..03afa36
+--- /dev/null
++++ b/src/ipa/vfe170/motion.cpp
+@@ -0,0 +1,264 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Motion of the whole image from one frame to the next
++ */
++
++#include "motion.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdlib>
++#include <limits>
++#include <random>
++#include <vector>
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/**
++ * \class MotionEstimator
++ * \brief The motion most of the blocks have in common
++ *
++ * The LRME tells for each block of an image where it finds it in the image
++ * before. Blocks with things that move by themselves, or that look like others,
++ * do not follow the camera. Two blocks are enough to work out how the image has
++ * turned, scaled and shifted. Out of many random pairs the one that most blocks
++ * agree with wins, and these blocks together give the result.
++ */
++
++namespace {
++
++constexpr unsigned int kBlockWidth = 12;
++constexpr unsigned int kBlockHeight = 8;
++/* Vectors are given in 1/16 pixel */
++constexpr double kVectorScale = 1.0 / 16;
++
++/* The reduced images the LRME takes, and the size it likes most */
++constexpr Size kMinSize{ 36, 24 };
++constexpr Size kMaxSize{ 540, 360 };
++constexpr int kBestPixels = 240 * 136;
++
++/* Furthest a block may be off, in squared pixels of the reduced image */
++constexpr double kTolerance2 = 0.4;
++constexpr unsigned int kMaxTries = 200;
++/* Probability to miss the best pair */
++constexpr double kMissing = 0.001;
++constexpr unsigned int kMinMatches = 4;
++/* When fewer of the blocks agree, they may do so by chance */
++constexpr double kMinShare = 0.2;
++
++/* The confidence counts in how many cells of this grid there are blocks */
++constexpr int kGrid = 16;
++constexpr double kReferenceWidth = 1920.0;
++constexpr double kReferenceHeight = 1080.0;
++
++} /* namespace */
++
++void MotionEstimator::configure(const Size &size)
++{
++	Size reduced = size;
++	int best = std::numeric_limits<int>::max();
++
++	for (unsigned int reduction : { 4, 16 }) {
++		reduced = Size((reduced.width + 7) / 8 * 2, (reduced.height + 7) / 8 * 2);
++
++		const int pixels = reduced.width * reduced.height;
++		const int distance = std::abs(pixels - kBestPixels);
++		if (reduced.width < kMinSize.width || reduced.height < kMinSize.height ||
++		    reduced.width > kMaxSize.width || reduced.height > kMaxSize.height ||
++		    distance >= best)
++			continue;
++		best = distance;
++		size_ = reduced;
++		reduction_ = reduction;
++	}
++}
++
++Size MotionEstimator::blocks() const
++{
++	return { (size_.width + kBlockWidth - 1) / kBlockWidth,
++		 (size_.height + kBlockHeight - 1) / kBlockHeight };
++}
++
++double MotionEstimator::Similarity::distance2(const Match &match) const
++{
++	const double dx = a * match.x - b * match.y + u - match.u;
++	const double dy = b * match.x + a * match.y + v - match.v;
++	return dx * dx + dy * dy;
++}
++
++/* Least squares. Needs blocks at two positions at least. */
++template<typename Matches>
++bool MotionEstimator::fit(const Matches &matches, Similarity *result)
++{
++	double x = 0, y = 0, u = 0, v = 0;
++	unsigned int count = 0;
++
++	for (const Match &m : matches) {
++		x += m.x;
++		y += m.y;
++		u += m.u;
++		v += m.v;
++		count++;
++	}
++	if (count < 2)
++		return false;
++	x /= count;
++	y /= count;
++	u /= count;
++	v /= count;
++
++	double same = 0, cross = 0, square = 0;
++	for (const Match &m : matches) {
++		const double dx = m.x - x, dy = m.y - y;
++		const double du = m.u - u, dv = m.v - v;
++		same += dx * du + dy * dv;
++		cross += dx * dv - dy * du;
++		square += dx * dx + dy * dy;
++	}
++	if (square <= 0.0)
++		return false;
++
++	result->a = same / square;
++	result->b = cross / square;
++	result->u = u - result->a * x + result->b * y;
++	result->v = v - result->b * x - result->a * y;
++	return true;
++}
++
++/*
++ * A turned or scaled image needs blocks in more places than a shifted one, as
++ * the estimate has got more ways to be wrong.
++ */
++unsigned int MotionEstimator::confidence(const Similarity &motion,
++					 std::span<const Match> matches) const
++{
++	std::array<bool, kGrid * kGrid> cells{};
++	for (const Match &m : matches) {
++		const int column = static_cast<int>(m.x) * kGrid / static_cast<int>(size_.width);
++		const int row = static_cast<int>(m.y) * kGrid / static_cast<int>(size_.height);
++		cells[std::min(row, kGrid - 1) * kGrid + std::min(column, kGrid - 1)] = true;
++	}
++	const int count = std::count(cells.begin(), cells.end(), true);
++
++	/* The shape of the pixels when the image is stretched to the reference */
++	const double shape = (size_.height / kReferenceHeight) / (size_.width / kReferenceWidth);
++	const double distortion = std::max({ 1000 * std::abs(motion.b / shape - motion.b * shape),
++					     500 * std::abs(motion.b / shape),
++					     500 * std::abs(motion.a - 1) });
++	const int needed = std::min(30 + 2 * static_cast<int>(std::min(distortion, 1000.0)), 90) - 5;
++	const int enough = count > 5 ? (256 * (count - 5) + needed / 2) / needed : 0;
++
++	/*
++	 * Each block vouches for its surroundings. There has to be little of the
++	 * image without any, the edge counts half.
++	 */
++	const int radius = distortion > 10 ? 1 : 2;
++	int sum = 0;
++	for (int row = 0; row < kGrid; row++) {
++		for (int column = 0; column < kGrid; column++) {
++			bool covered = false;
++			for (int y = std::max(row - radius, 0); y <= std::min(row + radius, kGrid - 1); y++) {
++				for (int x = std::max(column - radius, 0); x <= std::min(column + radius, kGrid - 1); x++)
++					covered |= cells[y * kGrid + x];
++			}
++			const bool edge = row == 0 || row == kGrid - 1 ||
++					  column == 0 || column == kGrid - 1;
++			sum += covered ? 2 : edge;
++		}
++	}
++	const int coverage = (sum + 1) / 2 * 256 / 250;
++
++	return std::min({ enough, coverage, 256 });
++}
++
++Motion MotionEstimator::estimate(std::span<const uint8_t> vectors) const
++{
++	const Size grid = blocks();
++	if (grid.isNull() || vectors.size() < grid.width * grid.height * kVectorSize)
++		return {};
++
++	std::vector<Match> matches;
++	const uint8_t *data = vectors.data();
++	for (unsigned int row = 0; row < grid.height; row++) {
++		for (unsigned int column = 0; column < grid.width; column++, data += kVectorSize) {
++			auto value = [&](unsigned int i) {
++				return static_cast<int16_t>(data[2 * i] | data[2 * i + 1] << 8);
++			};
++			/* Bit 0 is not a part of the confidence */
++			if (value(2) < 2)
++				continue;
++			/* The last blocks do not stick out of the image */
++			const double x = std::min(column * kBlockWidth, size_.width - kBlockWidth) + kBlockWidth / 2;
++			const double y = std::min(row * kBlockHeight, size_.height - kBlockHeight) + kBlockHeight / 2;
++			matches.push_back({ x, y, x + value(0) * kVectorScale, y + value(1) * kVectorScale });
++		}
++	}
++	if (matches.size() < kMinMatches)
++		return {};
++
++	/* The same vectors shall always give the same result */
++	std::minstd_rand random(1);
++	auto pick = [&](size_t count) { return random() % count; };
++
++	std::vector<Match> best;
++	double bestCost = std::numeric_limits<double>::infinity();
++	unsigned int tries = kMaxTries;
++	for (unsigned int i = 0; i < tries; i++) {
++		const size_t first = pick(matches.size());
++		const size_t second = (first + 1 + pick(matches.size() - 1)) % matches.size();
++		Similarity motion;
++		if (!fit(std::array{ matches[first], matches[second] }, &motion))
++			continue;
++
++		/* Improve on what the two blocks are off themselves */
++		std::vector<Match> agreeing;
++		double cost = 0.0;
++		for (unsigned int pass = 0; pass < 2; pass++) {
++			agreeing.clear();
++			cost = 0.0;
++			for (const Match &m : matches) {
++				const double distance = motion.distance2(m);
++				cost += std::min(distance, kTolerance2);
++				if (distance <= kTolerance2)
++					agreeing.push_back(m);
++			}
++			if (pass == 0 && !fit(agreeing, &motion))
++				break;
++		}
++		if (cost >= bestCost)
++			continue;
++		bestCost = cost;
++		best = agreeing;
++
++		const double share = static_cast<double>(best.size()) / matches.size();
++		const double failure = 1.0 - share * share;
++		if (failure <= 0.0)
++			break;
++		tries = std::min<double>(kMaxTries, std::ceil(std::log(kMissing) / std::log(failure)));
++	}
++
++	Similarity motion;
++	if (best.size() < std::max<double>(kMinMatches, kMinShare * matches.size()) ||
++	    !fit(best, &motion))
++		return {};
++
++	/* From the corner of the reduced image to the centre of the full one */
++	const double centreX = size_.width * reduction_ / 2.0;
++	const double centreY = size_.height * reduction_ / 2.0;
++	Motion result;
++	result.matrix = {
++		motion.a, -motion.b,
++		motion.u * reduction_ + motion.a * centreX - motion.b * centreY - centreX,
++		motion.b, motion.a,
++		motion.v * reduction_ + motion.b * centreX + motion.a * centreY - centreY,
++		0, 0, 1
++	};
++	result.confidence = confidence(motion, best);
++	return result;
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/motion.h b/src/ipa/vfe170/motion.h
+new file mode 100644
+index 0000000..a126510
+--- /dev/null
++++ b/src/ipa/vfe170/motion.h
+@@ -0,0 +1,74 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Motion of the whole image from one frame to the next
++ */
++
++#pragma once
++
++#include <array>
++#include <span>
++#include <stdint.h>
++
++#include <libcamera/geometry.h>
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/*
++ * Where the content of an image is in the one before. The matrix, row by row,
++ * takes homogeneous coordinates in pixels of the image from its centre.
++ */
++struct Motion {
++	/* The camera did not move, or nobody knows */
++	std::array<double, 9> matrix{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
++	/* How far the matrix is to be trusted, up to 256 */
++	unsigned int confidence = 0;
++};
++
++/* From the motion vectors of the Qualcomm LRME */
++class MotionEstimator
++{
++public:
++	/* Bytes of the vector of one block */
++	static constexpr size_t kVectorSize = 6;
++
++	/* The size of the images whose reduced ones the LRME gets */
++	void configure(const Size &size);
++	/* Columns and rows of the vectors for this size */
++	Size blocks() const;
++
++	Motion estimate(std::span<const uint8_t> vectors) const;
++
++private:
++	/* A block, its motion in pixels of the reduced image */
++	struct Match {
++		double x;
++		double y;
++		double u;
++		double v;
++	};
++
++	/* Turned, scaled and shifted: x' = a x - b y + u, y' = b x + a y + v */
++	struct Similarity {
++		double a = 1.0;
++		double b = 0.0;
++		double u = 0.0;
++		double v = 0.0;
++
++		double distance2(const Match &match) const;
++	};
++
++	template<typename Matches>
++	static bool fit(const Matches &matches, Similarity *result);
++	unsigned int confidence(const Similarity &motion,
++				std::span<const Match> matches) const;
++
++	/* The reduced image and how much smaller it is */
++	Size size_;
++	unsigned int reduction_ = 1;
++};
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/test/vfe170/meson.build b/test/vfe170/meson.build
+index db2b71f..4db8cde 100644
+--- a/test/vfe170/meson.build
++++ b/test/vfe170/meson.build
+@@ -6,8 +6,8 @@ endif
+ 
+ vfe170_ipa_dir = meson.project_source_root() / 'src/ipa/vfe170'
+ 
+-foreach name : ['compression', 'correction', 'flash', 'focus', 'light', 'regulation',
+-                'table', 'tone']
++foreach name : ['compression', 'correction', 'flash', 'focus', 'light', 'motion',
++                'regulation', 'table', 'tone']
+     exe = executable('vfe170-' + name,
+                      [name + '.cpp', vfe170_ipa_sources],
+                      dependencies : [libcamera_private, libipa_dep],
+@@ -38,6 +38,9 @@ test('vfe170-light', vfe170_light,
+      args : meson.current_source_dir() / 'light.yaml',
+      suite : 'vfe170', is_parallel : false)
+ 
++test('vfe170-motion', vfe170_motion,
++     suite : 'vfe170', is_parallel : false)
++
+ test('vfe170-table', vfe170_table,
+      args : meson.current_source_dir() / 'table.yaml',
+      suite : 'vfe170', is_parallel : false)
+diff --git a/test/vfe170/motion.cpp b/test/vfe170/motion.cpp
+new file mode 100644
+index 0000000..c529304
+--- /dev/null
++++ b/test/vfe170/motion.cpp
+@@ -0,0 +1,160 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * vfe170 IPA: motion of the image
++ */
++
++#include <array>
++#include <cmath>
++#include <iostream>
++#include <random>
++#include <stdint.h>
++#include <vector>
++
++#include "vfe170/motion.h"
++
++#include "test.h"
++
++using namespace libcamera;
++using namespace libcamera::ipa::vfe170;
++
++#define CHECK(condition)                                                                           \
++	do {                                                                                       \
++		if (!(condition)) {                                                                \
++			std::cerr << __func__ << ":" << __LINE__ << ": " #condition << std::endl; \
++			return TestFail;                                                           \
++		}                                                                                  \
++	} while (0)
++
++class MotionTest : public Test
++{
++protected:
++	/* 1/16 of this is 146 x 110 */
++	static constexpr Size kSize{ 2328, 1748 };
++	static constexpr unsigned int kColumns = 13;
++	static constexpr unsigned int kRows = 14;
++
++	/*
++	 * Vectors of an image that has turned by @angle, scaled by @scale and
++	 * shifted by @x and @y. Of the blocks @others go somewhere else, and
++	 * @missing have no match.
++	 */
++	std::vector<uint8_t> vectors(double angle, double scale, double x, double y,
++				     double others = 0.0, double missing = 0.0)
++	{
++		std::uniform_real_distribution<double> share(0.0, 1.0);
++		std::uniform_real_distribution<double> anywhere(-10.0, 10.0);
++		std::vector<uint8_t> data;
++
++		for (unsigned int row = 0; row < kRows; row++) {
++			for (unsigned int column = 0; column < kColumns; column++) {
++				const double px = std::min(column * 12, 146 - 12U) + 6 - 73.0;
++				const double py = std::min(row * 8, 110 - 8U) + 4 - 55.0;
++				double dx = scale * (std::cos(angle) * px - std::sin(angle) * py) + x / 16 - px;
++				double dy = scale * (std::sin(angle) * px + std::cos(angle) * py) + y / 16 - py;
++				if (share(random_) < others) {
++					dx = anywhere(random_);
++					dy = anywhere(random_);
++				}
++				const int trust = share(random_) < missing ? 1 : 200;
++				for (int value : { static_cast<int>(std::lround(dx * 16)),
++						   static_cast<int>(std::lround(dy * 16)), trust }) {
++					data.push_back(value & 0xff);
++					data.push_back(value >> 8 & 0xff);
++				}
++			}
++		}
++
++		return data;
++	}
++
++	/* Furthest distance from the true position, at the corners of the image */
++	static double error(const Motion &motion, double angle, double scale, double x, double y)
++	{
++		double worst = 0.0;
++		for (double px : { -1164.0, 1164.0 }) {
++			for (double py : { -874.0, 874.0 }) {
++				const auto &m = motion.matrix;
++				const double w = m[6] * px + m[7] * py + m[8];
++				const double dx = (m[0] * px + m[1] * py + m[2]) / w -
++						  scale * (std::cos(angle) * px - std::sin(angle) * py) - x;
++				const double dy = (m[3] * px + m[4] * py + m[5]) / w -
++						  scale * (std::sin(angle) * px + std::cos(angle) * py) - y;
++				worst = std::max(worst, std::hypot(dx, dy));
++			}
++		}
++		return worst;
++	}
++
++	int testSizes()
++	{
++		MotionEstimator estimator;
++		CHECK(estimator.blocks().isNull());
++		CHECK(estimator.estimate({}).confidence == 0);
++
++		estimator.configure(kSize);
++		CHECK(estimator.blocks() == Size(kColumns, kRows));
++		/* A small image is searched in the larger one of the reduced images */
++		estimator.configure({ 640, 480 });
++		CHECK(estimator.blocks() == Size(14, 15));
++		return TestPass;
++	}
++
++	int testMotion()
++	{
++		MotionEstimator estimator;
++		estimator.configure(kSize);
++
++		Motion motion = estimator.estimate(vectors(0, 1, 0, 0));
++		CHECK(error(motion, 0, 1, 0, 0) < 1e-6);
++		CHECK(motion.confidence == 256);
++
++		motion = estimator.estimate(vectors(0, 1, 40, -24));
++		CHECK(error(motion, 0, 1, 40, -24) < 1e-6);
++		CHECK(motion.confidence == 256);
++
++		motion = estimator.estimate(vectors(0.02, 1.01, 10, 20));
++		CHECK(error(motion, 0.02, 1.01, 10, 20) < 1);
++		CHECK(motion.confidence > 240);
++
++		/* What moves by itself does not count */
++		motion = estimator.estimate(vectors(0.02, 1.01, 10, 20, 0.4, 0.1));
++		CHECK(error(motion, 0.02, 1.01, 10, 20) < 2);
++		CHECK(motion.confidence > 200);
++		return TestPass;
++	}
++
++	int testNothing()
++	{
++		const Motion none;
++		MotionEstimator estimator;
++		estimator.configure(kSize);
++
++		/* No reference, no match at all, and nothing in common */
++		CHECK(estimator.estimate({}).confidence == 0);
++		CHECK(estimator.estimate(vectors(0, 1, 5, 5, 0, 1)).matrix == none.matrix);
++		CHECK(estimator.estimate(vectors(0, 1, 5, 5, 0, 1)).confidence == 0);
++		CHECK(estimator.estimate(vectors(0, 1, 5, 5, 1)).confidence == 0);
++
++		/* Few blocks are not enough for much confidence */
++		const Motion motion = estimator.estimate(vectors(0, 1, 5, 5, 0, 0.9));
++		CHECK(error(motion, 0, 1, 5, 5) < 2);
++		CHECK(motion.confidence < 128);
++		return TestPass;
++	}
++
++	int run() override
++	{
++		for (auto test : { &MotionTest::testSizes, &MotionTest::testMotion,
++				   &MotionTest::testNothing }) {
++			const int ret = (this->*test)();
++			if (ret != TestPass)
++				return ret;
++		}
++		return TestPass;
++	}
++
++private:
++	std::mt19937 random_{ 1 };
++};
++
++TEST_REGISTER(MotionTest)

@@ -1,0 +1,90 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:01:41 +0100
+Subject: [PATCH] core/renderloop: don't skip a refresh cycle while the last
+ vblank hasn't ended
+
+The timestamp of a page flip is the end of the vblank, but the kernel
+reports it when the vblank starts. Until the timestamp has passed, the
+current time is in the refresh cycle before it. The number of page flips
+since then was clamped to zero, so a frame that was scheduled in this time
+and needs more than one refresh cycle was targeted one page flip too late.
+
+With a panel that spends half of the refresh cycle in the vblank (8.6 ms at
+60 Hz), a client that commits 8 ms or more after its frame callback always
+hit this time and dropped to 30 frames per second.
+---
+ autotests/integration/frame_callback_test.cpp | 22 +++++++++++++++++++
+ src/core/renderloop.cpp                       |  8 ++++---
+ 2 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/autotests/integration/frame_callback_test.cpp b/autotests/integration/frame_callback_test.cpp
+index f3df8b087..bcfa421d4 100644
+--- a/autotests/integration/frame_callback_test.cpp
++++ b/autotests/integration/frame_callback_test.cpp
+@@ -9,6 +9,7 @@
+ #include "core/backendoutput.h"
+ #include "core/outputbackend.h"
+ #include "core/renderloop.h"
++#include "core/renderloop_p.h"
+ #include "wayland_server.h"
+ #include "window.h"
+ #include "workspace.h"
+@@ -111,6 +112,7 @@ private Q_SLOTS:
+     void testTimeAfterIdle();
+     void testTimeWhenHidden_data();
+     void testTimeWhenHidden();
++    void testTargetBeforeVblankEnd();
+ };
+ 
+ void FrameCallbackTest::initTestCase()
+@@ -234,6 +236,26 @@ void FrameCallbackTest::testTimeWhenHidden()
+     }
+ }
+ 
++void FrameCallbackTest::testTargetBeforeVblankEnd()
++{
++    // This test verifies that no refresh cycle is skipped when a frame is scheduled between the report of
++    // a page flip at the start of the vblank and its timestamp, the end of the vblank.
++    RenderLoop loop(nullptr);
++    loop.setRefreshRate(60'000);
++    loop.setMaxPendingFrameCount(2);
++    // needs more than one refresh cycle, so frames are scheduled two page flips in advance
++    loop.setPresentationSafetyMargin(18ms);
++
++    const std::chrono::nanoseconds vblankInterval(1'000'000'000'000ull / loop.refreshRate());
++    const std::chrono::nanoseconds now = std::chrono::steady_clock::now().time_since_epoch();
++
++    auto d = RenderLoopPrivate::get(&loop);
++    // far enough ahead that the timestamp does not pass during the test
++    d->notifyVblank(now + 10s);
++    d->scheduleRepaint(d->lastPresentationTimestamp);
++    QCOMPARE(loop.nextPresentationTimestamp(), d->lastPresentationTimestamp + vblankInterval);
++}
++
+ } // namespace KWin
+ 
+ WAYLANDTEST_MAIN(KWin::FrameCallbackTest)
+diff --git a/src/core/renderloop.cpp b/src/core/renderloop.cpp
+index 2efaa951f..0a2dc656d 100644
+--- a/src/core/renderloop.cpp
++++ b/src/core/renderloop.cpp
+@@ -53,14 +53,16 @@ void RenderLoopPrivate::scheduleRepaint(std::chrono::nanoseconds lastTargetTimes
+ 
+     if (presentationMode == PresentationMode::VSync) {
+         // normal presentation: pageflips only happen at vblank
+-        const uint64_t pageflipsSince = std::max<int64_t>((currentTime - lastPresentationTimestamp) / vblankInterval, 0);
++        // The timestamp of a pageflip is the end of the vblank, but it can be reported when the vblank starts. Until
++        // the timestamp has passed, the current refresh cycle is the one before it.
++        const int64_t pageflipsSince = lastPresentationTimestamp > currentTime ? -1 : (currentTime - lastPresentationTimestamp) / vblankInterval;
+         if (pageflipsSince > 100) {
+             // if it's been a while since the last frame, the GPU is likely in a low power state and render time will be increased
+             // -> take that into account and start compositing very early
+             expectedCompositingTime = std::max(vblankInterval - 1us, expectedCompositingTime);
+         }
+-        const uint64_t pageflipsSinceLastToTarget = std::max<int64_t>(std::round((lastTargetTimestamp - lastPresentationTimestamp).count() / double(vblankInterval.count())), 0);
+-        uint64_t pageflipsInAdvance = std::min<int64_t>(expectedCompositingTime / vblankInterval + 1, maxPendingFrameCount);
++        const int64_t pageflipsSinceLastToTarget = std::max<int64_t>(std::round((lastTargetTimestamp - lastPresentationTimestamp).count() / double(vblankInterval.count())), 0);
++        int64_t pageflipsInAdvance = std::min<int64_t>(expectedCompositingTime / vblankInterval + 1, maxPendingFrameCount);
+ 
+         // switching from double to triple buffering causes a frame drop
+         // -> apply some amount of hysteresis to avoid switching back and forth constantly

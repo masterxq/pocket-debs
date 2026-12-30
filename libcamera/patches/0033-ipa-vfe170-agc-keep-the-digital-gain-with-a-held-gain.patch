@@ -1,0 +1,162 @@
+From: pocket-debs
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] ipa: vfe170: agc: Keep the digital gain with a held gain
+Description:
+ A gain that gets manual without a value stays at the last one of the
+ regulation. The digital part of it was dropped, so that the image got darker
+ in little light. Keep it until the application sets a gain.
+ .
+ Check each of the exposure time and the gain by hand alone, and both held.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
+index e1aefe0..a692c6e 100644
+--- a/src/ipa/vfe170/algorithms/agc.cpp
++++ b/src/ipa/vfe170/algorithms/agc.cpp
+@@ -215,10 +215,12 @@ void Agc::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t fram
+ 	const auto &gainMode = controls.get(controls::AnalogueGainMode);
+ 	if (gainMode) {
+ 		setMode(autoTime_, *gainMode == controls::AnalogueGainModeAuto);
+-		if (autoGain_)
++		if (autoGain_) {
+ 			manualGain_.reset();
+-		else if (!manualGain_)
++		} else if (!manualGain_) {
+ 			manualGain_ = state.analogueGain;
++			manualDigitalGain_ = state.digitalGain;
++		}
+ 		update = true;
+ 	}
+ 
+@@ -231,6 +233,7 @@ void Agc::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t fram
+ 	const auto &gain = controls.get(controls::AnalogueGain);
+ 	if (gain && !autoGain_) {
+ 		manualGain_ = *gain;
++		manualDigitalGain_ = 1.0;
+ 		update = true;
+ 	}
+ 
+@@ -414,8 +417,9 @@ std::array<double, 2> Agc::limits(const IPAContext &context) const
+ 	if (manualTime_)
+ 		minTime = maxTime = *manualTime_;
+ 
+-	const double minGain = manualGain_.value_or(sensor.gainMin);
+-	const double maxGain = manualGain_.value_or(sensor.gainMax * sensor.digitalGainMax);
++	const double minGain = manualGain_ ? *manualGain_ * manualDigitalGain_ : sensor.gainMin;
++	const double maxGain = manualGain_ ? *manualGain_ * manualDigitalGain_
++					   : sensor.gainMax * sensor.digitalGainMax;
+ 
+ 	const double low = std::max(model_.minIndex(), model_.index(minGain, minTime));
+ 	return { low, std::max(low, std::min(model_.maxIndex(), model_.index(maxGain, maxTime))) };
+@@ -439,7 +443,8 @@ void Agc::apply(IPAContext &context)
+ 	if (manualTime_) {
+ 		time = *manualTime_;
+ 	} else if (manualGain_) {
+-		time = std::min<utils::Duration>(total / std::max(*manualGain_, 1e-3) * 1us, maxTime);
++		time = total / std::max(*manualGain_ * manualDigitalGain_, 1e-3) * 1us;
++		time = std::min(time, maxTime);
+ 		if (flicker_ > 0s && time >= flicker_) {
+ 			double periods = std::round(time / flicker_);
+ 			if (periods * flicker_ > maxTime)
+@@ -460,7 +465,7 @@ void Agc::apply(IPAContext &context)
+ 	const int32_t code = helper ? static_cast<int32_t>(helper->gainCode(wanted))
+ 				    : static_cast<int32_t>(std::lround(wanted));
+ 	const double analogue = helper ? helper->gain(code) : code;
+-	const double digital = manualGain_ ? 1.0
++	const double digital = manualGain_ ? manualDigitalGain_
+ 					   : std::clamp(gain / analogue, 1.0, sensor.digitalGainMax);
+ 	const int32_t digitalCode = std::lround(digital * 256);
+ 
+diff --git a/src/ipa/vfe170/algorithms/agc.h b/src/ipa/vfe170/algorithms/agc.h
+index 591843d..d65d8b4 100644
+--- a/src/ipa/vfe170/algorithms/agc.h
++++ b/src/ipa/vfe170/algorithms/agc.h
+@@ -69,6 +69,8 @@ private:
+ 	double exposureValue_ = 0.0;
+ 	std::optional<utils::Duration> manualTime_;
+ 	std::optional<double> manualGain_;
++	/* Kept from the regulation when the gain gets manual without a value */
++	double manualDigitalGain_ = 1.0;
+ 	bool autoTime_ = true;
+ 	bool autoGain_ = true;
+ 	utils::Duration minFrameDuration_;
+diff --git a/test/vfe170/regulation.cpp b/test/vfe170/regulation.cpp
+index 525d461..e5777c4 100644
+--- a/test/vfe170/regulation.cpp
++++ b/test/vfe170/regulation.cpp
+@@ -125,6 +125,8 @@ protected:
+ 
+ 	int manual()
+ 	{
++		/* What the regulation takes at a gain of three */
++		const int32_t third = std::lround(isp_.exposure * 1000 / 3);
+ 		ControlList request(controls::controls);
+ 		request.set(controls::ExposureTimeMode, controls::ExposureTimeModeManual);
+ 		request.set(controls::AnalogueGainMode, controls::AnalogueGainModeManual);
+@@ -135,6 +137,64 @@ protected:
+ 			isp_.run();
+ 		CHECK(std::abs(*isp_.metadata.get(controls::ExposureTime) - 5000) <= 10);
+ 		CHECK(std::abs(*isp_.metadata.get(controls::AnalogueGain) - 2.0) < 0.02);
++		CHECK(isp_.metadata.get(controls::AeState) == controls::AeStateIdle);
++
++		/* One of them alone, the other one makes up for it */
++		const double light = isp_.scene.light[1];
++		for (const bool time : { true, false }) {
++			request.clear();
++			/* The older switch decides nothing next to the modes */
++			request.set(controls::AeEnable, false);
++			request.set(controls::ExposureTimeMode, time ? controls::ExposureTimeModeManual
++								     : controls::ExposureTimeModeAuto);
++			request.set(controls::AnalogueGainMode, time ? controls::AnalogueGainModeAuto
++								     : controls::AnalogueGainModeManual);
++			if (time)
++				request.set(controls::ExposureTime, third);
++			else
++				request.set(controls::AnalogueGain, 2.0f);
++			isp_.queue(request);
++			CHECK(settle() < 60);
++			const double exposure = isp_.exposure;
++			for (double &l : isp_.scene.light)
++				l /= 1.5;
++			for (unsigned int i = 0; i < 60; i++)
++				isp_.run();
++			std::cout << (time ? "time" : "gain") << " by hand: exposure x "
++				  << isp_.exposure / exposure << " for the light / 1.5, " << exposure
++				  << " before" << std::endl;
++			CHECK(isp_.exposure / exposure > 1.3 && isp_.exposure / exposure < 1.7);
++			if (time)
++				CHECK(std::abs(*isp_.metadata.get(controls::ExposureTime) - third) <= 10);
++			else
++				CHECK(std::abs(*isp_.metadata.get(controls::AnalogueGain) - 2.0) < 0.02);
++			for (double &l : isp_.scene.light)
++				l *= 1.5;
++		}
++		CHECK(std::abs(isp_.scene.light[1] / light - 1) < 1e-9);
++
++		/* Without values the last ones stay, in any light */
++		request.clear();
++		request.set(controls::ExposureTimeMode, controls::ExposureTimeModeAuto);
++		request.set(controls::AnalogueGainMode, controls::AnalogueGainModeAuto);
++		isp_.queue(request);
++		for (double &l : isp_.scene.light)
++			l /= 500;
++		CHECK(settle() < 90);
++		for (unsigned int i = 0; i < 10; i++)
++			isp_.run();
++		const double held = isp_.exposure;
++		std::cout << "held: exposure " << held << ", digital gain "
++			  << *isp_.metadata.get(controls::DigitalGain) << std::endl;
++		CHECK(*isp_.metadata.get(controls::DigitalGain) > 1.1);
++		request.set(controls::ExposureTimeMode, controls::ExposureTimeModeManual);
++		request.set(controls::AnalogueGainMode, controls::AnalogueGainModeManual);
++		isp_.queue(request);
++		for (double &l : isp_.scene.light)
++			l *= 500;
++		for (unsigned int i = 0; i < 20; i++)
++			isp_.run();
++		CHECK(std::abs(isp_.exposure / held - 1) < 0.02);
+ 
+ 		request.clear();
+ 		request.set(controls::ExposureTimeMode, controls::ExposureTimeModeAuto);

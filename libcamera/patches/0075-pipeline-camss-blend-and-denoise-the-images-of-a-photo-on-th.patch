@@ -1,0 +1,1448 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] pipeline: camss: Blend and denoise the images of a photo on their own devices
+Description:
+ Photos of several raw images take two more steps between the BPS and the IPE:
+ a context of the IPE blends the developed images, and one of the BPS removes
+ the noise that is left. The parameters are asked for by the step, which the
+ algorithms find in the context of the frame.
+ .
+ Without these devices photos are made of a single image as before.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/include/libcamera/ipa/vfe170.mojom b/include/libcamera/ipa/vfe170.mojom
+index 73d0392..ca40bf4 100644
+--- a/include/libcamera/ipa/vfe170.mojom
++++ b/include/libcamera/ipa/vfe170.mojom
+@@ -25,6 +25,18 @@ enum FlashLight {
+ 	FlashLightFull = 2,
+ };
+ 
++/* The way of raw images to a photo, Blend and Denoise only for several of them */
++enum StillStep {
++	/* The BPS, for each raw image */
++	StillStepDevelop = 0,
++	/* The IPE, for each developed image in order */
++	StillStepBlend = 1,
++	/* The BPS, for what has been blended */
++	StillStepDenoise = 2,
++	/* The IPE, for the photo */
++	StillStepFinish = 3,
++};
++
+ /* A photo made of raw images while the camera goes on */
+ struct StillInfo {
+ 	/* The size of the raw image, empty without photos */
+@@ -122,20 +134,20 @@ interface IPAVfe170Interface {
+ 	/*
+ 	 * Photos, by an identifier of the pipeline handler: planStill() tells what
+ 	 * to take, addStillFrame() which frame of the ISP a raw image belongs to, in
+-	 * order, the one the photo shows first. Then follow the parameters of the
+-	 * BPS and of the IPE for each of them, for the IPE in this order. endStill()
+-	 * comes in any case.
++	 * order, the one the photo shows first. Then follow the parameters for the
++	 * steps, index is the number of the raw image for Develop and Blend and 0 for
++	 * the others. endStill() comes in any case.
+ 	 */
+ 	[async] planStill(uint32 still);
+ 	[async] addStillFrame(uint32 still, uint32 sequence,
+ 			      libcamera.ControlList sensorControls);
+-	[async] computeBpsParams(uint32 still, uint32 index, uint32 bufferId);
+ 	/*
+ 	 * An image to align the raw ones by, for each but only with several of them.
+-	 * The parameters of the IPE follow after stillAligned().
++	 * The parameters to blend it follow after stillAligned().
+ 	 */
+ 	[async] alignStill(uint32 still, uint32 index, uint32 bufferId);
+-	[async] computeStillParams(uint32 still, uint32 index, uint32 bufferId);
++	[async] computeStillParams(uint32 still, StillStep step, uint32 index,
++				   uint32 bufferId);
+ 	[async] endStill(uint32 still);
+ 	/*
+ 	 * The light for one frame in relation to the one for metering, 1 when both
+@@ -158,7 +170,6 @@ interface IPAVfe170EventInterface {
+ 	paramsComputed(uint32 bufferId, uint32 bytesused);
+ 	ipeParamsComputed(uint32 bufferId, uint32 bytesused);
+ 	stillPlanned(uint32 still, uint32 frames);
+-	bpsParamsComputed(uint32 bufferId, uint32 bytesused);
+ 	stillAligned(uint32 bufferId);
+ 	stillParamsComputed(uint32 bufferId, uint32 bytesused);
+ 	statsProcessed(uint32 sequence, uint32 bufferId,
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index 2ad0aa9..c99fe6e 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -173,8 +173,14 @@ struct SensorState {
+ 
+ /* The parameters a frame was processed with */
+ struct IPAFrameContext {
+-	/* Of the frames of photos only */
++	/* Of the frames of photos only, and what the parameters are for */
+ 	uint32_t sequence = 0;
++	struct {
++		StillStep step = StillStepFinish;
++		/* The number of the image, and how many make the photo */
++		uint32_t index = 0;
++		uint32_t count = 1;
++	} pass;
+ 	Scene scene{};
+ 	ImageSetup image{};
+ 	std::array<double, 3> gains{ 1.0, 1.0, 1.0 };
+diff --git a/src/ipa/vfe170/vfe170.cpp b/src/ipa/vfe170/vfe170.cpp
+index b7dca6d..9e53f8e 100644
+--- a/src/ipa/vfe170/vfe170.cpp
++++ b/src/ipa/vfe170/vfe170.cpp
+@@ -76,9 +76,9 @@ public:
+ 	void planStill(uint32_t still) override;
+ 	void addStillFrame(uint32_t still, uint32_t sequence,
+ 			   const ControlList &sensorControls) override;
+-	void computeBpsParams(uint32_t still, uint32_t index, uint32_t bufferId) override;
+ 	void alignStill(uint32_t still, uint32_t index, uint32_t bufferId) override;
+-	void computeStillParams(uint32_t still, uint32_t index, uint32_t bufferId) override;
++	void computeStillParams(uint32_t still, StillStep step, uint32_t index,
++				uint32_t bufferId) override;
+ 	void endStill(uint32_t still) override;
+ 	void flashLimited(double share) override;
+ 
+@@ -101,6 +101,8 @@ private:
+ 		Ipe,
+ 		StillIpe,
+ 		Bps,
++		Blend,
++		Denoise,
+ 	};
+ 	std::span<const uint8_t> content(uint32_t bufferId) const;
+ 	void recordSetup();
+@@ -723,22 +725,6 @@ void IPAVfe170::addStillFrame(uint32_t still, uint32_t sequence,
+ 	it->second.push_back(std::move(frameContext));
+ }
+ 
+-void IPAVfe170::computeBpsParams(uint32_t still, uint32_t index, uint32_t bufferId)
+-{
+-	const auto it = stills_.find(still);
+-	if (it == stills_.end() || index >= it->second.size())
+-		return;
+-
+-	Bps170Params params(buffers_.at(bufferId).planes()[0]);
+-	for (const auto &algo : algorithms())
+-		static_cast<vfe170::Algorithm *>(algo.get())
+-			->prepareBps(context_, it->second[index], &params);
+-	params.disableOthers();
+-
+-	recordParams(Target::Bps, it->second[index].sequence, still, bufferId);
+-	bpsParamsComputed.emit(bufferId, params.bytesused());
+-}
+-
+ void IPAVfe170::alignStill(uint32_t still, uint32_t index, uint32_t bufferId)
+ {
+ 	const std::span<const uint8_t> luma = buffers_.at(bufferId).planes()[0];
+@@ -774,21 +760,40 @@ void IPAVfe170::storeMotion(StillAligner::Job job, Motion motion)
+ 	stillAligned.emit(job.bufferId);
+ }
+ 
+-void IPAVfe170::computeStillParams(uint32_t still, uint32_t index, uint32_t bufferId)
++void IPAVfe170::computeStillParams(uint32_t still, StillStep step, uint32_t index,
++				   uint32_t bufferId)
+ {
+ 	const auto it = stills_.find(still);
+ 	if (it == stills_.end() || index >= it->second.size())
+ 		return;
+ 
+-	const IPAFrameContext &frameContext = it->second[index];
+-
+-	Ipe170Params params(buffers_.at(bufferId).planes()[0], true, true);
+-	for (const auto &algo : algorithms())
+-		static_cast<vfe170::Algorithm *>(algo.get())
+-			->prepareIpe(context_, frameContext, &params);
++	/* What has been blended goes on with the settings of the last image */
++	const bool single = step == StillStepDevelop || step == StillStepBlend;
++	const uint32_t count = it->second.size();
++	IPAFrameContext &frameContext = it->second[single ? index : count - 1];
++	frameContext.pass = { step, index, count };
++
++	const std::span<uint8_t> buffer = buffers_.at(bufferId).planes()[0];
++	uint32_t bytesused;
++	if (step == StillStepDevelop || step == StillStepDenoise) {
++		Bps170Params params(buffer);
++		for (const auto &algo : algorithms())
++			static_cast<vfe170::Algorithm *>(algo.get())
++				->prepareBps(context_, frameContext, &params);
++		bytesused = params.bytesused();
++	} else {
++		Ipe170Params params(buffer, true, true);
++		for (const auto &algo : algorithms())
++			static_cast<vfe170::Algorithm *>(algo.get())
++				->prepareIpe(context_, frameContext, &params);
++		bytesused = params.bytesused();
++	}
+ 
+-	recordParams(Target::StillIpe, frameContext.sequence, still, bufferId);
+-	stillParamsComputed.emit(bufferId, params.bytesused());
++	static constexpr std::array<Target, 4> kTargets{
++		Target::Bps, Target::Blend, Target::Denoise, Target::StillIpe
++	};
++	recordParams(kTargets[step], frameContext.sequence, still, bufferId);
++	stillParamsComputed.emit(bufferId, bytesused);
+ }
+ 
+ void IPAVfe170::endStill(uint32_t still)
+diff --git a/src/libcamera/pipeline/camss/camss.cpp b/src/libcamera/pipeline/camss/camss.cpp
+index 62c8c4a..0fbdbaa 100644
+--- a/src/libcamera/pipeline/camss/camss.cpp
++++ b/src/libcamera/pipeline/camss/camss.cpp
+@@ -226,7 +226,8 @@ public:
+ 	void motionFound(FrameBuffer *image, FrameBuffer *vectors);
+ 	void releaseImage(FrameBuffer *image);
+ 	void stillDone(unsigned int id, FrameBuffer *output, FrameMetadata::Status status);
+-	void stillDeveloped(unsigned int id, unsigned int index, FrameBuffer *image);
++	void stillImageReady(unsigned int id, StillProcessor::Step step, unsigned int index,
++			     FrameBuffer *image);
+ 	void setLensControls(const ControlList &controls);
+ 	void setFlash(ipa::vfe170::FlashAction action, uint32_t milliamps,
+ 		      uint32_t frameMilliamps, uint32_t exposureTime,
+@@ -313,7 +314,6 @@ private:
+ 	void paramsComputed(uint32_t bufferId, uint32_t bytesused);
+ 	void statsProcessed(uint32_t sequence, uint32_t bufferId, const ControlList &metadata);
+ 	void ipeParamsComputed(uint32_t bufferId, uint32_t bytesused);
+-	void bpsParamsComputed(uint32_t bufferId, uint32_t bytesused);
+ 	void stillAligned(uint32_t bufferId);
+ 	void stillParamsComputed(uint32_t bufferId, uint32_t bytesused);
+ 
+@@ -496,11 +496,12 @@ private:
+ 	void ipeOutputReady(FrameBuffer *buffer);
+ 	void ipeParamsReady(FrameBuffer *buffer);
+ 
+-	void bpsParamsNeeded(unsigned int still, unsigned int index, uint32_t bufferId);
+-	void stillParamsNeeded(unsigned int still, unsigned int index, uint32_t bufferId);
++	void stillParamsNeeded(unsigned int still, StillProcessor::Step step, unsigned int index,
++			       uint32_t bufferId);
+ 	void alignNeeded(unsigned int still, unsigned int index, uint32_t bufferId);
+ 	void motionFound(FrameBuffer *image, FrameBuffer *vectors);
+-	void stillDeveloped(unsigned int still, unsigned int index, FrameBuffer *image);
++	void stillImageReady(unsigned int still, StillProcessor::Step step, unsigned int index,
++			     FrameBuffer *image);
+ 	void rawDone(FrameBuffer *buffer);
+ 	void photoDone(unsigned int still, FrameBuffer *output, FrameMetadata::Status status);
+ 
+@@ -670,7 +671,6 @@ int CamssCameraData::loadIPA()
+ 	ipa_->ipeParamsComputed.connect(this, &CamssCameraData::ipeParamsComputed);
+ 	ipa_->stillPlanned.connect(this, &CamssCameraData::stillPlanned);
+ 	ipa_->stillAligned.connect(this, &CamssCameraData::stillAligned);
+-	ipa_->bpsParamsComputed.connect(this, &CamssCameraData::bpsParamsComputed);
+ 	ipa_->stillParamsComputed.connect(this, &CamssCameraData::stillParamsComputed);
+ 
+ 	IPACameraSensorInfo sensorInfo{};
+@@ -1512,12 +1512,6 @@ void CamssCameraData::takeStill(unsigned int count)
+ 	pipe()->stillProcessor_->process(photo);
+ }
+ 
+-void CamssCameraData::bpsParamsComputed(uint32_t bufferId, uint32_t bytesused)
+-{
+-	if (stillStarted_)
+-		pipe()->stillProcessor_->bpsParamsComputed(bufferId, bytesused);
+-}
+-
+ void CamssCameraData::stillAligned(uint32_t bufferId)
+ {
+ 	if (stillStarted_)
+@@ -1527,21 +1521,29 @@ void CamssCameraData::stillAligned(uint32_t bufferId)
+ void CamssCameraData::stillParamsComputed(uint32_t bufferId, uint32_t bytesused)
+ {
+ 	if (stillStarted_)
+-		pipe()->stillProcessor_->ipeParamsComputed(bufferId, bytesused);
++		pipe()->stillProcessor_->paramsComputed(bufferId, bytesused);
+ }
+ 
+-void CamssCameraData::stillDeveloped(unsigned int id, unsigned int index, FrameBuffer *image)
++void CamssCameraData::stillImageReady(unsigned int id, StillProcessor::Step step, unsigned int index,
++				      FrameBuffer *image)
+ {
+ 	const auto pending = std::find_if(pending_.begin(), pending_.end(),
+ 					  [&](const Pending &p) { return p.still == id; });
+ 	if (!recorder_.isOpen() || pending == pending_.end())
+ 		return;
+ 
+-	const uint32_t sequence = pending->stillSequences[index];
++	/* What several images have been blended to goes by the last one */
++	const std::vector<uint32_t> &sequences = pending->stillSequences;
++	const bool develop = step == ipa::vfe170::StillStepDevelop;
++	const uint32_t sequence = develop ? sequences[index] : sequences.back();
++	const char *stage = develop				    ? "bps"
++			    : step == ipa::vfe170::StillStepBlend ? "blend"
++								    : "denoise";
+ 	const uint64_t timestamp = image->metadata().timestamp;
+-	const FrameRecorder::Layout &layout = pipe()->stillProcessor_->developedLayout();
+-	recorder_.writeImage("bps", sequence, layout, *image, timestamp);
+-	recorder_.writeImage("ipe1.in", sequence, layout, *image, timestamp, "bps");
++	const FrameRecorder::Layout &layout = pipe()->stillProcessor_->layout(step);
++	recorder_.writeImage(stage, sequence, layout, *image, timestamp);
++	if (develop ? sequences.size() == 1 : step == ipa::vfe170::StillStepDenoise)
++		recorder_.writeImage("ipe1.in", sequence, layout, *image, timestamp, stage);
+ }
+ 
+ void CamssCameraData::stillDone(unsigned int id, FrameBuffer *output, FrameMetadata::Status status)
+@@ -1558,7 +1560,7 @@ void CamssCameraData::stillDone(unsigned int id, FrameBuffer *output, FrameMetad
+ 	if (status != FrameMetadata::FrameSuccess)
+ 		output->_d()->metadata().status = FrameMetadata::FrameError;
+ 	else if (recorder_.isOpen())
+-		recorder_.writeImage("ipe1.out0", pending->stillSequences.front(),
++		recorder_.writeImage("ipe1.out0", pending->stillSequences.back(),
+ 				     { stillConfig_->size, stillConfig_->stride,
+ 				       pipe()->raw_->toV4L2PixelFormat(stillConfig_->pixelFormat) },
+ 				     *output, output->metadata().timestamp);
+@@ -2301,9 +2303,8 @@ int PipelineHandlerCamss::allocateBuffers(CamssCameraData &data)
+ 	if (data.motionStarted_)
+ 		all.push_back(&motionSearch_->vectors());
+ 	if (data.stillStarted_) {
+-		all.push_back(&stillProcessor_->bpsParams());
+-		all.push_back(&stillProcessor_->ipeParams());
+-		all.push_back(&stillProcessor_->alignImages());
++		for (const auto *buffers : stillProcessor_->ipaBuffers())
++			all.push_back(buffers);
+ 	}
+ 
+ 	std::vector<IPABuffer> ipaBuffers;
+@@ -2718,18 +2719,11 @@ void PipelineHandlerCamss::phaseReady(FrameBuffer *buffer)
+ 		cameraData(activeCamera_)->phaseReady(buffer);
+ }
+ 
+-void PipelineHandlerCamss::bpsParamsNeeded(unsigned int still, unsigned int index,
+-					   uint32_t bufferId)
+-{
+-	if (activeCamera_)
+-		cameraData(activeCamera_)->ipa_->computeBpsParams(still, index, bufferId);
+-}
+-
+-void PipelineHandlerCamss::stillParamsNeeded(unsigned int still, unsigned int index,
+-					     uint32_t bufferId)
++void PipelineHandlerCamss::stillParamsNeeded(unsigned int still, StillProcessor::Step step,
++					     unsigned int index, uint32_t bufferId)
+ {
+ 	if (activeCamera_)
+-		cameraData(activeCamera_)->ipa_->computeStillParams(still, index, bufferId);
++		cameraData(activeCamera_)->ipa_->computeStillParams(still, step, index, bufferId);
+ }
+ 
+ void PipelineHandlerCamss::alignNeeded(unsigned int still, unsigned int index, uint32_t bufferId)
+@@ -2744,11 +2738,11 @@ void PipelineHandlerCamss::motionFound(FrameBuffer *image, FrameBuffer *vectors)
+ 		cameraData(activeCamera_)->motionFound(image, vectors);
+ }
+ 
+-void PipelineHandlerCamss::stillDeveloped(unsigned int still, unsigned int index,
+-					  FrameBuffer *image)
++void PipelineHandlerCamss::stillImageReady(unsigned int still, StillProcessor::Step step,
++					   unsigned int index, FrameBuffer *image)
+ {
+ 	if (activeCamera_)
+-		cameraData(activeCamera_)->stillDeveloped(still, index, image);
++		cameraData(activeCamera_)->stillImageReady(still, step, index, image);
+ }
+ 
+ void PipelineHandlerCamss::rawDone(FrameBuffer *buffer)
+@@ -2894,10 +2888,9 @@ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
+ 
+ 	stillProcessor_ = StillProcessor::create(this, enumerator);
+ 	if (stillProcessor_) {
+-		stillProcessor_->bpsParamsNeeded.connect(this, &PipelineHandlerCamss::bpsParamsNeeded);
+-		stillProcessor_->ipeParamsNeeded.connect(this, &PipelineHandlerCamss::stillParamsNeeded);
++		stillProcessor_->paramsNeeded.connect(this, &PipelineHandlerCamss::stillParamsNeeded);
+ 		stillProcessor_->alignNeeded.connect(this, &PipelineHandlerCamss::alignNeeded);
+-		stillProcessor_->developed.connect(this, &PipelineHandlerCamss::stillDeveloped);
++		stillProcessor_->imageReady.connect(this, &PipelineHandlerCamss::stillImageReady);
+ 		stillProcessor_->rawDone.connect(this, &PipelineHandlerCamss::rawDone);
+ 		stillProcessor_->photoDone.connect(this, &PipelineHandlerCamss::photoDone);
+ 	}
+diff --git a/src/libcamera/pipeline/camss/still_processor.cpp b/src/libcamera/pipeline/camss/still_processor.cpp
+index 3957975..e83eda9 100644
+--- a/src/libcamera/pipeline/camss/still_processor.cpp
++++ b/src/libcamera/pipeline/camss/still_processor.cpp
+@@ -2,11 +2,15 @@
+ /*
+  * Photos out of raw images, by the BPS and the IPE of the SDM845
+  *
+- * The BPS turns each raw image into a YCbCr one with 10 bit and smaller copies
+- * of it, which the second context of the IPE makes the photo of. The first one
+- * works for the viewfinder meanwhile. With several raw images the IPE takes them one
+- * after the other, blends each with what it has got from the ones before, and gives
+- * the photo with the last one.
++ * The BPS develops each raw image to a YCbCr one with 10 bit and smaller copies of
++ * it. The IPE makes the photo of that. These are contexts of their own, the ones for
++ * the viewfinder go on meanwhile.
++ *
++ * For a photo of several raw images the IPE first blends the developed ones, one
++ * after the other with what it has got from the ones before. Only the last one gives
++ * an image, which the BPS removes the rest of the noise from and adds the smaller
++ * copies to again. To blend an image its place must be known, the BPS gives a small
++ * one next to the developed one to find that.
+  *
+  * Input, output and parameters of a device make a job in the order they are
+  * queued in.
+@@ -34,13 +38,23 @@ LOG_DECLARE_CATEGORY(Camss)
+ 
+ namespace {
+ 
+-/* Images between the BPS and the IPE, of about 1.5 times the size in 16 bit */
+-constexpr unsigned int kImageCount = 2;
++/* Developed images on their way to the IPE, of about 1.5 times the size in 16 bit */
++constexpr unsigned int kDevelopedCount = 2;
++constexpr unsigned int kAlignCount = 2;
+ constexpr unsigned int kParamsCount = 2;
++constexpr unsigned int kStrideAlignment = 128;
+ /* Both sides of the images to align by are smaller by this */
+ constexpr unsigned int kAlignReduction = 3;
+-constexpr unsigned int kStrideAlignment = 128;
++
+ constexpr char kAlignNode[] = "qcom-bps-registration";
++/* The names of the devices by the step */
++constexpr std::array<const char *, 4> kDevices{
++	"qcom-bps", "qcom-ipe-blend", "qcom-bps-denoise", "qcom-ipe-offline"
++};
++
++/* Qualcomm P010 with and without the three reduced images */
++constexpr uint32_t kPyramidFormat = V4L2_PIX_FMT_QCOM_P010_DS64;
++constexpr uint32_t kPlainFormat = v4l2_fourcc('Q', 'P', 'D', '1');
+ 
+ } /* namespace */
+ 
+@@ -63,144 +77,216 @@ int setVideoFormat(V4L2VideoDevice *video, const V4L2PixelFormat &fourcc,
+ 		       : -EINVAL;
+ }
+ 
+-StillProcessor::StillProcessor(std::shared_ptr<MediaDevice> bps, std::shared_ptr<MediaDevice> ipe)
+-	: bpsMedia_(std::move(bps)), ipeMedia_(std::move(ipe))
++/* -----------------------------------------------------------------------------
++ * Devices
++ */
++
++int StillProcessor::Pool::allocate(V4L2VideoDevice *video, unsigned int count)
+ {
++	int ret = video->allocateBuffers(count, &buffers);
++	for (const auto &buffer : buffers)
++		free.push(buffer.get());
++
++	return ret;
+ }
+ 
+-StillProcessor::~StillProcessor() = default;
++FrameBuffer *StillProcessor::Pool::take()
++{
++	FrameBuffer *buffer = free.front();
++	free.pop();
++	return buffer;
++}
+ 
+-/* Null when the drivers do not have what it takes */
+-std::unique_ptr<StillProcessor> StillProcessor::create(PipelineHandler *pipe,
+-						       DeviceEnumerator *enumerator)
++void StillProcessor::Pool::clear()
+ {
+-	DeviceMatch bpsMatch("qcom-bps");
+-	bpsMatch.add("qcom-bps-input");
+-	bpsMatch.add("qcom-bps-output");
+-	bpsMatch.add("qcom-bps-params");
+-	DeviceMatch ipeMatch("qcom-ipe-offline");
+-	ipeMatch.add("qcom-ipe-offline-input");
+-	ipeMatch.add("qcom-ipe-offline-output0");
+-	ipeMatch.add("qcom-ipe-offline-params");
++	free = {};
++	buffers.clear();
++}
+ 
+-	std::shared_ptr<MediaDevice> bps = pipe->acquireMediaDevice(enumerator, bpsMatch);
+-	if (!bps)
+-		return nullptr;
+-	std::shared_ptr<MediaDevice> ipe = pipe->acquireMediaDevice(enumerator, ipeMatch);
+-	if (!ipe)
+-		return nullptr;
++bool StillProcessor::Device::open(const std::string &name, const std::string &outputName)
++{
++	input = V4L2VideoDevice::fromEntityName(media.get(), name + "-input");
++	output = V4L2VideoDevice::fromEntityName(media.get(), outputName);
++	params = V4L2VideoDevice::fromEntityName(media.get(), name + "-params");
+ 
+-	std::unique_ptr<StillProcessor> processor(new StillProcessor(std::move(bps), std::move(ipe)));
+-	return processor->open() ? std::move(processor) : nullptr;
++	const std::vector<V4L2VideoDevice *> all = nodes();
++	return std::all_of(all.begin(), all.end(),
++			   [](V4L2VideoDevice *node) { return node && !node->open(); });
+ }
+ 
+-std::vector<V4L2VideoDevice *> StillProcessor::nodes() const
++std::vector<V4L2VideoDevice *> StillProcessor::Device::nodes() const
+ {
+-	std::vector<V4L2VideoDevice *> all{ bpsParams_.get(), bpsInput_.get(), bpsOutput_.get(),
+-					    ipeParams_.get(), ipeInput_.get(), ipeOutput_.get() };
+-	if (bpsAlign_)
+-		all.push_back(bpsAlign_.get());
+-	return all;
++	return { params.get(), input.get(), output.get() };
+ }
+ 
+-bool StillProcessor::open()
++StillProcessor::~StillProcessor() = default;
++
++/* Null when the drivers do not have what it takes */
++std::unique_ptr<StillProcessor> StillProcessor::create(PipelineHandler *pipe,
++						       DeviceEnumerator *enumerator)
+ {
+-	bpsInput_ = V4L2VideoDevice::fromEntityName(bpsMedia_.get(), "qcom-bps-input");
+-	bpsOutput_ = V4L2VideoDevice::fromEntityName(bpsMedia_.get(), "qcom-bps-output");
+-	bpsParams_ = V4L2VideoDevice::fromEntityName(bpsMedia_.get(), "qcom-bps-params");
+-	ipeInput_ = V4L2VideoDevice::fromEntityName(ipeMedia_.get(), "qcom-ipe-offline-input");
+-	ipeOutput_ = V4L2VideoDevice::fromEntityName(ipeMedia_.get(), "qcom-ipe-offline-output0");
+-	ipeParams_ = V4L2VideoDevice::fromEntityName(ipeMedia_.get(), "qcom-ipe-offline-params");
+-	if (bpsMedia_->getEntityByName(kAlignNode))
+-		bpsAlign_ = V4L2VideoDevice::fromEntityName(bpsMedia_.get(), kAlignNode);
+-	for (V4L2VideoDevice *node : nodes()) {
+-		if (!node || node->open() < 0)
++	std::unique_ptr<StillProcessor> processor(new StillProcessor());
++	return processor->open(pipe, enumerator) ? std::move(processor) : nullptr;
++}
++
++bool StillProcessor::open(PipelineHandler *pipe, DeviceEnumerator *enumerator)
++{
++	const auto openDevice = [&](Step step) {
++		const std::string name = kDevices[static_cast<unsigned int>(step)];
++		const std::string output = name + (step == Step::StillStepFinish ? "-output0" : "-output");
++		DeviceMatch match(name);
++		match.add(name + "-input");
++		match.add(output);
++		match.add(name + "-params");
++
++		Device &dev = device(step);
++		dev.media = pipe->acquireMediaDevice(enumerator, match);
++		if (!dev.media || !dev.open(name, output))
+ 			return false;
+-	}
+ 
+-	bpsInput_->bufferReady.connect(this, &StillProcessor::bpsInputReady);
+-	bpsOutput_->bufferReady.connect(this, &StillProcessor::bpsOutputReady);
+-	bpsParams_->bufferReady.connect(this, &StillProcessor::bpsParamsReady);
+-	if (bpsAlign_)
+-		bpsAlign_->bufferReady.connect(this, &StillProcessor::alignImageReady);
+-	ipeInput_->bufferReady.connect(this, &StillProcessor::ipeInputReady);
+-	ipeOutput_->bufferReady.connect(this, &StillProcessor::ipeOutputReady);
+-	ipeParams_->bufferReady.connect(this, &StillProcessor::ipeParamsReady);
++		dev.input->bufferReady.connect(this, [this, step](FrameBuffer *b) { inputReady(step, b); });
++		dev.output->bufferReady.connect(this, [this, step](FrameBuffer *b) { outputReady(step, b); });
++		dev.params->bufferReady.connect(this, [this, step](FrameBuffer *b) { paramsReady(step, b); });
++		return true;
++	};
++
++	if (!openDevice(Step::StillStepDevelop) || !openDevice(Step::StillStepFinish))
++		return false;
++
++	const MediaDevice *bps = device(Step::StillStepDevelop).media.get();
++	if (!bps->getEntityByName(kAlignNode) || !openDevice(Step::StillStepBlend) ||
++	    !openDevice(Step::StillStepDenoise))
++		return true;
++
++	align_ = V4L2VideoDevice::fromEntityName(bps, kAlignNode);
++	if (align_ && align_->open())
++		align_.reset();
++	if (align_)
++		align_->bufferReady.connect(this, &StillProcessor::alignImageReady);
+ 
+ 	return true;
+ }
+ 
++/* The ones in use with this configuration */
++std::vector<V4L2VideoDevice *> StillProcessor::nodes() const
++{
++	std::vector<V4L2VideoDevice *> all;
++	for (Step step : { Step::StillStepDevelop, Step::StillStepBlend, Step::StillStepDenoise,
++			   Step::StillStepFinish }) {
++		if (!several_ && (step == Step::StillStepBlend || step == Step::StillStepDenoise))
++			continue;
++		const std::vector<V4L2VideoDevice *> some = device(step).nodes();
++		all.insert(all.end(), some.begin(), some.end());
++	}
++	if (several_)
++		all.push_back(align_.get());
++
++	return all;
++}
++
+ bool StillProcessor::configure(const V4L2PixelFormat &raw, const Size &size, unsigned int stride,
+ 			       const StreamConfiguration &output)
+ {
+-	const V4L2PixelFormat fourcc(V4L2_PIX_FMT_QCOM_P010_DS64);
++	const V4L2PixelFormat pyramid(kPyramidFormat);
++	const V4L2PixelFormat plain(kPlainFormat);
+ 	const unsigned int imageStride = utils::alignUp(size.width * 2, kStrideAlignment);
++	const Device &develop = device(Step::StillStepDevelop);
++	const Device &finish = device(Step::StillStepFinish);
+ 
+-	if (setVideoFormat(bpsInput_.get(), raw, size, stride) ||
+-	    setVideoFormat(bpsOutput_.get(), fourcc, size, imageStride) ||
+-	    setVideoFormat(ipeInput_.get(), fourcc, size, imageStride) ||
+-	    setVideoFormat(ipeOutput_.get(), ipeOutput_->toV4L2PixelFormat(output.pixelFormat),
++	if (setVideoFormat(develop.input.get(), raw, size, stride) ||
++	    setVideoFormat(develop.output.get(), pyramid, size, imageStride) ||
++	    setVideoFormat(finish.input.get(), pyramid, size, imageStride) ||
++	    setVideoFormat(finish.output.get(), finish.output->toV4L2PixelFormat(output.pixelFormat),
+ 			   output.size, output.stride)) {
+ 		LOG(Camss, Warning)
+ 			<< "No photos of " << output.size << " out of raw images of " << size;
+ 		return false;
+ 	}
++	developedLayout_ = { size, imageStride, pyramid };
+ 
+-	developedLayout_ = { size, imageStride, fourcc };
+-	if (!bpsAlign_)
++	several_ = false;
++	alignLayout_ = {};
++	if (!align_)
+ 		return true;
+ 
++	const Device &blend = device(Step::StillStepBlend);
++	const Device &denoise = device(Step::StillStepDenoise);
+ 	const V4L2PixelFormat nv12(V4L2_PIX_FMT_NV12);
+ 	const Size alignSize = (size / kAlignReduction).alignedUpTo(2, 2);
+ 	const unsigned int alignStride = utils::alignUp(alignSize.width, kStrideAlignment);
+-	if (setVideoFormat(bpsAlign_.get(), nv12, alignSize, alignStride)) {
+-		LOG(Camss, Warning) << "No images of " << alignSize << " to align photos by";
+-		return false;
++	if (setVideoFormat(align_.get(), nv12, alignSize, alignStride) ||
++	    setVideoFormat(blend.input.get(), pyramid, size, imageStride) ||
++	    setVideoFormat(blend.output.get(), plain, size, imageStride) ||
++	    setVideoFormat(denoise.input.get(), plain, size, imageStride) ||
++	    setVideoFormat(denoise.output.get(), pyramid, size, imageStride)) {
++		LOG(Camss, Warning) << "Raw images of " << size << " make photos only alone";
++		return true;
+ 	}
++	blendedLayout_ = { size, imageStride, plain };
+ 	alignLayout_ = { alignSize, alignStride, nv12 };
++	several_ = true;
++
+ 	return true;
+ }
+ 
+ unsigned int StillProcessor::maxImages() const
+ {
+-	return bpsAlign_ ? std::numeric_limits<unsigned int>::max() : 1;
++	return several_ ? std::numeric_limits<unsigned int>::max() : 1;
++}
++
++const FrameRecorder::Layout &StillProcessor::layout(Step step) const
++{
++	return step == Step::StillStepBlend ? blendedLayout_ : developedLayout_;
+ }
+ 
+ int StillProcessor::exportBuffers(unsigned int count,
+ 				  std::vector<std::unique_ptr<FrameBuffer>> *buffers)
+ {
+-	return ipeOutput_->exportBuffers(count, buffers);
++	return device(Step::StillStepFinish).output->exportBuffers(count, buffers);
+ }
+ 
+ int StillProcessor::allocate(unsigned int rawCount, unsigned int outputCount)
+ {
+-	int ret = bpsInput_->importBuffers(rawCount);
++	Device &develop = device(Step::StillStepDevelop);
++	Device &blend = device(Step::StillStepBlend);
++	Device &denoise = device(Step::StillStepDenoise);
++	Device &finish = device(Step::StillStepFinish);
++
++	int ret = develop.input->importBuffers(rawCount);
+ 	if (ret >= 0)
+-		ret = bpsOutput_->allocateBuffers(kImageCount, &images_);
++		ret = developed_.allocate(develop.output.get(), kDevelopedCount);
+ 	if (ret >= 0)
+-		ret = bpsParams_->allocateBuffers(kParamsCount, &bpsParamsBuffers_);
++		ret = develop.paramsPool.allocate(develop.params.get(), kParamsCount);
++	/* One of them comes from the last step before */
+ 	if (ret >= 0)
+-		ret = ipeInput_->importBuffers(kImageCount);
++		ret = finish.input->importBuffers(kDevelopedCount + 1);
+ 	if (ret >= 0)
+-		ret = ipeOutput_->importBuffers(outputCount);
++		ret = finish.output->importBuffers(outputCount);
+ 	if (ret >= 0)
+-		ret = ipeParams_->allocateBuffers(kParamsCount, &ipeParamsBuffers_);
+-	if (ret >= 0 && bpsAlign_)
+-		ret = bpsAlign_->allocateBuffers(kImageCount, &alignImages_);
++		ret = finish.paramsPool.allocate(finish.params.get(), kParamsCount);
++
++	if (several_) {
++		if (ret >= 0)
++			ret = alignImages_.allocate(align_.get(), kAlignCount);
++		if (ret >= 0)
++			ret = blend.input->importBuffers(kDevelopedCount);
++		if (ret >= 0)
++			ret = blended_.allocate(blend.output.get(), 1);
++		if (ret >= 0)
++			ret = blend.paramsPool.allocate(blend.params.get(), kParamsCount);
++		if (ret >= 0)
++			ret = denoise.input->importBuffers(1);
++		if (ret >= 0)
++			ret = denoised_.allocate(denoise.output.get(), 1);
++		if (ret >= 0)
++			ret = denoise.paramsPool.allocate(denoise.params.get(), 1);
++	}
++
+ 	if (ret < 0) {
+ 		release();
+ 		return ret;
+ 	}
+ 
+-	for (const auto &buffer : images_)
+-		freeImages_.push(buffer.get());
+-	for (const auto &buffer : alignImages_)
+-		freeAlignImages_.push(buffer.get());
+-	for (const auto &buffer : bpsParamsBuffers_)
+-		freeBpsParams_.push(buffer.get());
+-	for (const auto &buffer : ipeParamsBuffers_)
+-		freeIpeParams_.push(buffer.get());
+-
+ 	return 0;
+ }
+ 
+@@ -228,28 +314,34 @@ void StillProcessor::stop()
+ 		node->streamOff();
+ 
+ 	jobs_.clear();
+-	bpsJobs_.clear();
+-	ipeJobs_.clear();
+-	developing_.clear();
+-	finishing_.clear();
+-	merging_.clear();
+-	alignJobs_.clear();
++	computing_.clear();
++	working_.clear();
++	aligning_.clear();
+ }
+ 
+ void StillProcessor::release()
+ {
+-	freeImages_ = {};
+-	freeAlignImages_ = {};
+-	freeBpsParams_ = {};
+-	freeIpeParams_ = {};
+-	images_.clear();
+-	alignImages_.clear();
+-	bpsParamsBuffers_.clear();
+-	ipeParamsBuffers_.clear();
++	for (Pool *pool : { &developed_, &blended_, &denoised_, &alignImages_ })
++		pool->clear();
++	for (Device &dev : devices_)
++		dev.paramsPool.clear();
+ 	for (V4L2VideoDevice *node : nodes())
+ 		node->releaseBuffers();
+ }
+ 
++std::vector<const std::vector<std::unique_ptr<FrameBuffer>> *> StillProcessor::ipaBuffers() const
++{
++	std::vector<const std::vector<std::unique_ptr<FrameBuffer>> *> all{ &alignImages_.buffers };
++	for (const Device &dev : devices_)
++		all.push_back(&dev.paramsPool.buffers);
++
++	return all;
++}
++
++/* -----------------------------------------------------------------------------
++ * Photos
++ */
++
+ StillProcessor::Job *StillProcessor::findJob(unsigned int id)
+ {
+ 	const auto job = std::find_if(jobs_.begin(), jobs_.end(),
+@@ -262,137 +354,167 @@ void StillProcessor::process(const Photo &photo)
+ 	Job job;
+ 	job.photo = photo;
+ 	job.images.resize(photo.raws.size());
+-	job.aligned.resize(photo.raws.size(), photo.raws.size() == 1);
++	job.aligned.resize(photo.raws.size());
+ 	jobs_.push_back(std::move(job));
+ 
+-	if (!running_ || stopped_)
++	if (!running_ || stopped_ || (jobs_.back().several() && !several_))
+ 		fail(&jobs_.back());
+ 	else
+ 		schedule();
+ }
+ 
+-/* The next raw image and the next photo start as soon as there are buffers */
++/* Ask for the parameters of the next image for a step */
++void StillProcessor::begin(Job *job, const Work &work)
++{
++	Pool &pool = device(work.step).paramsPool;
++	FrameBuffer *params = pool.take();
++
++	computing_[params->cookie()] = work;
++	job->count(work.step)++;
++	paramsNeeded.emit(work.id, work.step, work.index, params->cookie());
++}
++
++/* Every step of every photo starts as soon as there are buffers for it */
+ void StillProcessor::schedule()
+ {
+ 	if (!running_ || stopped_)
+ 		return;
+ 
+-	for (Job &job : jobs_) {
+-		while (!job.failed && job.begun < job.photo.raws.size()) {
+-			const bool align = job.photo.raws.size() > 1;
+-			if (freeImages_.empty() || freeBpsParams_.empty() ||
+-			    (align && freeAlignImages_.empty()))
+-				break;
++	const auto ready = [&](Step step) { return !device(step).paramsPool.free.empty(); };
+ 
+-			FrameBuffer *params = freeBpsParams_.front();
+-			freeBpsParams_.pop();
+-			Raw &raw = bpsJobs_[params->cookie()];
+-			raw = { job.photo.id, job.begun, freeImages_.front(), nullptr };
+-			freeImages_.pop();
+-			if (align) {
+-				raw.alignImage = freeAlignImages_.front();
+-				freeAlignImages_.pop();
+-			}
+-			bpsParamsNeeded.emit(job.photo.id, job.begun++, params->cookie());
+-		}
++	for (Job &job : jobs_) {
++		unsigned int &count = job.count(Step::StillStepDevelop);
++		while (count < job.photo.raws.size() && ready(Step::StillStepDevelop) &&
++		       !developed_.free.empty() &&
++		       (!job.several() || !alignImages_.free.empty()))
++			begin(&job, { Step::StillStepDevelop, job.photo.id, count, nullptr,
++				      developed_.take(),
++				      job.several() ? alignImages_.take() : nullptr });
+ 
+ 		/* The images of a photo must not wait for the ones of the next */
+-		if (!job.failed && job.begun < job.photo.raws.size())
++		if (count < job.photo.raws.size())
+ 			break;
+ 	}
+ 
+ 	for (Job &job : jobs_) {
+-		while (!job.failed && job.merged < job.photo.raws.size() &&
+-		       job.images[job.merged] && job.aligned[job.merged]) {
+-			if (freeIpeParams_.empty())
+-				return;
+-
+-			FrameBuffer *params = freeIpeParams_.front();
+-			freeIpeParams_.pop();
+-			ipeJobs_[params->cookie()] = { job.photo.id, job.merged };
+-			ipeParamsNeeded.emit(job.photo.id, job.merged++, params->cookie());
++		if (!job.several())
++			continue;
++
++		unsigned int &count = job.count(Step::StillStepBlend);
++		while (count < job.photo.raws.size() && ready(Step::StillStepBlend) &&
++		       job.images[count] && job.aligned[count]) {
++			const bool last = count + 1 == job.photo.raws.size();
++			if (last && blended_.free.empty())
++				break;
++			begin(&job, { Step::StillStepBlend, job.photo.id, count, nullptr,
++				      last ? blended_.take() : nullptr, nullptr });
+ 		}
+ 
+ 		/* What the IPE keeps belongs to one photo at a time */
+-		if (!job.failed && job.merged < job.photo.raws.size())
++		if (count < job.photo.raws.size())
+ 			break;
+ 	}
++
++	for (Job &job : jobs_) {
++		if (job.blended && !job.count(Step::StillStepDenoise) &&
++		    ready(Step::StillStepDenoise) && !denoised_.free.empty())
++			begin(&job, { Step::StillStepDenoise, job.photo.id, 0, nullptr,
++				      denoised_.take(), nullptr });
++
++		if ((job.several() ? job.denoised : job.images[0]) &&
++		    !job.count(Step::StillStepFinish) && ready(Step::StillStepFinish))
++			begin(&job, { Step::StillStepFinish, job.photo.id, 0, nullptr,
++				      job.photo.output, nullptr });
++	}
+ }
+ 
+-void StillProcessor::bpsParamsComputed(uint32_t bufferId, uint32_t bytesused)
++void StillProcessor::paramsComputed(uint32_t bufferId, uint32_t bytesused)
+ {
+-	const auto entry = bpsJobs_.extract(bufferId);
++	const auto entry = computing_.extract(bufferId);
+ 	if (!running_ || entry.empty())
+ 		return;
+ 
+-	const Raw raw = entry.mapped();
+-	const auto params = std::find_if(bpsParamsBuffers_.begin(), bpsParamsBuffers_.end(),
++	const Work &work = entry.mapped();
++	Pool &pool = device(work.step).paramsPool;
++	const auto params = std::find_if(pool.buffers.begin(), pool.buffers.end(),
+ 					 [&](const auto &b) { return b->cookie() == bufferId; });
+-	Job *job = findJob(raw.id);
+-	if (!job || job->failed || stopped_) {
+-		freeBpsParams_.push(params->get());
+-		freeImages_.push(raw.image);
+-		if (raw.alignImage)
+-			freeAlignImages_.push(raw.alignImage);
+-		if (job && !job->failed)
++	Job *job = findJob(work.id);
++	if (!job || stopped_) {
++		pool.free.push(params->get());
++		giveBack(work);
++		if (job)
+ 			fail(job);
+ 		schedule();
+ 		return;
+ 	}
+ 
+ 	(*params)->_d()->metadata().planes()[0].bytesused = bytesused;
+-	FrameBuffer *&input = job->photo.raws[raw.index];
+-	bool failed = bpsParams_->queueBuffer(params->get()) || bpsInput_->queueBuffer(input);
+-	/* The image is not free until the device gives it back */
+-	if (!failed)
+-		input = nullptr;
+-	if (failed || bpsOutput_->queueBuffer(raw.image) ||
+-	    (raw.alignImage && bpsAlign_->queueBuffer(raw.alignImage))) {
++	if (!queue(work, params->get()))
+ 		stopFailed();
+-		return;
++}
++
++bool StillProcessor::queue(const Work &work, FrameBuffer *params)
++{
++	const Device &dev = device(work.step);
++	Job *job = findJob(work.id);
++	FrameBuffer **input = nullptr;
++
++	switch (work.step) {
++	case Step::StillStepDevelop:
++		input = &job->photo.raws[work.index];
++		break;
++	case Step::StillStepBlend:
++		input = &job->images[work.index];
++		break;
++	case Step::StillStepDenoise:
++		input = &job->blended;
++		break;
++	case Step::StillStepFinish:
++		input = job->several() ? &job->denoised : &job->images[0];
++		break;
+ 	}
+ 
+-	developing_[raw.image] = raw;
+-	if (raw.alignImage)
+-		alignJobs_[raw.alignImage] = { raw.id, raw.index };
++	/* The input comes last, it starts the BPS with or without the image to align by */
++	if (dev.params->queueBuffer(params) ||
++	    (work.alignImage && align_->queueBuffer(work.alignImage)) ||
++	    (work.output && dev.output->queueBuffer(work.output)) ||
++	    dev.input->queueBuffer(*input))
++		return false;
++
++	/* It is not free until the device gives it back */
++	Work queued = work;
++	queued.input = std::exchange(*input, nullptr);
++	working_[queued.output ? queued.output : queued.input] = queued;
++	if (queued.alignImage)
++		aligning_[queued.alignImage] = queued;
++
++	return true;
+ }
+ 
+-void StillProcessor::ipeParamsComputed(uint32_t bufferId, uint32_t bytesused)
++/* The buffers for a work that does not take place */
++void StillProcessor::giveBack(const Work &work)
+ {
+-	const auto entry = ipeJobs_.extract(bufferId);
+-	if (!running_ || entry.empty())
+-		return;
+-
+-	const auto params = std::find_if(ipeParamsBuffers_.begin(), ipeParamsBuffers_.end(),
+-					 [&](const auto &b) { return b->cookie() == bufferId; });
+-	const Pass pass = entry.mapped();
+-	Job *job = findJob(pass.id);
+-	if (!job || job->failed || stopped_) {
+-		freeIpeParams_.push(params->get());
+-		if (job && !job->failed)
+-			fail(job);
+-		schedule();
+-		return;
+-	}
++	if (work.output && work.step != Step::StillStepFinish)
++		outputPool(work.step)->free.push(work.output);
++	if (work.alignImage)
++		alignImages_.free.push(work.alignImage);
++}
+ 
+-	(*params)->_d()->metadata().planes()[0].bytesused = bytesused;
+-	FrameBuffer *image = std::exchange(job->images[pass.index], nullptr);
+-	const bool last = pass.index + 1 == job->photo.raws.size();
+-	if (ipeParams_->queueBuffer(params->get()) || ipeInput_->queueBuffer(image) ||
+-	    (last && ipeOutput_->queueBuffer(job->photo.output))) {
+-		stopFailed();
+-		return;
++StillProcessor::Pool *StillProcessor::outputPool(Step step)
++{
++	switch (step) {
++	case Step::StillStepDevelop:
++		return &developed_;
++	case Step::StillStepBlend:
++		return &blended_;
++	default:
++		return &denoised_;
+ 	}
+-
+-	if (last)
+-		finishing_[job->photo.output] = pass.id;
+-	else
+-		merging_[image] = pass.id;
+ }
+ 
+ /*
+  * The buffers a device has got already would go with the wrong ones of the next
+- * job. All photos that are not at the IPE yet fail.
++ * job. All photos whose last step has not begun fail.
+  */
+ void StillProcessor::stopFailed()
+ {
+@@ -401,7 +523,7 @@ void StillProcessor::stopFailed()
+ 
+ 	std::vector<unsigned int> ids;
+ 	for (const Job &job : jobs_) {
+-		if (!finishing_.count(job.photo.output))
++		if (!working_.count(job.photo.output))
+ 			ids.push_back(job.photo.id);
+ 	}
+ 	for (unsigned int id : ids) {
+@@ -413,7 +535,6 @@ void StillProcessor::stopFailed()
+ /* End a photo whose output is not at the IPE. The devices may still work for it. */
+ void StillProcessor::fail(Job *job)
+ {
+-	job->failed = true;
+ 	for (FrameBuffer *raw : job->photo.raws) {
+ 		if (raw)
+ 			rawDone.emit(raw);
+@@ -430,120 +551,125 @@ void StillProcessor::finish(unsigned int id, FrameMetadata::Status status)
+ 
+ 	for (FrameBuffer *image : job->images) {
+ 		if (image)
+-			freeImages_.push(image);
++			developed_.free.push(image);
+ 	}
++	if (job->blended)
++		blended_.free.push(job->blended);
++	if (job->denoised)
++		denoised_.free.push(job->denoised);
+ 	FrameBuffer *output = job->photo.output;
+ 	jobs_.erase(job);
+ 	photoDone.emit(id, output, status);
+ }
+ 
+-void StillProcessor::bpsInputReady(FrameBuffer *buffer)
+-{
+-	if (running_)
+-		rawDone.emit(buffer);
+-}
++/* -----------------------------------------------------------------------------
++ * Buffers from the devices
++ */
+ 
+-void StillProcessor::bpsOutputReady(FrameBuffer *buffer)
++void StillProcessor::inputReady(Step step, FrameBuffer *buffer)
+ {
+-	const auto entry = developing_.extract(buffer);
+-	if (!running_ || entry.empty())
++	if (!running_)
+ 		return;
+ 
+-	const Raw &raw = entry.mapped();
+-	Job *job = findJob(raw.id);
+-	if (!job) {
+-		freeImages_.push(buffer);
+-	} else if (buffer->metadata().status != FrameMetadata::FrameSuccess) {
+-		freeImages_.push(buffer);
+-		fail(job);
+-	} else {
+-		job->images[raw.index] = buffer;
+-		developed.emit(raw.id, raw.index, buffer);
++	if (step == Step::StillStepDevelop) {
++		rawDone.emit(buffer);
++		return;
+ 	}
+ 
++	/* The step that has made it */
++	Pool *pool = &denoised_;
++	if (step == Step::StillStepDenoise)
++		pool = &blended_;
++	else if (std::any_of(developed_.buffers.begin(), developed_.buffers.end(),
++			     [&](const auto &b) { return b.get() == buffer; }))
++		pool = &developed_;
++	pool->free.push(buffer);
++
++	const auto entry = working_.extract(buffer);
++	if (!entry.empty())
++		stepDone(entry.mapped(), buffer->metadata().status);
+ 	schedule();
+ }
+ 
+-void StillProcessor::bpsParamsReady(FrameBuffer *buffer)
++void StillProcessor::outputReady([[maybe_unused]] Step step, FrameBuffer *buffer)
+ {
+-	if (!running_)
++	const auto entry = working_.extract(buffer);
++	if (!running_ || entry.empty())
+ 		return;
+ 
+-	freeBpsParams_.push(buffer);
++	stepDone(entry.mapped(), buffer->metadata().status);
+ 	schedule();
+ }
+ 
+-void StillProcessor::alignImageReady(FrameBuffer *buffer)
++void StillProcessor::stepDone(const Work &work, FrameMetadata::Status status)
+ {
+-	const auto entry = alignJobs_.find(buffer);
+-	if (!running_ || entry == alignJobs_.end())
++	if (work.step == Step::StillStepFinish) {
++		finish(work.id, status);
+ 		return;
++	}
+ 
+-	const auto [id, index] = entry->second;
+-	Job *job = findJob(id);
+-	if (job && !job->failed && buffer->metadata().status == FrameMetadata::FrameSuccess) {
+-		alignNeeded.emit(id, index, buffer->cookie());
++	Job *job = findJob(work.id);
++	if (!job || status != FrameMetadata::FrameSuccess) {
++		if (work.output)
++			outputPool(work.step)->free.push(work.output);
++		if (job)
++			fail(job);
+ 		return;
+ 	}
+-
+-	alignJobs_.erase(entry);
+-	freeAlignImages_.push(buffer);
+-	if (job && !job->failed)
+-		fail(job);
+-	schedule();
+-}
+-
+-void StillProcessor::aligned(uint32_t bufferId)
+-{
+-	const auto entry = std::find_if(alignJobs_.begin(), alignJobs_.end(), [&](const auto &e) {
+-		return e.first->cookie() == bufferId;
+-	});
+-	if (!running_ || entry == alignJobs_.end())
++	if (!work.output)
+ 		return;
+ 
+-	const auto [id, index] = entry->second;
+-	freeAlignImages_.push(entry->first);
+-	alignJobs_.erase(entry);
+-	if (Job *job = findJob(id))
+-		job->aligned[index] = true;
+-	schedule();
++	if (work.step == Step::StillStepDevelop)
++		job->images[work.index] = work.output;
++	else if (work.step == Step::StillStepBlend)
++		job->blended = work.output;
++	else
++		job->denoised = work.output;
++	imageReady.emit(work.id, work.step, work.index, work.output);
+ }
+ 
+-void StillProcessor::ipeInputReady(FrameBuffer *buffer)
++void StillProcessor::paramsReady(Step step, FrameBuffer *buffer)
+ {
+-	const auto entry = merging_.extract(buffer);
+ 	if (!running_)
+ 		return;
+ 
+-	freeImages_.push(buffer);
+-	Job *job = entry.empty() ? nullptr : findJob(entry.mapped());
+-	if (job && buffer->metadata().status != FrameMetadata::FrameSuccess) {
+-		if (finishing_.count(job->photo.output))
+-			job->damaged = true;
+-		else
+-			fail(job);
+-	}
++	device(step).paramsPool.free.push(buffer);
+ 	schedule();
+ }
+ 
+-void StillProcessor::ipeOutputReady(FrameBuffer *buffer)
++void StillProcessor::alignImageReady(FrameBuffer *buffer)
+ {
+-	const auto entry = finishing_.extract(buffer);
+-	if (!running_ || entry.empty())
++	const auto entry = aligning_.find(buffer);
++	if (!running_ || entry == aligning_.end())
+ 		return;
+ 
+-	const Job *job = findJob(entry.mapped());
+-	finish(entry.mapped(), job && job->damaged ? FrameMetadata::FrameError
+-						   : buffer->metadata().status);
++	const Work work = entry->second;
++	Job *job = findJob(work.id);
++	if (job && buffer->metadata().status == FrameMetadata::FrameSuccess) {
++		alignNeeded.emit(work.id, work.index, buffer->cookie());
++		return;
++	}
++
++	aligning_.erase(entry);
++	alignImages_.free.push(buffer);
++	if (job)
++		fail(job);
+ 	schedule();
+ }
+ 
+-void StillProcessor::ipeParamsReady(FrameBuffer *buffer)
++void StillProcessor::aligned(uint32_t bufferId)
+ {
+-	if (!running_)
++	const auto entry = std::find_if(aligning_.begin(), aligning_.end(), [&](const auto &e) {
++		return e.first->cookie() == bufferId;
++	});
++	if (!running_ || entry == aligning_.end())
+ 		return;
+ 
+-	freeIpeParams_.push(buffer);
++	const Work work = entry->second;
++	alignImages_.free.push(entry->first);
++	aligning_.erase(entry);
++	if (Job *job = findJob(work.id))
++		job->aligned[work.index] = true;
+ 	schedule();
+ }
+ 
+diff --git a/src/libcamera/pipeline/camss/still_processor.h b/src/libcamera/pipeline/camss/still_processor.h
+index b0a171e..5686874 100644
+--- a/src/libcamera/pipeline/camss/still_processor.h
++++ b/src/libcamera/pipeline/camss/still_processor.h
+@@ -5,11 +5,13 @@
+ 
+ #pragma once
+ 
++#include <array>
+ #include <deque>
+ #include <map>
+ #include <memory>
+ #include <queue>
+ #include <stdint.h>
++#include <string>
+ #include <vector>
+ 
+ #include <libcamera/base/object.h>
+@@ -19,6 +21,8 @@
+ #include <libcamera/geometry.h>
+ #include <libcamera/stream.h>
+ 
++#include <libcamera/ipa/vfe170_ipa_interface.h>
++
+ #include "libcamera/internal/frame_recorder.h"
+ #include "libcamera/internal/v4l2_videodevice.h"
+ 
+@@ -35,7 +39,9 @@ int setVideoFormat(V4L2VideoDevice *video, const V4L2PixelFormat &fourcc,
+ class StillProcessor : public Object
+ {
+ public:
+-	/* A number of raw images that make a photo */
++	using Step = ipa::vfe170::StillStep;
++
++	/* A number of raw images that make a photo, the one it shows first */
+ 	struct Photo {
+ 		unsigned int id;
+ 		std::vector<FrameBuffer *> raws;
+@@ -57,108 +63,117 @@ public:
+ 	void stop();
+ 	void release();
+ 
+-	const FrameRecorder::Layout &developedLayout() const { return developedLayout_; }
++	/* Of the images a step gives, but for the photo */
++	const FrameRecorder::Layout &layout(Step step) const;
+ 	/* The images to align the ones of a photo by */
+ 	const FrameRecorder::Layout &alignLayout() const { return alignLayout_; }
+ 
+-	/* The parameter buffers for the IPA, their cookies tell them apart */
+-	const std::vector<std::unique_ptr<FrameBuffer>> &bpsParams() const { return bpsParamsBuffers_; }
+-	const std::vector<std::unique_ptr<FrameBuffer>> &ipeParams() const { return ipeParamsBuffers_; }
+-	/* These as well, and they are for reading */
+-	const std::vector<std::unique_ptr<FrameBuffer>> &alignImages() const { return alignImages_; }
++	/* What the IPA works with, the cookies tell the buffers apart */
++	std::vector<const std::vector<std::unique_ptr<FrameBuffer>> *> ipaBuffers() const;
+ 
+ 	void process(const Photo &photo);
+-	void bpsParamsComputed(uint32_t bufferId, uint32_t bytesused);
+-	void ipeParamsComputed(uint32_t bufferId, uint32_t bytesused);
++	void paramsComputed(uint32_t bufferId, uint32_t bytesused);
+ 	void aligned(uint32_t bufferId);
+ 
+-	/* The parameters for each image of a photo */
+-	Signal<unsigned int, unsigned int, uint32_t> bpsParamsNeeded;
+-	Signal<unsigned int, unsigned int, uint32_t> ipeParamsNeeded;
++	/* The parameters for a step of a photo, by the number of the raw image */
++	Signal<unsigned int, Step, unsigned int, uint32_t> paramsNeeded;
+ 	/* The image to align one of several by, until aligned() */
+ 	Signal<unsigned int, unsigned int, uint32_t> alignNeeded;
+-	/* An image from the BPS, before the IPE takes it */
+-	Signal<unsigned int, unsigned int, FrameBuffer *> developed;
++	/* What a step has made, before the next one takes it */
++	Signal<unsigned int, Step, unsigned int, FrameBuffer *> imageReady;
+ 	Signal<FrameBuffer *> rawDone;
+ 	Signal<unsigned int, FrameBuffer *, FrameMetadata::Status> photoDone;
+ 
+ private:
+-	struct Job {
+-		Photo photo;
+-		/* The images of the BPS, in the order of the raw ones */
+-		std::vector<FrameBuffer *> images;
+-		/* The ones whose place is known */
+-		std::vector<bool> aligned;
+-		/* Raw images the parameters have been asked for */
+-		unsigned int begun = 0;
+-		/* Images the parameters of the IPE have been asked for */
+-		unsigned int merged = 0;
+-		bool failed = false;
+-		/* The IPE has got the output already, but an image before went wrong */
+-		bool damaged = false;
++	static constexpr unsigned int kNumSteps = 4;
++
++	struct Pool {
++		std::vector<std::unique_ptr<FrameBuffer>> buffers;
++		std::queue<FrameBuffer *> free;
++
++		int allocate(V4L2VideoDevice *video, unsigned int count);
++		FrameBuffer *take();
++		void clear();
++	};
++
++	struct Device {
++		std::shared_ptr<MediaDevice> media;
++		std::unique_ptr<V4L2VideoDevice> input;
++		std::unique_ptr<V4L2VideoDevice> output;
++		std::unique_ptr<V4L2VideoDevice> params;
++		Pool paramsPool;
++
++		bool open(const std::string &name, const std::string &outputName);
++		std::vector<V4L2VideoDevice *> nodes() const;
+ 	};
+-	struct Raw {
++
++	/* An image that goes through a device */
++	struct Work {
++		Step step;
+ 		unsigned int id;
+ 		unsigned int index;
+-		FrameBuffer *image;
+-		/* Null for a photo of one image */
++		FrameBuffer *input;
++		/* Null for the ones the IPE only blends */
++		FrameBuffer *output;
+ 		FrameBuffer *alignImage;
+ 	};
+-	struct Pass {
+-		unsigned int id;
+-		unsigned int index;
++
++	struct Job {
++		Photo photo;
++		/* Developed images, in the order of the raw ones */
++		std::vector<FrameBuffer *> images;
++		/* The ones whose place is known */
++		std::vector<bool> aligned;
++		FrameBuffer *blended = nullptr;
++		FrameBuffer *denoised = nullptr;
++		/* Images the parameters for a step have been asked for */
++		std::array<unsigned int, kNumSteps> begun{};
++
++		bool several() const { return photo.raws.size() > 1; }
++		unsigned int &count(Step step) { return begun[static_cast<unsigned int>(step)]; }
+ 	};
+ 
+-	StillProcessor(std::shared_ptr<MediaDevice> bps, std::shared_ptr<MediaDevice> ipe);
+-	bool open();
++	StillProcessor() = default;
++	bool open(PipelineHandler *pipe, DeviceEnumerator *enumerator);
++	Device &device(Step step) { return devices_[static_cast<unsigned int>(step)]; }
++	const Device &device(Step step) const { return devices_[static_cast<unsigned int>(step)]; }
++	Pool *outputPool(Step step);
+ 	std::vector<V4L2VideoDevice *> nodes() const;
+ 
+ 	Job *findJob(unsigned int id);
+ 	void schedule();
++	void begin(Job *job, const Work &work);
++	bool queue(const Work &work, FrameBuffer *params);
++	void giveBack(const Work &work);
+ 	void fail(Job *job);
+ 	void finish(unsigned int id, FrameMetadata::Status status);
+ 	void stopFailed();
+ 
+-	void bpsInputReady(FrameBuffer *buffer);
+-	void bpsOutputReady(FrameBuffer *buffer);
+-	void bpsParamsReady(FrameBuffer *buffer);
++	void inputReady(Step step, FrameBuffer *buffer);
++	void outputReady(Step step, FrameBuffer *buffer);
++	void paramsReady(Step step, FrameBuffer *buffer);
+ 	void alignImageReady(FrameBuffer *buffer);
+-	void ipeInputReady(FrameBuffer *buffer);
+-	void ipeOutputReady(FrameBuffer *buffer);
+-	void ipeParamsReady(FrameBuffer *buffer);
+-
+-	std::shared_ptr<MediaDevice> bpsMedia_;
+-	std::shared_ptr<MediaDevice> ipeMedia_;
+-	std::unique_ptr<V4L2VideoDevice> bpsInput_;
+-	std::unique_ptr<V4L2VideoDevice> bpsOutput_;
+-	std::unique_ptr<V4L2VideoDevice> bpsParams_;
+-	/* Null with drivers that only do single images */
+-	std::unique_ptr<V4L2VideoDevice> bpsAlign_;
+-	std::unique_ptr<V4L2VideoDevice> ipeInput_;
+-	std::unique_ptr<V4L2VideoDevice> ipeOutput_;
+-	std::unique_ptr<V4L2VideoDevice> ipeParams_;
++	void stepDone(const Work &work, FrameMetadata::Status status);
++
++	std::array<Device, kNumSteps> devices_;
++	/* There are devices to make a photo of several images */
++	bool several_ = false;
++	std::unique_ptr<V4L2VideoDevice> align_;
+ 
+ 	FrameRecorder::Layout developedLayout_{};
++	FrameRecorder::Layout blendedLayout_{};
+ 	FrameRecorder::Layout alignLayout_{};
+-	std::vector<std::unique_ptr<FrameBuffer>> images_;
+-	std::vector<std::unique_ptr<FrameBuffer>> alignImages_;
+-	std::vector<std::unique_ptr<FrameBuffer>> bpsParamsBuffers_;
+-	std::vector<std::unique_ptr<FrameBuffer>> ipeParamsBuffers_;
+-	std::queue<FrameBuffer *> freeImages_;
+-	std::queue<FrameBuffer *> freeAlignImages_;
+-	std::queue<FrameBuffer *> freeBpsParams_;
+-	std::queue<FrameBuffer *> freeIpeParams_;
++	Pool developed_;
++	Pool blended_;
++	Pool denoised_;
++	Pool alignImages_;
+ 
+ 	std::deque<Job> jobs_;
+ 	/* What the parameters belong to that the IPA computes */
+-	std::map<uint32_t, Raw> bpsJobs_;
+-	std::map<uint32_t, Pass> ipeJobs_;
+-	/* What is with the hardware, by the output */
+-	std::map<FrameBuffer *, Raw> developing_;
+-	std::map<FrameBuffer *, Pass> alignJobs_;
+-	std::map<FrameBuffer *, unsigned int> finishing_;
+-	/* Images at the IPE that do not complete their photo */
+-	std::map<FrameBuffer *, unsigned int> merging_;
++	std::map<uint32_t, Work> computing_;
++	/* What is with a device, by the output, or the input without one */
++	std::map<FrameBuffer *, Work> working_;
++	std::map<FrameBuffer *, Work> aligning_;
+ 	bool running_ = false;
+ 	/* A device did not take a buffer, the rest of the session goes without it */
+ 	bool stopped_ = false;
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index a3fa348..86bd6b2 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -160,7 +160,7 @@ public:
+ 	{
+ 		ipa_->planStill(1);
+ 		ipa_->addStillFrame(1, frame - 1, sensor_);
+-		ipa_->computeStillParams(1, 0, kIpeId);
++		ipa_->computeStillParams(1, libcamera::ipa::vfe170::StillStepFinish, 0, kIpeId);
+ 		ipa_->endStill(1);
+ 		return ipeBlocks_;
+ 	}

@@ -1,0 +1,828 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Align the images of a photo
+Description:
+ A photo made of several raw images needs to know how the camera moved in
+ between. Unlike the preview there is no hardware for it: find the corners of
+ the first image in the other ones and work out the matrix most of them have in
+ common, with a perspective. The result has got the form of the one from the
+ motion vectors.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/src/ipa/vfe170/image_aligner.cpp b/src/ipa/vfe170/image_aligner.cpp
+new file mode 100644
+index 0000000..77df9d6
+--- /dev/null
++++ b/src/ipa/vfe170/image_aligner.cpp
+@@ -0,0 +1,487 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Where the content of an image is in another one of the same scene
++ */
++
++#include "image_aligner.h"
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <random>
++#include <stdlib.h>
++#include <string.h>
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/**
++ * \class ImageAligner
++ * \brief Find out how the camera moved between two images
++ *
++ * Corners of the reference, spread over all of it, are looked for in the other
++ * image: first the shift of the whole in small versions of both, then each
++ * corner on its own from the small versions to the full ones, with the method of
++ * Lucas and Kanade. The motion most of them have in common gives the matrix.
++ * Objects that move on their own do not agree with it and do not count.
++ */
++
++namespace {
++
++/* Smallest image, for the smallest one of the pyramid */
++constexpr Size kMinSize{ 320, 240 };
++
++/* The corners are the best ones of the cells of this grid */
++constexpr int kColumns = 32;
++constexpr int kRows = 24;
++/* Least change of the levels around a corner in every direction, squared */
++constexpr double kMinCorner = 30.0;
++
++/* Farthest shift in the smallest image, and what a pixel of it has to be better by */
++constexpr int kMaxShift = 14;
++constexpr double kShiftCost = 0.005;
++
++/* Half the width of the window around a corner */
++constexpr int kRadius = 5;
++constexpr int kWindow = 2 * kRadius + 1;
++constexpr unsigned int kSteps = 8;
++/*
++ * Largest difference of the levels in the window on average, a part of the
++ * contrast. Windows that have nothing in common are at 1.4.
++ */
++constexpr double kMaxDifference = 0.9;
++
++/* Matches that agree by chance are few */
++constexpr unsigned int kMinMatches = 20;
++constexpr double kMinShare = 0.15;
++constexpr unsigned int kMaxTries = 200;
++/* Distance in pixels up to which matches agree with two others, and with the result */
++constexpr double kCoarseTolerance = 4.0;
++constexpr double kTolerance = 1.0;
++/* The same confidence as the one of MotionEstimator has got: a grid of this size */
++constexpr int kGrid = 16;
++constexpr int kEnoughCells = 60;
++
++constexpr std::array<double, 9> kIdentity{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
++
++} /* namespace */
++
++ImageAligner::Pyramid ImageAligner::pyramid(const Plane &plane)
++{
++	Pyramid result;
++
++	result[0].size = plane.size;
++	result[0].data.resize(plane.size.width * plane.size.height);
++	for (unsigned int y = 0; y < plane.size.height; y++)
++		memcpy(result[0].data.data() + y * plane.size.width, plane.data + y * plane.stride,
++		       plane.size.width);
++
++	for (unsigned int i = 1; i < kLevels; i++) {
++		const Image &in = result[i - 1];
++		Image &out = result[i];
++		out.size = in.size / 2;
++		out.data.resize(out.size.width * out.size.height);
++		for (unsigned int y = 0; y < out.size.height; y++) {
++			const uint8_t *a = in.line(2 * y);
++			const uint8_t *b = in.line(2 * y + 1);
++			uint8_t *o = out.data.data() + y * out.size.width;
++			for (unsigned int x = 0; x < out.size.width; x++)
++				o[x] = (a[2 * x] + a[2 * x + 1] + b[2 * x] + b[2 * x + 1] + 2) / 4;
++		}
++	}
++
++	return result;
++}
++
++void ImageAligner::setReference(const Plane &plane)
++{
++	points_.clear();
++	if (plane.size.width < kMinSize.width || plane.size.height < kMinSize.height) {
++		reference_ = {};
++		return;
++	}
++
++	reference_ = pyramid(plane);
++	findPoints();
++}
++
++/*
++ * The best corner of each cell in the image of half the size, by the smaller
++ * eigenvalue of the products of the gradients (Shi and Tomasi)
++ */
++void ImageAligner::findPoints()
++{
++	const Image &image = reference_[1];
++	const int width = image.size.width;
++	const int height = image.size.height;
++	constexpr int kBorder = kRadius + 2;
++
++	/* Sums of the products over 5 lines, by column */
++	std::vector<std::array<int, 3>> products(width * 5);
++	std::vector<std::array<int, 3>> columns(width);
++	std::vector<double> best(kColumns * kRows, kMinCorner);
++	std::vector<Point> points(kColumns * kRows, Point{ -1, -1 });
++
++	for (int y = 1; y < height - 1; y++) {
++		const uint8_t *above = image.line(y - 1);
++		const uint8_t *line = image.line(y);
++		const uint8_t *below = image.line(y + 1);
++		auto *slot = products.data() + y % 5 * width;
++		for (int x = 1; x < width - 1; x++) {
++			const int dx = line[x + 1] - line[x - 1];
++			const int dy = below[x] - above[x];
++			const std::array<int, 3> p{ dx * dx, dx * dy, dy * dy };
++			for (unsigned int i = 0; i < 3; i++)
++				columns[x][i] += p[i] - slot[x][i];
++			slot[x] = p;
++		}
++
++		const int cy = y - 2;
++		if (cy < kBorder || cy >= height - kBorder)
++			continue;
++		for (int x = kBorder; x < width - kBorder; x++) {
++			std::array<int, 3> s{};
++			for (int i = -2; i <= 2; i++) {
++				for (unsigned int k = 0; k < 3; k++)
++					s[k] += columns[x + i][k];
++			}
++			/* Too small in any case */
++			if (std::min(s[0], s[2]) < 25 * kMinCorner)
++				continue;
++			const double half = (s[0] - s[2]) / 2.0;
++			const double value = ((s[0] + s[2]) / 2.0 -
++					      std::sqrt(half * half + 1.0 * s[1] * s[1])) / 25;
++			const int cell = cy * kRows / height * kColumns + x * kColumns / width;
++			if (value > best[cell]) {
++				best[cell] = value;
++				points[cell] = { 2 * x + 0.5, 2 * cy + 0.5 };
++			}
++		}
++	}
++
++	for (const Point &point : points) {
++		if (point.x >= 0)
++			points_.push_back(point);
++	}
++}
++
++/* The shift of the whole image in the smallest ones, by the mean difference */
++ImageAligner::Point ImageAligner::findShift(const Image &image) const
++{
++	const Image &reference = reference_[kLevels - 1];
++	const int width = reference.size.width;
++	const int height = reference.size.height;
++	double best = std::numeric_limits<double>::infinity();
++	Point result{ 0, 0 };
++
++	for (int v = -kMaxShift; v <= kMaxShift; v++) {
++		for (int u = -kMaxShift; u <= kMaxShift; u++) {
++			const int left = std::max(0, -u);
++			const int right = std::min(width, width - u);
++			const int top = std::max(0, -v);
++			const int bottom = std::min(height, height - v);
++			unsigned int sum = 0;
++			for (int y = top; y < bottom; y++) {
++				const uint8_t *a = reference.line(y);
++				const uint8_t *b = image.line(y + v) + u;
++				for (int x = left; x < right; x++)
++					sum += abs(a[x] - b[x]);
++			}
++			/* A pattern that repeats fits at several places */
++			const double mean = sum * (1.0 + kShiftCost * std::hypot(u, v)) /
++					    ((right - left) * (bottom - top));
++			if (mean < best) {
++				best = mean;
++				result = { static_cast<double>(u), static_cast<double>(v) };
++			}
++		}
++	}
++
++	return result;
++}
++
++/* Improve the shift of a point, all in pixels of these images */
++bool ImageAligner::track(const Image &reference, const Image &image, const Point &point,
++			 Point *shift, bool check)
++{
++	struct Sampler {
++		const uint8_t *line;
++		int stride;
++		std::array<float, 4> weights;
++
++		float operator()(int x, int y) const
++		{
++			const uint8_t *p = line + y * stride + x;
++			return p[0] * weights[0] + p[1] * weights[1] +
++			       p[stride] * weights[2] + p[stride + 1] * weights[3];
++		}
++	};
++
++	auto sampler = [](const Image &from, double x, double y, int border, Sampler *result) {
++		const int left = std::floor(x);
++		const int top = std::floor(y);
++		if (!(x > -1e6 && x < 1e6 && y > -1e6 && y < 1e6) || left < border || top < border ||
++		    left + border + 1 >= static_cast<int>(from.size.width) ||
++		    top + border + 1 >= static_cast<int>(from.size.height))
++			return false;
++		const float u = x - left;
++		const float v = y - top;
++		result->line = from.line(top) + left;
++		result->stride = from.size.width;
++		result->weights = { (1 - u) * (1 - v), u * (1 - v), (1 - u) * v, u * v };
++		return true;
++	};
++
++	Sampler a;
++	if (!sampler(reference, point.x, point.y, kRadius + 1, &a))
++		return !check;
++
++	std::array<float, kWindow * kWindow> patch, dx, dy;
++	double xx = 0.0, xy = 0.0, yy = 0.0, mean = 0.0;
++	unsigned int i = 0;
++	for (int y = -kRadius; y <= kRadius; y++) {
++		for (int x = -kRadius; x <= kRadius; x++, i++) {
++			patch[i] = a(x, y);
++			dx[i] = (a(x + 1, y) - a(x - 1, y)) / 2;
++			dy[i] = (a(x, y + 1) - a(x, y - 1)) / 2;
++			xx += dx[i] * dx[i];
++			xy += dx[i] * dy[i];
++			yy += dy[i] * dy[i];
++			mean += patch[i];
++		}
++	}
++	mean /= patch.size();
++	const double determinant = xx * yy - xy * xy;
++	if (determinant <= 1e-3 * xx * yy + 1.0)
++		return !check;
++
++	Point current = *shift;
++	double difference = 0.0;
++	for (unsigned int step = 0; step < kSteps; step++) {
++		Sampler b;
++		if (!sampler(image, point.x + current.x, point.y + current.y, kRadius, &b))
++			return false;
++
++		double ex = 0.0, ey = 0.0;
++		difference = 0.0;
++		i = 0;
++		for (int y = -kRadius; y <= kRadius; y++) {
++			for (int x = -kRadius; x <= kRadius; x++, i++) {
++				const float e = patch[i] - b(x, y);
++				ex += e * dx[i];
++				ey += e * dy[i];
++				difference += std::abs(e);
++			}
++		}
++		const double u = (yy * ex - xy * ey) / determinant;
++		const double v = (xx * ey - xy * ex) / determinant;
++		current.x += u;
++		current.y += v;
++		if (u * u + v * v < 1e-4)
++			break;
++	}
++
++	/* It should improve on the start, not run away */
++	if (std::hypot(current.x - shift->x, current.y - shift->y) > kRadius)
++		return !check;
++	*shift = current;
++	if (!check)
++		return true;
++
++	double contrast = 0.0;
++	for (float value : patch)
++		contrast += std::abs(value - mean);
++	return difference < kMaxDifference * contrast;
++}
++
++ImageAligner::Point ImageAligner::apply(const Matrix &m, const Point &p)
++{
++	const double w = m[6] * p.x + m[7] * p.y + m[8];
++	return { (m[0] * p.x + m[1] * p.y + m[2]) / w, (m[3] * p.x + m[4] * p.y + m[5]) / w };
++}
++
++/* Turned, scaled and shifted, from two matches */
++bool ImageAligner::fitSimilarity(const Match &m, const Match &n, Matrix *result)
++{
++	const double x = n.from.x - m.from.x, y = n.from.y - m.from.y;
++	const double u = n.to.x - m.to.x, v = n.to.y - m.to.y;
++	const double square = x * x + y * y;
++	/* Too close to tell the angle */
++	if (square < 100 * 100)
++		return false;
++
++	const double a = (x * u + y * v) / square;
++	const double b = (x * v - y * u) / square;
++	*result = { a, -b, m.to.x - a * m.from.x + b * m.from.y,
++		    b, a, m.to.y - b * m.from.x - a * m.from.y,
++		    0, 0, 1 };
++	return true;
++}
++
++/*
++ * Least squares, in which matches count less the farther they are from @matrix.
++ * @scale brings the coordinates to about 1. Few matches tell little about the
++ * perspective, it is held to be small.
++ */
++bool ImageAligner::fitHomography(std::span<const Match> matches, double scale, double tolerance,
++				 Matrix *matrix)
++{
++	constexpr unsigned int kUnknowns = 8;
++	std::array<std::array<double, kUnknowns + 1>, kUnknowns> m{};
++	double total = 0.0;
++
++	for (const Match &match : matches) {
++		const Point p = apply(*matrix, match.from);
++		const double ratio2 = (std::pow(p.x - match.to.x, 2) + std::pow(p.y - match.to.y, 2)) /
++				      (tolerance * tolerance);
++		const double weight = 1.0 / std::pow(1.0 + ratio2, 2);
++		const double x = match.from.x / scale, y = match.from.y / scale;
++		const double u = match.to.x / scale, v = match.to.y / scale;
++		const std::array<std::array<double, kUnknowns + 1>, 2> rows{ {
++			{ x, y, 1, 0, 0, 0, -u * x, -u * y, u },
++			{ 0, 0, 0, x, y, 1, -v * x, -v * y, v },
++		} };
++		total += weight;
++		for (const auto &row : rows) {
++			for (unsigned int i = 0; i < kUnknowns; i++) {
++				for (unsigned int j = i; j <= kUnknowns; j++)
++					m[i][j] += weight * row[i] * row[j];
++			}
++		}
++	}
++	if (total < kMinMatches / 2.0)
++		return false;
++
++	for (unsigned int i = 0; i < kUnknowns; i++) {
++		for (unsigned int j = 0; j < i; j++)
++			m[i][j] = m[j][i];
++	}
++	m[6][6] += 1.0;
++	m[7][7] += 1.0;
++
++	for (unsigned int i = 0; i < kUnknowns; i++) {
++		if (m[i][i] < 1e-9 * total)
++			return false;
++		for (unsigned int j = 0; j < kUnknowns; j++) {
++			if (i == j)
++				continue;
++			const double factor = m[j][i] / m[i][i];
++			for (unsigned int k = i; k <= kUnknowns; k++)
++				m[j][k] -= factor * m[i][k];
++		}
++	}
++
++	std::array<double, kUnknowns> h;
++	for (unsigned int i = 0; i < kUnknowns; i++)
++		h[i] = m[i][kUnknowns] / m[i][i];
++	*matrix = { h[0], h[1], h[2] * scale, h[3], h[4], h[5] * scale,
++		    h[6] / scale, h[7] / scale, 1 };
++	return true;
++}
++
++/* How much of the image is close to a match */
++unsigned int ImageAligner::confidence(std::span<const Match> matches) const
++{
++	const Size &size = reference_[0].size;
++	std::array<bool, kGrid * kGrid> cells{};
++	for (const Match &m : matches) {
++		const int column = (m.from.x / size.width + 0.5) * kGrid;
++		const int row = (m.from.y / size.height + 0.5) * kGrid;
++		cells[std::clamp(row, 0, kGrid - 1) * kGrid + std::clamp(column, 0, kGrid - 1)] = true;
++	}
++
++	int covered = 0;
++	for (int row = 0; row < kGrid; row++) {
++		for (int column = 0; column < kGrid; column++) {
++			bool close = false;
++			for (int y = std::max(row - 2, 0); y <= std::min(row + 2, kGrid - 1); y++) {
++				for (int x = std::max(column - 2, 0); x <= std::min(column + 2, kGrid - 1); x++)
++					close |= cells[y * kGrid + x];
++			}
++			covered += close;
++		}
++	}
++
++	const int count = std::count(cells.begin(), cells.end(), true);
++	return std::min(256 * std::min(count, kEnoughCells) / kEnoughCells, covered * 256 / (kGrid * kGrid));
++}
++
++Motion ImageAligner::align(const Plane &plane) const
++{
++	if (points_.size() < kMinMatches || plane.size != reference_[0].size)
++		return {};
++
++	const Pyramid image = pyramid(plane);
++	const Point start = findShift(image[kLevels - 1]);
++	const Point centre{ (plane.size.width - 1) / 2.0, (plane.size.height - 1) / 2.0 };
++
++	std::vector<Match> matches;
++	for (const Point &point : points_) {
++		Point shift = start;
++		bool valid = true;
++		for (int level = kLevels - 1; level >= 0 && valid; level--) {
++			/* The centres of the pixels are half a pixel off the edge */
++			const double scale = 1.0 / (1 << level);
++			const Point p{ (point.x + 0.5) * scale - 0.5, (point.y + 0.5) * scale - 0.5 };
++			/* The full image is too noisy to tell whether they fit */
++			valid = track(reference_[level], image[level], p, &shift, level == 1);
++			if (level)
++				shift = { 2 * shift.x, 2 * shift.y };
++		}
++		if (!valid)
++			continue;
++		const Point from{ point.x - centre.x, point.y - centre.y };
++		matches.push_back({ from, { from.x + shift.x, from.y + shift.y } });
++	}
++	if (matches.size() < kMinMatches)
++		return {};
++
++	auto distance2 = [](const Matrix &matrix, const Match &match) {
++		const Point p = apply(matrix, match.from);
++		return std::pow(p.x - match.to.x, 2) + std::pow(p.y - match.to.y, 2);
++	};
++
++	/* The same images shall always give the same result */
++	std::minstd_rand random(1);
++	Matrix best = kIdentity;
++	double bestCost = std::numeric_limits<double>::infinity();
++	for (unsigned int i = 0; i < kMaxTries; i++) {
++		Matrix matrix;
++		if (!fitSimilarity(matches[random() % matches.size()], matches[random() % matches.size()],
++				   &matrix))
++			continue;
++		double cost = 0.0;
++		for (const Match &match : matches)
++			cost += std::min(distance2(matrix, match), kCoarseTolerance * kCoarseTolerance);
++		if (cost < bestCost) {
++			bestCost = cost;
++			best = matrix;
++		}
++	}
++	if (bestCost == std::numeric_limits<double>::infinity())
++		return {};
++
++	/* Become stricter from step to step */
++	for (double tolerance : { 4.0, 3.0, 2.0, 1.0, 1.0, 1.0 }) {
++		if (!fitHomography(matches, plane.size.width / 2.0, tolerance, &best))
++			return {};
++	}
++
++	std::vector<Match> agreeing;
++	for (const Match &match : matches) {
++		if (distance2(best, match) <= kTolerance * kTolerance)
++			agreeing.push_back(match);
++	}
++	if (agreeing.size() < std::max<double>(kMinMatches, kMinShare * matches.size()))
++		return {};
++
++	Motion result;
++	result.matrix = best;
++	result.confidence = confidence(agreeing);
++	return result;
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/image_aligner.h b/src/ipa/vfe170/image_aligner.h
+new file mode 100644
+index 0000000..2cc437d
+--- /dev/null
++++ b/src/ipa/vfe170/image_aligner.h
+@@ -0,0 +1,92 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Where the content of an image is in another one of the same scene
++ */
++
++#pragma once
++
++#include <array>
++#include <span>
++#include <stdint.h>
++#include <vector>
++
++#include <libcamera/geometry.h>
++
++#include "motion.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/*
++ * For the images of a photo made of several ones. It works on the luminance
++ * alone and needs no hardware.
++ */
++class ImageAligner
++{
++public:
++	/* The luminance of an image, 8 bit */
++	struct Plane {
++		const uint8_t *data;
++		size_t stride;
++		Size size;
++	};
++
++	/* The image the others are compared with. It is copied. */
++	void setReference(const Plane &plane);
++
++	/*
++	 * The matrix takes a point of the reference to the same content in @plane,
++	 * both in pixels from the centre. It may contain a perspective. The
++	 * confidence is 0 when the images do not fit together, the matrix the
++	 * identity then.
++	 */
++	Motion align(const Plane &plane) const;
++
++private:
++	static constexpr unsigned int kLevels = 4;
++
++	struct Image {
++		Size size;
++		std::vector<uint8_t> data;
++
++		const uint8_t *line(int y) const { return data.data() + y * size.width; }
++	};
++
++	/* The image itself and three times half the size of the one before */
++	using Pyramid = std::array<Image, kLevels>;
++
++	struct Point {
++		double x;
++		double y;
++	};
++
++	/* A point of the reference, in pixels from the centre, and where it went */
++	struct Match {
++		Point from;
++		Point to;
++	};
++
++	using Matrix = std::array<double, 9>;
++
++	static Pyramid pyramid(const Plane &plane);
++	static Point apply(const Matrix &matrix, const Point &point);
++	/* False when the point is lost, or with @check when the windows do not fit */
++	static bool track(const Image &reference, const Image &image, const Point &point,
++			  Point *shift, bool check);
++	static bool fitSimilarity(const Match &a, const Match &b, Matrix *result);
++	static bool fitHomography(std::span<const Match> matches, double scale, double tolerance,
++				  Matrix *matrix);
++
++	void findPoints();
++	Point findShift(const Image &image) const;
++	unsigned int confidence(std::span<const Match> matches) const;
++
++	Pyramid reference_;
++	/* Corners in pixels of the reference */
++	std::vector<Point> points_;
++};
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/meson.build b/src/ipa/vfe170/meson.build
+index 878cb0c..ff8470e 100644
+--- a/src/ipa/vfe170/meson.build
++++ b/src/ipa/vfe170/meson.build
+@@ -12,6 +12,7 @@ vfe170_ipa_sources = files([
+     'flicker_detector.cpp',
+     'focus_model.cpp',
+     'focus_regulator.cpp',
++    'image_aligner.cpp',
+     'ipe_colour.cpp',
+     'ipe_noise.cpp',
+     'ipe_sharpness.cpp',
+diff --git a/test/vfe170/align.cpp b/test/vfe170/align.cpp
+new file mode 100644
+index 0000000..d14c38d
+--- /dev/null
++++ b/test/vfe170/align.cpp
+@@ -0,0 +1,183 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * vfe170 IPA: alignment of the images of a photo
++ */
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <iostream>
++#include <random>
++#include <vector>
++
++#include "vfe170/image_aligner.h"
++
++#include "test.h"
++
++using namespace libcamera;
++using namespace libcamera::ipa::vfe170;
++
++#define CHECK(condition)                                                                           \
++	do {                                                                                       \
++		if (!(condition)) {                                                                \
++			std::cerr << __func__ << ":" << __LINE__ << ": " #condition << std::endl; \
++			return TestFail;                                                           \
++		}                                                                                  \
++	} while (0)
++
++namespace {
++
++constexpr Size kSize{ 1552, 1166 };
++/* The lines are longer in memory */
++constexpr unsigned int kStride = 1600;
++
++using Matrix = std::array<double, 9>;
++
++Matrix motion(double degrees, double scale, double x, double y, double px = 0, double py = 0)
++{
++	const double c = scale * std::cos(degrees * M_PI / 180);
++	const double s = scale * std::sin(degrees * M_PI / 180);
++	return { c, -s, x, s, c, y, px, py, 1 };
++}
++
++Matrix inverse(const Matrix &m)
++{
++	return { m[4] * m[8] - m[5] * m[7], m[2] * m[7] - m[1] * m[8], m[1] * m[5] - m[2] * m[4],
++		 m[5] * m[6] - m[3] * m[8], m[0] * m[8] - m[2] * m[6], m[2] * m[3] - m[0] * m[5],
++		 m[3] * m[7] - m[4] * m[6], m[1] * m[6] - m[0] * m[7], m[0] * m[4] - m[1] * m[3] };
++}
++
++std::array<double, 2> apply(const Matrix &m, double x, double y)
++{
++	const double w = m[6] * x + m[7] * y + m[8];
++	return { (m[0] * x + m[1] * y + m[2]) / w, (m[3] * x + m[4] * y + m[5]) / w };
++}
++
++/* Smooth noise of several sizes, as large as needed */
++class Scene
++{
++public:
++	Scene(unsigned int seed, double contrast)
++		: contrast_(contrast), values_(kValues * kValues)
++	{
++		std::mt19937 random(seed);
++		for (float &value : values_)
++			value = std::uniform_real_distribution<float>(-1, 1)(random);
++	}
++
++	double at(double x, double y) const
++	{
++		double sum = 0.0;
++		for (double period : { 150.0, 40.0, 11.0 })
++			sum += smooth(x / period, y / period) * (period + 40) / 190;
++		return 110 + contrast_ * sum;
++	}
++
++private:
++	static constexpr int kValues = 256;
++
++	double smooth(double x, double y) const
++	{
++		const int left = std::floor(x), top = std::floor(y);
++		const double u = x - left, v = y - top;
++		const double su = u * u * (3 - 2 * u), sv = v * v * (3 - 2 * v);
++		auto value = [&](int i, int j) {
++			return values_[((top + j) & (kValues - 1)) * kValues + ((left + i) & (kValues - 1))];
++		};
++		return (value(0, 0) * (1 - su) + value(1, 0) * su) * (1 - sv) +
++		       (value(0, 1) * (1 - su) + value(1, 1) * su) * sv;
++	}
++
++	double contrast_;
++	std::vector<float> values_;
++};
++
++} /* namespace */
++
++class AlignTest : public Test
++{
++protected:
++	/* The scene after the camera has moved, with something that moves by itself */
++	std::vector<uint8_t> image(const Scene &scene, const Matrix &matrix, double noise,
++				   double object = 0.0)
++	{
++		const Matrix back = inverse(matrix);
++		std::vector<uint8_t> data(kStride * kSize.height);
++		std::normal_distribution<double> normal(0, noise);
++		for (unsigned int y = 0; y < kSize.height; y++) {
++			for (unsigned int x = 0; x < kSize.width; x++) {
++				auto p = apply(back, x - (kSize.width - 1) / 2.0, y - (kSize.height - 1) / 2.0);
++				if (std::abs(p[0] + 200) < 250 && std::abs(p[1]) < 350)
++					p[0] -= object;
++				const double value = scene.at(p[0], p[1]) + (noise > 0 ? normal(random_) : 0.0);
++				data[y * kStride + x] = std::clamp(value + 0.5, 0.0, 255.0);
++			}
++		}
++		return data;
++	}
++
++	static ImageAligner::Plane plane(const std::vector<uint8_t> &data)
++	{
++		return { data.data(), kStride, kSize };
++	}
++
++	/* The largest distance in the corners */
++	static double error(const Motion &result, const Matrix &matrix)
++	{
++		double worst = 0.0;
++		for (double x : { -776.0, 776.0 }) {
++			for (double y : { -583.0, 583.0 }) {
++				const auto a = apply(result.matrix, x, y);
++				const auto b = apply(matrix, x, y);
++				worst = std::max(worst, std::hypot(a[0] - b[0], a[1] - b[1]));
++			}
++		}
++		return worst;
++	}
++
++	int run() override
++	{
++		const Scene scene(1, 60);
++		const std::vector<uint8_t> reference = image(scene, motion(0, 1, 0, 0), 4);
++		ImageAligner aligner;
++		CHECK(aligner.align(plane(reference)).confidence == 0);
++		aligner.setReference(plane(reference));
++
++		/* The same image, a hand that shakes, a large shift, and a perspective */
++		Motion result = aligner.align(plane(reference));
++		CHECK(error(result, motion(0, 1, 0, 0)) < 1e-6 && result.confidence == 256);
++		for (const Matrix &m : { motion(0, 1, 0, 0), motion(0.2, 1, 3.3, -7.8),
++					 motion(-1.5, 1.01, 25, 12), motion(0.1, 1, 85, -70),
++					 motion(0.3, 1, -10, 4, 1e-5, -6e-6) }) {
++			result = aligner.align(plane(image(scene, m, 4)));
++			CHECK(error(result, m) < 0.4);
++			CHECK(result.confidence > 200);
++		}
++
++		/* Something in front moves by itself */
++		const Matrix hand = motion(0.2, 1, 4, 5);
++		result = aligner.align(plane(image(scene, hand, 4, 15)));
++		CHECK(error(result, hand) < 0.4);
++		CHECK(result.confidence > 150);
++
++		/* Another scene, and nothing to be seen but noise */
++		result = aligner.align(plane(image(Scene(2, 60), hand, 4)));
++		CHECK(result.confidence == 0 && result.matrix == Motion{}.matrix);
++		aligner.setReference(plane(image(Scene(1, 0), hand, 2)));
++		CHECK(aligner.align(plane(image(Scene(1, 0), hand, 2))).confidence == 0);
++
++		/* A dim scene with a lot of noise */
++		const Scene dim(1, 20);
++		aligner.setReference(plane(image(dim, motion(0, 1, 0, 0), 8)));
++		result = aligner.align(plane(image(dim, hand, 8)));
++		CHECK(error(result, hand) < 1);
++		CHECK(result.confidence > 100);
++
++		return TestPass;
++	}
++
++private:
++	std::mt19937 random_{ 1 };
++};
++
++TEST_REGISTER(AlignTest)
+diff --git a/test/vfe170/meson.build b/test/vfe170/meson.build
+index 9fe6c11..7776edb 100644
+--- a/test/vfe170/meson.build
++++ b/test/vfe170/meson.build
+@@ -6,7 +6,7 @@ endif
+ 
+ vfe170_ipa_dir = meson.project_source_root() / 'src/ipa/vfe170'
+ 
+-foreach name : ['compression', 'correction', 'flash', 'flicker', 'focus', 'light',
++foreach name : ['align', 'compression', 'correction', 'flash', 'flicker', 'focus', 'light',
+                 'motion', 'regulation', 'shading', 'table', 'tone']
+     exe = executable('vfe170-' + name,
+                      [name + '.cpp', vfe170_ipa_sources],
+@@ -17,6 +17,9 @@ foreach name : ['compression', 'correction', 'flash', 'flicker', 'focus', 'light
+     set_variable('vfe170_' + name, exe)
+ endforeach
+ 
++test('vfe170-align', vfe170_align,
++     suite : 'vfe170', is_parallel : false)
++
+ test('vfe170-compression', vfe170_compression,
+      suite : 'vfe170', is_parallel : false)
+ 

@@ -1,0 +1,147 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Replace the phase detection pixels in the BPS
+Description:
+ The raw image of a photo still has got them. The values of the tuning for the
+ BPS tell whether it has to do that, the positions are the ones of the VFE.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/src/ipa/vfe170/algorithms/bps.cpp b/src/ipa/vfe170/algorithms/bps.cpp
+index fe3e607..ff80b46 100644
+--- a/src/ipa/vfe170/algorithms/bps.cpp
++++ b/src/ipa/vfe170/algorithms/bps.cpp
+@@ -37,7 +37,7 @@ int BpsAlgorithm<T>::init([[maybe_unused]] IPAContext &context, const ValueNode
+  *
+  * See struct DefectLimits for the values.
+  */
+-void BpsDefectPixels::prepareBps([[maybe_unused]] IPAContext &context,
++void BpsDefectPixels::prepareBps(IPAContext &context,
+ 				 const IPAFrameContext &frameContext,
+ 				 Bps170Params *params)
+ {
+@@ -46,7 +46,9 @@ void BpsDefectPixels::prepareBps([[maybe_unused]] IPAContext &context,
+ 		return;
+ 
+ 	struct bps170_params_defect_pixels block;
+-	defectPixels(valuesAt(regions_, scene), frameContext.gains, &block);
++	defectPixels(valuesAt(regions_, scene), frameContext.gains, scene.size,
++		     context.tuned.phaseSize == scene.size ? &context.tuned.phasePixels : nullptr,
++		     &block);
+ 	params->set<BpsBlock::DefectPixels>(block);
+ }
+ 
+diff --git a/src/ipa/vfe170/algorithms/raw_correction.cpp b/src/ipa/vfe170/algorithms/raw_correction.cpp
+index 3513e42..37f355e 100644
+--- a/src/ipa/vfe170/algorithms/raw_correction.cpp
++++ b/src/ipa/vfe170/algorithms/raw_correction.cpp
+@@ -122,7 +122,7 @@ const struct vfe170_color_ratio &ColourRatios::update(const std::array<double, 3
+  * left upper corner of the window and "repeat" the size of the blocks they
+  * repeat in. "gains" lists the limits of the correction by the gain.
+  */
+-int PhasePixels::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++int PhasePixels::init(IPAContext &context, const ValueNode &tuningData)
+ {
+ 	if (!tuningData.contains("pattern"))
+ 		return 0;
+@@ -161,6 +161,8 @@ int PhasePixels::init([[maybe_unused]] IPAContext &context, const ValueNode &tun
+ 	}
+ 
+ 	size_ = *size;
++	context.tuned.phaseSize = size_;
++	context.tuned.phasePixels = block_;
+ 	return 0;
+ }
+ 
+diff --git a/src/ipa/vfe170/bps_noise.cpp b/src/ipa/vfe170/bps_noise.cpp
+index 985df9c..65959b3 100644
+--- a/src/ipa/vfe170/bps_noise.cpp
++++ b/src/ipa/vfe170/bps_noise.cpp
+@@ -14,6 +14,7 @@ namespace ipa::vfe170 {
+ namespace {
+ 
+ constexpr ValueKey kDefectKeys[] = {
++	IPE_SWITCH_KEY(DefectLimits, phase, 1),
+ 	IPE_KEY(DefectLimits, maxRatio),
+ 	IPE_KEY(DefectLimits, minRatio),
+ 	IPE_SWITCH_KEY(DefectLimits, keep, 2),
+@@ -244,8 +245,8 @@ std::span<const ValueKey> valueKeys<ImageNoise>()
+ 	return kImageKeys;
+ }
+ 
+-void defectPixels(const DefectLimits &v, const std::array<double, 3> &gains,
+-		  struct bps170_params_defect_pixels *block)
++void defectPixels(const DefectLimits &v, const std::array<double, 3> &gains, const Size &size,
++		  const struct vfe170_params_phase_pixels *phase, struct bps170_params_defect_pixels *block)
+ {
+ 	const auto ratio = [&](unsigned int a, unsigned int b) {
+ 		return quantize(gains[a] / gains[b] * 4096, 0x80, 0x1ffff);
+@@ -266,6 +267,15 @@ void defectPixels(const DefectLimits &v, const std::array<double, 3> &gains,
+ 	quantizeAll(v.phaseOffset, block->phase_offset, 1.0f, 0, 16383);
+ 	block->threshold = quantize(v.threshold, 0, 16383);
+ 	block->saturation = quantize(v.saturation, 0, 16383);
++
++	block->right = std::min(size.width, 16383U);
++	block->bottom = std::min(size.height, 16383U);
++	if (v.phase && phase) {
++		block->flags |= BPS170_DEFECT_PHASE;
++		block->left = phase->left;
++		block->top = phase->top;
++		std::copy_n(phase->map, VFE170_PHASE_MAP_SIZE, block->map);
++	}
+ }
+ 
+ void greenImbalance(const GreenNoise &v, struct bps170_params_green_imbalance *block)
+diff --git a/src/ipa/vfe170/bps_noise.h b/src/ipa/vfe170/bps_noise.h
+index d2e194e..024c978 100644
+--- a/src/ipa/vfe170/bps_noise.h
++++ b/src/ipa/vfe170/bps_noise.h
+@@ -8,6 +8,8 @@
+ #include <array>
+ #include <linux/media/qcom/bps170-config.h>
+ 
++#include <libcamera/geometry.h>
++
+ #include "ipe_values.h"
+ 
+ namespace libcamera {
+@@ -19,6 +21,8 @@ namespace ipa::vfe170 {
+  * 1/64.
+  */
+ struct DefectLimits {
++	/* Replace the pixels for phase detection as well */
++	float phase;
+ 	float maxRatio;
+ 	float minRatio;
+ 	/* Leave pixels alone that are too bright, or too dark */
+@@ -146,9 +150,12 @@ std::span<const ValueKey> valueKeys<BayerNoise>();
+ template<>
+ std::span<const ValueKey> valueKeys<ImageNoise>();
+ 
+-/* @gains are the ones of the white balance for R, G and B */
+-void defectPixels(const DefectLimits &v, const std::array<double, 3> &gains,
+-		  struct bps170_params_defect_pixels *block);
++/*
++ * @gains are the ones of the white balance for R, G and B. The @phase pixels are
++ * the ones the VFE replaces, null when an image of this @size has got none.
++ */
++void defectPixels(const DefectLimits &v, const std::array<double, 3> &gains, const Size &size,
++		  const struct vfe170_params_phase_pixels *phase, struct bps170_params_defect_pixels *block);
+ void greenImbalance(const GreenNoise &v, struct bps170_params_green_imbalance *block);
+ void bayerNoiseReduction(const BayerNoise &v, const std::array<double, 3> &gains,
+ 			 struct bps170_params_bayer_noise_reduction *block);
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index 6b74661..2ad0aa9 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -270,6 +270,9 @@ struct IPAContext {
+ 		/* The curve for the compression, and that it can do all of it */
+ 		bool toneCurve = false;
+ 		bool wholeToneCurve = false;
++		/* The pixels for phase detection in an image of this size, null without any */
++		Size phaseSize;
++		struct vfe170_params_phase_pixels phasePixels{};
+ 		/* See IPAVfe170Interface::ipeImages() */
+ 		Size previewSensor;
+ 		Size previewInput;

@@ -1,0 +1,272 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Low pass for luma and optional parts of the noise reduction
+Description:
+ Add the low pass for luma, which needs the current header of the kernel.
+ The distance from the centre is optional now, and without the second filter
+ for chroma the shares for the blending are the ones of its other levels.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/include/linux/media/qcom/ipe170-config.h b/include/linux/media/qcom/ipe170-config.h
+index e41b604..41e0dfd 100644
+--- a/include/linux/media/qcom/ipe170-config.h
++++ b/include/linux/media/qcom/ipe170-config.h
+@@ -177,6 +177,7 @@ struct ipe170_nr_scale {
+  * @IPE170_NR_INDICATIONS_LUMA: Filter the indications of luma
+  * @IPE170_NR_INDICATIONS_CHROMA: Filter the indications of chroma
+  * @IPE170_NR_CHROMA_LOWPASS: Low pass for chroma behind the other filters
++ * @IPE170_NR_LUMA_LOWPASS: The same for luma
+  */
+ enum ipe170_nr_flags {
+ 	IPE170_NR_LUMA			= 1 << 0,
+@@ -203,6 +204,7 @@ enum ipe170_nr_flags {
+ 	IPE170_NR_INDICATIONS_LUMA	= 1 << 21,
+ 	IPE170_NR_INDICATIONS_CHROMA	= 1 << 22,
+ 	IPE170_NR_CHROMA_LOWPASS	= 1 << 23,
++	IPE170_NR_LUMA_LOWPASS		= 1 << 24,
+ };
+ 
+ /**
+@@ -318,6 +320,37 @@ struct ipe170_nr_indications {
+ 	__u8 reserved;
+ };
+ 
++/**
++ * struct ipe170_nr_lowpass - Low pass for luma behind the other filters
++ *
++ * The first part is a filter with a fixed set of kernels, the second one limits
++ * its result at four levels of the indications.
++ *
++ * @kernel: Kernel of the first part, 5 switches it off, 3 bit
++ * @strength: 2 and 3 bit
++ * @shift: 3 bit
++ * @range: Precision of the weights, 2 bit
++ * @threshold: 3 bit
++ * @level: Levels, 3 bit
++ * @weight: Weights at these levels, 5 bit
++ * @weight2: The same for the upper three levels, 5 bit
++ * @rest: 5 bit
++ * @share: 5 bit
++ */
++struct ipe170_nr_lowpass {
++	__u8 kernel;
++	__u8 strength[2];
++	__u8 shift[2];
++	__u8 range;
++	__u8 threshold;
++	__u8 level[4];
++	__u8 weight[4];
++	__u8 weight2[3];
++	__u8 rest[4];
++	__u8 share[2];
++	__u8 reserved[8];
++};
++
+ /**
+  * struct ipe170_params_noise_reduction - One stage of the noise reduction
+  *
+@@ -348,6 +381,7 @@ struct ipe170_nr_indications {
+  * @indications: Filter of the indications, not for the full size
+  * @lowpass_threshold: Limit of the low pass for chroma, 3 bit
+  * @lowpass_weight: Weight of the low pass for chroma, 5 bit
++ * @luma_lowpass: Low pass for luma
+  */
+ struct ipe170_params_noise_reduction {
+ 	struct v4l2_isp_block_header header;
+@@ -377,6 +411,7 @@ struct ipe170_params_noise_reduction {
+ 	__u8 lowpass_threshold;
+ 	__u8 lowpass_weight;
+ 	__u8 reserved1[2];
++	struct ipe170_nr_lowpass luma_lowpass;
+ } __attribute__((aligned(8)));
+ 
+ /* -----------------------------------------------------------------------------
+diff --git a/src/ipa/vfe170/ipe_noise.cpp b/src/ipa/vfe170/ipe_noise.cpp
+index 4f9c053..95f4a82 100644
+--- a/src/ipa/vfe170/ipe_noise.cpp
++++ b/src/ipa/vfe170/ipe_noise.cpp
+@@ -14,6 +14,7 @@ namespace ipa::vfe170 {
+ namespace {
+ 
+ constexpr ValueKey kKeys[] = {
++	IPE_KEY(NoiseStage, radial),
+ 	IPE_KEY(NoiseStage, lumaRadius),
+ 	IPE_KEY(NoiseStage, chromaRadius),
+ 	IPE_KEY(NoiseStage, centre),
+@@ -74,6 +75,15 @@ constexpr ValueKey kKeys[] = {
+ 	IPE_KEY(NoiseStage, indications),
+ 	IPE_KEY(NoiseStage, indicationsLuma),
+ 	IPE_KEY(NoiseStage, indicationsChroma),
++	IPE_KEY(NoiseStage, lumaLowpass),
++	IPE_KEY(NoiseStage, lumaLowpassKernel),
++	IPE_KEY(NoiseStage, lumaLowpassRange),
++	IPE_KEY(NoiseStage, lumaLowpassLevel),
++	IPE_KEY(NoiseStage, lumaLowpassLevels),
++	IPE_KEY(NoiseStage, lumaLowpassWeight),
++	IPE_KEY(NoiseStage, lumaLowpassThreshold),
++	IPE_KEY(NoiseStage, lumaLowpassShare),
++	IPE_KEY(NoiseStage, lowpassKernel),
+ 	IPE_KEY(NoiseStage, lowpassThreshold),
+ 	IPE_KEY(NoiseStage, lowpass),
+ };
+@@ -426,8 +436,19 @@ void setBlend(const NoiseStage &v, struct ipe170_params_noise_reduction *block)
+ 
+ 	if (v.blend[2] && any(v.blendChroma)) {
+ 		block->flags |= IPE170_NR_BLEND_CHROMA | IPE170_NR_BLEND_CHROMA_SAME;
++		int chroma[6];
++		copyRounded(v.blendChroma, chroma);
++		if (!v.second) {
++			/* The indications of the second filter are missing */
++			const int last = chroma[5];
++			const int near = (chroma[1] * 43 + chroma[2] * 85) >> 7;
++			const int far = (chroma[4] * 43 + chroma[3] * 85) >> 7;
++			chroma[1] = near;
++			chroma[2] = far;
++			std::fill_n(&chroma[3], 3, last);
++		}
+ 		for (unsigned int i = 0; i < 6; i++)
+-			std::fill_n(blend.chroma[i], 2, std::min(rounded(v.blendChroma[i]), 255));
++			std::fill_n(blend.chroma[i], 2, std::min(chroma[i], 255));
+ 	}
+ 
+ 	if (rounded(v.greyBlend))
+@@ -473,6 +494,71 @@ void setIndications(const NoiseStage &v, struct ipe170_params_noise_reduction *b
+ 	}
+ }
+ 
++void setLumaLowpass(const NoiseStage &v, struct ipe170_params_noise_reduction *block)
++{
++	/* The kernel that switches the filter off, and its strengths */
++	static constexpr int kNoKernel = 5;
++	static constexpr uint8_t kStrength[6][2] = {
++		{ 0, 0 }, { 1, 2 }, { 2, 2 }, { 2, 3 }, { 2, 4 }, { 3, 5 },
++	};
++
++	struct ipe170_nr_lowpass &lowpass = block->luma_lowpass;
++	const int kernel = v.lumaLowpass[0] ? rounded(v.lumaLowpassKernel[0]) : kNoKernel;
++	const bool limits = v.lumaLowpass[1];
++	const int share = rounded(v.lumaLowpassShare[0]);
++	const int share2 = rounded(v.lumaLowpassShare[1]);
++
++	if (kernel >= kNoKernel && !(limits && rounded(v.lumaLowpassWeight[0]) <= 128) &&
++	    share > 128 && share2 > 128)
++		return;
++
++	block->flags |= IPE170_NR_LUMA_LOWPASS;
++	lowpass.kernel = std::min(kernel, kNoKernel);
++	if (v.lumaLowpass[0]) {
++		const int shift = rounded(v.lumaLowpassKernel[1]);
++		const uint8_t *strength = kStrength[std::min(rounded(v.lumaLowpassKernel[2]), 5)];
++
++		std::copy_n(strength, 2, lowpass.strength);
++		lowpass.shift[0] = std::min(shift, 4);
++		lowpass.shift[1] = std::min(shift + 1, 4);
++	}
++
++	/* The weights have got 5 bit, one more than the largest is neutral */
++	const bool wide = ceiled(v.lumaLowpassRange) == 2;
++	const int full = wide ? 25 : 9;
++	const int neutral = full + 1;
++
++	lowpass.range = wide ? 0 : 2;
++	lowpass.threshold = ceiled(v.lumaLowpassThreshold);
++	lowpass.share[0] = share2 > 128 ? neutral : share2 * full >> 7;
++	lowpass.share[1] = share * full >> 7;
++
++	std::fill_n(lowpass.level, 4, 4);
++	std::fill_n(lowpass.weight, 4, neutral);
++	std::fill_n(lowpass.weight2, 3, full);
++	std::fill_n(lowpass.rest, 4, neutral);
++	if (!limits)
++		return;
++
++	const int level = rounded(v.lumaLowpassLevel[0]);
++	const int first = rounded(v.lumaLowpassLevel[1]);
++	const int levels = rounded(v.lumaLowpassLevels);
++	const int total = full * rounded(v.lumaLowpassWeight[0]) >> 7;
++	const int rest = total * rounded(v.lumaLowpassWeight[1]) >> 7;
++
++	for (int i = 0; i < 4; i++) {
++		lowpass.level[i] = std::max(level, i + 1);
++		lowpass.rest[i] = rest;
++	}
++	if (!first)
++		lowpass.weight[0] = total - rest;
++	for (int i = 1; i <= std::min(levels, 3); i++) {
++		if (first <= i)
++			lowpass.weight[i] = 0;
++		lowpass.weight2[i - 1] = total - rest;
++	}
++}
++
+ } /* namespace */
+ 
+ template<>
+@@ -493,7 +579,8 @@ void noiseReduction(const NoiseStage &v, unsigned int stage, unsigned int stages
+ 
+ 	*block = {};
+ 	block->flags = IPE170_NR_LUMA | IPE170_NR_CHROMA;
+-	setRadius(v, stage, width, height, block);
++	if (v.radial)
++		setRadius(v, stage, width, height, block);
+ 
+ 	setCurve(v.lumaValue, v.lumaSlope, v.lumaLimit, &block->luma[0]);
+ 	setCurve(v.lumaCbValue, v.lumaCbSlope, v.lumaCbLimit, &block->luma[1]);
+@@ -561,16 +648,17 @@ void noiseReduction(const NoiseStage &v, unsigned int stage, unsigned int stages
+ 
+ 	setGrey(v, block);
+ 	setSecondFilter(v, block);
++	setLumaLowpass(v, block);
+ 	if (smaller)
+ 		setBlend(v, block);
+ 	if (stage)
+ 		setIndications(v, block);
+ 
+ 	block->lowpass_threshold = ceiled(v.lowpassThreshold);
+-	if (rounded(v.lowpass) <= 128) {
++	block->lowpass_weight = rounded(v.lowpass) > 128 ? 10 : rounded(v.lowpass) * 9 >> 7;
++	/* It runs along with the one for luma, then without an effect */
++	if (rounded(v.lowpass) <= 128 || (v.lumaLowpass[0] && rounded(v.lowpassKernel) < 6))
+ 		block->flags |= IPE170_NR_CHROMA_LOWPASS;
+-		block->lowpass_weight = rounded(v.lowpass) * 9 >> 7;
+-	}
+ }
+ 
+ } /* namespace ipa::vfe170 */
+diff --git a/src/ipa/vfe170/ipe_noise.h b/src/ipa/vfe170/ipe_noise.h
+index 66d1d19..3c8268f 100644
+--- a/src/ipa/vfe170/ipe_noise.h
++++ b/src/ipa/vfe170/ipe_noise.h
+@@ -25,6 +25,7 @@ struct NoiseStage {
+ 	 * in 1/16384 of the image. The weight of the horizontal distance is
+ 	 * listed, both weights add up to 65536.
+ 	 */
++	float radial;
+ 	float lumaRadius[2][17];
+ 	float chromaRadius[2][17];
+ 	float centre[2];
+@@ -104,7 +105,22 @@ struct NoiseStage {
+ 	float indicationsLuma[5];
+ 	float indicationsChroma[4];
+ 
++	/*
++	 * Low pass for luma: whether its kernel and its limits are used, the
++	 * kernel with its shift and strength, the limits by the indications,
++	 * the threshold and the shares
++	 */
++	float lumaLowpass[2];
++	float lumaLowpassKernel[3];
++	float lumaLowpassRange;
++	float lumaLowpassLevel[2];
++	float lumaLowpassLevels;
++	float lumaLowpassWeight[2];
++	float lumaLowpassThreshold;
++	float lumaLowpassShare[2];
++
+ 	/* Low pass for chroma */
++	float lowpassKernel;
+ 	float lowpassThreshold;
+ 	float lowpass;
+ };

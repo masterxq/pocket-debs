@@ -23,6 +23,9 @@
 #   ./bau.sh holen <quelle...>|alle|image [--trotzdem]
 #                                                  fertige Pakete aus der CI (GitHub Actions, Artefakt je Paket, gh)
 #                                                  pruefen und ins Repo legen, statt sie zu bauen
+#   ./bau.sh build-deps <quelle>                  the recipes <quelle> builds on (BAUT_AUF, also indirect ones) in
+#                                                  their current state into the repo: from the CI (holen), built only
+#                                                  when there is no artifact of that state
 #   ./bau.sh ccache <quelle>                      Compiler-Cache aus dem neuesten Artefakt ccache-<quelle> eines
 #                                                  CI-Laufs dieses Repositorys nach $PAKETE_OUT/ccache/<quelle>/ (gh)
 #   ./bau.sh einlegen <ordner...>                 Ergebnisordner (PAKETE_ERGEBNIS oder ein CI-Artefakt) ins Repo
@@ -584,6 +587,17 @@ holen() {   # holen <quelle> <trotzdem 0|1>
 	find "$O/ci/$name" -delete
 }
 
+# Without this the build of a recipe with BAUT_AUF stops in a fresh $PAKETE_OUT.
+build_deps() {   # build_deps <quelle>
+	local q rc
+	for q in $(reihenfolge $(baut_auf_alle "$1")); do
+		if ( lade_conf "$q"; im_repo "$(schluessel)" ); then echo "$q: in the repo"; continue; fi
+		# not "( holen ) || ( bau )": that would switch off set -e inside holen
+		set +e; ( set -e; holen "$q" 0 ); rc=$?; set -e
+		[ $rc = 0 ] || ( bau "$q" 0 )
+	done
+}
+
 ccache_holen() {   # ccache_holen <quelle>: neuester Compiler-Cache aus der CI; ohne Artefakt bleibt der lokale
 	local q=$1 z run t
 	# Sicherheitsgrenze: nur Laeufe, deren Quell-Repository dieses ist (Push mit Schreibrecht). Ein Cache aus einem
@@ -914,6 +928,13 @@ case "$CMD" in
 		command -v gh > /dev/null || fehler "holen braucht die GitHub-CLI gh (angemeldet)"
 		images
 		for q in $qs; do ( holen "$q" "$trotzdem" ); done
+		;;
+	build-deps)
+		[ $# = 1 ] || hilfe
+		command -v gh > /dev/null || fehler "build-deps braucht die GitHub-CLI gh (angemeldet)"
+		lade_conf "$1"
+		images
+		build_deps "$QUELLE"
 		;;
 	ccache)
 		[ $# = 1 ] || hilfe

@@ -1,0 +1,741 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] pipeline: camss: Look for the motion between the images
+Description:
+ The LRME compares each image for the IPE with the one before. Hand its
+ vectors to the IPA, so that the temporal filter can take the same content
+ from the last result when the camera moves. This only happens when the IPA
+ asks for it, and without the device everything stays as it is.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/include/libcamera/ipa/vfe170.mojom b/include/libcamera/ipa/vfe170.mojom
+index b862926..f101d40 100644
+--- a/include/libcamera/ipa/vfe170.mojom
++++ b/include/libcamera/ipa/vfe170.mojom
+@@ -86,9 +86,12 @@ interface IPAVfe170Interface {
+ 	 * VFE has to give them before. Empty when it does not matter.
+ 	 */
+ 	ipeImages(StreamUse use) => (libcamera.Size sensor, libcamera.Size input);
+-	/* rawPhase: the phase differences come from the raw image of the frame */
++	/*
++	 * rawPhase: the phase differences come from the raw image of the frame
++	 * motion: the IPE makes use of the motion between the images
++	 */
+ 	configure(IPAConfigInfo configInfo)
+-		=> (int32 ret, libcamera.ControlInfoMap ipaControls, bool rawPhase);
++		=> (int32 ret, libcamera.ControlInfoMap ipaControls, bool rawPhase, bool motion);
+ 	/*
+ 	 * The first parameters take effect with the first frame. recordFile: see
+ 	 * FrameRecorder, empty to not record.
+@@ -105,8 +108,11 @@ interface IPAVfe170Interface {
+ 	/* phaseBufferId: phase differences of the sensor or the raw image, 0 for none */
+ 	[async] processStats(uint32 sequence, uint32 bufferId, uint32 phaseBufferId,
+ 			     libcamera.ControlList sensorControls, FlashLight light);
+-	/* The parameters of the IPE for a frame of the ISP */
+-	[async] computeIpeParams(uint32 sequence, uint32 bufferId,
++	/*
++	 * The parameters of the IPE for a frame of the ISP. motionBufferId: vectors
++	 * from the image before to this one, 0 when they are not known
++	 */
++	[async] computeIpeParams(uint32 sequence, uint32 bufferId, uint32 motionBufferId,
+ 				 libcamera.ControlList sensorControls);
+ 	/*
+ 	 * Photos, by an identifier of the pipeline handler: planStill() tells what
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index 724d64c..b8e90e5 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -25,6 +25,7 @@
+ #include <libipa/camera_sensor_helper.h>
+ 
+ #include "locus_awb.h"
++#include "motion.h"
+ #include "phase_data.h"
+ #include "tone_curve.h"
+ #include "use_table.h"
+@@ -81,6 +82,8 @@ struct IPASessionConfiguration {
+ 	 */
+ 	bool compression;
+ 
++	/* The IPE makes use of the motion between the images */
++	bool motion;
+ 	/* The IPE does the colours, the VFE leaves them alone */
+ 	bool ipeColours;
+ 	/* The images of the stream, and the photos beside it */
+@@ -176,6 +179,8 @@ struct IPAFrameContext {
+ 	std::shared_ptr<const std::array<float, IPE170_GAMMA_POINTS>> curve;
+ 	/* The gain by the luminance, of which the IPE has got to do its part */
+ 	std::optional<ToneCurve::Curve> gain;
++	/* From the image the IPE has got before, when somebody looked for it */
++	std::optional<Motion> motion;
+ 
+ 	SensorState sensor{};
+ 	FlashLight light = FlashLightNone;
+diff --git a/src/ipa/vfe170/vfe170.cpp b/src/ipa/vfe170/vfe170.cpp
+index 8751a1e..7de0d24 100644
+--- a/src/ipa/vfe170/vfe170.cpp
++++ b/src/ipa/vfe170/vfe170.cpp
+@@ -58,7 +58,7 @@ public:
+ 	bool usesIpe(StreamUse use, const Size &size) override;
+ 	void ipeImages(StreamUse use, Size *sensor, Size *input) override;
+ 	int configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls,
+-		      bool *rawPhase) override;
++		      bool *rawPhase, bool *motion) override;
+ 	void start(const ControlList &controls, uint32_t paramsBufferId,
+ 		   const std::string &recordFile, StartResult *result) override;
+ 	void stop() override;
+@@ -70,7 +70,7 @@ public:
+ 	void paramsApplied(uint32_t bufferId, uint32_t sequence) override;
+ 	void processStats(uint32_t sequence, uint32_t bufferId, uint32_t phaseBufferId,
+ 			  const ControlList &sensorControls, FlashLight light) override;
+-	void computeIpeParams(uint32_t sequence, uint32_t bufferId,
++	void computeIpeParams(uint32_t sequence, uint32_t bufferId, uint32_t motionBufferId,
+ 			      const ControlList &sensorControls) override;
+ 	void planStill(uint32_t still) override;
+ 	void addStillFrame(uint32_t still, uint32_t sequence,
+@@ -112,6 +112,7 @@ private:
+ 	std::map<unsigned int, MappedFrameBuffer> buffers_;
+ 
+ 	IPAContext context_;
++	MotionEstimator motionEstimator_;
+ 
+ 	/* The parameters of the buffers on their way to the ISP */
+ 	std::map<uint32_t, IPAFrameContext> queued_;
+@@ -281,7 +282,7 @@ void IPAVfe170::ipeImages(StreamUse use, Size *sensor, Size *input)
+ }
+ 
+ int IPAVfe170::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls,
+-			 bool *rawPhase)
++			 bool *rawPhase, bool *motion)
+ {
+ 	int ret = setSensor(configInfo.sensorInfo, configInfo.sensorControls);
+ 	if (ret)
+@@ -292,6 +293,7 @@ int IPAVfe170::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCon
+ 	context_.configuration.moreStats =
+ 		configInfo.statsBytes >= offsetof(struct v4l2_isp_params_buffer, data) + VFE170_STATS_MAX_SIZE;
+ 	context_.configuration.rawPhase = false;
++	context_.configuration.motion = false;
+ 	context_.outputs = {};
+ 
+ 	/* The scale is the one of the direction that needs less of it, with that of the VFE */
+@@ -328,6 +330,8 @@ int IPAVfe170::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCon
+ 
+ 	*ipaControls = controlInfo();
+ 	*rawPhase = context_.configuration.rawPhase;
++	*motion = context_.configuration.motion;
++	motionEstimator_.configure(input);
+ 	return 0;
+ }
+ 
+@@ -636,10 +640,25 @@ void IPAVfe170::recordStats(uint32_t sequence, uint32_t bufferId, const IPAFrame
+ 	recorder_.write('E', sequence, decisions.str());
+ }
+ 
+-void IPAVfe170::computeIpeParams(uint32_t sequence, uint32_t bufferId,
++void IPAVfe170::computeIpeParams(uint32_t sequence, uint32_t bufferId, uint32_t motionBufferId,
+ 				 const ControlList &sensorControls)
+ {
+-	const IPAFrameContext frameContext = this->frameContext(sequence, sensorControls);
++	IPAFrameContext frameContext = this->frameContext(sequence, sensorControls);
++	if (context_.configuration.motion) {
++		const auto buffer = buffers_.find(motionBufferId);
++		frameContext.motion.emplace();
++		if (buffer != buffers_.end()) {
++			const std::span<const uint8_t> vectors = buffer->second.planes()[0];
++			const Size blocks = motionEstimator_.blocks();
++			frameContext.motion = motionEstimator_.estimate(vectors.first(
++				std::min<size_t>(vectors.size(), blocks.width * blocks.height *
++									 MotionEstimator::kVectorSize)));
++		}
++		if (recorder_.isOpen())
++			recorder_.write('M', sequence, Decisions()
++				.add("matrix", frameContext.motion->matrix)
++				.add("confidence", frameContext.motion->confidence).str());
++	}
+ 	Ipe170Params params(buffers_.at(bufferId).planes()[0], ipeAll_);
+ 	ipeAll_ = false;
+ 
+diff --git a/src/libcamera/pipeline/camss/camss.cpp b/src/libcamera/pipeline/camss/camss.cpp
+index 9c3cfcd..211e31d 100644
+--- a/src/libcamera/pipeline/camss/camss.cpp
++++ b/src/libcamera/pipeline/camss/camss.cpp
+@@ -54,6 +54,7 @@
+ #include "libcamera/internal/v4l2_videodevice.h"
+ 
+ #include "frame_flash.h"
++#include "motion_search.h"
+ #include "still_processor.h"
+ 
+ namespace libcamera {
+@@ -219,6 +220,8 @@ public:
+ 	void rawFrameReady(FrameBuffer *buffer);
+ 	void releaseRaw(FrameBuffer *buffer);
+ 	int queueStill(Pending *pending, FrameBuffer *output);
++	void motionFound(FrameBuffer *image, FrameBuffer *vectors);
++	void releaseImage(FrameBuffer *image);
+ 	void stillDone(unsigned int id, FrameBuffer *output, FrameMetadata::Status status);
+ 	void stillDeveloped(unsigned int id, unsigned int index, FrameBuffer *image);
+ 	void setLensControls(const ControlList &controls);
+@@ -261,6 +264,9 @@ public:
+ 	ipa::vfe170::StreamUse use_ = ipa::vfe170::StreamUsePreview;
+ 	/* The IPE makes the processed images out of the ones of the ISP */
+ 	bool ipeActive_ = false;
++	/* It gets the motion between them */
++	bool motionActive_ = false;
++	bool motionStarted_ = false;
+ 
+ 	std::vector<std::unique_ptr<FrameBuffer>> paramsBuffers_;
+ 	std::vector<std::unique_ptr<FrameBuffer>> statsBuffers_;
+@@ -334,9 +340,18 @@ private:
+ 		FrameBuffer *image;
+ 		Request *request;
+ 	};
++	void startIpe(FrameBuffer *image, Request *request, uint32_t sequence);
+ 	void countIpeErrors(bool error);
+ 	void failImage(Pending *pending);
+ 	std::map<uint32_t, IpeJob> ipeJobs_;
++	/* Images whose motion is to come, and the parameters buffers for them */
++	std::map<FrameBuffer *, FrameBuffer *> motionJobs_;
++	/* The vectors in use, by the parameters buffer */
++	std::map<uint32_t, FrameBuffer *> vectorsInUse_;
++	/* An image is missing in the temporal filter, the next motion does not apply */
++	bool motionLost_ = false;
++	/* The devices that work with an image of the ISP */
++	std::map<FrameBuffer *, unsigned int> imageUses_;
+ 
+ 	/* A photo that waits for its raw images */
+ 	struct Still {
+@@ -419,6 +434,8 @@ public:
+ 	std::unique_ptr<V4L2VideoDevice> ipeInput_;
+ 	std::unique_ptr<V4L2VideoDevice> ipeOutput_;
+ 	std::unique_ptr<V4L2VideoDevice> ipeParams_;
++	/* Not set without the LRME */
++	std::unique_ptr<MotionSearch> motionSearch_;
+ 	/* Not set without the BPS or a second context of the IPE */
+ 	std::unique_ptr<StillProcessor> stillProcessor_;
+ 	/* Images since the last good one, kMaxIpeErrors when it does not start at all */
+@@ -458,6 +475,7 @@ private:
+ 
+ 	void bpsParamsNeeded(unsigned int still, unsigned int index, uint32_t bufferId);
+ 	void stillParamsNeeded(unsigned int still, unsigned int pass, uint32_t bufferId);
++	void motionFound(FrameBuffer *image, FrameBuffer *vectors);
+ 	void stillDeveloped(unsigned int still, unsigned int index, FrameBuffer *image);
+ 	void rawDone(FrameBuffer *buffer);
+ 	void photoDone(unsigned int still, FrameBuffer *output, FrameMetadata::Status status);
+@@ -815,6 +833,10 @@ void CamssCameraData::start()
+ 	rawImagesReady_.clear();
+ 	stills_.clear();
+ 	ipeJobs_.clear();
++	motionJobs_.clear();
++	vectorsInUse_.clear();
++	imageUses_.clear();
++	motionLost_ = false;
+ 	ipeStopped_ = false;
+ 	delayedControls_->reset();
+ 	/* The parameters for the first frame */
+@@ -1140,6 +1162,7 @@ void CamssCameraData::countIpeErrors(bool error)
+ 	if (ipeStopped_)
+ 		return;
+ 
++	motionLost_ = motionLost_ || error;
+ 	if (!error)
+ 		errors = 0;
+ 	else if (errors < kMaxIpeErrors && ++errors == kMaxIpeErrors)
+@@ -1218,11 +1241,7 @@ void CamssCameraData::processFrames()
+ 			continue;
+ 		}
+ 
+-		FrameBuffer *params = freeIpeParams_.front();
+-		freeIpeParams_.pop();
+-		ipeJobs_[params->cookie()] = { image, pending.request };
+-		ipa_->computeIpeParams(*pending.sequence, params->cookie(),
+-				       delayedControls_->get(*pending.sequence));
++		startIpe(image, pending.request, *pending.sequence);
+ 	}
+ 
+ 	/* The raw image of the last frame may still be to come */
+@@ -1235,8 +1254,58 @@ void CamssCameraData::processFrames()
+ 		completeRequests();
+ }
+ 
++/* The parameters come first, for them the motion since the image before */
++void CamssCameraData::startIpe(FrameBuffer *image, Request *request, uint32_t sequence)
++{
++	FrameBuffer *params = freeIpeParams_.front();
++	freeIpeParams_.pop();
++	ipeJobs_[params->cookie()] = { image, request };
++
++	imageUses_[image] = 1;
++	if (motionStarted_ && pipe()->motionSearch_->process(image)) {
++		imageUses_[image]++;
++		motionJobs_[image] = params;
++		return;
++	}
++
++	ipa_->computeIpeParams(sequence, params->cookie(), 0, delayedControls_->get(sequence));
++}
++
++void CamssCameraData::motionFound(FrameBuffer *image, FrameBuffer *vectors)
++{
++	const auto job = motionJobs_.extract(image);
++	if (!running_ || job.empty())
++		return;
++
++	/* The search compares with an image the filter does not know */
++	if (std::exchange(motionLost_, false) && vectors)
++		pipe()->motionSearch_->releaseVectors(std::exchange(vectors, nullptr));
++
++	const uint32_t params = job.mapped()->cookie();
++	const uint32_t sequence = image->metadata().sequence;
++	if (vectors)
++		vectorsInUse_[params] = vectors;
++	ipa_->computeIpeParams(sequence, params, vectors ? vectors->cookie() : 0,
++			       delayedControls_->get(sequence));
++}
++
++/* The ISP may write into an image again when nobody needs it any more */
++void CamssCameraData::releaseImage(FrameBuffer *image)
++{
++	const auto uses = imageUses_.find(image);
++	if (!running_ || uses == imageUses_.end() || --uses->second)
++		return;
++
++	imageUses_.erase(uses);
++	pipe()->image_->queueBuffer(image);
++}
++
+ void CamssCameraData::ipeParamsComputed(uint32_t bufferId, uint32_t bytesused)
+ {
++	const auto vectors = vectorsInUse_.extract(bufferId);
++	if (running_ && !vectors.empty())
++		pipe()->motionSearch_->releaseVectors(vectors.mapped());
++
+ 	const auto job = ipeJobs_.extract(bufferId);
+ 	if (!running_ || job.empty())
+ 		return;
+@@ -1262,7 +1331,7 @@ void CamssCameraData::ipeParamsComputed(uint32_t bufferId, uint32_t bytesused)
+ 	ipeStopped_ = true;
+ 	if (!taken) {
+ 		pipe()->ipeErrors_ = kMaxIpeErrors;
+-		pipe()->image_->queueBuffer(image);
++		releaseImage(image);
+ 	}
+ 	failImage(pending);
+ 	completeRequests();
+@@ -1270,8 +1339,8 @@ void CamssCameraData::ipeParamsComputed(uint32_t bufferId, uint32_t bytesused)
+ 
+ void CamssCameraData::ipeInputReady(FrameBuffer *buffer)
+ {
+-	if (running_ && buffer->metadata().status != FrameMetadata::FrameCancelled)
+-		pipe()->image_->queueBuffer(buffer);
++	if (buffer->metadata().status != FrameMetadata::FrameCancelled)
++		releaseImage(buffer);
+ }
+ 
+ void CamssCameraData::ipeParamsReady(FrameBuffer *buffer)
+@@ -2065,11 +2134,15 @@ int PipelineHandlerCamss::configureImages(CamssCameraData *data, bool useIpe)
+ 	}
+ 
+ 	bool rawPhase = false;
+-	ret = data->ipa_->configure(configInfo, &data->ipaControls_, &rawPhase);
++	bool motion = false;
++	ret = data->ipa_->configure(configInfo, &data->ipaControls_, &rawPhase, &motion);
+ 	if (ret) {
+ 		LOG(Camss, Error) << "Failed to configure the IPA";
+ 		return ret;
+ 	}
++	data->motionActive_ = data->ipeActive_ && motion && motionSearch_ &&
++			      motionSearch_->configure(ipeInput, utils::alignUp(ipeInput.width * 2,
++										kIpeStrideAlignment));
+ 	if (rawPhase && setupRawPhase(mode, configInfo.rawStride))
+ 		data->phaseVideo_ = raw_.get();
+ 
+@@ -2137,6 +2210,8 @@ int PipelineHandlerCamss::allocateBuffers(CamssCameraData &data)
+ 	std::vector<const std::vector<std::unique_ptr<FrameBuffer>> *> all{
+ 		&data.paramsBuffers_, &data.statsBuffers_, &data.phaseBuffers_, &data.ipeParamsBuffers_
+ 	};
++	if (data.motionStarted_)
++		all.push_back(&motionSearch_->vectors());
+ 	if (data.stillStarted_) {
+ 		all.push_back(&stillProcessor_->bpsParams());
+ 		all.push_back(&stillProcessor_->ipeParams());
+@@ -2186,6 +2261,9 @@ void PipelineHandlerCamss::freeBuffers(CamssCameraData &data)
+ 		LOG(Camss, Error) << "Failed to release the phase buffers";
+ 	if (data.stillReady_ && data.phaseVideo_ != raw_.get() && raw_->releaseBuffers())
+ 		LOG(Camss, Error) << "Failed to release the raw buffers";
++	if (data.motionStarted_)
++		motionSearch_->release();
++	data.motionStarted_ = false;
+ 	if (data.stillStarted_)
+ 		stillProcessor_->release();
+ 	data.stillStarted_ = false;
+@@ -2242,14 +2320,16 @@ int PipelineHandlerCamss::startStreams(Camera *camera, const ControlList *contro
+ 	const unsigned int imageCount = data->videoActive_
+ 						? data->videoStream_.configuration().bufferCount
+ 						: kMinBufferCount;
+-	int ret = data->ipeActive_ ? image_->allocateBuffers(kIpeBufferCount, &data->ispImages_)
++	/* The search for the motion keeps one image */
++	const unsigned int ispImageCount = kIpeBufferCount + data->motionActive_;
++	int ret = data->ipeActive_ ? image_->allocateBuffers(ispImageCount, &data->ispImages_)
+ 				   : image_->importBuffers(imageCount);
+ 	if (ret < 0)
+ 		return ret;
+ 	cleanup += [&]() { releaseImages(*data); };
+ 
+ 	if (data->ipeActive_) {
+-		ret = ipeInput_->importBuffers(kIpeBufferCount);
++		ret = ipeInput_->importBuffers(ispImageCount);
+ 		if (ret >= 0)
+ 			ret = ipeOutput_->importBuffers(imageCount);
+ 		if (ret < 0)
+@@ -2268,6 +2348,8 @@ int PipelineHandlerCamss::startStreams(Camera *camera, const ControlList *contro
+ 			      !stillProcessor_->allocate(kRawBufferCount,
+ 							 data->stillStream_.configuration().bufferCount);
+ 
++	data->motionStarted_ = data->motionActive_ && !motionSearch_->allocate(ispImageCount);
++
+ 	cleanup += [&]() { freeBuffers(*data); };
+ 	ret = allocateBuffers(*data);
+ 	if (ret)
+@@ -2315,6 +2397,8 @@ int PipelineHandlerCamss::startStreams(Camera *camera, const ControlList *contro
+ 			for (V4L2VideoDevice *node : ipeNodes())
+ 				node->streamOff();
+ 		}
++		if (data->motionStarted_)
++			motionSearch_->stop();
+ 		if (data->stillStarted_)
+ 			stillProcessor_->stop();
+ 	};
+@@ -2333,6 +2417,11 @@ int PipelineHandlerCamss::startStreams(Camera *camera, const ControlList *contro
+ 		}
+ 	}
+ 
++	if (data->motionStarted_ && motionSearch_->start()) {
++		LOG(Camss, Error) << "Failed to start the search for the motion";
++		motionSearch_->release();
++		data->motionStarted_ = false;
++	}
+ 	if (data->stillStarted_ && stillProcessor_->start()) {
+ 		LOG(Camss, Error) << "Failed to start the devices for photos";
+ 		stillProcessor_->release();
+@@ -2420,6 +2509,8 @@ void PipelineHandlerCamss::stopDevice(Camera *camera)
+ 		for (V4L2VideoDevice *node : ipeNodes())
+ 			node->streamOff();
+ 	}
++	if (data->motionStarted_)
++		motionSearch_->stop();
+ 	if (data->stillStarted_)
+ 		stillProcessor_->stop();
+ 
+@@ -2552,6 +2643,12 @@ void PipelineHandlerCamss::stillParamsNeeded(unsigned int still, unsigned int pa
+ 		cameraData(activeCamera_)->ipa_->computeStillParams(still, pass, bufferId);
+ }
+ 
++void PipelineHandlerCamss::motionFound(FrameBuffer *image, FrameBuffer *vectors)
++{
++	if (activeCamera_)
++		cameraData(activeCamera_)->motionFound(image, vectors);
++}
++
+ void PipelineHandlerCamss::stillDeveloped(unsigned int still, unsigned int index,
+ 					  FrameBuffer *image)
+ {
+@@ -2694,6 +2791,12 @@ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
+ 	if (!matchIpe(enumerator))
+ 		LOG(Camss, Info) << "No image processing engine, the ISP makes the images alone";
+ 
++	motionSearch_ = MotionSearch::create(this, enumerator);
++	if (motionSearch_) {
++		motionSearch_->found.connect(this, &PipelineHandlerCamss::motionFound);
++		motionSearch_->imageDone.connect(this, &PipelineHandlerCamss::ipeInputReady);
++	}
++
+ 	stillProcessor_ = StillProcessor::create(this, enumerator);
+ 	if (stillProcessor_) {
+ 		stillProcessor_->bpsParamsNeeded.connect(this, &PipelineHandlerCamss::bpsParamsNeeded);
+diff --git a/src/libcamera/pipeline/camss/meson.build b/src/libcamera/pipeline/camss/meson.build
+index 58bc9db..04e8e37 100644
+--- a/src/libcamera/pipeline/camss/meson.build
++++ b/src/libcamera/pipeline/camss/meson.build
+@@ -3,5 +3,6 @@
+ libcamera_internal_sources += files([
+     'camss.cpp',
+     'frame_flash.cpp',
++    'motion_search.cpp',
+     'still_processor.cpp',
+ ])
+diff --git a/src/libcamera/pipeline/camss/motion_search.cpp b/src/libcamera/pipeline/camss/motion_search.cpp
+new file mode 100644
+index 0000000..259772d
+--- /dev/null
++++ b/src/libcamera/pipeline/camss/motion_search.cpp
+@@ -0,0 +1,167 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Motion vectors between the images for the IPE, by the LRME of the SDM845
++ *
++ * The temporal filter of the IPE mixes an image with the result of the one before.
++ * The motion tells where to find the same content there. The driver keeps the image
++ * for the comparison with the next one.
++ */
++
++#include "motion_search.h"
++
++#include <linux/videodev2.h>
++
++#include <libcamera/base/log.h>
++
++#include "libcamera/internal/device_enumerator.h"
++#include "libcamera/internal/framebuffer.h"
++#include "libcamera/internal/media_device.h"
++#include "libcamera/internal/pipeline_handler.h"
++
++#include "still_processor.h"
++
++namespace libcamera {
++
++LOG_DECLARE_CATEGORY(Camss)
++
++namespace {
++
++constexpr unsigned int kVectorCount = 4;
++
++} /* namespace */
++
++MotionSearch::MotionSearch(std::shared_ptr<MediaDevice> media)
++	: media_(std::move(media))
++{
++}
++
++MotionSearch::~MotionSearch() = default;
++
++/* Null without the device */
++std::unique_ptr<MotionSearch> MotionSearch::create(PipelineHandler *pipe,
++						   DeviceEnumerator *enumerator)
++{
++	DeviceMatch match("qcom-lrme");
++	match.add("qcom-lrme-input");
++	match.add("qcom-lrme-output");
++
++	std::shared_ptr<MediaDevice> media = pipe->acquireMediaDevice(enumerator, match);
++	if (!media)
++		return nullptr;
++
++	std::unique_ptr<MotionSearch> search(new MotionSearch(std::move(media)));
++	return search->open() ? std::move(search) : nullptr;
++}
++
++bool MotionSearch::open()
++{
++	input_ = V4L2VideoDevice::fromEntityName(media_.get(), "qcom-lrme-input");
++	output_ = V4L2VideoDevice::fromEntityName(media_.get(), "qcom-lrme-output");
++	if (!input_ || !output_ || input_->open() < 0 || output_->open() < 0)
++		return false;
++
++	input_->bufferReady.connect(this, &MotionSearch::inputReady);
++	output_->bufferReady.connect(this, &MotionSearch::outputReady);
++
++	return true;
++}
++
++/* The images are the ones for the IPE. The size of the vectors follows from them. */
++bool MotionSearch::configure(const Size &size, unsigned int stride)
++{
++	return !setVideoFormat(input_.get(), V4L2PixelFormat(V4L2_PIX_FMT_QCOM_P010_DS), size,
++			       stride);
++}
++
++int MotionSearch::allocate(unsigned int imageCount)
++{
++	int ret = input_->importBuffers(imageCount);
++	if (ret >= 0)
++		ret = output_->allocateBuffers(kVectorCount, &buffers_);
++	if (ret < 0) {
++		release();
++		return ret;
++	}
++
++	for (const auto &buffer : buffers_)
++		free_.push(buffer.get());
++
++	return 0;
++}
++
++int MotionSearch::start()
++{
++	images_.clear();
++	running_ = true;
++
++	int ret = output_->streamOn();
++	if (!ret)
++		ret = input_->streamOn();
++	if (ret)
++		stop();
++
++	return ret;
++}
++
++void MotionSearch::stop()
++{
++	running_ = false;
++	input_->streamOff();
++	output_->streamOff();
++}
++
++void MotionSearch::release()
++{
++	free_ = {};
++	buffers_.clear();
++	input_->releaseBuffers();
++	output_->releaseBuffers();
++}
++
++bool MotionSearch::process(FrameBuffer *image)
++{
++	if (!running_ || free_.empty())
++		return false;
++
++	/* The search begins when it has got both. What is left behind does no harm then. */
++	if (output_->queueBuffer(free_.front()) || input_->queueBuffer(image)) {
++		LOG(Camss, Error) << "No motion vectors any more";
++		running_ = false;
++		return false;
++	}
++
++	free_.pop();
++	images_.push_back(image);
++	return true;
++}
++
++void MotionSearch::releaseVectors(FrameBuffer *vectors)
++{
++	free_.push(vectors);
++}
++
++void MotionSearch::inputReady(FrameBuffer *buffer)
++{
++	if (buffer->metadata().status != FrameMetadata::FrameCancelled)
++		imageDone.emit(buffer);
++}
++
++void MotionSearch::outputReady(FrameBuffer *buffer)
++{
++	const FrameMetadata &metadata = buffer->metadata();
++
++	if (metadata.status == FrameMetadata::FrameCancelled || images_.empty())
++		return;
++
++	FrameBuffer *image = images_.front();
++	images_.pop_front();
++	if (metadata.status == FrameMetadata::FrameSuccess && metadata.planes()[0].bytesused) {
++		found.emit(image, buffer);
++		return;
++	}
++
++	releaseVectors(buffer);
++	found.emit(image, nullptr);
++}
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/pipeline/camss/motion_search.h b/src/libcamera/pipeline/camss/motion_search.h
+new file mode 100644
+index 0000000..0dd8d69
+--- /dev/null
++++ b/src/libcamera/pipeline/camss/motion_search.h
+@@ -0,0 +1,70 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Motion vectors between the images for the IPE, by the LRME of the SDM845
++ */
++
++#pragma once
++
++#include <deque>
++#include <memory>
++#include <queue>
++#include <vector>
++
++#include <libcamera/base/object.h>
++#include <libcamera/base/signal.h>
++
++#include <libcamera/framebuffer.h>
++#include <libcamera/geometry.h>
++
++#include "libcamera/internal/v4l2_videodevice.h"
++
++namespace libcamera {
++
++class DeviceEnumerator;
++class MediaDevice;
++class PipelineHandler;
++
++class MotionSearch : public Object
++{
++public:
++	static std::unique_ptr<MotionSearch> create(PipelineHandler *pipe,
++						    DeviceEnumerator *enumerator);
++	~MotionSearch();
++
++	bool configure(const Size &size, unsigned int stride);
++
++	int allocate(unsigned int imageCount);
++	int start();
++	void stop();
++	void release();
++
++	/* The vectors for the IPA */
++	const std::vector<std::unique_ptr<FrameBuffer>> &vectors() const { return buffers_; }
++
++	/* Compare an image with the one before, false when there is no use in trying */
++	bool process(FrameBuffer *image);
++	void releaseVectors(FrameBuffer *vectors);
++
++	/* The image and its vectors, null when the motion is not known */
++	Signal<FrameBuffer *, FrameBuffer *> found;
++	/* The device has done with the image, which is after the one behind it */
++	Signal<FrameBuffer *> imageDone;
++
++private:
++	explicit MotionSearch(std::shared_ptr<MediaDevice> media);
++	bool open();
++
++	void inputReady(FrameBuffer *buffer);
++	void outputReady(FrameBuffer *buffer);
++
++	std::shared_ptr<MediaDevice> media_;
++	std::unique_ptr<V4L2VideoDevice> input_;
++	std::unique_ptr<V4L2VideoDevice> output_;
++	std::vector<std::unique_ptr<FrameBuffer>> buffers_;
++	std::queue<FrameBuffer *> free_;
++	/* The images whose vectors are to come */
++	std::deque<FrameBuffer *> images_;
++	bool running_ = false;
++};
++
++} /* namespace libcamera */
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index 8073278..a5656f6 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -115,8 +115,8 @@ public:
+ 			config.ipeInput = config.ipeCrop = config.ipeOutput = size;
+ 			config.still = { size, size, size, false, false };
+ 		}
+-		bool rawPhase;
+-		return ipa_->configure(config, &controls, &rawPhase);
++		bool rawPhase, motion;
++		return ipa_->configure(config, &controls, &rawPhase, &motion);
+ 	}
+ 
+ 	int start(const libcamera::ControlList &request = {})
+@@ -151,7 +151,7 @@ public:
+ 	/* The parameters of the IPE for the image of the last frame */
+ 	const Blocks &image()
+ 	{
+-		ipa_->computeIpeParams(frame - 1, kIpeId, sensor_);
++		ipa_->computeIpeParams(frame - 1, kIpeId, 0, sensor_);
+ 		return ipeBlocks_;
+ 	}
+ 

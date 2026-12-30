@@ -1,13 +1,15 @@
 /*
- * lisbonfpc: fingerprint sensor of the Motorola Moto G60s (lisbon)
+ * lisbonfpc: fingerprint sensors behind the TEE of a phone
  *
- * The sensor sits behind the TEE of the phone: enrollment, matching and template storage happen in the secure
- * world, reached through the vendor fingerprint HAL. A local service (lisbon-fpc-bridge) talks to that HAL and
- * offers a small socket protocol; this driver is its client and makes the sensor an ordinary match-on-chip
- * device with storage for libfprint/fprintd. No image ever reaches this driver.
+ * Enrollment, matching and template storage happen in the secure world. A local service talks to it and offers a
+ * small socket protocol; this driver is its client and makes the sensor an ordinary match-on-chip device with
+ * storage for libfprint/fprintd. No image ever reaches this driver. The devices and their services:
  *
- * The device appears when the environment variable LISBON_FPC_BRIDGE names the socket of the bridge (set for
- * fprintd by a systemd drop-in) and the bridge answers. Protocol (one ASCII message per SOCK_SEQPACKET packet):
+ *   Motorola Moto G60s (lisbon), LISBON_FPC_BRIDGE: lisbon-fpc-bridge, through the vendor fingerprint HAL
+ *   OnePlus 6 (enchilada), GF5288_TEE_SOCKET: gf5288d, through the QSEECOM TEE driver of the kernel
+ *
+ * A device appears when its environment variable names the socket of the service (set for fprintd by a systemd
+ * drop-in) and the service answers. Protocol (one ASCII message per SOCK_SEQPACKET packet):
  *   HELLO -> OK 1 <stages>          ENROLL -> STAGE <remaining>... then OK <finger id>
  *   IDENTIFY -> OK <finger id>|OK 0 LIST -> OK <finger id>...     DELETE <finger id>|DELETE 0 -> OK
  *   CANCEL (ends a running ENROLL/IDENTIFY with ERR canceled)     errors: ERR <reason>
@@ -54,8 +56,19 @@ struct _FpiDeviceLisbonFpc
 G_DECLARE_FINAL_TYPE (FpiDeviceLisbonFpc, fpi_device_lisbonfpc, FPI, DEVICE_LISBONFPC, FpDevice)
 G_DEFINE_TYPE (FpiDeviceLisbonFpc, fpi_device_lisbonfpc, FP_TYPE_DEVICE)
 
+/* The device ID is part of the path under which fprintd keeps the prints. */
+static const struct
+{
+  const gchar *device_id;
+  const gchar *name;    /* NULL: name of the class */
+} models[] = {
+  { "lisbon-fpc-tee", NULL },
+  { "oneplus6-gf5288-tee", "OnePlus 6 Goodix GF5288 sensor (TEE)" },
+};
+
 static const FpIdEntry id_table[] = {
   { .virtual_envvar = "LISBON_FPC_BRIDGE", .driver_data = 0 },
+  { .virtual_envvar = "GF5288_TEE_SOCKET", .driver_data = 1 },
   { .virtual_envvar = NULL }
 };
 
@@ -135,6 +148,8 @@ lisbonfpc_error (const gchar *reason)
     return fpi_device_error_new (FP_DEVICE_ERROR_BUSY);
   if (g_str_equal (reason, "nospace"))
     return fpi_device_error_new (FP_DEVICE_ERROR_DATA_FULL);
+  if (g_str_equal (reason, "duplicate"))
+    return fpi_device_error_new (FP_DEVICE_ERROR_DATA_DUPLICATE);
   if (g_str_equal (reason, "unavailable"))
     return fpi_device_error_new_msg (FP_DEVICE_ERROR_REMOVED, "Fingerprint HAL not available");
   return fpi_device_error_new_msg (FP_DEVICE_ERROR_GENERAL, "Fingerprint HAL: %s", reason);
@@ -478,6 +493,7 @@ lisbonfpc_probe (FpDevice *device)
 {
   GError *error = NULL;
   gint stages = 0;
+  guint64 model = fpi_device_get_driver_data (device);
   int fd = lisbonfpc_connect (device, &error);
 
   if (fd >= 0)
@@ -487,7 +503,7 @@ lisbonfpc_probe (FpDevice *device)
     }
   if (!error)
     fpi_device_set_nr_enroll_stages (device, stages);
-  fpi_device_probe_complete (device, "lisbon-fpc-tee", NULL, error);
+  fpi_device_probe_complete (device, models[model].device_id, models[model].name, error);
 }
 
 static void

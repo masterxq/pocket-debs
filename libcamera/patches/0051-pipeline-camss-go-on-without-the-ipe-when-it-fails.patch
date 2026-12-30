@@ -1,0 +1,314 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 10:00:00 +0100
+Subject: [PATCH] pipeline: camss: Go on without the IPE when it fails
+Description:
+ The driver starts the firmware of the IPE again after a failure, and gives up when
+ that does not help. A start of the camera failed then until the next
+ configuration. Do it once more in that case, with the images of the ISP alone. The
+ buffers for the application stay the same.
+ .
+ In a running stream all images fail then. Remember this for the next start, also
+ when the driver itself does not notice. When the IPE refuses a buffer, end
+ the requests with an error and give the image back to the ISP: up to now the ISP
+ ran out of buffers, and the application took the request for cancelled, so
+ that the stream stood still.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/src/libcamera/pipeline/camss/camss.cpp b/src/libcamera/pipeline/camss/camss.cpp
+index 61d74cc..3a4069d 100644
+--- a/src/libcamera/pipeline/camss/camss.cpp
++++ b/src/libcamera/pipeline/camss/camss.cpp
+@@ -13,6 +13,7 @@
+ #include <optional>
+ #include <queue>
+ #include <set>
++#include <string.h>
+ #include <string>
+ #include <vector>
+ 
+@@ -81,6 +82,9 @@ constexpr unsigned int kMaxDownscale = 8;
+ /* GPUs and displays want this */
+ constexpr unsigned int kStrideAlignment = 64;
+ 
++/* So many images in a row without a good one and the IPE is not used any more */
++constexpr unsigned int kMaxIpeErrors = 10;
++
+ /* The ISP rounds up to this itself, the IPE takes any multiple of 64 bytes */
+ constexpr unsigned int kIpeStrideAlignment = 128;
+ constexpr Size kMinSize{ 64, 64 };
+@@ -209,6 +213,10 @@ public:
+ 	const SensorMode *mode_ = nullptr;
+ 	utils::Duration lineDuration_;
+ 	Rectangle scalerCrop_;
++	/* What configureImages() needs */
++	std::optional<StreamConfiguration> videoConfig_;
++	std::optional<StreamConfiguration> rawConfig_;
++	ipa::vfe170::StreamUse use_ = ipa::vfe170::StreamUsePreview;
+ 	/* The IPE makes the processed images out of the ones of the ISP */
+ 	bool ipeActive_ = false;
+ 
+@@ -269,7 +277,11 @@ private:
+ 		FrameBuffer *image;
+ 		Request *request;
+ 	};
++	void countIpeErrors(bool error);
++	void failImage(Pending *pending);
+ 	std::map<uint32_t, IpeJob> ipeJobs_;
++	/* The IPE did not take a buffer, the images of this session fail from there on */
++	bool ipeStopped_ = false;
+ };
+ 
+ class CamssCameraConfiguration : public CameraConfiguration
+@@ -323,6 +335,8 @@ public:
+ 	std::unique_ptr<V4L2VideoDevice> ipeInput_;
+ 	std::unique_ptr<V4L2VideoDevice> ipeOutput_;
+ 	std::unique_ptr<V4L2VideoDevice> ipeParams_;
++	/* Images since the last good one, kMaxIpeErrors when it does not start at all */
++	unsigned int ipeErrors_ = 0;
+ 
+ private:
+ 	CamssCameraData *cameraData(Camera *camera)
+@@ -341,6 +355,8 @@ private:
+ 			   const Size &size, unsigned int stride);
+ 	int setScaling(const CamssCameraData::Scaling &scaling);
+ 	bool setupIpe(const Size &input, const StreamConfiguration &output);
++	int configureImages(CamssCameraData *data, bool useIpe);
++	int startStreams(Camera *camera, const ControlList *controls);
+ 	int createCamera(MediaEntity *sensor);
+ 	int allocateBuffers(CamssCameraData &data);
+ 	void freeBuffers(CamssCameraData &data);
+@@ -603,6 +619,7 @@ void CamssCameraData::start()
+ 	phaseInUse_.clear();
+ 	ispImagesReady_.clear();
+ 	ipeJobs_.clear();
++	ipeStopped_ = false;
+ 	delayedControls_->reset();
+ 	/* The parameters for the first frame */
+ 	paramsInFlight_ = true;
+@@ -836,6 +853,8 @@ void CamssCameraData::imageReady(FrameBuffer *buffer)
+ 
+ 	if (metadata.status == FrameMetadata::FrameCancelled)
+ 		pending->cancelled = true;
++	else if (ipeActive_ && buffer == image)
++		countIpeErrors(metadata.status == FrameMetadata::FrameError);
+ 	/* With both images the processed one tells which frame it is */
+ 	if (buffer == image && !ipeActive_)
+ 		pending->sequence = metadata.sequence;
+@@ -853,6 +872,38 @@ void CamssCameraData::imageReady(FrameBuffer *buffer)
+ 		processFrames();
+ }
+ 
++/*
++ * The driver starts the firmware again after a failure and goes on with the next
++ * image. When it has given up, all of them fail. The stream cannot go on without the
++ * IPE, but the next one does.
++ */
++void CamssCameraData::countIpeErrors(bool error)
++{
++	unsigned int &errors = pipe()->ipeErrors_;
++
++	/* Images from before do not count */
++	if (ipeStopped_)
++		return;
++
++	if (!error)
++		errors = 0;
++	else if (errors < kMaxIpeErrors && ++errors == kMaxIpeErrors)
++		LOG(Camss, Error) << "The IPE fails, the ISP makes the images alone from the next start on";
++}
++
++/*
++ * End an image that is not at the IPE with an error. Applications take a request
++ * with a cancelled buffer for the end of the stream and do not queue it again.
++ */
++void CamssCameraData::failImage(Pending *pending)
++{
++	FrameBuffer *output = pending->request->findBuffer(&videoStream_);
++
++	pending->imageQueued = true;
++	output->_d()->metadata().status = FrameMetadata::FrameError;
++	pipe()->completeBuffer(pending->request, output);
++}
++
+ /*
+  * With the IPE the ISP writes into buffers of its own all the time. An image that
+  * no request waits for goes back at once.
+@@ -875,6 +926,8 @@ void CamssCameraData::ispImageReady(FrameBuffer *buffer)
+ 
+ void CamssCameraData::processFrames()
+ {
++	bool failed = false;
++
+ 	for (Pending &pending : pending_) {
+ 		if (pending.sequence || pending.cancelled ||
+ 		    !pending.request->findBuffer(&videoStream_))
+@@ -892,16 +945,22 @@ void CamssCameraData::processFrames()
+ 			}
+ 		}
+ 
+-		if (ispImagesReady_.empty() || freeIpeParams_.empty())
++		if (ispImagesReady_.empty() || (freeIpeParams_.empty() && !ipeStopped_))
+ 			break;
+ 
+ 		FrameBuffer *image = ispImagesReady_.front();
+ 		ispImagesReady_.pop_front();
+-		FrameBuffer *params = freeIpeParams_.front();
+-		freeIpeParams_.pop();
+-
+ 		pending.sequence = image->metadata().sequence;
+ 		pending.timestamp = image->metadata().timestamp;
++		if (ipeStopped_) {
++			pipe()->image_->queueBuffer(image);
++			failImage(&pending);
++			failed = true;
++			continue;
++		}
++
++		FrameBuffer *params = freeIpeParams_.front();
++		freeIpeParams_.pop();
+ 		ipeJobs_[params->cookie()] = { image, pending.request };
+ 		ipa_->computeIpeParams(*pending.sequence, params->cookie(),
+ 				       delayedControls_->get(*pending.sequence));
+@@ -912,6 +971,9 @@ void CamssCameraData::processFrames()
+ 		pipe()->image_->queueBuffer(ispImagesReady_.front());
+ 		ispImagesReady_.pop_front();
+ 	}
++
++	if (failed)
++		completeRequests();
+ }
+ 
+ void CamssCameraData::ipeParamsComputed(uint32_t bufferId, uint32_t bytesused)
+@@ -930,17 +992,23 @@ void CamssCameraData::ipeParamsComputed(uint32_t bufferId, uint32_t bytesused)
+ 	ASSERT(pending != pending_.end());
+ 
+ 	/* The IPE begins when it has got all three */
+-	if (pipe()->ipeParams_->queueBuffer(params) || pipe()->ipeInput_->queueBuffer(image) ||
+-	    pipe()->ipeOutput_->queueBuffer(output)) {
+-		LOG(Camss, Error) << "Failed to queue an image for the IPE";
+-		pending->cancelled = true;
+-		output->_d()->cancel();
+-		pipe()->completeBuffer(request, output);
+-		completeRequests();
++	const bool taken = !ipeStopped_ && !pipe()->ipeParams_->queueBuffer(params) &&
++			   !pipe()->ipeInput_->queueBuffer(image);
++	if (taken && !pipe()->ipeOutput_->queueBuffer(output)) {
++		pending->imageQueued = true;
+ 		return;
+ 	}
+ 
+-	pending->imageQueued = true;
++	/* What the IPE has got already would go with the wrong image next time */
++	if (!ipeStopped_)
++		LOG(Camss, Error) << "Failed to queue an image for the IPE";
++	ipeStopped_ = true;
++	if (!taken) {
++		pipe()->ipeErrors_ = kMaxIpeErrors;
++		pipe()->image_->queueBuffer(image);
++	}
++	failImage(&*pending);
++	completeRequests();
+ }
+ 
+ void CamssCameraData::ipeInputReady(FrameBuffer *buffer)
+@@ -1417,12 +1485,15 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
+ 		return -EBUSY;
+ 	}
+ 
+-	const StreamConfiguration *video = nullptr;
+-	const StreamConfiguration *raw = nullptr;
++	data->videoConfig_.reset();
++	data->rawConfig_.reset();
+ 	for (const StreamConfiguration &cfg : *config)
+-		(cfg.stream() == &data->rawStream_ ? raw : video) = &cfg;
+-	data->videoActive_ = video;
+-	data->rawActive_ = raw;
++		(cfg.stream() == &data->rawStream_ ? data->rawConfig_ : data->videoConfig_) = cfg;
++	data->videoActive_ = data->videoConfig_.has_value();
++	data->rawActive_ = data->rawConfig_.has_value();
++	data->use_ = config->role_ == StreamRole::StillCapture	   ? ipa::vfe170::StreamUseStill
++		     : config->role_ == StreamRole::VideoRecording ? ipa::vfe170::StreamUseVideo
++								   : ipa::vfe170::StreamUsePreview;
+ 
+ 	int ret = setupLinks(*data);
+ 	if (ret)
+@@ -1440,6 +1511,16 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
+ 	data->mode_ = &mode;
+ 	data->phaseVideo_ = setupPhase(mode) ? phase_.get() : nullptr;
+ 
++	return configureImages(data, true);
++}
++
++/* The way of the images behind the sensor, and the IPA for it */
++int PipelineHandlerCamss::configureImages(CamssCameraData *data, bool useIpe)
++{
++	const CamssCameraData::SensorMode &mode = *data->mode_;
++	const std::optional<StreamConfiguration> &video = data->videoConfig_;
++	const std::optional<StreamConfiguration> &raw = data->rawConfig_;
++
+ 	/* Without a processed stream the ISP still gives the statistics */
+ 	const Size size = video ? video->size : mode.format.size;
+ 	auto scaling = CamssCameraData::scaling(mode.format.size, size);
+@@ -1452,16 +1533,14 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
+ 	data->properties_.set(properties::ScalerCropMaximum, mode.crop);
+ 
+ 	ipa::vfe170::IPAConfigInfo configInfo;
+-	configInfo.use = config->role_ == StreamRole::StillCapture     ? ipa::vfe170::StreamUseStill
+-			 : config->role_ == StreamRole::VideoRecording ? ipa::vfe170::StreamUseVideo
+-								       : ipa::vfe170::StreamUsePreview;
++	configInfo.use = data->use_;
+ 
+ 	/* The IPE scales and crops if it takes part, in the same way */
+-	data->ipeActive_ = video && ipeInput_ &&
++	data->ipeActive_ = useIpe && video && ipeInput_ && ipeErrors_ < kMaxIpeErrors &&
+ 			   data->ipa_->usesIpe(configInfo.use, mode.format.size);
+ 	if (data->ipeActive_)
+ 		scaling = CamssCameraData::Scaling{ mode.format.size, Rectangle(mode.format.size) };
+-	ret = setScaling(*scaling);
++	int ret = setScaling(*scaling);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1619,13 +1698,39 @@ void PipelineHandlerCamss::releaseImages(CamssCameraData &data)
+ int PipelineHandlerCamss::start(Camera *camera, const ControlList *controls)
+ {
+ 	CamssCameraData *data = cameraData(camera);
+-	utils::ScopeExitActions cleanup;
+ 
+ 	if (activeCamera_) {
+ 		LOG(Camss, Error) << "Another camera uses the ISP";
+ 		return -EBUSY;
+ 	}
+ 
++	if (!data->ipeActive_)
++		return startStreams(camera, controls);
++
++	/* It may have failed since the configuration, or fail now */
++	int error = 0;
++	if (ipeErrors_ < kMaxIpeErrors) {
++		error = startStreams(camera, controls);
++		if (!error)
++			return 0;
++		LOG(Camss, Warning) << "Failed to start with the IPE: " << strerror(-error);
++	}
++
++	int ret = configureImages(data, false);
++	if (!ret)
++		ret = startStreams(camera, controls);
++	/* So it was the IPE. Somebody else may have it for now. */
++	if (!ret && error && error != -EBUSY)
++		ipeErrors_ = kMaxIpeErrors;
++
++	return ret;
++}
++
++int PipelineHandlerCamss::startStreams(Camera *camera, const ControlList *controls)
++{
++	CamssCameraData *data = cameraData(camera);
++	utils::ScopeExitActions cleanup;
++
+ 	const unsigned int imageCount = data->videoActive_
+ 						? data->videoStream_.configuration().bufferCount
+ 						: kMinBufferCount;
