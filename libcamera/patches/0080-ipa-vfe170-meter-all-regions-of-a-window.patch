@@ -1,0 +1,174 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Meter all regions of a window
+Description:
+ With statistics of which only some columns are taken for the whole image, a
+ small window was metered by a few regions or none at all.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
+index de1d1ca..27753f2 100644
+--- a/src/ipa/vfe170/algorithms/agc.cpp
++++ b/src/ipa/vfe170/algorithms/agc.cpp
+@@ -417,7 +417,7 @@ double Agc::luma(const ExposureModel::Measurement &measurement, double sceneInde
+ 		return whole;
+ 
+ 	const std::optional<double> window =
+-		model_.windowLuma(measurement.regions, window_ ? *window_ : kSpot);
++		model_.windowLuma(measurement.window, window_ ? *window_ : kSpot);
+ 	return window ? whole + (*window - whole) * metering->share : whole;
+ }
+ 
+@@ -871,7 +871,9 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 	bool flashFrame = false;
+ 
+ 	const std::optional<ExposureModel::Measurement> measurement =
+-		grid ? model_.measure(*grid, context.activeState.blackLevel, frameContext.compression)
++		grid ? model_.measure(*grid, context.activeState.blackLevel, frameContext.compression,
++				      windowMetering() ? std::optional(window_ ? *window_ : kSpot)
++						       : std::nullopt)
+ 		     : std::nullopt;
+ 	const double measured = sensor.exposureTime > 0s
+ 					? model_.index(sensor.analogueGain * sensor.digitalGain,
+diff --git a/src/ipa/vfe170/exposure_model.cpp b/src/ipa/vfe170/exposure_model.cpp
+index 6e09d28..009dfab 100644
+--- a/src/ipa/vfe170/exposure_model.cpp
++++ b/src/ipa/vfe170/exposure_model.cpp
+@@ -213,13 +213,16 @@ double ExposureModel::sceneIndex(double index, double mean,
+  * \param[in] stats Statistics, in front of or behind the corrections
+  * \param[in] blackLevel Black level of the sensor, in 14 bit
+  * \param[in] compression Dynamic range compression of the frame
++ * \param[in] window The window to meter ([left, top, right, bottom], parts of
++ * the image), if any
+  *
+  * The compression leaves room above the levels it raises, so that the limits
+  * for bright regions are lower by it.
+  */
+ std::optional<ExposureModel::Measurement>
+ ExposureModel::measure(const struct vfe170_stats_grid &stats, double blackLevel,
+-		       double compression) const
++		       double compression,
++		       const std::optional<std::array<double, 4>> &window) const
+ {
+ 	const struct vfe170_grid &grid = stats.grid;
+ 	const unsigned int count = grid.columns * grid.rows;
+@@ -242,7 +245,7 @@ ExposureModel::measure(const struct vfe170_stats_grid &stats, double blackLevel,
+ 	result.regions.reserve(count);
+ 	std::array<unsigned int, kCells * kCells> regions{};
+ 
+-	auto measureRegion = [&](unsigned int x, unsigned int y, unsigned int cell) {
++	auto measureRegion = [&](unsigned int x, unsigned int y) -> Region {
+ 		const struct vfe170_grid_region &r = stats.region[y * grid.columns + x];
+ 		/* The samples left out are above the limit */
+ 		auto level = [&](unsigned int channel) {
+@@ -257,15 +260,6 @@ ExposureModel::measure(const struct vfe170_stats_grid &stats, double blackLevel,
+ 						     blue * lumaWeights_[2],
+ 					     maxLuma);
+ 
+-		result.cells[cell] += luma;
+-		result.saturated[cell] +=
+-			1.0 - std::min(1.0, (static_cast<double>(r.count[VFE170_GRID_R]) +
+-					     r.count[VFE170_GRID_GR] + r.count[VFE170_GRID_GB] +
+-					     r.count[VFE170_GRID_B]) / (4 * samples));
+-		regions[cell]++;
+-		result.bright += luma >= brightLuma;
+-		result.dark += luma <= kDarkLevel;
+-
+ 		/* The colour only from the samples that are not saturated */
+ 		const double greens = static_cast<double>(r.count[VFE170_GRID_GR]) +
+ 				      r.count[VFE170_GRID_GB];
+@@ -279,19 +273,48 @@ ExposureModel::measure(const struct vfe170_stats_grid &stats, double blackLevel,
+ 			return n ? std::max(r.sum[channel] - black * n, 0.0) * greens / (n * reference)
+ 				 : 0.0;
+ 		};
+-		result.regions.push_back({ luma, colour ? ratio(VFE170_GRID_R) : 0.0,
+-					   colour ? ratio(VFE170_GRID_B) : 0.0, cell,
+-					   (x + 0.5) / grid.columns, (y + 0.5) / grid.rows });
++		return { luma, colour ? ratio(VFE170_GRID_R) : 0.0,
++			 colour ? ratio(VFE170_GRID_B) : 0.0,
++			 y * kCells / grid.rows * kCells + x * kCells / grid.columns,
++			 (x + 0.5) / grid.columns, (y + 0.5) / grid.rows };
++	};
++	auto countLevel = [&](const Region &region) {
++		result.bright += region.luma >= brightLuma;
++		result.dark += region.luma <= kDarkLevel;
+ 	};
+-
+-	std::array<unsigned int, VFE170_GRID_MAX_REGIONS> cellColumns;
+-	for (unsigned int x = 0; x < grid.columns; x += columnStep_)
+-		cellColumns[x] = x * kCells / grid.columns;
+ 
+ 	for (unsigned int y = 0; y < grid.rows; y++) {
+-		const unsigned int cells = y * kCells / grid.rows * kCells;
+-		for (unsigned int x = 0; x < grid.columns; x += columnStep_)
+-			measureRegion(x, y, cells + cellColumns[x]);
++		for (unsigned int x = 0; x < grid.columns; x += columnStep_) {
++			const struct vfe170_grid_region &r = stats.region[y * grid.columns + x];
++			const Region region = measureRegion(x, y);
++
++			result.cells[region.cell] += region.luma;
++			result.saturated[region.cell] +=
++				1.0 - std::min(1.0, (static_cast<double>(r.count[VFE170_GRID_R]) +
++						     r.count[VFE170_GRID_GR] + r.count[VFE170_GRID_GB] +
++						     r.count[VFE170_GRID_B]) / (4 * samples));
++			regions[region.cell]++;
++			countLevel(region);
++			result.regions.push_back(region);
++		}
++	}
++
++	unsigned int counted = result.regions.size();
++	if (window) {
++		auto position = [](double share, unsigned int size) {
++			return static_cast<unsigned int>(std::clamp(share * size, 0.0, size - 1.0));
++		};
++		const auto [left, top, right, bottom] = *window;
++		for (unsigned int y = position(top, grid.rows); y <= position(bottom, grid.rows); y++) {
++			for (unsigned int x = position(left, grid.columns);
++			     x <= position(right, grid.columns); x++) {
++				result.window.push_back(measureRegion(x, y));
++				if (x % columnStep_) {
++					countLevel(result.window.back());
++					counted++;
++				}
++			}
++		}
+ 	}
+ 
+ 	for (unsigned int i = 0; i < result.cells.size(); i++) {
+@@ -301,8 +324,8 @@ ExposureModel::measure(const struct vfe170_stats_grid &stats, double blackLevel,
+ 		}
+ 		result.mean += result.cells[i] / result.cells.size();
+ 	}
+-	result.bright /= result.regions.size();
+-	result.dark /= result.regions.size();
++	result.bright /= counted;
++	result.dark /= counted;
+ 
+ 	return result;
+ }
+diff --git a/src/ipa/vfe170/exposure_model.h b/src/ipa/vfe170/exposure_model.h
+index 6efab80..27a5685 100644
+--- a/src/ipa/vfe170/exposure_model.h
++++ b/src/ipa/vfe170/exposure_model.h
+@@ -67,6 +67,8 @@ public:
+ 		double dark = 0.0;
+ 		double bright = 0.0;
+ 		std::vector<Region> regions;
++		/* All around a window, even the ones the others leave out */
++		std::vector<Region> window;
+ 	};
+ 
+ 	struct HistogramBin {
+@@ -122,7 +124,8 @@ public:
+ 	/* The exposure index of the scene */
+ 	double sceneIndex(double index, double mean, std::optional<double> previous) const;
+ 	std::optional<Measurement> measure(const struct vfe170_stats_grid &stats,
+-					   double blackLevel, double compression) const;
++					   double blackLevel, double compression,
++					   const std::optional<std::array<double, 4>> &window = {}) const;
+ 	double luma(std::span<const Region> regions, const Cells &weights,
+ 		    double sceneIndex, double compression) const;
+ 	std::optional<double> windowLuma(std::span<const Region> regions,

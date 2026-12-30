@@ -1,0 +1,251 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] test: vfe170: Move the scene between images
+Description:
+ Give the preview the vectors of the LRME and a photo images to align, with
+ known motion or none that fits, and take the size of the images for the IPE
+ apart from the one of the raw image.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index 1dd4850..db068d6 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -13,6 +13,7 @@
+ #include <memory>
+ #include <string.h>
+ #include <string>
++#include <unistd.h>
+ #include <vector>
+ 
+ #include <linux/media/qcom/ipe170-config.h>
+@@ -21,6 +22,7 @@
+ 
+ #include <libcamera/base/memfd.h>
+ #include <libcamera/base/shared_fd.h>
++#include <libcamera/base/thread.h>
+ 
+ #include <libcamera/control_ids.h>
+ #include <libcamera/controls.h>
+@@ -31,6 +33,8 @@
+ 
+ #include "libcamera/internal/mapped_framebuffer.h"
+ 
++#include "vfe170/motion.h"
++
+ extern "C" libcamera::IPAInterface *ipaCreate();
+ 
+ class Isp
+@@ -40,6 +44,10 @@ public:
+ 	static constexpr uint32_t kStatsId = 2;
+ 	static constexpr uint32_t kPhaseId = 3;
+ 	static constexpr uint32_t kIpeId = 4;
++	/* The images to align the ones of a photo by, the first one and another one */
++	static constexpr uint32_t kAlignId = 5;
++	/* What the LRME gives */
++	static constexpr uint32_t kMotionId = 7;
+ 	static constexpr unsigned int kDelay = 2;
+ 	/* 14 bit */
+ 	static constexpr double kBlack = 1024.0;
+@@ -79,6 +87,7 @@ public:
+ 		ipa_->ipeParamsComputed.connect(this, &Isp::ipeParamsComputed);
+ 		ipa_->stillParamsComputed.connect(this, &Isp::ipeParamsComputed);
+ 		ipa_->stillPlanned.connect(this, &Isp::stillPlanned);
++		ipa_->stillAligned.connect(this, &Isp::stillAligned);
+ 	}
+ 
+ 	int init()
+@@ -91,6 +100,12 @@ public:
+ 		addBuffer(kPhaseId, 2 * 3240);
+ 		addBuffer(kIpeId, sizeof(struct v4l2_isp_params_buffer) + IPE170_PARAMS_MAX_SIZE);
+ 
++		addBuffer(kMotionId, kMaxVectors * libcamera::ipa::vfe170::MotionEstimator::kVectorSize);
++		if (maxStillImages > 1) {
++			addBuffer(kAlignId, kMaxAlign.width * kMaxAlign.height);
++			addBuffer(kAlignId + 1, kMaxAlign.width * kMaxAlign.height);
++		}
++
+ 		std::vector<IPABuffer> buffers;
+ 		for (const auto &[id, buffer] : buffers_)
+ 			buffers.emplace_back(id, std::vector<FrameBuffer::Plane>{ buffer->planes().begin(),
+@@ -111,13 +126,21 @@ public:
+ 		config.statsBytes = moreStats ? offsetof(struct v4l2_isp_params_buffer, data) +
+ 							VFE170_STATS_MAX_SIZE
+ 					      : 0;
+-		ipeActive = hasIpe && ipa_->usesIpe(use, size);
++		config.rec709 = config.limitedRange = use == libcamera::ipa::vfe170::StreamUseVideo;
++		const libcamera::Size image = imageSize.isNull() ? size : imageSize;
++		ipeActive = hasIpe && ipa_->usesIpe(use, image);
+ 		if (ipeActive) {
+-			config.ipeInput = config.ipeCrop = config.ipeOutput = size;
++			config.ipeInput = config.ipeCrop = config.ipeOutput = image;
++			vectors_.configure(image);
++			reduced_ = vectors_.blocks().isNull() ? libcamera::Size() : reducedSize(image);
+ 			config.still = { size, size, size, false, false, maxStillImages, {}, 0 };
++			if (maxStillImages > 1) {
++				config.still.alignSize = alignSize();
++				config.still.alignStride = alignSize().width;
++			}
+ 		}
+-		bool rawPhase, motion;
+-		return ipa_->configure(config, &controls, &rawPhase, &motion);
++		bool rawPhase;
++		return ipa_->configure(config, &controls, &rawPhase, &motion_);
+ 	}
+ 
+ 	int start(const libcamera::ControlList &request = {})
+@@ -152,7 +175,9 @@ public:
+ 	/* The parameters of the IPE for the image of the last frame */
+ 	const Blocks &image()
+ 	{
+-		ipa_->computeIpeParams(frame - 1, kIpeId, 0, sensor_);
++		if (motion_ && !reduced_.isNull())
++			fillVectors();
++		ipa_->computeIpeParams(frame - 1, kIpeId, motion_ ? kMotionId : 0, sensor_);
+ 		return ipeBlocks_;
+ 	}
+ 
+@@ -168,6 +193,8 @@ public:
+ 			ipa_->addStillFrame(still, frame - 1 - i, sensor_);
+ 		for (unsigned int i = 0; i < images; i++)
+ 			ipa_->computeStillParams(still, StillStepDevelop, i, kIpeId);
++		for (unsigned int i = 0; images > 1 && i < images; i++)
++			align(still, i);
+ 		for (unsigned int i = 0; images > 1 && i < images; i++)
+ 			ipa_->computeStillParams(still, StillStepBlend, i, kIpeId);
+ 		if (images > 1)
+@@ -253,6 +280,23 @@ public:
+ 	bool ipeActive = false;
+ 	/* What the devices can take for a photo */
+ 	unsigned int maxStillImages = 1;
++	/* The size of the images for the IPE, null for the one of the raw image */
++	libcamera::Size imageSize;
++
++	/* The scene has turned around the centre (in radians), and moved in pixels */
++	struct Move {
++		double x = 0.0;
++		double y = 0.0;
++		double angle = 0.0;
++		/* It is another one */
++		bool lost = false;
++	};
++	/* From the first image of a photo to another one, in pixels of the raw one */
++	std::function<Move(unsigned int index)> stillMove = [](unsigned int index) {
++		return Move{ 9.0 * index, -6.0 * index };
++	};
++	/* From an image to the one before */
++	Move move;
+ 	/* A pulse ends early */
+ 	bool flashFails = false;
+ 	/* The most milliamperes the LEDs get */
+@@ -320,6 +364,96 @@ public:
+ 	std::map<uint16_t, std::vector<uint8_t>> blocks;
+ 
+ private:
++	static constexpr libcamera::Size kMaxAlign{ 1552, 1166 };
++	static constexpr unsigned int kMaxVectors = 45 * 45;
++
++	libcamera::Size alignSize() const { return (size_ / 3).alignedUpTo(2, 2); }
++
++	/* Smooth noise seen after stillMove() */
++	void align(uint32_t still, unsigned int index)
++	{
++		static constexpr int kCell = 12;
++		const Move shift = index ? stillMove(index) : Move{};
++		const auto noise = [&](int x, int y) {
++			const uint32_t v = (x * 374761393U + y * 668265263U) ^ (0x5bd1e995U + shift.lost);
++			return static_cast<double>((v ^ (v >> 13)) * 1274126177U >> 24);
++		};
++		const uint32_t id = kAlignId + !!index;
++		const libcamera::Size size = alignSize();
++		const double c = std::cos(shift.angle);
++		const double s = std::sin(shift.angle);
++		uint8_t *image = data(id);
++		for (unsigned int row = 0; row < size.height; row++) {
++			for (unsigned int column = 0; column < size.width; column++) {
++				const double x = column - (size.width - 1) / 2.0 - shift.x / 3;
++				const double y = row - (size.height - 1) / 2.0 - shift.y / 3;
++				/* Far from 0, so that nothing is negative */
++				const double cellX = (c * x + s * y) / kCell + 1000;
++				const double cellY = (c * y - s * x) / kCell + 1000;
++				const int left = cellX;
++				const int top = cellY;
++				const double u = cellX - left;
++				const double v = cellY - top;
++				*image++ = (noise(left, top) * (1 - u) + noise(left + 1, top) * u) * (1 - v) +
++					   (noise(left, top + 1) * (1 - u) + noise(left + 1, top + 1) * u) * v;
++			}
++		}
++
++		aligned_ = false;
++		ipa_->alignStill(still, index, id);
++		/* The result comes from another thread */
++		for (unsigned int i = 0; i < 10000 && !aligned_; i++) {
++			libcamera::Thread::current()->dispatchMessages();
++			usleep(1000);
++		}
++	}
++
++	/* The one the LRME gets, see MotionEstimator::configure() */
++	static libcamera::Size reducedSize(const libcamera::Size &image)
++	{
++		const auto quarter = [](const libcamera::Size &s) {
++			return libcamera::Size((s.width + 7) / 8 * 2, (s.height + 7) / 8 * 2);
++		};
++		const auto distance = [](const libcamera::Size &s) {
++			return s.width > 540 || s.height > 360
++				       ? 1 << 30
++				       : std::abs(static_cast<int>(s.width * s.height) - 240 * 136);
++		};
++		const libcamera::Size larger = quarter(image);
++		const libcamera::Size smaller = quarter(larger);
++		return distance(larger) <= distance(smaller) ? larger : smaller;
++	}
++
++	/* What the LRME finds after move */
++	void fillVectors()
++	{
++		const libcamera::Size &image = imageSize.isNull() ? size_ : imageSize;
++		const double reduction = image.width >= 8 * reduced_.width ? 16 : 4;
++		const libcamera::Size grid = vectors_.blocks();
++		const double c = std::cos(move.angle);
++		const double s = std::sin(move.angle);
++		uint8_t *out = data(kMotionId);
++		for (unsigned int row = 0; row < grid.height; row++) {
++			for (unsigned int column = 0; column < grid.width; column++) {
++				const double x = std::min(column * 12, reduced_.width - 12) + 6 - reduced_.width / 2.0;
++				const double y = std::min(row * 8, reduced_.height - 8) + 4 - reduced_.height / 2.0;
++				double dx = c * x - s * y + move.x / reduction - x;
++				double dy = s * x + c * y + move.y / reduction - y;
++				if (move.lost) {
++					dx = static_cast<int>((column * 37 + row * 59) % 41) - 20;
++					dy = static_cast<int>((column * 53 + row * 29) % 37) - 18;
++				}
++				for (int value : { static_cast<int>(std::lround(dx * 16)),
++						   static_cast<int>(std::lround(dy * 16)), 200 }) {
++					*out++ = value & 0xff;
++					*out++ = value >> 8 & 0xff;
++				}
++			}
++		}
++	}
++
++	void stillAligned([[maybe_unused]] uint32_t id) { aligned_ = true; }
++
+ 	void stillPlanned([[maybe_unused]] uint32_t still, uint32_t frames) { planned_ = frames; }
+ 
+ 	struct Settings {
+@@ -660,6 +794,11 @@ private:
+ 	uint32_t steady_ = 0;
+ 	uint32_t stills_ = 0;
+ 	uint32_t planned_ = 0;
++	bool aligned_ = false;
++	bool motion_ = false;
++	/* For the layout of the vectors only */
++	libcamera::ipa::vfe170::MotionEstimator vectors_;
++	libcamera::Size reduced_;
+ 	/* The frame the light turns on in */
+ 	uint32_t steadyFrom_ = 0;
+ 	/* The light has just been turned off */

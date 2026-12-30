@@ -1,0 +1,1667 @@
+From: pocket-debs
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] pipeline: Add a pipeline handler for the ISP of the Qualcomm camss
+Description:
+ The camera subsystem of the Snapdragon 845 processes the images of one
+ camera at a time on the PIX path of the VFE. Give applications a
+ processed stream in NV12, scaled to the size they ask for, and a raw one
+ beside it, for all modes of the sensor.
+ .
+ Parameters and statistics follow the frames of the ISP and not the
+ requests, so that the regulation goes on while an application has no
+ buffer queued. The phase differences an IMX519 sends with its images go
+ to the autofocus.
+ .
+ Without the nodes for the ISP the simple pipeline handler takes the
+ cameras as before.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/meson.build b/meson.build
+index 8cc49f3..673537f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -215,6 +215,7 @@ wanted_pipelines = get_option('pipelines')
+ arch_arm = ['arm', 'aarch64']
+ arch_x86 = ['x86', 'x86_64']
+ pipelines_support = {
++    'camss':        arch_arm,
+     'imx8-isi':     arch_arm,
+     'ipu3':         arch_x86,
+     'mali-c55':     arch_arm,
+diff --git a/src/libcamera/pipeline/camss/camss.cpp b/src/libcamera/pipeline/camss/camss.cpp
+new file mode 100644
+index 0000000..75a79a6
+--- /dev/null
++++ b/src/libcamera/pipeline/camss/camss.cpp
+@@ -0,0 +1,1618 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Pipeline handler for the Qualcomm Camera Subsystem with the ISP of the VFE
++ */
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <deque>
++#include <map>
++#include <memory>
++#include <optional>
++#include <queue>
++#include <set>
++#include <string>
++#include <vector>
++
++#include <linux/media-bus-format.h>
++#include <linux/v4l2-controls.h>
++#include <linux/videodev2.h>
++
++#include <libcamera/base/log.h>
++#include <libcamera/base/utils.h>
++
++#include <libcamera/camera.h>
++#include <libcamera/color_space.h>
++#include <libcamera/control_ids.h>
++#include <libcamera/controls.h>
++#include <libcamera/formats.h>
++#include <libcamera/geometry.h>
++#include <libcamera/property_ids.h>
++#include <libcamera/request.h>
++#include <libcamera/stream.h>
++
++#include <libcamera/ipa/core_ipa_interface.h>
++#include <libcamera/ipa/vfe170_ipa_interface.h>
++#include <libcamera/ipa/vfe170_ipa_proxy.h>
++
++#include "libcamera/internal/camera.h"
++#include "libcamera/internal/camera_lens.h"
++#include "libcamera/internal/camera_sensor.h"
++#include "libcamera/internal/delayed_controls.h"
++#include "libcamera/internal/device_enumerator.h"
++#include "libcamera/internal/formats.h"
++#include "libcamera/internal/framebuffer.h"
++#include "libcamera/internal/ipa_manager.h"
++#include "libcamera/internal/media_device.h"
++#include "libcamera/internal/pipeline_handler.h"
++#include "libcamera/internal/request.h"
++#include "libcamera/internal/v4l2_subdevice.h"
++#include "libcamera/internal/v4l2_videodevice.h"
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(Camss)
++
++class PipelineHandlerCamss;
++
++namespace {
++
++/* Pads of the entities */
++constexpr unsigned int kCsidPadRaw = 1;
++constexpr unsigned int kCsidPadPhase = 2;
++constexpr unsigned int kCsidPadPix = 4;
++constexpr unsigned int kIspPadSink = 0;
++constexpr unsigned int kIspPadSource = 1;
++constexpr unsigned int kIspPadParams = 2;
++constexpr unsigned int kIspPadStats = 3;
++
++constexpr unsigned int kMinBufferCount = 4;
++constexpr unsigned int kInternalBufferCount = 4;
++constexpr unsigned int kMaxQueuedRequests = 16;
++
++/* The scaler only makes the image smaller, up to this factor */
++constexpr unsigned int kMaxDownscale = 8;
++/* GPUs and displays want this */
++constexpr unsigned int kStrideAlignment = 64;
++constexpr Size kMinSize{ 64, 64 };
++
++/* A mode of the sensor below this frame rate is only taken for its size */
++constexpr double kMinFrameRate = 20.0;
++
++constexpr Size kPreviewSize{ 1920, 1440 };
++constexpr Size kVideoSize{ 1920, 1080 };
++
++/* Results of frames kept for buffers that come later */
++constexpr unsigned int kMaxResults = 16;
++/* Largest distance of the end of a raw image to the one of its statistics */
++constexpr uint64_t kMaxDistanceNs = 10'000'000;
++
++/* Frames from the statistics to the parameters made of them, at best */
++constexpr uint32_t kParamsDelay = 2;
++
++const PixelFormat kProcessedFormat = formats::NV12;
++
++/* The packed raw formats by the media bus format of the sensor */
++const std::map<unsigned int, PixelFormat> kRawFormats{
++	{ MEDIA_BUS_FMT_SRGGB10_1X10, formats::SRGGB10_CSI2P },
++	{ MEDIA_BUS_FMT_SGRBG10_1X10, formats::SGRBG10_CSI2P },
++	{ MEDIA_BUS_FMT_SGBRG10_1X10, formats::SGBRG10_CSI2P },
++	{ MEDIA_BUS_FMT_SBGGR10_1X10, formats::SBGGR10_CSI2P },
++};
++
++/*
++ * The sensors that send phase differences next to the image, in a format the
++ * IPA knows, and the number of lines
++ */
++const std::map<std::string, unsigned int> kPhaseLines{
++	{ "imx519", 2 },
++};
++
++bool isRaw(const PixelFormat &format)
++{
++	return PixelFormatInfo::info(format).colourEncoding ==
++	       PixelFormatInfo::ColourEncodingRAW;
++}
++
++} /* namespace */
++
++class CamssCameraData : public Camera::Private
++{
++public:
++	struct SensorMode {
++		V4L2SubdeviceFormat format;
++		PixelFormat rawFormat;
++		/* The part of the pixel array in the image */
++		Rectangle crop;
++		double frameRate;
++		/* Lines of phase differences the sensor adds, 0 once it turned out not to */
++		mutable unsigned int phaseLines;
++	};
++
++	/* How the ISP makes an image of the size asked for */
++	struct Scaling {
++		/* The size of the whole image behind the scaler */
++		Size compose;
++		/* The part of it to store */
++		Rectangle crop;
++	};
++
++	/* A request whose buffers are with the driver */
++	struct Pending {
++		Request *request;
++		/* The frame in the buffer of the processed image */
++		std::optional<uint32_t> sequence;
++		uint64_t timestamp = 0;
++		bool cancelled = false;
++	};
++
++	CamssCameraData(PipelineHandler *pipe)
++		: Camera::Private(pipe)
++	{
++	}
++
++	PipelineHandlerCamss *pipe();
++
++	int init(MediaEntity *sensor, const std::string &csiphy);
++	void updateControls();
++
++	const SensorMode *findMode(const Size &size) const;
++	const SensorMode *findRawMode(const Size &size) const;
++	static std::optional<Scaling> scaling(const Size &input, const Size &output);
++	Size maxProcessedSize() const;
++
++	void start();
++	void imageReady(FrameBuffer *buffer);
++	void statsReady(FrameBuffer *buffer);
++	void paramsReady(FrameBuffer *buffer);
++	void phaseReady(FrameBuffer *buffer);
++	void setLensControls(const ControlList &controls);
++	void cancelRequests();
++
++	std::unique_ptr<CameraSensor> sensor_;
++	std::string csiphy_;
++	std::vector<SensorMode> modes_;
++	std::unique_ptr<DelayedControls> delayedControls_;
++	std::unique_ptr<ipa::vfe170::IPAProxyVfe170> ipa_;
++	ControlInfoMap ipaControls_;
++
++	Stream videoStream_;
++	Stream rawStream_;
++	bool videoActive_ = false;
++	bool rawActive_ = false;
++	/* The node the data for the phase differences arrives on */
++	V4L2VideoDevice *phaseVideo_ = nullptr;
++	const SensorMode *mode_ = nullptr;
++	Rectangle scalerCrop_;
++
++	std::vector<std::unique_ptr<FrameBuffer>> paramsBuffers_;
++	std::vector<std::unique_ptr<FrameBuffer>> statsBuffers_;
++	std::vector<std::unique_ptr<FrameBuffer>> phaseBuffers_;
++	std::vector<unsigned int> ipaBufferIds_;
++	std::map<unsigned int, FrameBuffer *> buffersById_;
++	std::queue<FrameBuffer *> freeParams_;
++	std::deque<Pending> pending_;
++	bool running_ = false;
++
++private:
++	/* What is known about a frame besides its image */
++	struct Result {
++		uint32_t sequence;
++		uint64_t timestamp;
++		ControlList metadata;
++	};
++
++	int loadIPA();
++	const Result *findResult(const Pending &pending) const;
++	void completeRequests();
++	void computeParams();
++	void processStats(FrameBuffer *buffer, FrameBuffer *phase);
++	void releasePhase(FrameBuffer *buffer);
++
++	void setSensorControls(const ControlList &controls);
++	void paramsComputed(uint32_t bufferId, uint32_t bytesused);
++	void statsProcessed(uint32_t sequence, uint32_t bufferId, const ControlList &metadata);
++
++	/* Parameters are being computed or on their way to the ISP */
++	bool paramsInFlight_ = false;
++	/* The frame whose statistics the last parameters come from */
++	uint32_t paramsSource_ = 0;
++	/* The frame the last parameters apply from */
++	uint32_t paramsFrame_ = 0;
++	std::map<uint32_t, uint64_t> statsTimestamps_;
++	/* Statistics that wait for the phase of their frame, and the other way round */
++	FrameBuffer *waitingStats_ = nullptr;
++	FrameBuffer *waitingPhase_ = nullptr;
++	/* The phase in use with statistics */
++	std::map<uint32_t, FrameBuffer *> phaseInUse_;
++	std::deque<Result> results_;
++};
++
++class CamssCameraConfiguration : public CameraConfiguration
++{
++public:
++	CamssCameraConfiguration(CamssCameraData *data)
++		: data_(data)
++	{
++	}
++
++	Status validate() override;
++
++	const CamssCameraData::SensorMode *mode() const { return mode_; }
++
++	/* The role of the processed stream, which selects the tuning */
++	StreamRole role_ = StreamRole::Viewfinder;
++
++private:
++	Status validateRaw(StreamConfiguration &cfg) const;
++	Status validateProcessed(StreamConfiguration &cfg) const;
++
++	CamssCameraData *data_;
++	const CamssCameraData::SensorMode *mode_ = nullptr;
++};
++
++class PipelineHandlerCamss : public PipelineHandler
++{
++public:
++	PipelineHandlerCamss(CameraManager *manager)
++		: PipelineHandler(manager, kMaxQueuedRequests)
++	{
++	}
++
++	bool match(DeviceEnumerator *enumerator) override;
++
++	std::unique_ptr<CameraConfiguration>
++	generateConfiguration(Camera *camera, std::span<const StreamRole> roles) override;
++	int configure(Camera *camera, CameraConfiguration *config) override;
++	int exportFrameBuffers(Camera *camera, Stream *stream,
++			       std::vector<std::unique_ptr<FrameBuffer>> *buffers) override;
++	int start(Camera *camera, const ControlList *controls) override;
++	void stopDevice(Camera *camera) override;
++	int queueRequestDevice(Camera *camera, Request *request) override;
++
++	std::unique_ptr<V4L2VideoDevice> image_;
++	std::unique_ptr<V4L2VideoDevice> raw_;
++	std::unique_ptr<V4L2VideoDevice> params_;
++	std::unique_ptr<V4L2VideoDevice> stats_;
++	std::unique_ptr<V4L2VideoDevice> phase_;
++
++private:
++	CamssCameraData *cameraData(Camera *camera)
++	{
++		return static_cast<CamssCameraData *>(camera->_d());
++	}
++
++	int link(const std::string &source, unsigned int sourcePad,
++		 const std::string &sink, unsigned int sinkPad);
++	int setupLinks(const CamssCameraData &data);
++	int setSinkFormats(const CamssCameraData &data, const V4L2SubdeviceFormat &format);
++	bool setupPhase(const CamssCameraData::SensorMode &mode);
++	bool setupRawPhase(const CamssCameraData::SensorMode &mode, unsigned int stride);
++	unsigned int rawStride(const CamssCameraData::SensorMode &mode);
++	int setCaptureFormat(V4L2VideoDevice *video, const PixelFormat &pixelFormat,
++			     const Size &size, unsigned int stride);
++	int createCamera(MediaEntity *sensor);
++	int allocateBuffers(CamssCameraData &data);
++	void freeBuffers(CamssCameraData &data);
++
++	void frameStarted(uint32_t sequence);
++	void imageReady(FrameBuffer *buffer);
++	void rawReady(FrameBuffer *buffer);
++	void statsReady(FrameBuffer *buffer);
++	void paramsReady(FrameBuffer *buffer);
++	void phaseReady(FrameBuffer *buffer);
++
++	std::shared_ptr<MediaDevice> media_;
++	std::unique_ptr<V4L2Subdevice> csid_;
++	std::unique_ptr<V4L2Subdevice> isp_;
++	std::unique_ptr<V4L2Subdevice> rawSubdev_;
++	std::unique_ptr<V4L2Subdevice> phaseSubdev_;
++	std::map<std::string, std::unique_ptr<V4L2Subdevice>> csiphys_;
++
++	/* The ISP processes one camera at a time */
++	Camera *activeCamera_ = nullptr;
++};
++
++/* -----------------------------------------------------------------------------
++ * Camera data
++ */
++
++PipelineHandlerCamss *CamssCameraData::pipe()
++{
++	return static_cast<PipelineHandlerCamss *>(Camera::Private::pipe());
++}
++
++int CamssCameraData::init(MediaEntity *sensor, const std::string &csiphy)
++{
++	sensor_ = CameraSensorFactoryBase::create(sensor);
++	if (!sensor_)
++		return -ENODEV;
++
++	csiphy_ = csiphy;
++	properties_ = sensor_->properties();
++
++	for (unsigned int code : sensor_->mbusCodes()) {
++		if (!kRawFormats.count(code))
++			continue;
++
++		for (const Size &size : sensor_->sizes(code)) {
++			SensorMode mode{};
++			mode.format.code = code;
++			mode.format.size = size;
++
++			IPACameraSensorInfo info{};
++			if (sensor_->setFormat(&mode.format) || mode.format.size != size ||
++			    sensor_->sensorInfo(&info))
++				continue;
++
++			const auto format = kRawFormats.find(mode.format.code);
++			if (format == kRawFormats.end())
++				continue;
++
++			mode.rawFormat = format->second;
++			mode.crop = info.analogCrop;
++			const auto phase = kPhaseLines.find(sensor_->model());
++			if (phase != kPhaseLines.end() && sensor_->focusLens())
++				mode.phaseLines = phase->second;
++			mode.frameRate = static_cast<double>(info.pixelRate) /
++					 info.minLineLength / info.minFrameLength;
++			modes_.push_back(mode);
++
++			LOG(Camss, Debug)
++				<< sensor_->id() << ": " << mode.format << ", crop "
++				<< mode.crop << ", " << mode.frameRate << " fps";
++		}
++
++		/* Another order of the colours gives the same modes again */
++		if (!modes_.empty())
++			break;
++	}
++
++	if (modes_.empty()) {
++		LOG(Camss, Error) << sensor_->id() << " has no mode the ISP supports";
++		return -EINVAL;
++	}
++
++	const CameraSensorProperties::SensorDelays &delays = sensor_->sensorDelays();
++	std::unordered_map<uint32_t, DelayedControls::ControlParams> params = {
++		{ V4L2_CID_EXPOSURE, { delays.exposureDelay, false } },
++		{ V4L2_CID_ANALOGUE_GAIN, { delays.gainDelay, false } },
++		{ V4L2_CID_VBLANK, { delays.vblankDelay, true } },
++	};
++	const ControlInfoMap &controls = sensor_->controls();
++	if (controls.find(V4L2_CID_DIGITAL_GAIN) != controls.end())
++		params[V4L2_CID_DIGITAL_GAIN] = { delays.gainDelay, false };
++	delayedControls_ = std::make_unique<DelayedControls>(sensor_->device(), params);
++
++	int ret = loadIPA();
++	if (ret)
++		return ret;
++
++	updateControls();
++
++	return 0;
++}
++
++int CamssCameraData::loadIPA()
++{
++	ipa_ = pipe()->createIPA<ipa::vfe170::IPAProxyVfe170>(1, 1);
++	if (!ipa_) {
++		LOG(Camss, Error) << "No IPA module for the ISP";
++		return -ENOENT;
++	}
++
++	ipa_->setSensorControls.connect(this, &CamssCameraData::setSensorControls);
++	ipa_->setLensControls.connect(this, &CamssCameraData::setLensControls);
++	ipa_->paramsComputed.connect(this, &CamssCameraData::paramsComputed);
++	ipa_->statsProcessed.connect(this, &CamssCameraData::statsProcessed);
++
++	IPACameraSensorInfo sensorInfo{};
++	int ret = sensor_->sensorInfo(&sensorInfo);
++	if (ret)
++		return ret;
++
++	const std::string tuning =
++		ipa_->configurationFile(sensor_->model() + ".yaml", "uncalibrated.yaml");
++	const CameraLens *lens = sensor_->focusLens();
++
++	ret = ipa_->init({ tuning, sensor_->model() }, sensorInfo, sensor_->controls(),
++			 lens ? lens->controls() : ControlInfoMap(), &ipaControls_);
++	if (ret)
++		LOG(Camss, Error) << "Failed to initialise the IPA";
++
++	return ret;
++}
++
++void CamssCameraData::updateControls()
++{
++	ControlInfoMap::Map controls;
++	for (const auto &[id, info] : ipaControls_)
++		controls[id] = info;
++
++	controlInfo_ = ControlInfoMap(std::move(controls), controls::controls);
++}
++
++/*
++ * The scaler fills the output with as much of the image as possible, what is
++ * left on two sides gets cropped
++ */
++std::optional<CamssCameraData::Scaling>
++CamssCameraData::scaling(const Size &input, const Size &output)
++{
++	if (output.width > input.width || output.height > input.height)
++		return std::nullopt;
++
++	const double factor = std::max(static_cast<double>(output.width) / input.width,
++				       static_cast<double>(output.height) / input.height);
++	if (factor * kMaxDownscale < 1.0)
++		return std::nullopt;
++
++	auto scale = [&](unsigned int in, unsigned int out) {
++		const unsigned int size = (std::lround(in * factor) + 1) & ~1U;
++		return std::clamp(size, out, in);
++	};
++
++	Scaling scaling;
++	scaling.compose = { scale(input.width, output.width), scale(input.height, output.height) };
++	scaling.crop = Rectangle((scaling.compose.width - output.width) / 2 & ~1U,
++				 (scaling.compose.height - output.height) / 2 & ~1U,
++				 output.width, output.height);
++
++	return scaling;
++}
++
++/*
++ * The mode with the largest field of view for an image, of equal ones the one
++ * with the fewest pixels. A smooth frame rate goes first.
++ */
++const CamssCameraData::SensorMode *CamssCameraData::findMode(const Size &size) const
++{
++	const Size array = sensor_->resolution();
++	const SensorMode *best = nullptr;
++	std::array<double, 3> bestRank{};
++
++	for (const SensorMode &mode : modes_) {
++		const std::optional<Scaling> s = scaling(mode.format.size, size);
++		if (!s)
++			continue;
++
++		const double view = static_cast<double>(mode.crop.width) * mode.crop.height /
++				    array.width / array.height *
++				    size.width * size.height /
++				    s->compose.width / s->compose.height;
++		/* Modes with binning may lack a few pixels at the edge */
++		const std::array<double, 3> rank{
++			mode.frameRate >= kMinFrameRate ? 1.0 : 0.0,
++			std::round(view * 50),
++			-static_cast<double>(mode.format.size.width) * mode.format.size.height,
++		};
++		if (!best || rank > bestRank) {
++			best = &mode;
++			bestRank = rank;
++		}
++	}
++
++	return best;
++}
++
++/* The mode whose raw image is closest to a size */
++const CamssCameraData::SensorMode *CamssCameraData::findRawMode(const Size &size) const
++{
++	auto distance = [&](const SensorMode &mode) {
++		return std::abs(static_cast<int>(mode.format.size.width - size.width)) +
++		       std::abs(static_cast<int>(mode.format.size.height - size.height));
++	};
++
++	return &*std::min_element(modes_.begin(), modes_.end(),
++				  [&](const SensorMode &a, const SensorMode &b) {
++					  return distance(a) < distance(b);
++				  });
++}
++
++Size CamssCameraData::maxProcessedSize() const
++{
++	Size size;
++	for (const SensorMode &mode : modes_)
++		size = std::max(size, mode.format.size);
++
++	return size;
++}
++
++/* -----------------------------------------------------------------------------
++ * Frames
++ *
++ * The parameters and statistics follow the frames of the ISP, not the requests:
++ * every frame gives statistics, whether an application takes its image or not,
++ * so that the regulation goes on without buffers of the application. A request
++ * completes with the results of the frame its image shows.
++ */
++
++void CamssCameraData::start()
++{
++	results_.clear();
++	statsTimestamps_.clear();
++	waitingStats_ = nullptr;
++	waitingPhase_ = nullptr;
++	phaseInUse_.clear();
++	delayedControls_->reset();
++	/* The parameters for the first frame */
++	paramsInFlight_ = true;
++	paramsFrame_ = 0;
++	running_ = true;
++}
++
++void CamssCameraData::setSensorControls(const ControlList &controls)
++{
++	if (running_)
++		delayedControls_->push(controls);
++}
++
++void CamssCameraData::setLensControls(const ControlList &controls)
++{
++	CameraLens *lens = sensor_->focusLens();
++	if (!lens || !running_)
++		return;
++
++	const ControlValue &position = controls.get(V4L2_CID_FOCUS_ABSOLUTE);
++	if (!position.isNone())
++		lens->setFocusPosition(position.get<int32_t>());
++}
++
++void CamssCameraData::computeParams()
++{
++	if (paramsInFlight_ || freeParams_.empty())
++		return;
++
++	FrameBuffer *buffer = freeParams_.front();
++	freeParams_.pop();
++	paramsInFlight_ = true;
++	ipa_->computeParams(buffer->cookie());
++}
++
++void CamssCameraData::paramsComputed(uint32_t bufferId, uint32_t bytesused)
++{
++	if (!running_)
++		return;
++
++	FrameBuffer *buffer = buffersById_.at(bufferId);
++
++	/* Without a change the ISP keeps its settings */
++	if (bytesused) {
++		buffer->_d()->metadata().planes()[0].bytesused = bytesused;
++		if (!pipe()->params_->queueBuffer(buffer))
++			return;
++		LOG(Camss, Error) << "Failed to queue the ISP parameters";
++	}
++
++	paramsInFlight_ = false;
++	freeParams_.push(buffer);
++}
++
++void CamssCameraData::paramsReady(FrameBuffer *buffer)
++{
++	const FrameMetadata &metadata = buffer->metadata();
++
++	if (!running_ || metadata.status == FrameMetadata::FrameCancelled)
++		return;
++
++	LOG(Camss, Debug)
++		<< "Frame " << metadata.sequence << ": parameters from the statistics of frame "
++		<< paramsSource_;
++	ipa_->paramsApplied(buffer->cookie(), metadata.sequence);
++	paramsInFlight_ = false;
++	paramsFrame_ = metadata.sequence;
++	freeParams_.push(buffer);
++}
++
++void CamssCameraData::statsReady(FrameBuffer *buffer)
++{
++	const FrameMetadata &metadata = buffer->metadata();
++
++	if (!running_ || metadata.status == FrameMetadata::FrameCancelled)
++		return;
++
++	if (metadata.status == FrameMetadata::FrameError) {
++		pipe()->stats_->queueBuffer(buffer);
++		return;
++	}
++
++	if (!phaseVideo_) {
++		processStats(buffer, nullptr);
++		return;
++	}
++
++	/* The phase of the last frame did not come */
++	if (waitingStats_)
++		processStats(waitingStats_, nullptr);
++	waitingStats_ = buffer;
++	if (waitingPhase_)
++		phaseReady(std::exchange(waitingPhase_, nullptr));
++}
++
++/*
++ * The phase arrives on a path of its own that does not know the number of the
++ * frame, at about the same time as the statistics
++ */
++void CamssCameraData::phaseReady(FrameBuffer *buffer)
++{
++	const FrameMetadata &metadata = buffer->metadata();
++
++	if (!running_ || metadata.status == FrameMetadata::FrameCancelled)
++		return;
++
++	if (metadata.status == FrameMetadata::FrameError) {
++		releasePhase(buffer);
++		return;
++	}
++
++	if (waitingStats_) {
++		const uint64_t stats = waitingStats_->metadata().timestamp;
++		const uint64_t distance = std::max(stats, metadata.timestamp) -
++					  std::min(stats, metadata.timestamp);
++		if (distance < kMaxDistanceNs) {
++			processStats(std::exchange(waitingStats_, nullptr), buffer);
++			return;
++		}
++	}
++
++	if (waitingPhase_)
++		releasePhase(waitingPhase_);
++	waitingPhase_ = buffer;
++}
++
++void CamssCameraData::releasePhase(FrameBuffer *buffer)
++{
++	phaseVideo_->queueBuffer(buffer);
++}
++
++void CamssCameraData::processStats(FrameBuffer *buffer, FrameBuffer *phase)
++{
++	const FrameMetadata &metadata = buffer->metadata();
++
++	statsTimestamps_[buffer->cookie()] = metadata.timestamp;
++	if (phase)
++		phaseInUse_[buffer->cookie()] = phase;
++	ipa_->processStats(metadata.sequence, buffer->cookie(), phase ? phase->cookie() : 0,
++			   delayedControls_->get(metadata.sequence));
++}
++
++void CamssCameraData::statsProcessed(uint32_t sequence, uint32_t bufferId,
++				     const ControlList &metadata)
++{
++	if (!running_)
++		return;
++
++	const uint64_t timestamp = statsTimestamps_[bufferId];
++	const uint64_t now = std::chrono::nanoseconds(utils::clock::now().time_since_epoch()).count();
++	LOG(Camss, Debug)
++		<< "Frame " << sequence << ": statistics processed after "
++		<< (now - timestamp) / 1000 << " us"
++		<< (paramsInFlight_ ? ", the last parameters still wait" : "");
++	if (!paramsInFlight_)
++		paramsSource_ = sequence;
++
++	results_.push_back({ sequence, timestamp, metadata });
++	if (results_.size() > kMaxResults)
++		results_.pop_front();
++
++	const auto phase = phaseInUse_.extract(bufferId);
++	if (!phase.empty())
++		releasePhase(phase.mapped());
++	pipe()->stats_->queueBuffer(buffersById_.at(bufferId));
++	/*
++	 * The ISP takes one set of parameters per frame. If a late one has got the
++	 * next frame, another one now would be late as well, and so on: leave it to
++	 * the next statistics.
++	 */
++	if (paramsFrame_ < sequence + kParamsDelay)
++		computeParams();
++	completeRequests();
++}
++
++void CamssCameraData::imageReady(FrameBuffer *buffer)
++{
++	Request *request = buffer->request();
++	const FrameMetadata &metadata = buffer->metadata();
++	const FrameBuffer *image = request->findBuffer(&videoStream_);
++
++	const auto pending = std::find_if(pending_.begin(), pending_.end(),
++					  [&](const Pending &p) { return p.request == request; });
++	ASSERT(pending != pending_.end());
++
++	if (metadata.status == FrameMetadata::FrameCancelled)
++		pending->cancelled = true;
++	/* With both images the processed one tells which frame it is */
++	if (buffer == image)
++		pending->sequence = metadata.sequence;
++	if (buffer == image || !image)
++		pending->timestamp = metadata.timestamp;
++
++	pipe()->completeBuffer(request, buffer);
++	completeRequests();
++}
++
++/*
++ * The results of the frame in a request. The raw path does not know the number
++ * of the frame, but its buffers are completed together with the statistics.
++ */
++const CamssCameraData::Result *CamssCameraData::findResult(const Pending &pending) const
++{
++	for (const Result &result : results_) {
++		if (pending.sequence) {
++			if (result.sequence == *pending.sequence)
++				return &result;
++			continue;
++		}
++
++		const uint64_t distance = std::max(result.timestamp, pending.timestamp) -
++					  std::min(result.timestamp, pending.timestamp);
++		if (distance < kMaxDistanceNs)
++			return &result;
++	}
++
++	return nullptr;
++}
++
++void CamssCameraData::completeRequests()
++{
++	while (!pending_.empty()) {
++		const Pending &pending = pending_.front();
++		Request *request = pending.request;
++
++		if (request->hasPendingBuffers())
++			return;
++
++		if (!pending.cancelled) {
++			const Result *result = findResult(pending);
++			if (!result) {
++				/* The results are still to come */
++				if (results_.empty())
++					return;
++				const Result &last = results_.back();
++				if (pending.sequence ? last.sequence < *pending.sequence
++						     : last.timestamp < pending.timestamp)
++					return;
++
++				/* The statistics of the frame got lost */
++				result = &last;
++			}
++
++			ControlList &metadata = request->_d()->metadata();
++			metadata.merge(result->metadata);
++			metadata.set(controls::SensorTimestamp,
++				     static_cast<int64_t>(pending.timestamp));
++			if (videoActive_)
++				metadata.set(controls::ScalerCrop, scalerCrop_);
++		}
++
++		pending_.pop_front();
++		pipe()->completeRequest(request);
++	}
++}
++
++/* The requests that wait for the statistics of their frame */
++void CamssCameraData::cancelRequests()
++{
++	for (Pending &pending : pending_)
++		pending.cancelled = true;
++
++	completeRequests();
++}
++
++/* -----------------------------------------------------------------------------
++ * Configuration
++ */
++
++CameraConfiguration::Status
++CamssCameraConfiguration::validateRaw(StreamConfiguration &cfg) const
++{
++	Status status = Valid;
++
++	if (cfg.pixelFormat != mode_->rawFormat || cfg.size != mode_->format.size ||
++	    (cfg.colorSpace && *cfg.colorSpace != ColorSpace::Raw))
++		status = Adjusted;
++
++	cfg.pixelFormat = mode_->rawFormat;
++	cfg.size = mode_->format.size;
++	cfg.colorSpace = ColorSpace::Raw;
++	cfg.setStream(&data_->rawStream_);
++
++	return status;
++}
++
++CameraConfiguration::Status
++CamssCameraConfiguration::validateProcessed(StreamConfiguration &cfg) const
++{
++	Status status = Valid;
++
++	if (cfg.pixelFormat != kProcessedFormat) {
++		cfg.pixelFormat = kProcessedFormat;
++		status = Adjusted;
++	}
++
++	/* The mode of the sensor limits the size in both directions */
++	const Size &input = mode_->format.size;
++	if (!CamssCameraData::scaling(input, cfg.size)) {
++		const Size min((input.width + kMaxDownscale - 1) / kMaxDownscale,
++			       (input.height + kMaxDownscale - 1) / kMaxDownscale);
++		cfg.size = cfg.size.expandedTo(min).alignedUpTo(2, 2).boundedTo(input);
++		status = Adjusted;
++	}
++
++	/* The conversion does Rec. 601 and 709 in full or limited range */
++	ColorSpace space = cfg.colorSpace.value_or(ColorSpace::Sycc);
++	if (space.ycbcrEncoding != ColorSpace::YcbcrEncoding::Rec709)
++		space.ycbcrEncoding = ColorSpace::YcbcrEncoding::Rec601;
++	if (cfg.colorSpace && *cfg.colorSpace != space)
++		status = Adjusted;
++	cfg.colorSpace = space;
++	cfg.setStream(&data_->videoStream_);
++
++	return status;
++}
++
++CameraConfiguration::Status CamssCameraConfiguration::validate()
++{
++	Status status = Valid;
++
++	if (config_.empty())
++		return Invalid;
++
++	/*
++	 * The sensors are mounted at 90 or 270 degrees, which nothing here can
++	 * turn. The flips stay off, the tuning depends on the order of the
++	 * colours.
++	 */
++	const Orientation mounting = data_->sensor_->mountingOrientation();
++	if (orientation != mounting) {
++		orientation = mounting;
++		status = Adjusted;
++	}
++
++	/* One processed and one raw stream */
++	const StreamConfiguration *processed = nullptr;
++	const StreamConfiguration *raw = nullptr;
++	std::vector<StreamConfiguration> streams;
++	for (StreamConfiguration &cfg : config_) {
++		const bool rawStream = isRaw(cfg.pixelFormat);
++		if (std::any_of(streams.begin(), streams.end(), [&](const auto &other) {
++			    return isRaw(other.pixelFormat) == rawStream;
++		    })) {
++			status = Adjusted;
++			continue;
++		}
++
++		if (!rawStream) {
++			const Size size = cfg.size.alignedDownTo(2, 2).expandedTo(kMinSize)
++						  .boundedTo(data_->maxProcessedSize());
++			if (cfg.size != size)
++				status = Adjusted;
++			cfg.size = size;
++		}
++		streams.push_back(cfg);
++	}
++	config_ = streams;
++
++	for (const StreamConfiguration &cfg : config_)
++		(isRaw(cfg.pixelFormat) ? raw : processed) = &cfg;
++
++	/* A mode the application asks for goes first, then the raw image */
++	if (sensorConfig) {
++		if (!sensorConfig->isValid())
++			return Invalid;
++		mode_ = data_->findRawMode(sensorConfig->outputSize);
++		if (mode_->format.size != sensorConfig->outputSize || sensorConfig->bitDepth != 10) {
++			LOG(Camss, Error) << "No sensor mode for the sensor configuration";
++			return Invalid;
++		}
++	} else if (raw) {
++		mode_ = data_->findRawMode(raw->size);
++	} else {
++		mode_ = data_->findMode(processed->size);
++		if (!mode_)
++			mode_ = data_->findRawMode(processed->size);
++	}
++
++	for (StreamConfiguration &cfg : config_) {
++		const bool rawStream = isRaw(cfg.pixelFormat);
++		if ((rawStream ? validateRaw(cfg) : validateProcessed(cfg)) == Adjusted)
++			status = Adjusted;
++
++		if (cfg.bufferCount < kMinBufferCount) {
++			cfg.bufferCount = kMinBufferCount;
++			status = Adjusted;
++		}
++
++		V4L2VideoDevice *video = rawStream ? data_->pipe()->raw_.get()
++						   : data_->pipe()->image_.get();
++		V4L2DeviceFormat format;
++		format.fourcc = video->toV4L2PixelFormat(cfg.pixelFormat);
++		format.size = cfg.size;
++		format.planesCount = 1;
++		format.planes[0].bpl = PixelFormatInfo::info(cfg.pixelFormat)
++					       .stride(cfg.size.width, 0, kStrideAlignment);
++		if (video->tryFormat(&format))
++			return Invalid;
++
++		cfg.stride = format.planes[0].bpl;
++		cfg.frameSize = format.planes[0].size;
++	}
++
++	return status;
++}
++
++std::unique_ptr<CameraConfiguration>
++PipelineHandlerCamss::generateConfiguration(Camera *camera, std::span<const StreamRole> roles)
++{
++	CamssCameraData *data = cameraData(camera);
++	auto config = std::make_unique<CamssCameraConfiguration>(data);
++
++	if (roles.empty())
++		return config;
++
++	const Size maxSize = data->maxProcessedSize();
++	std::set<bool> used;
++
++	for (const StreamRole role : roles) {
++		std::map<PixelFormat, std::vector<SizeRange>> formats;
++
++		if (!used.insert(role == StreamRole::Raw).second) {
++			LOG(Camss, Debug) << "One processed and one raw stream at most";
++			return nullptr;
++		}
++
++		if (role == StreamRole::Raw) {
++			for (const CamssCameraData::SensorMode &mode : data->modes_)
++				formats[mode.rawFormat].emplace_back(mode.format.size);
++
++			StreamConfiguration cfg{ StreamFormats{ formats } };
++			cfg.pixelFormat = data->modes_[0].rawFormat;
++			cfg.size = maxSize;
++			cfg.colorSpace = ColorSpace::Raw;
++			cfg.bufferCount = kMinBufferCount;
++			config->addConfiguration(cfg);
++			continue;
++		}
++
++		formats[kProcessedFormat] = { SizeRange(kMinSize, maxSize, 2, 2) };
++		StreamConfiguration cfg{ StreamFormats{ formats } };
++		cfg.pixelFormat = kProcessedFormat;
++		cfg.bufferCount = kMinBufferCount;
++		config->role_ = role;
++
++		if (role == StreamRole::StillCapture) {
++			cfg.size = maxSize;
++			cfg.colorSpace = ColorSpace::Sycc;
++		} else if (role == StreamRole::VideoRecording) {
++			cfg.size = kVideoSize.boundedTo(maxSize);
++			cfg.colorSpace = ColorSpace::Rec709;
++		} else {
++			cfg.size = kPreviewSize.boundedTo(maxSize);
++			cfg.colorSpace = ColorSpace::Sycc;
++		}
++		config->addConfiguration(cfg);
++	}
++
++	if (config->validate() == CameraConfiguration::Invalid)
++		return nullptr;
++
++	return config;
++}
++
++int PipelineHandlerCamss::link(const std::string &source, unsigned int sourcePad,
++			       const std::string &sink, unsigned int sinkPad)
++{
++	MediaLink *link = media_->link(source, sourcePad, sink, sinkPad);
++	if (!link) {
++		LOG(Camss, Error) << "No link from " << source << " to " << sink;
++		return -ENODEV;
++	}
++
++	return link->setEnabled(true);
++}
++
++int PipelineHandlerCamss::setupLinks(const CamssCameraData &data)
++{
++	int ret = media_->disableLinks();
++	if (!ret)
++		ret = link(data.csiphy_, 1, "msm_csid0", 0);
++	if (!ret)
++		ret = link("msm_csid0", kCsidPadPix, "msm_vfe0_pix", kIspPadSink);
++	if (!ret && data.rawActive_)
++		ret = link("msm_csid0", kCsidPadRaw, "msm_vfe0_rdi0", 0);
++	if (!ret)
++		ret = link("msm_vfe0_pix_params", 0, "msm_vfe0_pix", kIspPadParams);
++	if (!ret)
++		ret = link("msm_vfe0_pix", kIspPadStats, "msm_vfe0_pix_stats", 0);
++
++	return ret;
++}
++
++/* The format of the sensor on all sink pads, the subdevices pass it on */
++int PipelineHandlerCamss::setSinkFormats(const CamssCameraData &data,
++					 const V4L2SubdeviceFormat &format)
++{
++	std::vector<V4L2Subdevice *> subdevs{
++		csiphys_.at(data.csiphy_).get(), csid_.get(), isp_.get(),
++	};
++	if (data.rawActive_)
++		subdevs.push_back(rawSubdev_.get());
++
++	for (V4L2Subdevice *subdev : subdevs) {
++		V4L2SubdeviceFormat sinkFormat = format;
++		int ret = subdev->setFormat(0, &sinkFormat);
++		if (ret)
++			return ret;
++
++		if (sinkFormat.code != format.code || sinkFormat.size != format.size) {
++			LOG(Camss, Error)
++				<< subdev->entity()->name() << " does not take " << format;
++			return -EINVAL;
++		}
++	}
++
++	return 0;
++}
++
++/*
++ * Receive the phase differences the sensor sends with the image. This is an
++ * addition only, without it the autofocus works with the contrast.
++ */
++bool PipelineHandlerCamss::setupPhase(const CamssCameraData::SensorMode &mode)
++{
++	if (!mode.phaseLines || !phase_)
++		return false;
++
++	V4L2SubdeviceFormat format{};
++	format.code = MEDIA_BUS_FMT_META_10;
++	format.size = Size(mode.format.size.width, mode.phaseLines);
++	const V4L2SubdeviceFormat wanted = format;
++
++	if (link("msm_csid0", kCsidPadPhase, "msm_vfe0_rdi1", 0) ||
++	    csid_->setFormat(kCsidPadPhase, &format) || format.code != wanted.code ||
++	    phaseSubdev_->setFormat(0, &format) || format.code != wanted.code ||
++	    format.size != wanted.size) {
++		LOG(Camss, Debug) << "The driver does not receive phase differences";
++		return false;
++	}
++
++	V4L2DeviceFormat capture;
++	capture.fourcc = V4L2PixelFormat(V4L2_META_FMT_GENERIC_CSI2_10);
++	capture.size = wanted.size;
++	capture.planesCount = 1;
++
++	return !phase_->setFormat(&capture) && capture.size == wanted.size &&
++	       capture.fourcc == V4L2PixelFormat(V4L2_META_FMT_GENERIC_CSI2_10);
++}
++
++int PipelineHandlerCamss::setCaptureFormat(V4L2VideoDevice *video, const PixelFormat &pixelFormat,
++					   const Size &size, unsigned int stride)
++{
++	V4L2DeviceFormat format;
++	format.fourcc = video->toV4L2PixelFormat(pixelFormat);
++	format.size = size;
++	format.planesCount = 1;
++	format.planes[0].bpl = stride;
++
++	int ret = video->setFormat(&format);
++	if (ret)
++		return ret;
++
++	return format.size == size && format.planes[0].bpl == stride ? 0 : -EINVAL;
++}
++
++unsigned int PipelineHandlerCamss::rawStride(const CamssCameraData::SensorMode &mode)
++{
++	V4L2DeviceFormat format;
++	format.fourcc = raw_->toV4L2PixelFormat(mode.rawFormat);
++	format.size = mode.format.size;
++	format.planesCount = 1;
++	format.planes[0].bpl = PixelFormatInfo::info(mode.rawFormat)
++				       .stride(mode.format.size.width, 0, kStrideAlignment);
++
++	return raw_->tryFormat(&format) || format.size != mode.format.size ? 0
++									   : format.planes[0].bpl;
++}
++
++/* Some sensors leave it to the receiver to find the phase differences */
++bool PipelineHandlerCamss::setupRawPhase(const CamssCameraData::SensorMode &mode,
++					 unsigned int stride)
++{
++	V4L2SubdeviceFormat format = mode.format;
++
++	if (link("msm_csid0", kCsidPadRaw, "msm_vfe0_rdi0", 0) ||
++	    rawSubdev_->setFormat(0, &format) || format.size != mode.format.size ||
++	    setCaptureFormat(raw_.get(), mode.rawFormat, mode.format.size, stride)) {
++		LOG(Camss, Warning) << "No raw image for the autofocus";
++		return false;
++	}
++
++	return true;
++}
++
++int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
++{
++	const CamssCameraConfiguration *config = static_cast<CamssCameraConfiguration *>(c);
++	const CamssCameraData::SensorMode &mode = *config->mode();
++	CamssCameraData *data = cameraData(camera);
++
++	if (activeCamera_) {
++		LOG(Camss, Error) << "Another camera uses the ISP";
++		return -EBUSY;
++	}
++
++	const StreamConfiguration *video = nullptr;
++	const StreamConfiguration *raw = nullptr;
++	for (const StreamConfiguration &cfg : *config)
++		(cfg.stream() == &data->rawStream_ ? raw : video) = &cfg;
++	data->videoActive_ = video;
++	data->rawActive_ = raw;
++
++	int ret = setupLinks(*data);
++	if (ret)
++		return ret;
++
++	V4L2SubdeviceFormat format = mode.format;
++	ret = data->sensor_->setFormat(&format);
++	if (ret)
++		return ret;
++
++	ret = setSinkFormats(*data, format);
++	if (ret)
++		return ret;
++
++	data->mode_ = &mode;
++	data->phaseVideo_ = setupPhase(mode) ? phase_.get() : nullptr;
++
++	/* Without a processed stream the ISP still gives the statistics */
++	const Size size = video ? video->size : mode.format.size;
++	const auto scaling = CamssCameraData::scaling(mode.format.size, size);
++	if (!scaling)
++		return -EINVAL;
++
++	Rectangle compose(scaling->compose);
++	Rectangle crop = scaling->crop;
++	ret = isp_->setSelection(kIspPadSink, V4L2_SEL_TGT_COMPOSE, &compose);
++	if (!ret)
++		ret = isp_->setSelection(kIspPadSource, V4L2_SEL_TGT_CROP, &crop);
++	if (ret)
++		return ret;
++	if (compose.size() != scaling->compose || crop != scaling->crop) {
++		LOG(Camss, Error)
++			<< "The scaler set " << compose << " and " << crop << " instead of "
++			<< scaling->compose << " and " << scaling->crop;
++		return -EINVAL;
++	}
++
++	/* The part of the pixel array the image shows */
++	data->scalerCrop_ = crop.scaledBy(mode.crop.size(), scaling->compose)
++				    .translatedBy(mode.crop.topLeft());
++	data->properties_.set(properties::ScalerCropMaximum, mode.crop);
++
++	const unsigned int stride = video ? video->stride
++					  : PixelFormatInfo::info(kProcessedFormat)
++						    .stride(size.width, 0, kStrideAlignment);
++	ret = setCaptureFormat(image_.get(), kProcessedFormat, size, stride);
++	if (!ret && raw)
++		ret = setCaptureFormat(raw_.get(), raw->pixelFormat, raw->size, raw->stride);
++	if (ret)
++		return ret;
++
++	ipa::vfe170::IPAConfigInfo configInfo;
++	ret = data->sensor_->sensorInfo(&configInfo.sensorInfo);
++	if (ret)
++		return ret;
++
++	const ColorSpace space = video ? *video->colorSpace : ColorSpace::Sycc;
++	configInfo.sensorControls = data->sensor_->controls();
++	configInfo.use = config->role_ == StreamRole::StillCapture     ? ipa::vfe170::StreamUseStill
++			 : config->role_ == StreamRole::VideoRecording ? ipa::vfe170::StreamUseVideo
++								       : ipa::vfe170::StreamUsePreview;
++	configInfo.rec709 = space.ycbcrEncoding == ColorSpace::YcbcrEncoding::Rec709;
++	configInfo.limitedRange = space.range == ColorSpace::Range::Limited;
++
++	/* The buffers of the application are not for the IPA */
++	configInfo.rawStride = raw ? 0 : rawStride(mode);
++
++	bool rawPhase = false;
++	ret = data->ipa_->configure(configInfo, &data->ipaControls_, &rawPhase);
++	if (ret) {
++		LOG(Camss, Error) << "Failed to configure the IPA";
++		return ret;
++	}
++	if (rawPhase && setupRawPhase(mode, configInfo.rawStride))
++		data->phaseVideo_ = raw_.get();
++
++	data->updateControls();
++
++	return 0;
++}
++
++/* -----------------------------------------------------------------------------
++ * Buffers and streaming
++ */
++
++int PipelineHandlerCamss::exportFrameBuffers(Camera *camera, Stream *stream,
++					     std::vector<std::unique_ptr<FrameBuffer>> *buffers)
++{
++	const CamssCameraData *data = cameraData(camera);
++	V4L2VideoDevice *video = stream == &data->rawStream_ ? raw_.get() : image_.get();
++
++	return video->exportBuffers(stream->configuration().bufferCount, buffers);
++}
++
++int PipelineHandlerCamss::allocateBuffers(CamssCameraData &data)
++{
++	int ret = params_->allocateBuffers(kInternalBufferCount, &data.paramsBuffers_);
++	if (ret < 0)
++		return ret;
++
++	ret = stats_->allocateBuffers(kInternalBufferCount, &data.statsBuffers_);
++	if (ret < 0)
++		return ret;
++
++	if (data.phaseVideo_) {
++		ret = data.phaseVideo_->allocateBuffers(kInternalBufferCount, &data.phaseBuffers_);
++		if (ret < 0)
++			return ret;
++	}
++
++	std::vector<IPABuffer> ipaBuffers;
++	for (const auto *buffers : { &data.paramsBuffers_, &data.statsBuffers_, &data.phaseBuffers_ }) {
++		for (const auto &buffer : *buffers) {
++			const unsigned int id = ipaBuffers.size() + 1;
++			const std::span<const FrameBuffer::Plane> planes = buffer->planes();
++
++			buffer->setCookie(id);
++			data.buffersById_[id] = buffer.get();
++			data.ipaBufferIds_.push_back(id);
++			ipaBuffers.emplace_back(id, std::vector<FrameBuffer::Plane>{ planes.begin(),
++										     planes.end() });
++		}
++	}
++	data.ipa_->mapBuffers(ipaBuffers);
++
++	for (const auto &buffer : data.paramsBuffers_)
++		data.freeParams_.push(buffer.get());
++
++	return 0;
++}
++
++void PipelineHandlerCamss::freeBuffers(CamssCameraData &data)
++{
++	data.ipa_->unmapBuffers(data.ipaBufferIds_);
++	data.ipaBufferIds_.clear();
++	data.buffersById_.clear();
++	data.freeParams_ = {};
++	data.paramsBuffers_.clear();
++	data.statsBuffers_.clear();
++	data.phaseBuffers_.clear();
++
++	if (params_->releaseBuffers())
++		LOG(Camss, Error) << "Failed to release the parameters buffers";
++	if (stats_->releaseBuffers())
++		LOG(Camss, Error) << "Failed to release the statistics buffers";
++	if (data.phaseVideo_ && data.phaseVideo_->releaseBuffers())
++		LOG(Camss, Error) << "Failed to release the phase buffers";
++}
++
++int PipelineHandlerCamss::start(Camera *camera, const ControlList *controls)
++{
++	CamssCameraData *data = cameraData(camera);
++	utils::ScopeExitActions cleanup;
++
++	if (activeCamera_) {
++		LOG(Camss, Error) << "Another camera uses the ISP";
++		return -EBUSY;
++	}
++
++	int ret = image_->importBuffers(data->videoActive_
++						? data->videoStream_.configuration().bufferCount
++						: kMinBufferCount);
++	if (ret < 0)
++		return ret;
++	cleanup += [&]() { image_->releaseBuffers(); };
++
++	if (data->rawActive_) {
++		ret = raw_->importBuffers(data->rawStream_.configuration().bufferCount);
++		if (ret < 0)
++			return ret;
++		cleanup += [&]() { raw_->releaseBuffers(); };
++	}
++
++	cleanup += [&]() { freeBuffers(*data); };
++	ret = allocateBuffers(*data);
++	if (ret)
++		return ret;
++
++	/* The first frame already gets the exposure and the parameters */
++	FrameBuffer *params = data->freeParams_.front();
++	data->freeParams_.pop();
++
++	ipa::vfe170::StartResult result;
++	data->ipa_->start(controls ? *controls : ControlList(controls::controls),
++			  params->cookie(), &result);
++	if (result.ret) {
++		LOG(Camss, Error) << "Failed to start the IPA";
++		return result.ret;
++	}
++	cleanup += [&]() { data->ipa_->stop(); };
++
++	/* The length of the frame limits the exposure, it has to go first */
++	ControlList &sensorControls = result.sensorControls;
++	const ControlValue &vblank = sensorControls.get(V4L2_CID_VBLANK);
++	if (!vblank.isNone()) {
++		ControlList first(data->sensor_->controls());
++		first.set(V4L2_CID_VBLANK, vblank);
++		data->sensor_->setControls(&first);
++	}
++	if (!sensorControls.empty() && data->sensor_->setControls(&sensorControls))
++		LOG(Camss, Warning) << "Failed to set the exposure of the first frame";
++
++	data->start();
++	activeCamera_ = camera;
++	cleanup += [&]() {
++		data->running_ = false;
++		activeCamera_ = nullptr;
++	};
++
++	/* Without a stream this takes back the buffers queued already */
++	cleanup += [&]() {
++		for (V4L2VideoDevice *node : { image_.get(), raw_.get(), params_.get(), stats_.get() })
++			node->streamOff();
++		if (data->phaseVideo_)
++			data->phaseVideo_->streamOff();
++	};
++
++	params->_d()->metadata().planes()[0].bytesused = result.paramsBytes;
++	ret = params_->queueBuffer(params);
++	if (ret)
++		return ret;
++	for (const auto &buffer : data->statsBuffers_) {
++		ret = stats_->queueBuffer(buffer.get());
++		if (ret)
++			return ret;
++	}
++
++	ret = isp_->setFrameStartEnabled(true);
++	if (ret)
++		return ret;
++	cleanup += [&]() { isp_->setFrameStartEnabled(false); };
++
++	if (data->phaseVideo_ && data->phaseVideo_ == phase_.get()) {
++		for (const auto &buffer : data->phaseBuffers_) {
++			ret = phase_->queueBuffer(buffer.get());
++			if (ret)
++				return ret;
++		}
++		/* The driver knows only now whether the sensor sends them */
++		if (phase_->streamOn()) {
++			LOG(Camss, Info) << "No phase differences in " << data->mode_->format;
++			/* Takes back the buffers, too */
++			phase_->streamOff();
++			phase_->releaseBuffers();
++			data->phaseVideo_ = nullptr;
++			data->mode_->phaseLines = 0;
++		}
++	}
++
++	/* The nodes of the images last, they start the hardware */
++	std::vector<V4L2VideoDevice *> nodes{ params_.get(), stats_.get() };
++	if (data->phaseVideo_ == raw_.get()) {
++		for (const auto &buffer : data->phaseBuffers_) {
++			ret = raw_->queueBuffer(buffer.get());
++			if (ret)
++				return ret;
++		}
++	}
++	if (data->rawActive_ || data->phaseVideo_ == raw_.get())
++		nodes.push_back(raw_.get());
++	nodes.push_back(image_.get());
++	for (V4L2VideoDevice *node : nodes) {
++		ret = node->streamOn();
++		if (ret)
++			return ret;
++	}
++
++	/* The motor gets its supply together with the sensor */
++	data->setLensControls(result.lensControls);
++
++	cleanup.release();
++	return 0;
++}
++
++void PipelineHandlerCamss::stopDevice(Camera *camera)
++{
++	CamssCameraData *data = cameraData(camera);
++
++	isp_->setFrameStartEnabled(false);
++	data->running_ = false;
++
++	image_->streamOff();
++	if (data->rawActive_)
++		raw_->streamOff();
++	if (data->phaseVideo_)
++		data->phaseVideo_->streamOff();
++	stats_->streamOff();
++	params_->streamOff();
++
++	data->ipa_->stop();
++	data->cancelRequests();
++
++	image_->releaseBuffers();
++	if (data->rawActive_)
++		raw_->releaseBuffers();
++	freeBuffers(*data);
++
++	activeCamera_ = nullptr;
++}
++
++int PipelineHandlerCamss::queueRequestDevice(Camera *camera, Request *request)
++{
++	CamssCameraData *data = cameraData(camera);
++
++	if (!request->controls().empty())
++		data->ipa_->queueRequest(request->controls());
++
++	CamssCameraData::Pending pending{};
++	pending.request = request;
++	data->pending_.push_back(pending);
++
++	for (const auto &[stream, buffer] : request->buffers()) {
++		V4L2VideoDevice *video = stream == &data->rawStream_ ? raw_.get() : image_.get();
++		int ret = video->queueBuffer(buffer);
++		if (ret) {
++			data->pending_.pop_back();
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++void PipelineHandlerCamss::frameStarted(uint32_t sequence)
++{
++	if (activeCamera_)
++		cameraData(activeCamera_)->delayedControls_->applyControls(sequence);
++}
++
++void PipelineHandlerCamss::imageReady(FrameBuffer *buffer)
++{
++	if (activeCamera_)
++		cameraData(activeCamera_)->imageReady(buffer);
++}
++
++void PipelineHandlerCamss::rawReady(FrameBuffer *buffer)
++{
++	if (!activeCamera_)
++		return;
++
++	CamssCameraData *data = cameraData(activeCamera_);
++	if (data->phaseVideo_ == raw_.get())
++		data->phaseReady(buffer);
++	else
++		data->imageReady(buffer);
++}
++
++void PipelineHandlerCamss::statsReady(FrameBuffer *buffer)
++{
++	if (activeCamera_)
++		cameraData(activeCamera_)->statsReady(buffer);
++}
++
++void PipelineHandlerCamss::paramsReady(FrameBuffer *buffer)
++{
++	if (activeCamera_)
++		cameraData(activeCamera_)->paramsReady(buffer);
++}
++
++void PipelineHandlerCamss::phaseReady(FrameBuffer *buffer)
++{
++	if (activeCamera_)
++		cameraData(activeCamera_)->phaseReady(buffer);
++}
++
++/* -----------------------------------------------------------------------------
++ * Match
++ */
++
++int PipelineHandlerCamss::createCamera(MediaEntity *sensor)
++{
++	/* The receiver the sensor is wired to */
++	const MediaEntity *receiver = nullptr;
++	for (const MediaPad *pad : sensor->pads()) {
++		for (const MediaLink *link : pad->links()) {
++			if (link->source() == pad)
++				receiver = link->sink()->entity();
++		}
++	}
++	if (!receiver || receiver->name().rfind("msm_csiphy", 0) != 0)
++		return -ENODEV;
++
++	const std::string &csiphy = receiver->name();
++	if (!csiphys_.count(csiphy)) {
++		auto subdev = std::make_unique<V4L2Subdevice>(receiver);
++		int ret = subdev->open();
++		if (ret < 0)
++			return ret;
++		csiphys_[csiphy] = std::move(subdev);
++	}
++
++	auto data = std::make_unique<CamssCameraData>(this);
++	int ret = data->init(sensor, csiphy);
++	if (ret)
++		return ret;
++
++	std::set<Stream *> streams{ &data->videoStream_, &data->rawStream_ };
++	const std::string id = data->sensor_->id();
++	registerCamera(Camera::create(std::move(data), id, streams));
++
++	return 0;
++}
++
++bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
++{
++	/*
++	 * Only the VFE 170 with a driver for its ISP has got the nodes for the
++	 * parameters and the statistics. Without them the simple pipeline
++	 * handler and the software ISP take the raw images.
++	 */
++	DeviceMatch dm("qcom-camss");
++	dm.add("msm_csid0");
++	dm.add("msm_vfe0_rdi0");
++	dm.add("msm_vfe0_video0");
++	dm.add("msm_vfe0_pix");
++	dm.add("msm_vfe0_video3");
++	dm.add("msm_vfe0_pix_params");
++	dm.add("msm_vfe0_pix_stats");
++
++	media_ = acquireMediaDevice(enumerator, dm);
++	if (!media_)
++		return false;
++
++	image_ = V4L2VideoDevice::fromEntityName(media_.get(), "msm_vfe0_video3");
++	raw_ = V4L2VideoDevice::fromEntityName(media_.get(), "msm_vfe0_video0");
++	params_ = V4L2VideoDevice::fromEntityName(media_.get(), "msm_vfe0_pix_params");
++	stats_ = V4L2VideoDevice::fromEntityName(media_.get(), "msm_vfe0_pix_stats");
++	for (V4L2VideoDevice *video : { image_.get(), raw_.get(), params_.get(), stats_.get() }) {
++		if (video->open() < 0)
++			return false;
++	}
++
++	/* The numbers tell which frame the image and the statistics belong to */
++	image_->setDriverSequence(true);
++	stats_->setDriverSequence(true);
++
++	isp_ = V4L2Subdevice::fromEntityName(media_.get(), "msm_vfe0_pix");
++	csid_ = V4L2Subdevice::fromEntityName(media_.get(), "msm_csid0");
++	rawSubdev_ = V4L2Subdevice::fromEntityName(media_.get(), "msm_vfe0_rdi0");
++	if (isp_->open() < 0 || csid_->open() < 0 || rawSubdev_->open() < 0)
++		return false;
++
++	phase_ = V4L2VideoDevice::fromEntityName(media_.get(), "msm_vfe0_video1");
++	phaseSubdev_ = V4L2Subdevice::fromEntityName(media_.get(), "msm_vfe0_rdi1");
++	if (!phase_ || !phaseSubdev_ || phase_->open() < 0 || phaseSubdev_->open() < 0)
++		phase_.reset();
++	else
++		phase_->bufferReady.connect(this, &PipelineHandlerCamss::phaseReady);
++
++	image_->bufferReady.connect(this, &PipelineHandlerCamss::imageReady);
++	raw_->bufferReady.connect(this, &PipelineHandlerCamss::rawReady);
++	params_->bufferReady.connect(this, &PipelineHandlerCamss::paramsReady);
++	stats_->bufferReady.connect(this, &PipelineHandlerCamss::statsReady);
++	isp_->frameStart.connect(this, &PipelineHandlerCamss::frameStarted);
++
++	bool registered = false;
++	for (MediaEntity *entity : media_->locateEntities(MEDIA_ENT_F_CAM_SENSOR)) {
++		if (!createCamera(entity))
++			registered = true;
++	}
++
++	return registered;
++}
++
++REGISTER_PIPELINE_HANDLER(PipelineHandlerCamss, "camss")
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/pipeline/camss/meson.build b/src/libcamera/pipeline/camss/meson.build
+new file mode 100644
+index 0000000..e165283
+--- /dev/null
++++ b/src/libcamera/pipeline/camss/meson.build
+@@ -0,0 +1,5 @@
++# SPDX-License-Identifier: CC0-1.0
++
++libcamera_internal_sources += files([
++    'camss.cpp',
++])

@@ -1,0 +1,234 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Let the tuning set the size of the focus region at a window
+Description:
+ Applications set windows of any size, often small ones around the place that was
+ touched. In those the contrast changes little with the focus, but with every edge
+ that the change of the magnification moves over their borders.
+ .
+ Take the centre of the window only, and the size from the tuning, one for photos
+ and another for videos.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/src/ipa/libipa/contrast_af.cpp b/src/ipa/libipa/contrast_af.cpp
+index 76bc101..ff2513b 100644
+--- a/src/ipa/libipa/contrast_af.cpp
++++ b/src/ipa/libipa/contrast_af.cpp
+@@ -576,14 +576,11 @@ ContrastAf::Request ContrastAf::prepare(uint32_t frame)
+ 	request.comparing = comparing();
+ 	request.interval = request.busy ? 1 : phase_ == Phase::Monitor ? monitorInterval_ : 0;
+ 
+-	if (meteringWindows_ && !afWindow_.isNull()) {
+-		request.window = true;
+-		request.region = afWindow_;
+-	} else {
+-		const Size size(std::lround(sensorSize_.width * region_),
+-				std::lround(sensorSize_.height * region_));
+-		request.region = size.centeredTo(Rectangle(sensorSize_).center());
+-	}
++	const Size size(std::lround(sensorSize_.width * region_),
++			std::lround(sensorSize_.height * region_));
++	request.centred = size.centeredTo(Rectangle(sensorSize_).center());
++	request.window = meteringWindows_ && !afWindow_.isNull();
++	request.region = request.window ? afWindow_ : request.centred;
+ 
+ 	return request;
+ }
+diff --git a/src/ipa/libipa/contrast_af.h b/src/ipa/libipa/contrast_af.h
+index 1abc639..8db13ef 100644
+--- a/src/ipa/libipa/contrast_af.h
++++ b/src/ipa/libipa/contrast_af.h
+@@ -40,6 +40,8 @@ public:
+ 		unsigned int interval;
+ 		/* Region to measure in pixels of the sensor output */
+ 		Rectangle region;
++		/* The one without a window */
++		Rectangle centred;
+ 		/* The region is a window set by the application */
+ 		bool window;
+ 		/* Sharpness values are being compared, they need the same setup */
+diff --git a/src/ipa/vfe170/algorithms/af.cpp b/src/ipa/vfe170/algorithms/af.cpp
+index 5a053f9..441b271 100644
+--- a/src/ipa/vfe170/algorithms/af.cpp
++++ b/src/ipa/vfe170/algorithms/af.cpp
+@@ -31,6 +31,9 @@ static constexpr double kPhaseArea = 1.0 / 3.0;
+ /* The least part of it when there is a choice */
+ static constexpr unsigned int kLeastPhaseArea = 5;
+ 
++/* A window with its centre this close to the middle of the image is none, in pixels */
++static constexpr double kSameCentre = 10.0;
++
+ /**
+  * \class Af
+  * \brief Autofocus with the focus statistics of the ISP
+@@ -52,6 +55,11 @@ static constexpr unsigned int kLeastPhaseArea = 5;
+  * more. The filters change "darkHysteresis" above and below it. "darkRegion"
+  * is the size of the region then relative to the usual one.
+  *
++ * "window" is the size of the region at a window of the application, for photos
++ * and for videos, relative to the usual one. Only the centre of the window counts
++ * then, and one in the middle of the image is the usual region. Without it the
++ * region is the window.
++ *
+  * FocusRegulator takes the sum of the filters relative to the brightness, with
+  * the parts of the region weighted by "weights" (25 in rows) and by their
+  * brightness ("levelWeights", points). Parts with "minSamples" samples or less
+@@ -91,6 +99,16 @@ int Af::init(IPAContext &context, const ValueNode &tuningData)
+ 	}
+ 	minSamples_ = tuningData["minSamples"].get<uint32_t>(0);
+ 	minSize_ = tuningData["minSize"].get<uint32_t>(0);
++	if (tuningData.contains("window")) {
++		const auto window = parseNumbers(tuningData["window"], 2);
++		if (!window || (*window)[0] <= 0 || (*window)[1] <= 0 ||
++		    !tuningData.contains("region")) {
++			LOG(Vfe170Af, Error) << "Invalid window";
++			return -EINVAL;
++		}
++		const double region = tuningData["region"].get<double>(0.0);
++		windowSizes_ = { (*window)[0] * region, (*window)[1] * region };
++	}
+ 	aperture_ = std::max(tuningData["aperture"].get<double>(2.0), 0.5);
+ 
+ 	if (tuningData.contains("scan")) {
+@@ -320,6 +338,25 @@ void Af::setPhaseArea(IPAContext &context)
+ 	context.outputs.phaseArea = area;
+ }
+ 
++/* The region at a window, null for the usual one */
++std::optional<Rectangle> Af::regionAt(const IPAContext &context, const Rectangle &window) const
++{
++	if (!windowSizes_)
++		return window;
++
++	const Size &size = context.configuration.size;
++	const Point centre = window.center();
++	const Point middle = Rectangle(size).center();
++	if (std::hypot(centre.x - middle.x, centre.y - middle.y) < kSameCentre)
++		return std::nullopt;
++
++	const double part = (*windowSizes_)[context.configuration.use == StreamUseVideo];
++	return Size(size.width * part, size.height * part)
++		.alignedDownTo(2, 2)
++		.centeredTo(centre)
++		.enclosedIn(Rectangle(size));
++}
++
+ void Af::prepare(IPAContext &context, const uint32_t frame,
+ 		 [[maybe_unused]] IPAFrameContext &frameContext, Vfe170Params *params)
+ {
+@@ -335,12 +372,18 @@ void Af::prepare(IPAContext &context, const uint32_t frame,
+ 	}
+ 
+ 	Rectangle region = request.region;
+-	if (dark && !request.window)
++	bool window = request.window;
++	if (window) {
++		const std::optional<Rectangle> at = regionAt(context, region);
++		window = at.has_value();
++		region = at.value_or(request.centred);
++	}
++	if (dark && !window)
+ 		region = Size(region.width * darkRegion_, region.height * darkRegion_)
+ 				 .centeredTo(region.center());
+ 	if (request.interval && (region != region_ || dark != dark_)) {
+ 		dark_ = dark;
+-		window_ = request.window;
++		window_ = window;
+ 		setRegion(context.configuration.size, region);
+ 		setPhaseArea(context);
+ 	}
+diff --git a/src/ipa/vfe170/algorithms/af.h b/src/ipa/vfe170/algorithms/af.h
+index 3d20340..79c7b15 100644
+--- a/src/ipa/vfe170/algorithms/af.h
++++ b/src/ipa/vfe170/algorithms/af.h
+@@ -43,6 +43,7 @@ private:
+ 
+ 	int parseFilter(const ValueNode &node, Block *block);
+ 	void setRegion(const Size &size, const Rectangle &region);
++	std::optional<Rectangle> regionAt(const IPAContext &context, const Rectangle &window) const;
+ 	void setPhaseArea(IPAContext &context);
+ 	std::optional<AfMeasurement> measure(const Vfe170Stats &stats, double blackLevel) const;
+ 	std::optional<AfMeasurement> measureWeighted(const struct vfe170_stats_focus &focus) const;
+@@ -68,6 +69,8 @@ private:
+ 	PointTable levelWeights_;
+ 	unsigned int minSamples_ = 0;
+ 	unsigned int minSize_ = 0;
++	/* Parts of the image, for photos and for videos */
++	std::optional<std::array<double, 2>> windowSizes_;
+ 	double aperture_ = 1.0;
+ 
+ 	/* The region asked for last */
+diff --git a/test/vfe170/focus.cpp b/test/vfe170/focus.cpp
+index 1e5f9bf..a2aae12 100644
+--- a/test/vfe170/focus.cpp
++++ b/test/vfe170/focus.cpp
+@@ -174,7 +174,8 @@ protected:
+ 		while (isp.run().get(controls::AfState) != controls::AfStateFocused && frames < 200)
+ 			frames++;
+ 		std::cout << "window " << window << ": focused after " << frames << " frames at "
+-			  << isp.lensPosition << ", phase of " << isp.phaseArea() << std::endl;
++			  << isp.lensPosition << ", contrast of " << isp.focusArea()
++			  << ", phase of " << isp.phaseArea() << std::endl;
+ 		return frames;
+ 	}
+ 
+@@ -199,7 +200,9 @@ protected:
+ 			CHECK(frames[choice] < 120 && std::abs(isp.lensPosition - 700) < 25);
+ 			if (!choice)
+ 				continue;
+-			CHECK(isp.phaseArea().boundedTo(window) == window);
++			/* The tuning sets the size, the window its place */
++			CHECK(isp.focusArea() == Rectangle(206, 218, 480, 360));
++			CHECK(isp.phaseArea().center() == window.center());
+ 
+ 			/* A small one is too little for the phase, and it stays in the image */
+ 			focusWindow(isp, { 2580, 1930, 12, 10 });
+diff --git a/test/vfe170/focus.yaml b/test/vfe170/focus.yaml
+index bd14101..f1929ec 100644
+--- a/test/vfe170/focus.yaml
++++ b/test/vfe170/focus.yaml
+@@ -13,6 +13,7 @@ algorithms:
+       lens: [ 200, 900 ]
+       settleFrames: 1
+       region: 0.25
++      window: [ 0.75, 1.0 ]
+       minSize: 200
+       travel:
+         positions: 300
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index 6fc2403..c8b48d6 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -206,6 +206,21 @@ public:
+ 	/* Pulses fired */
+ 	unsigned int pulses = 0;
+ 	const libcamera::Rectangle &phaseArea() const { return current_.phaseArea; }
++	/* All regions of the focus statistics */
++	libcamera::Rectangle focusArea() const
++	{
++		const auto *setup = reinterpret_cast<const struct vfe170_params_focus_stats *>(
++			block(VFE170_PARAMS_FOCUS_STATS));
++		if (!setup || !setup->num_regions)
++			return {};
++
++		/* Sorted from the upper left to the lower right one */
++		const struct vfe170_focus_region &first = setup->regions[0];
++		const struct vfe170_focus_region &last = setup->regions[setup->num_regions - 1];
++		return libcamera::Rectangle(first.left, first.top,
++					    last.left + last.width - first.left,
++					    last.top + last.height - first.top);
++	}
+ 	/* Milliamperes in the last frame */
+ 	double milliamps() const { return milliamps_; }
+ 
+@@ -403,7 +418,7 @@ private:
+ 		const libcamera::Rectangle middle = (size_ / 3).centeredTo(libcamera::Rectangle(size_).center());
+ 		const libcamera::Rectangle &area = hasPhaseArea ? current_.phaseArea : middle;
+ 		const libcamera::Rectangle &window = scene.phaseWindow;
+-		const double target = window.isNull() || area.boundedTo(window) == window ? scene.lens
++		const double target = window.isNull() || !window.boundedTo({ area.center(), { 1, 1 } }).isNull() ? scene.lens
+ 									       : scene.lensAround;
+ 		/* Without a result it is the least value */
+ 		const int difference =

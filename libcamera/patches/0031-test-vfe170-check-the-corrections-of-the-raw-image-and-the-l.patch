@@ -1,0 +1,215 @@
+From: pocket-debs
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] test: vfe170: Check the corrections of the raw image and the lens travel
+Description:
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/test/vfe170/correction.cpp b/test/vfe170/correction.cpp
+new file mode 100644
+index 0000000..914cd33
+--- /dev/null
++++ b/test/vfe170/correction.cpp
+@@ -0,0 +1,137 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * vfe170 IPA: the corrections of the raw image
++ */
++
++#include <cmath>
++#include <iostream>
++#include <string>
++
++#include <libcamera/base/file.h>
++
++#include "libcamera/internal/yaml_parser.h"
++
++#include "vfe170/algorithms/lens_shading.h"
++#include "vfe170/focus_model.h"
++
++#include "isp.h"
++#include "test.h"
++
++using namespace libcamera;
++using namespace libcamera::ipa::vfe170;
++
++#define CHECK(condition)                                                                           \
++	do {                                                                                       \
++		if (!(condition)) {                                                                \
++			std::cerr << __func__ << ":" << __LINE__ << ": " #condition << std::endl; \
++			return TestFail;                                                           \
++		}                                                                                  \
++	} while (0)
++
++using algorithms::LensShading;
++
++class CorrectionTest : public Test
++{
++public:
++	CorrectionTest(const std::string &tuning, const std::string &focus)
++		: focus_(focus), isp_("imx519", tuning, false)
++	{
++	}
++
++protected:
++	/* A map without rotational symmetry, wide open and cropped */
++	int lensShading()
++	{
++		LensShading::Table table;
++		for (auto &channel : table) {
++			for (unsigned int i = 0; i < LensShading::kNodes; i++) {
++				const double x = (i % VFE170_LSC_COLUMNS - 8.0) / 8;
++				const double y = (i / VFE170_LSC_COLUMNS - 6.0) / 6;
++				channel[i] = 1 + 1.5 * (0.64 * x * x + 0.36 * y * y);
++			}
++		}
++
++		const Size size(2328, 1748);
++		CHECK(LensShading::cells(size).width == 76 && LensShading::cells(size).height == 76);
++		const LensShading::Table nodes = LensShading::resample(table, size, size, 0, 0);
++		auto at = [&](const LensShading::Table &t, unsigned int row, unsigned int column) {
++			return t[VFE170_CH_R][row * VFE170_LSC_COLUMNS + column];
++		};
++		std::cout << "gains " << at(nodes, 1, 1) << " " << at(nodes, 3, 4) << " "
++			  << at(nodes, 6, 8) << std::endl;
++		CHECK(std::abs(at(nodes, 1, 1) - 2.211741) < 2e-6);
++		CHECK(std::abs(at(nodes, 3, 4) - 1.408196) < 2e-6);
++		CHECK(std::abs(at(nodes, 6, 8) - 1.000001) < 2e-6);
++
++		/* A plane stays one, up to the outer nodes and in a crop */
++		for (auto &channel : table) {
++			for (unsigned int i = 0; i < LensShading::kNodes; i++)
++				channel[i] = 2 + 0.05 * (i % VFE170_LSC_COLUMNS) +
++					     0.1 * (i / VFE170_LSC_COLUMNS);
++		}
++		const Size crop(1920, 1080);
++		const LensShading::Cells cell = LensShading::cells(crop);
++		const LensShading::Table part = LensShading::resample(table, crop, size, 204, 334);
++		const int startX = (16 * cell.width - 960 + 1) / 2;
++		const int startY = (12 * cell.height - 540 + 1) / 2;
++		for (int y = 0; y < 13; y++) {
++			for (int x = 0; x < 17; x++) {
++				const double u = (x * static_cast<int>(cell.width) - startX + 102) / (1163 / 16.0);
++				const double v = (y * static_cast<int>(cell.height) - startY + 167) / (873 / 12.0);
++				CHECK(std::abs(at(part, y, x) - (2 + 0.05 * u + 0.1 * v)) < 1e-9);
++			}
++		}
++
++		return TestPass;
++	}
++
++	/* The end of the travel beyond the limit of the motor */
++	int lensTravel()
++	{
++		File file(focus_);
++		CHECK(file.open(File::OpenModeFlag::ReadOnly));
++		const std::unique_ptr<ValueNode> tuning = YamlParser::parse(file);
++		CHECK(tuning);
++
++		LensTravel travel;
++		CHECK(!travel.init(*tuning));
++		/* From 260 - 30 to 860 + 180 in 400 steps, up to 1000 */
++		CHECK(travel.last() == 399 && travel.code(399) == 230 && travel.code(398) == 232);
++		CHECK(travel.code(299) == 432 && travel.code(199) == 635 && travel.code(99) == 837);
++		CHECK(travel.code(19) == 999 && travel.code(18) == 1000 && travel.code(0) == 1000);
++		CHECK(std::abs(travel.stepsPerCode() - 400.0 / 770) < 1e-9);
++
++		return TestPass;
++	}
++
++	int run() override
++	{
++		int ret = lensShading();
++		if (!ret)
++			ret = lensTravel();
++		if (ret)
++			return ret;
++
++		CHECK(!isp_.init());
++		CHECK(!isp_.configure(StreamUsePreview, { 2592, 1940 }));
++		CHECK(!isp_.start());
++		isp_.run();
++		const auto *defects = isp_.params<struct vfe170_params_defect_pixels>(VFE170_PARAMS_DEFECT_PIXELS);
++		const auto *phase = isp_.params<struct vfe170_params_phase_pixels>(VFE170_PARAMS_PHASE_PIXELS);
++		CHECK(defects && defects->black_level == 256);
++		CHECK(phase && phase->black_level == 64);
++
++		return TestPass;
++	}
++
++private:
++	std::string focus_;
++	Isp isp_;
++};
++
++int main(int argc, char *argv[])
++{
++	if (argc < 3)
++		return TestFail;
++	return CorrectionTest(argv[1], argv[2]).execute();
++}
+diff --git a/test/vfe170/correction.yaml b/test/vfe170/correction.yaml
+new file mode 100644
+index 0000000..c5ad0f8
+--- /dev/null
++++ b/test/vfe170/correction.yaml
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: CC0-1.0
++%YAML 1.1
++---
++version: 1
++# Made-up values for the tests, of no camera module
++algorithms:
++  - PhasePixels:
++      size: [ 2592, 1940 ]
++      window: [ 16, 16, 2559, 1919 ]
++      repeat: [ 16, 16 ]
++      pattern: [ [ 4, 2 ], [ 12, 10 ] ]
++      gains:
++        - { gain: [ 1, 64 ], maxRatio: 70, minRatio: 60, noiseOffset: [ 100, 100 ], phaseOffset: [ 200, 200 ] }
++  - DefectPixels:
++      gains:
++        - { gain: [ 1, 64 ], maxRatio: 70, minRatio: 60, crossOffset: 100, sameOffset: 100, threshold: 10 }
++...
+diff --git a/test/vfe170/meson.build b/test/vfe170/meson.build
+index 259a653..45133e4 100644
+--- a/test/vfe170/meson.build
++++ b/test/vfe170/meson.build
+@@ -6,7 +6,7 @@ endif
+ 
+ vfe170_ipa_dir = meson.project_source_root() / 'src/ipa/vfe170'
+ 
+-foreach name : ['flash', 'focus', 'light', 'regulation', 'tone']
++foreach name : ['correction', 'flash', 'focus', 'light', 'regulation', 'tone']
+     exe = executable('vfe170-' + name,
+                      [name + '.cpp', vfe170_ipa_sources],
+                      dependencies : [libcamera_private, libipa_dep],
+@@ -16,6 +16,11 @@ foreach name : ['flash', 'focus', 'light', 'regulation', 'tone']
+     set_variable('vfe170_' + name, exe)
+ endforeach
+ 
++test('vfe170-correction', vfe170_correction,
++     args : [meson.current_source_dir() / 'correction.yaml',
++             meson.current_source_dir() / 'travel.yaml'],
++     suite : 'vfe170', is_parallel : false)
++
+ test('vfe170-flash', vfe170_flash,
+      args : meson.current_source_dir() / 'flash.yaml',
+      suite : 'vfe170', is_parallel : false)
+diff --git a/test/vfe170/travel.yaml b/test/vfe170/travel.yaml
+new file mode 100644
+index 0000000..fc4dfc1
+--- /dev/null
++++ b/test/vfe170/travel.yaml
+@@ -0,0 +1,10 @@
++# SPDX-License-Identifier: CC0-1.0
++%YAML 1.1
++---
++# Made-up values for the tests, of no camera module
++lens: [ 260, 860 ]
++travel:
++  positions: 400
++  margin: [ 0.05, 0.3 ]
++  limit: 1000
++...

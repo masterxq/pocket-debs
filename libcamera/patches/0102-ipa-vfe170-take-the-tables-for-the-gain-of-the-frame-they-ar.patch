@@ -1,0 +1,188 @@
+From: pocket-debs
+Date: Wed, 30 Dec 2026 07:03:02 +0100
+Subject: [PATCH] ipa: vfe170: Take the tables for the gain of the frame they are for
+Description:
+ The tables for the raw image that depend on the gain of the sensor were taken
+ for the gain set last, which the sensor uses two or three frames after the
+ parameters. While the exposure changed quickly, the noise curve was up to 62 %
+ off the one for the image.
+ .
+ Take the gain of the exposure the frame has got, as for the compression.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-30
+---
+diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
+index 597f66e..c2962aa 100644
+--- a/src/ipa/vfe170/algorithms/agc.cpp
++++ b/src/ipa/vfe170/algorithms/agc.cpp
+@@ -306,7 +306,7 @@ void Agc::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t fram
+ 		apply(context);
+ 	/* The first frame of a session has got the exposure set now */
+ 	if (first_)
+-		selectCompression(context, context.activeState.agc.settings);
++		selectSettings(context, context.activeState.agc.settings);
+ 
+ 	if (!flash_)
+ 		return;
+@@ -568,7 +568,8 @@ void Agc::apply(IPAContext &context)
+ 	state.analogueGain = analogue;
+ 	state.digitalGain = digitalCode / 256.0;
+ 	settings_.push_back({ ++state.settings, regulator_.current(),
+-			      model_.index(analogue * state.digitalGain, time) });
++			      model_.index(analogue * state.digitalGain, time),
++			      analogue * state.digitalGain });
+ 	if (settings_.size() > kSettings)
+ 		settings_.pop_front();
+ 
+@@ -589,9 +590,9 @@ const Agc::Setting *Agc::setting(uint32_t id) const
+ 
+ /*
+  * The sensor takes more frames to follow than the ISP. The image is raised by
+- * what the exposure of the same frame lacks.
++ * what the exposure of the same frame lacks, and the tables are for its gain.
+  */
+-void Agc::selectCompression(IPAContext &context, uint32_t settings) const
++void Agc::selectSettings(IPAContext &context, uint32_t settings) const
+ {
+ 	auto &state = context.activeState.agc;
+ 	const Setting *set = setting(settings);
+@@ -600,6 +601,7 @@ void Agc::selectCompression(IPAContext &context, uint32_t settings) const
+ 
+ 	state.compression = ExposureModel::ratio(set->exposures.normal - set->exposures.sensor);
+ 	state.darkGain = ExposureModel::ratio(set->exposures.shadows - set->exposures.normal);
++	state.frameGain = set->gain;
+ }
+ 
+ /* The exposures the frame measured was taken with */
+@@ -808,7 +810,7 @@ void Agc::stop(IPAContext &context)
+ 		context.activeState.flash.active = false;
+ 
+ 	/* The next session starts with the exposure set last */
+-	selectCompression(context, context.activeState.agc.settings);
++	selectSettings(context, context.activeState.agc.settings);
+ }
+ 
+ /*
+@@ -995,7 +997,7 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 		}
+ 	}
+ 
+-	selectCompression(context, sensor.nextSettings);
++	selectSettings(context, sensor.nextSettings);
+ 
+ 	if (flash_) {
+ 		const bool sequence = startMetering_ || flashSequence_.lightOn();
+diff --git a/src/ipa/vfe170/algorithms/agc.h b/src/ipa/vfe170/algorithms/agc.h
+index b9f507a..877e17c 100644
+--- a/src/ipa/vfe170/algorithms/agc.h
++++ b/src/ipa/vfe170/algorithms/agc.h
+@@ -48,7 +48,7 @@ private:
+ 	void regulate(IPAContext &context, const ExposureModel::Exposures &target,
+ 		      const ExposureModel::Exposures &measured,
+ 		      const ExposureModel::Measurement &measurement);
+-	void selectCompression(IPAContext &context, uint32_t settings) const;
++	void selectSettings(IPAContext &context, uint32_t settings) const;
+ 	ExposureModel::Exposures taken(uint32_t settings, double measured, double compression) const;
+ 	bool measureFlash(IPAContext &context, const IPAFrameContext &frameContext,
+ 			  const ExposureModel::Measurement &measurement, double measured);
+@@ -96,6 +96,7 @@ private:
+ 		uint32_t id;
+ 		ExposureModel::Exposures exposures;
+ 		double applied;
++		double gain;
+ 	};
+ 	std::deque<Setting> settings_;
+ 	const Setting *setting(uint32_t id) const;
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index 637604e..dcb808b 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -117,6 +117,8 @@ struct IPAActiveState {
+ 		double compression = 1.0;
+ 		/* Further gain for the dark pixels */
+ 		double darkGain = 1.0;
++		/* Gain of the sensor for that frame */
++		double frameGain = 1.0;
+ 		bool valid;
+ 		/* The exposure reached its target */
+ 		bool converged;
+@@ -200,6 +202,8 @@ struct IPAFrameContext {
+ 	/* Of the dynamic range, see ToneMapping */
+ 	double compression = 1.0;
+ 	double darkGain = 1.0;
++	/* The gain of the sensor the tables were taken for */
++	double tableGain = 1.0;
+ 	std::array<float, 9> ccm{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+ 	std::array<float, 3> colourOffset{};
+ 	/* The final tone curve */
+@@ -301,10 +305,10 @@ struct IPAContext {
+ 	ControlInfoMap::Map ctrlMap;
+ 	std::unique_ptr<CameraSensorHelper> camHelper;
+ 
+-	/* The gain of the sensor, for the tables that depend on it */
++	/* The gain of the sensor for the next parameters, for the tables that depend on it */
+ 	double gain() const
+ 	{
+-		return activeState.agc.analogueGain * activeState.agc.digitalGain;
++		return activeState.agc.frameGain;
+ 	}
+ 
+ 	Scene scene() const
+diff --git a/src/ipa/vfe170/vfe170.cpp b/src/ipa/vfe170/vfe170.cpp
+index 95951fd..c4ae5bb 100644
+--- a/src/ipa/vfe170/vfe170.cpp
++++ b/src/ipa/vfe170/vfe170.cpp
+@@ -481,6 +481,7 @@ uint32_t IPAVfe170::fillParams(uint32_t bufferId)
+ 	frameContext = {};
+ 	frameContext.scene = context_.scene();
+ 	frameContext.image = context_.configuration.image;
++	frameContext.tableGain = context_.gain();
+ 	all_ = false;
+ 
+ 	for (const auto &algo : algorithms())
+@@ -649,6 +650,7 @@ Decisions IPAVfe170::applied(const IPAFrameContext &frameContext)
+ 		.add("nextSettings", sensor.nextSettings).add("light", frameContext.light)
+ 		.add("gains", frameContext.gains).add("kelvin", frameContext.kelvin)
+ 		.add("compression", frameContext.compression).add("darkGain", frameContext.darkGain)
++		.add("tableGain", frameContext.tableGain)
+ 		.add("ccm", frameContext.ccm)
+ 		.add("colourOffset", frameContext.colourOffset)
+ 		.add("ipeInput", frameContext.image.size);
+diff --git a/test/vfe170/compression.cpp b/test/vfe170/compression.cpp
+index a0d78f0..579c523 100644
+--- a/test/vfe170/compression.cpp
++++ b/test/vfe170/compression.cpp
+@@ -167,7 +167,7 @@ protected:
+ 		return TestPass;
+ 	}
+ 
+-	/* Each frame is raised by what its own exposure lacks, however late that comes */
++	/* The parameters of a frame are for its own exposure, however late that comes */
+ 	int delays(Isp &isp)
+ 	{
+ 		for (unsigned int delay : { 2, 3, 5 }) {
+@@ -206,6 +206,9 @@ protected:
+ 				const double compression = applied["compression"].get<double>(0.0);
+ 				if (of != set.end()) {
+ 					CHECK(std::abs(compression / of->second - 1) < 1e-3);
++					CHECK(std::abs(applied["tableGain"].get<double>(0.0) /
++						       (applied["analogueGain"].get<double>(1.0) *
++							applied["digitalGain"].get<double>(1.0)) - 1) < 1e-3);
+ 					frames++;
+ 					changes += std::abs(compression / last - 1) > 1e-3;
+ 				}
+diff --git a/test/vfe170/table.cpp b/test/vfe170/table.cpp
+index 1339938..23c7919 100644
+--- a/test/vfe170/table.cpp
++++ b/test/vfe170/table.cpp
+@@ -123,8 +123,7 @@ protected:
+ 		     { std::array{ 1.0, 1.0, 2.0 }, { 3.99, 1.0, 2.0 }, { 2.0, 1.996, 4.0 },
+ 		       { 2.0, 2.0, 4.0 }, { 100.0, 1.0, 3.0 }, { 100.0, 50.0, 5.0 } }) {
+ 			unsigned int images = 1;
+-			context.activeState.agc.analogueGain = gain / 2;
+-			context.activeState.agc.digitalGain = 2;
++			context.activeState.agc.frameGain = gain;
+ 			context.activeState.agc.compression = compression;
+ 			photos.planStill(context, &images);
+ 			CHECK(images == expected);

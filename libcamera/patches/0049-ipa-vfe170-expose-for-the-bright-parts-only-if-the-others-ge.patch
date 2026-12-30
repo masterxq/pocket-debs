@@ -1,0 +1,395 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 10:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Expose for the bright parts only if the others get raised
+Description:
+ A tuning for the IPE leaves most of the gain for the dark parts to the local tone
+ mapping. Without the IPE, because it is missing or does not take part in photos,
+ nothing did this part and the images were too dark.
+ .
+ Leave out the compression then, and expose for the scene as a whole. The session
+ starts with the exposure that belongs to it, whatever the last one did.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
+index c3b3e61..dad745f 100644
+--- a/src/ipa/vfe170/algorithms/agc.cpp
++++ b/src/ipa/vfe170/algorithms/agc.cpp
+@@ -176,10 +176,20 @@ int Agc::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &co
+ 
+ 	/*
+ 	 * The exposure of the last session is the best guess for a new one. In
+-	 * other light the regulation goes straight to the target.
++	 * other light the regulation goes straight to the target. This session may
++	 * compress the images while the last one did not, and the other way round.
+ 	 */
++	if (compress_)
++		lastCompression_ = compression_;
++	compress_ = context.configuration.compression;
++	compression_ = compress_ ? lastCompression_ : std::array<double, 2>{ 1.0, 1.0 };
++	state.compression = compression_[0];
++	state.darkGain = compression_[1];
+ 	if (state.valid) {
+-		regulator_.reset(regulator_.current(), ExposureRegulator::Start::Resume);
++		const double normal = regulator_.current().normal;
++		regulator_.reset({ normal - ExposureModel::steps(compression_[0]),
++				   normal + ExposureModel::steps(compression_[1]), normal },
++				 ExposureRegulator::Start::Resume);
+ 	} else {
+ 		const double index = regulator_.startIndex();
+ 		regulator_.reset({ index, index, index }, ExposureRegulator::Start::Fresh);
+@@ -540,11 +550,13 @@ void Agc::regulate(IPAContext &context, const ExposureModel::Exposures &target,
+ 	state.valid = true;
+ }
+ 
+-/* Set exposures the regulation did not find */
+-void Agc::setExposures(IPAContext &context, const ExposureModel::Exposures &exposures)
++/* Set exposures the regulation did not find, they may be of another session */
++void Agc::setExposures(IPAContext &context, ExposureModel::Exposures exposures)
+ {
+ 	auto &state = context.activeState.agc;
+ 
++	if (!compress_)
++		exposures.sensor = exposures.shadows = exposures.normal;
+ 	regulator_.reset(exposures, ExposureRegulator::Start::Running);
+ 	if (autoTime_ && autoGain_)
+ 		compression_ = { ExposureModel::ratio(exposures.normal - exposures.sensor),
+@@ -785,7 +797,7 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 
+ 		const bool automatic = autoTime_ && autoGain_;
+ 		ExposureModel::Exposures wanted = model_.exposures(measured, luma, target, flicker_);
+-		if (!automatic)
++		if (!automatic || !compress_)
+ 			wanted.sensor = wanted.shadows = wanted.normal;
+ 
+ 		/* The new exposure shows up a frame later than new parameters */
+diff --git a/src/ipa/vfe170/algorithms/agc.h b/src/ipa/vfe170/algorithms/agc.h
+index 9bc8b41..c0416c0 100644
+--- a/src/ipa/vfe170/algorithms/agc.h
++++ b/src/ipa/vfe170/algorithms/agc.h
+@@ -50,7 +50,7 @@ private:
+ 	void startMetering(IPAContext &context);
+ 	void endFlash(IPAContext &context);
+ 	void fire(IPAContext &context);
+-	void setExposures(IPAContext &context, const ExposureModel::Exposures &exposures);
++	void setExposures(IPAContext &context, ExposureModel::Exposures exposures);
+ 	std::array<double, 2> limits(const IPAContext &context) const;
+ 	utils::Duration maxExposureTime(const IPAContext &context) const;
+ 	void setMode(bool automaticTime, bool automaticGain);
+@@ -93,6 +93,9 @@ private:
+ 	double lastExposureValue_ = 0.0;
+ 	/* Compression and gain for the dark pixels for the next frame */
+ 	std::array<double, 2> compression_{ 1.0, 1.0 };
++	/* The one of the last session with a compression */
++	std::array<double, 2> lastCompression_{ 1.0, 1.0 };
++	bool compress_ = false;
+ 	std::array<ExposureModel::Histogram, 3> histograms_;
+ 	/* The exposure index of the frame each of them is of */
+ 	std::array<double, 3> histogramIndex_{};
+diff --git a/src/ipa/vfe170/algorithms/colour.cpp b/src/ipa/vfe170/algorithms/colour.cpp
+index b510f57..0a75998 100644
+--- a/src/ipa/vfe170/algorithms/colour.cpp
++++ b/src/ipa/vfe170/algorithms/colour.cpp
+@@ -155,7 +155,8 @@ void Ccm::process([[maybe_unused]] IPAContext &context,
+  *
+  * The compression comes from the exposure regulation, which has got the
+  * parameter "compression" for it. See ToneCurve for the parameters here, without
+- * them the block is off.
++ * them the block is off and there is no compression. The same applies when the
++ * "share" leaves a part to the IPE and that does not take part.
+  *
+  * With "local" the IPE does a part of it by the brightness of the surroundings.
+  * It holds "setup" with the values that apply always and "regions" with the ones
+@@ -174,7 +175,10 @@ int ToneMapping::init(IPAContext &context, const ValueNode &tuningData)
+ 	}
+ 	context.tuned.localToneMapping = localSetup_.has_value();
+ 
+-	return curve_.init(tuningData);
++	const int ret = curve_.init(tuningData);
++	context.tuned.toneCurve = !curve_.empty();
++	context.tuned.wholeToneCurve = curve_.whole();
++	return ret;
+ }
+ 
+ void ToneMapping::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+@@ -182,7 +186,7 @@ void ToneMapping::prepare(IPAContext &context, [[maybe_unused]] const uint32_t f
+ {
+ 	frameContext.compression = context.activeState.agc.compression;
+ 
+-	if (curve_.empty()) {
++	if (!context.configuration.compression) {
+ 		sender_.disable(params);
+ 		return;
+ 	}
+diff --git a/src/ipa/vfe170/data/README.rst b/src/ipa/vfe170/data/README.rst
+index 99b5d30..7d1db51 100644
+--- a/src/ipa/vfe170/data/README.rst
++++ b/src/ipa/vfe170/data/README.rst
+@@ -226,6 +226,8 @@ Agc
+   first level for them. With ``flickerRange`` the exposure time does not get
+   shorter than half a period of the mains supply through the compression; down
+   to this distance below that limit there is a part of it.
++  All of this only applies while the whole gain gets back into the image: by the
++  local tone mapping of the IPE, or by a ``share`` of 1 in ToneMapping.
+ ``colours``
+   factors for the target when much of the image has got one colour, red, green
+   or blue, listed by the index in ``factors``. The colours are pairs of a limit
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index cc44864..380ac33 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -58,6 +58,12 @@ struct IPASessionConfiguration {
+ 		double digitalGainMax;
+ 	} sensor;
+ 
++	/*
++	 * The images are exposed for the bright parts and the rest of them raised.
++	 * This takes all of the gain, or the images are too dark.
++	 */
++	bool compression;
++
+ 	/* The IPE behind the VFE */
+ 	struct {
+ 		/* It does the colours, the VFE leaves them alone */
+@@ -221,6 +227,9 @@ struct IPAContext {
+ 		std::function<bool(StreamUse, const Size &)> ipe;
+ 		bool localToneMapping = false;
+ 		bool flatGamma = false;
++		/* The curve for the compression, and that it can do all of it */
++		bool toneCurve = false;
++		bool wholeToneCurve = false;
+ 	} tuned;
+ 
+ 	/* The tone curve of the VFE in front of the IPE, and the inverse one */
+diff --git a/src/ipa/vfe170/tone_curve.h b/src/ipa/vfe170/tone_curve.h
+index 4e3e3d0..cfb981c 100644
+--- a/src/ipa/vfe170/tone_curve.h
++++ b/src/ipa/vfe170/tone_curve.h
+@@ -24,6 +24,8 @@ public:
+ 
+ 	int init(const ValueNode &tuningData);
+ 	bool empty() const { return regions_.empty(); }
++	/* Without a local tone mapping the curve does all of the gain */
++	bool whole() const { return !empty() && share_ == 1.0; }
+ 
+ 	/* The gain for a scene */
+ 	struct Curve {
+diff --git a/src/ipa/vfe170/vfe170.cpp b/src/ipa/vfe170/vfe170.cpp
+index 955d4e9..c3a4599 100644
+--- a/src/ipa/vfe170/vfe170.cpp
++++ b/src/ipa/vfe170/vfe170.cpp
+@@ -268,6 +268,8 @@ int IPAVfe170::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCon
+ 	/* The local tone mapping undoes the flat curve, and works on noise reduced images */
+ 	ipe.colours = !ipe.size.isNull() && context_.tuned.localToneMapping &&
+ 		      context_.tuned.flatGamma;
++	context_.configuration.compression = context_.tuned.toneCurve &&
++					     (ipe.colours || context_.tuned.wholeToneCurve);
+ 
+ 	for (const auto &algo : algorithms()) {
+ 		ret = algo->configure(context_, configInfo);
+diff --git a/test/vfe170/compression.cpp b/test/vfe170/compression.cpp
+new file mode 100644
+index 0000000..428ed94
+--- /dev/null
++++ b/test/vfe170/compression.cpp
+@@ -0,0 +1,175 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * vfe170 IPA: the exposure for the bright parts of a scene, only while the ISP
++ * and the IPE raise the other ones by all of it
++ */
++
++#include <cmath>
++#include <fstream>
++#include <iostream>
++#include <stdlib.h>
++#include <string>
++#include <unistd.h>
++
++#include "vfe170/ipe_noise.h"
++#include "vfe170/ipe_tone.h"
++
++#include "isp.h"
++#include "test.h"
++
++using namespace libcamera;
++using namespace libcamera::ipa::vfe170;
++
++#define CHECK(condition)                                                                           \
++	do {                                                                                       \
++		if (!(condition)) {                                                                \
++			std::cerr << __func__ << ":" << __LINE__ << ": " #condition << std::endl; \
++			return TestFail;                                                           \
++		}                                                                                  \
++	} while (0)
++
++namespace {
++
++/* All values of a structure, made-up ones */
++template<typename T>
++std::string ones()
++{
++	std::string text;
++	for (const ValueKey &key : valueKeys<T>()) {
++		text += (text.empty() ? "{ " : ", ") + std::string(key.name) + ": [ 1";
++		for (std::size_t i = 1; i < key.count; i++)
++			text += ", 1";
++		text += " ]";
++	}
++	return text + " }";
++}
++
++/*
++ * The brightest 2 % shall stay below the level 200 for the sake of which the
++ * exposure gets up to four times shorter. @share: what the curve does alone
++ */
++std::string tuning(bool compression, const std::string &share)
++{
++	std::string text = R"(%YAML 1.1
++---
++version: 1
++algorithms:
++  - BlackLevel:
++  - Agc:
++      histogram:
++        limits: [ [ 0, 1000, 0.2, 1, 5000, 200, 1000, 1000, 0, 0.02, 0, 0.02, 0, 0.02,
++                    0, 0.02, 0, 0.02, 0, 0.02, 0, 0.02, 0, 0.02, 0, 0.02 ] ]
++)";
++	if (compression)
++		text += "      compression: { limits: [ [ 0, 1000, 4 ] ] }\n";
++	text += "  - Awb:\n  - Ccm:\n  - ToneMapping:\n";
++	if (compression) {
++		text += "      regions: [ { knee: 0.3, localShare: 0.25 } ]\n      share: " + share + "\n";
++		text += "      local: { setup: " + ones<LocalToneSetup>() + ", regions: [ " +
++			ones<LocalTone>() + " ] }\n";
++	}
++	text += "  - Gamma:\n      flat: { curve: [ ";
++	for (unsigned int i = 0; i < VFE170_GAMMA_POINTS; i++)
++		text += (i ? ", " : "") + std::to_string(std::min(i * 16, 1023U));
++	const std::string stage = ones<NoiseStage>();
++	text += " ] }\n  - ColorConversion:\n  - IpeNoiseReduction:\n      regions: [ { stages: [ " +
++		stage + ", " + stage + ", " + stage + " ] } ]\n      uses: { still: [] }\n...\n";
++	return text;
++}
++
++} /* namespace */
++
++class CompressionTest : public Test
++{
++protected:
++	int init() override
++	{
++		CHECK(mkdtemp(directory_));
++		return TestPass;
++	}
++
++	void cleanup() override
++	{
++		unlink(file().c_str());
++		rmdir(directory_);
++	}
++
++	std::string file() const { return std::string(directory_) + "/tuning.yaml"; }
++
++	std::unique_ptr<Isp> open(const std::string &text, bool ipe)
++	{
++		std::ofstream(file()) << text;
++		auto isp = std::make_unique<Isp>("imx371", file(), false);
++		isp->hasIpe = ipe;
++		isp->scene.pattern = [](double x, double y) { return x < 0.25 && y < 0.25 ? 10.0 : 1.0; };
++		return isp->init() ? nullptr : std::move(isp);
++	}
++
++	/* The exposure after a while, 0 for an error */
++	double session(Isp &isp, StreamUse use, unsigned int frames = 100)
++	{
++		if (isp.configure(use, { 1296, 970 }) || isp.start())
++			return 0.0;
++		while (frames--)
++			isp.run();
++		isp.stop();
++		return isp.exposure;
++	}
++
++	/* What the ISP raises the dark parts by, 1 without the block */
++	double gain(const Isp &isp) const
++	{
++		const auto *block = isp.params<struct vfe170_params_tone_mapping>(VFE170_PARAMS_TONE_MAPPING);
++		return !block || block->header.flags & V4L2_ISP_PARAMS_FL_BLOCK_DISABLE ? 1.0
++										     : block->base[0] / 4096.0;
++	}
++
++	int run() override
++	{
++		/* What the scene takes without any compression */
++		const auto plain = open(tuning(false, ""), true);
++		CHECK(plain);
++		const double normal = session(*plain, StreamUsePreview);
++		CHECK(normal > 0.0 && plain->ipeActive && gain(*plain) == 1.0);
++
++		/* The ISP and the IPE together */
++		const auto both = open(tuning(true, "0.25"), true);
++		CHECK(both);
++		const double compressed = session(*both, StreamUsePreview);
++		const double ratio = normal / compressed;
++		std::cout << "compression " << ratio << ", ISP " << gain(*both) << std::endl;
++		CHECK(both->ipeActive && ratio > 1.8 && ratio < 4.1);
++		CHECK(std::abs(gain(*both) / std::pow(ratio, 0.25) - 1) < 0.03);
++
++		/* A photo without the IPE has the full exposure from the first frame on */
++		for (unsigned int frames : { 1, 40 }) {
++			CHECK(std::abs(session(*both, StreamUseStill, frames) / normal - 1) < 0.04);
++			CHECK(!both->ipeActive && gain(*both) == 1.0);
++		}
++
++		/* And the preview after it the one from before */
++		for (unsigned int frames : { 1, 40 }) {
++			CHECK(std::abs(session(*both, StreamUsePreview, frames) / compressed - 1) < 0.04);
++			CHECK(both->ipeActive);
++		}
++
++		/* The same calibration without an IPE */
++		const auto alone = open(tuning(true, "0.25"), false);
++		CHECK(alone);
++		CHECK(std::abs(session(*alone, StreamUsePreview) / normal - 1) < 0.04);
++		CHECK(!alone->ipeActive && gain(*alone) == 1.0);
++
++		/* A curve for all of it needs no IPE */
++		const auto whole = open(tuning(true, "1"), false);
++		CHECK(whole);
++		CHECK(std::abs(session(*whole, StreamUsePreview) / compressed - 1) < 0.04);
++		CHECK(std::abs(gain(*whole) / ratio - 1) < 0.03);
++
++		return TestPass;
++	}
++
++private:
++	char directory_[32] = "/tmp/vfe170-compression-XXXXXX";
++};
++
++TEST_REGISTER(CompressionTest)
+diff --git a/test/vfe170/meson.build b/test/vfe170/meson.build
+index fd75bed..db2b71f 100644
+--- a/test/vfe170/meson.build
++++ b/test/vfe170/meson.build
+@@ -6,7 +6,8 @@ endif
+ 
+ vfe170_ipa_dir = meson.project_source_root() / 'src/ipa/vfe170'
+ 
+-foreach name : ['correction', 'flash', 'focus', 'light', 'regulation', 'table', 'tone']
++foreach name : ['compression', 'correction', 'flash', 'focus', 'light', 'regulation',
++                'table', 'tone']
+     exe = executable('vfe170-' + name,
+                      [name + '.cpp', vfe170_ipa_sources],
+                      dependencies : [libcamera_private, libipa_dep],
+@@ -16,6 +17,9 @@ foreach name : ['correction', 'flash', 'focus', 'light', 'regulation', 'table',
+     set_variable('vfe170_' + name, exe)
+ endforeach
+ 
++test('vfe170-compression', vfe170_compression,
++     suite : 'vfe170', is_parallel : false)
++
+ test('vfe170-correction', vfe170_correction,
+      args : [meson.current_source_dir() / 'correction.yaml',
+              meson.current_source_dir() / 'travel.yaml'],

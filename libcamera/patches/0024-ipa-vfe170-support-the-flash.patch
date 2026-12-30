@@ -1,0 +1,2805 @@
+From: pocket-debs
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Support the flash
+Description:
+ Take the exposure and the white balance for the flash from an image without
+ its light and a few ones with little light. The exposure stands still
+ meanwhile, and the light stays on for the autofocus if that has been
+ triggered. The results outlast a new configuration for the still image. The
+ flash is fired once the statistics show its exposure.
+ .
+ The pipeline handler turns on the light shortly before the exposure of the
+ first line and off after the end of the last one, by the timestamps of the
+ frames, and tells the IPA which frames got the light. A light for metering
+ consists of pulses that are renewed as long as it is needed, for five seconds
+ at most.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/include/libcamera/ipa/vfe170.mojom b/include/libcamera/ipa/vfe170.mojom
+index f17d8ec..b508842 100644
+--- a/include/libcamera/ipa/vfe170.mojom
++++ b/include/libcamera/ipa/vfe170.mojom
+@@ -10,6 +10,21 @@ enum StreamUse {
+ 	StreamUseVideo = 2,
+ };
+ 
++enum FlashAction {
++	FlashActionOff = 0,
++	/* Light until it is turned off, for metering */
++	FlashActionSteady = 1,
++	/* Light for one frame */
++	FlashActionFrame = 2,
++};
++
++/* The light of the flash during the exposure of a frame */
++enum FlashLight {
++	FlashLightNone = 0,
++	FlashLightPartly = 1,
++	FlashLightFull = 2,
++};
++
+ struct IPAConfigInfo {
+ 	libcamera.IPACameraSensorInfo sensorInfo;
+ 	libcamera.ControlInfoMap sensorControls;
+@@ -36,7 +51,8 @@ interface IPAVfe170Interface {
+ 	init(libcamera.IPASettings settings,
+ 	     libcamera.IPACameraSensorInfo sensorInfo,
+ 	     libcamera.ControlInfoMap sensorControls,
+-	     libcamera.ControlInfoMap lensControls)
++	     libcamera.ControlInfoMap lensControls,
++	     bool hasFlash)
+ 		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
+ 	/* rawPhase: the phase differences come from the raw image of the frame */
+ 	configure(IPAConfigInfo configInfo)
+@@ -53,12 +69,22 @@ interface IPAVfe170Interface {
+ 	[async] paramsApplied(uint32 bufferId, uint32 sequence);
+ 	/* phaseBufferId: phase differences of the sensor or the raw image, 0 for none */
+ 	[async] processStats(uint32 sequence, uint32 bufferId, uint32 phaseBufferId,
+-			     libcamera.ControlList sensorControls);
++			     libcamera.ControlList sensorControls, FlashLight light);
++	/* The current the light for one frame would get now, for each LED */
++	[async] flashAvailable(uint32 milliamps);
+ };
+ 
+ interface IPAVfe170EventInterface {
+ 	setSensorControls(libcamera.ControlList sensorControls);
+ 	setLensControls(libcamera.ControlList lensControls);
++	/*
++	 * milliamps: for each LED. frameMilliamps: with the light for metering, what
++	 * the one for a frame is going to need, for flashAvailable(). The times in
++	 * microseconds are the ones of the frame to light, all frames from now on
++	 * have got them.
++	 */
++	setFlash(FlashAction action, uint32 milliamps, uint32 frameMilliamps,
++		 uint32 exposureTime, uint32 frameDuration);
+ 	paramsComputed(uint32 bufferId, uint32 bytesused);
+ 	statsProcessed(uint32 sequence, uint32 bufferId,
+ 		       libcamera.ControlList metadata);
+diff --git a/src/ipa/vfe170/algorithms/af.cpp b/src/ipa/vfe170/algorithms/af.cpp
+index f90714c..a6adaba 100644
+--- a/src/ipa/vfe170/algorithms/af.cpp
++++ b/src/ipa/vfe170/algorithms/af.cpp
+@@ -243,10 +243,28 @@ void Af::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t frame
+ 	if (!af_)
+ 		return;
+ 
++	/* A scan sees nothing before the light for metering is on */
++	const auto &precapture = controls.get(controls::draft::AePrecaptureTrigger);
++	const bool start = precapture && *precapture == controls::draft::AePrecaptureTriggerStart;
++	if (waiting_ || ((start || context.activeState.flash.metering) &&
++			 controls.get(controls::AfTrigger) == controls::AfTriggerStart)) {
++		if (!waiting_)
++			waiting_.emplace(controls::controls);
++		waiting_->merge(controls, ControlList::MergePolicy::OverwriteExisting);
++		context.activeState.af.waiting = true;
++		return;
++	}
++
+ 	af_->queueRequest(controls);
+ 	updateLens(context);
+ }
+ 
++void Af::stop(IPAContext &context)
++{
++	waiting_.reset();
++	context.activeState.af = {};
++}
++
+ void Af::setRegion(const Size &size, const Rectangle &region)
+ {
+ 	region_ = region;
+@@ -477,6 +495,14 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 	if (regulator_)
+ 		setInput(context, frameContext.sensor);
+ 	af_->process(frame, measurement, context.activeState.agc.converged, metadata);
++
++	auto &state = context.activeState.af;
++	if (waiting_ && !context.activeState.flash.metering) {
++		af_->queueRequest(*waiting_);
++		waiting_.reset();
++	}
++	state.waiting = waiting_.has_value();
++	state.scanning = metadata.get(controls::AfState) == controls::AfStateScanning;
+ 	updateLens(context);
+ }
+ 
+diff --git a/src/ipa/vfe170/algorithms/af.h b/src/ipa/vfe170/algorithms/af.h
+index b9310ae..2d958d6 100644
+--- a/src/ipa/vfe170/algorithms/af.h
++++ b/src/ipa/vfe170/algorithms/af.h
+@@ -33,6 +33,7 @@ public:
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext, const Vfe170Stats *stats,
+ 		     ControlList &metadata) override;
++	void stop(IPAContext &context) override;
+ 
+ private:
+ 	static constexpr unsigned int kColumns = 5;
+@@ -75,6 +76,9 @@ private:
+ 	bool window_ = false;
+ 	Block block_{};
+ 	BlockSender<ParamsBlock::FocusStats> sender_;
++
++	/* Controls held back until the exposure for the light of the flash is found */
++	std::optional<ControlList> waiting_;
+ };
+ 
+ } /* namespace ipa::vfe170::algorithms */
+diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
+index 2f9ac46..4ee44a7 100644
+--- a/src/ipa/vfe170/algorithms/agc.cpp
++++ b/src/ipa/vfe170/algorithms/agc.cpp
+@@ -33,6 +33,12 @@ static constexpr uint16_t kSaturated = 7648;
+ /* Settings to remember until the statistics show them */
+ static constexpr unsigned int kSettings = 8;
+ 
++/* Frames to wait for the one with the light of the flash */
++static constexpr unsigned int kMaxFlashFrames = 15;
++
++/* Exposures that differ by less are the same */
++static constexpr double kSame = 0.05;
++
+ /* The part of the image spot metering uses without a window */
+ static constexpr std::array<double, 4> kSpot{ 0.4375, 0.4375, 0.5625, 0.5625 };
+ 
+@@ -53,6 +59,8 @@ static constexpr std::array<uint16_t, 3> kHistogramChannels{
+  * - flicker: half a period of the mains supply in microseconds, exposure times
+  *   from there on are multiples of it; 0 turns this off (default 10000)
+  *
++ * - flash: the parameters of FlashModel, without them there is no flash
++ *
+  * Spot metering measures the rectangles of AfWindows, so that focus and
+  * exposure follow the same point, or the centre without any.
+  */
+@@ -91,6 +99,22 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ 				ControlValue(controls::AeMeteringModeMatrix) } },
+ 			    ControlValue(defaultMetering_));
+ 
++	if (tuningData.contains("flash") && context.hasFlash) {
++		ret = flash_.emplace().init(tuningData["flash"]);
++		if (ret)
++			return ret;
++
++		map[&controls::draft::FlashMode] =
++			ControlInfo({ { ControlValue(controls::draft::FlashModeNone),
++					ControlValue(controls::draft::FlashModeFlash) } },
++				    ControlValue(controls::draft::FlashModeNone));
++		map[&controls::draft::AePrecaptureTrigger] =
++			ControlInfo({ { ControlValue(controls::draft::AePrecaptureTriggerIdle),
++					ControlValue(controls::draft::AePrecaptureTriggerStart),
++					ControlValue(controls::draft::AePrecaptureTriggerCancel) } },
++				    ControlValue(controls::draft::AePrecaptureTriggerIdle));
++	}
++
+ 	Rectangle area = context.sensorInfo.analogCrop;
+ 	if (area.isNull())
+ 		area = Rectangle(context.sensorInfo.outputSize);
+@@ -245,6 +269,24 @@ void Agc::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t fram
+ 
+ 	if (update)
+ 		apply(context);
++
++	if (!flash_)
++		return;
++
++	const auto &precapture = controls.get(controls::draft::AePrecaptureTrigger);
++	if (precapture == controls::draft::AePrecaptureTriggerStart) {
++		endFlash(context);
++		startMetering_ = true;
++		context.activeState.flash.metering = true;
++	} else if (precapture == controls::draft::AePrecaptureTriggerCancel) {
++		endFlash(context);
++	}
++
++	const auto &flashMode = controls.get(controls::draft::FlashMode);
++	if (flashMode == controls::draft::FlashModeFlash)
++		fire(context);
++	else if (flashMode && context.activeState.flash.firing)
++		endFlash(context);
+ }
+ 
+ void Agc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+@@ -443,7 +485,6 @@ void Agc::apply(IPAContext &context)
+ /* The exposures the frame measured was taken with */
+ ExposureModel::Exposures Agc::taken(double measured, double compression) const
+ {
+-	static constexpr double kSame = 0.05;
+ 	const double raise = ExposureModel::steps(compression);
+ 
+ 	const Setting *found = nullptr;
+@@ -493,6 +534,174 @@ void Agc::regulate(IPAContext &context, const ExposureModel::Exposures &target,
+ 	state.valid = true;
+ }
+ 
++/* Set exposures the regulation did not find */
++void Agc::setExposures(IPAContext &context, const ExposureModel::Exposures &exposures)
++{
++	auto &state = context.activeState.agc;
++
++	regulator_.reset(exposures, ExposureRegulator::Start::Running);
++	if (autoTime_ && autoGain_)
++		compression_ = { ExposureModel::ratio(exposures.normal - exposures.sensor),
++				 ExposureModel::ratio(exposures.shadows - exposures.normal) };
++	state.compression = compression_[0];
++	state.darkGain = compression_[1];
++	apply(context);
++}
++
++/* -----------------------------------------------------------------------------
++ * Flash
++ *
++ * The regulation stands still from the start of the measurement until the light
++ * is off again, and from there on starts with the last state before it.
++ */
++
++void Agc::startMetering(IPAContext &context)
++{
++	flashSequence_.start(regulated_->reference);
++	context.activeState.flash.active = true;
++	context.activeState.flash.available.reset();
++	context.outputs.flash = Outputs::Flash{
++		.action = FlashActionSteady,
++		.current = flash_->meteringCurrent(),
++		.frameCurrent = flash_->current(),
++		.exposureTime = {},
++		.frameDuration = {},
++	};
++}
++
++/* Take the exposure for the flash, the light follows when a frame shows it */
++void Agc::fire(IPAContext &context)
++{
++	auto &flash = context.activeState.flash;
++
++	if (flash.firing)
++		return;
++
++	const std::optional<FlashModel::Result> &result = flashSequence_.result();
++	if (flashSequence_.state() != FlashSequence::State::Ready || !result) {
++		LOG(Vfe170Agc, Warning) << "No flash without a precapture sequence before";
++		return;
++	}
++
++	const double compensation = ExposureModel::steps(std::pow(2.0, exposureValue_));
++	const std::array<double, 2> range = limits(context);
++	auto limit = [&](double index) {
++		return std::clamp(index + compensation, range[0], range[1]);
++	};
++	const ExposureModel::Exposures &exposures = result->exposures;
++
++	flash.firing = true;
++	flash.active = true;
++	flash.influence = result->influence;
++	flash.index = result->sceneIndex;
++	context.activeState.agc.index = result->sceneIndex;
++	fired_ = 0;
++	setExposures(context, { limit(exposures.sensor), limit(exposures.shadows),
++				limit(exposures.normal) });
++}
++
++/* Back to the state before the measurement, whatever the flash is doing */
++void Agc::endFlash(IPAContext &context)
++{
++	auto &flash = context.activeState.flash;
++
++	if (flashSequence_.lightOn() || flash.firing)
++		context.outputs.flash = Outputs::Flash{};
++
++	flash.metering = false;
++	flash.firing = false;
++	startMetering_ = false;
++	flashSequence_.reset();
++	if (!flash.active)
++		return;
++
++	flash.active = false;
++	context.activeState.agc.index = regulated_->reference.sceneIndex;
++	setExposures(context, regulated_->exposures);
++}
++
++void Agc::stop(IPAContext &context)
++{
++	/* A result is for the next session */
++	if (startMetering_ || flashSequence_.lightOn() || context.activeState.flash.firing)
++		endFlash(context);
++	else
++		context.activeState.flash.active = false;
++}
++
++/*
++ * A frame that has got light from the flash, or might have. Tells whether it is the
++ * one the flash was fired for.
++ */
++bool Agc::measureFlash(IPAContext &context, const IPAFrameContext &frameContext,
++		       const ExposureModel::Measurement &measurement, double measured)
++{
++	auto &flash = context.activeState.flash;
++	const bool settled = std::abs(settings_.back().applied - measured) < kSame;
++
++	if (flash.firing) {
++		if (!fired_ && settled) {
++			fired_ = 1;
++			flashSeen_ = false;
++			context.outputs.flash = Outputs::Flash{
++				.action = FlashActionFrame,
++				.current = flash_->current(),
++				.frameCurrent = 0,
++				.exposureTime = frameContext.sensor.exposureTime,
++				.frameDuration = frameContext.sensor.frameDuration,
++			};
++		} else if (fired_) {
++			/* The frames before and after have got a part of the light */
++			const bool lit = frameContext.light == FlashLightFull;
++			const bool missed = flashSeen_ && frameContext.light == FlashLightNone;
++			flashSeen_ = frameContext.light != FlashLightNone;
++			if (missed)
++				LOG(Vfe170Agc, Warning) << "The flash did not last for the whole frame";
++			if (lit || missed || ++fired_ > kMaxFlashFrames)
++				endFlash(context);
++			return lit;
++		}
++		return false;
++	}
++
++	if (flashSequence_.lightOn()) {
++		const auto &af = context.activeState.af;
++		const std::optional<ExposureModel::Exposures> next = flashSequence_.process(
++			{
++				.lit = frameContext.light == FlashLightFull,
++				.image = { measured, measurement.mean, measurement.cells,
++					   measurement.saturated },
++				.luma = model_.luma(measurement.regions, weights(),
++						    context.activeState.agc.index,
++						    frameContext.compression),
++				.dark = measurement.dark,
++				.bright = measurement.bright,
++				.exposures = taken(measured, frameContext.compression),
++				.focusing = af.waiting || af.scanning,
++				.available = flash.available.value_or(flash_->current()),
++			},
++			*flash_, model_, regulator_);
++
++		if (flashSequence_.lightOn()) {
++			flash.metering = flashSequence_.state() == FlashSequence::State::Metering;
++			if (next)
++				setExposures(context, *next);
++			return false;
++		}
++
++		/* The light is no longer needed */
++		flash.metering = false;
++		context.outputs.flash = Outputs::Flash{};
++		setExposures(context, regulated_->exposures);
++		return false;
++	}
++
++	/* The regulation goes on with the first frame without the light */
++	if (frameContext.light == FlashLightNone && settled)
++		flash.active = false;
++	return false;
++}
++
+ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &frameContext,
+ 		  const Vfe170Stats *stats, ControlList &metadata)
+ {
+@@ -500,19 +709,29 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 	const SensorState &sensor = frameContext.sensor;
+ 	const auto *grid = stats ? stats->block<StatsBlock::Ae>() : nullptr;
+ 	const auto *histogram = stats ? stats->block<StatsBlock::Hist>() : nullptr;
++	/* The light of the flash, not the one for metering, was on */
++	bool flashFrame = false;
+ 
+ 	const std::optional<ExposureModel::Measurement> measurement =
+ 		grid ? model_.measure(*grid, context.activeState.blackLevel, frameContext.compression)
+ 		     : std::nullopt;
+-	if (measurement && sensor.exposureTime > 0s) {
+-		const double measured = model_.index(sensor.analogueGain * sensor.digitalGain,
+-						     sensor.exposureTime);
++	const double measured = sensor.exposureTime > 0s
++					? model_.index(sensor.analogueGain * sensor.digitalGain,
++						       sensor.exposureTime)
++					: 0.0;
++	if (measurement && sensor.exposureTime > 0s)
++		state.cells = measurement->cells;
++
++	if (measurement && sensor.exposureTime > 0s &&
++	    (context.activeState.flash.active || frameContext.light != FlashLightNone)) {
++		flashFrame = measureFlash(context, frameContext, *measurement, measured);
++		state.converged = !context.activeState.flash.metering;
++	} else if (measurement && sensor.exposureTime > 0s) {
+ 		if (histogram) {
+ 			takeHistogram(*histogram, measured);
+ 			histogramChannel_ = (histogramChannel_ + 1) % kHistogramChannels.size();
+ 		}
+ 
+-		state.cells = measurement->cells;
+ 		state.index = model_.sceneIndex(measured, measurement->mean,
+ 						first_ ? std::nullopt : std::optional(state.index));
+ 		first_ = false;
+@@ -554,6 +773,39 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 			<< " " << set.shadows << " (" << state.exposureTime << ", "
+ 			<< state.analogueGain << " x " << state.digitalGain << ")"
+ 			<< (state.converged ? ", converged" : "");
++
++		if (flash_) {
++			const ExposureModel::Exposures shown = taken(measured, frameContext.compression);
++			flashRequired_ = flash_->required(state.index, flashRequired_);
++			regulated_ = {
++				.reference = {
++					.image = { measured, measurement->mean, measurement->cells,
++						   measurement->saturated },
++					.sceneIndex = state.index,
++					.luma = luma,
++					.target = luma * ExposureModel::ratio(wanted.sensor - measured),
++					.compression = shown.normal - shown.sensor,
++				},
++				.exposures = set,
++			};
++			/* The measurement of an earlier sequence gets too old */
++			if (flashSequence_.state() == FlashSequence::State::Ready)
++				flashSequence_.process({}, *flash_, model_, regulator_);
++			if (startMetering_) {
++				startMetering_ = false;
++				startMetering(context);
++			}
++		}
++	}
++
++	if (flash_) {
++		const bool sequence = startMetering_ || flashSequence_.lightOn();
++		metadata.set(controls::draft::FlashMode, flashFrame ? controls::draft::FlashModeFlash
++								    : controls::draft::FlashModeNone);
++		metadata.set(controls::draft::FlashRequired, flashRequired_);
++		metadata.set(controls::draft::AePrecaptureTrigger,
++			     sequence ? controls::draft::AePrecaptureTriggerStart
++				      : controls::draft::AePrecaptureTriggerIdle);
+ 	}
+ 
+ 	metadata.set(controls::ExposureTime,
+diff --git a/src/ipa/vfe170/algorithms/agc.h b/src/ipa/vfe170/algorithms/agc.h
+index 91888e7..591843d 100644
+--- a/src/ipa/vfe170/algorithms/agc.h
++++ b/src/ipa/vfe170/algorithms/agc.h
+@@ -14,6 +14,7 @@
+ 
+ #include "../exposure_model.h"
+ #include "../exposure_regulator.h"
++#include "../flash_model.h"
+ 
+ #include "algorithm.h"
+ 
+@@ -33,6 +34,7 @@ public:
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext, const Vfe170Stats *stats,
+ 		     ControlList &metadata) override;
++	void stop(IPAContext &context) override;
+ 
+ private:
+ 	void takeHistogram(const struct vfe170_stats_hist &stats, double index);
+@@ -42,6 +44,12 @@ private:
+ 		      double measured, double compression,
+ 		      const ExposureModel::Measurement &measurement);
+ 	ExposureModel::Exposures taken(double measured, double compression) const;
++	bool measureFlash(IPAContext &context, const IPAFrameContext &frameContext,
++			  const ExposureModel::Measurement &measurement, double measured);
++	void startMetering(IPAContext &context);
++	void endFlash(IPAContext &context);
++	void fire(IPAContext &context);
++	void setExposures(IPAContext &context, const ExposureModel::Exposures &exposures);
+ 	std::array<double, 2> limits(const IPAContext &context) const;
+ 	utils::Duration maxExposureTime(const IPAContext &context) const;
+ 	void setMode(bool automaticTime, bool automaticGain);
+@@ -87,6 +95,23 @@ private:
+ 	std::array<double, 3> histogramIndex_{};
+ 	unsigned int histogramChannel_ = 0;
+ 
++	/* A frame with the setting in use before, to go back to after the flash */
++	struct Regulated {
++		FlashModel::Reference reference;
++		ExposureModel::Exposures exposures;
++	};
++
++	std::optional<FlashModel> flash_;
++	FlashSequence flashSequence_;
++	std::optional<Regulated> regulated_;
++	bool flashRequired_ = false;
++	/* The measurement starts after the next frame */
++	bool startMetering_ = false;
++	/* Frames since the flash has been fired, 0 before */
++	unsigned int fired_ = 0;
++	/* The last frame has got some light from it */
++	bool flashSeen_ = false;
++
+ 	BlockSender<ParamsBlock::AeStats> stats_;
+ 	BlockSender<ParamsBlock::HistStats> histogram_;
+ };
+diff --git a/src/ipa/vfe170/algorithms/algorithm.h b/src/ipa/vfe170/algorithms/algorithm.h
+index 592adef..c9771ab 100644
+--- a/src/ipa/vfe170/algorithms/algorithm.h
++++ b/src/ipa/vfe170/algorithms/algorithm.h
+@@ -24,6 +24,9 @@ public:
+ 	 */
+ 	virtual void background([[maybe_unused]] IPAContext &context) {}
+ 
++	/* The camera stops, the state stays for the next session */
++	virtual void stop([[maybe_unused]] IPAContext &context) {}
++
+ protected:
+ 	/* Regions of the grid statistics, as large as possible and centred */
+ 	static struct vfe170_grid grid(const Size &size, unsigned int columns, unsigned int rows)
+diff --git a/src/ipa/vfe170/algorithms/awb.cpp b/src/ipa/vfe170/algorithms/awb.cpp
+index d58871c..0b396d1 100644
+--- a/src/ipa/vfe170/algorithms/awb.cpp
++++ b/src/ipa/vfe170/algorithms/awb.cpp
+@@ -50,6 +50,9 @@ static constexpr std::array<std::pair<controls::AwbModeEnum, double>, 5> kModes{
+  *   temperature before the first result, for the reference module
+  * - columnStep: only every so many columns of the 64 count, from the first on
+  *
++ * - flash: the parameters of FlashWhite, without them the flash does not change
++ *   the white balance
++ *
+  * See LightFilter for speed and skip.
+  *
+  * The estimate takes longer than the parameters of the next frame can wait at
+@@ -97,6 +100,12 @@ int Awb::init(IPAContext &context, const ValueNode &tuningData)
+ 	if (ret)
+ 		return ret;
+ 
++	if (tuningData.contains("flash") && calibrated_) {
++		ret = flash_.emplace().init(tuningData["flash"]);
++		if (ret)
++			return ret;
++	}
++
+ 	context.ctrlMap[&controls::AwbEnable] = ControlInfo(false, true, true);
+ 	context.ctrlMap[&controls::ColourGains] =
+ 		ControlInfo(0.0f, 31.99f, std::span<const float, 2>{ { 1.0f, 1.0f } });
+@@ -163,6 +172,34 @@ void Awb::setKelvin(IPAContext &context, double kelvin)
+ 		 context.activeState.agc.index);
+ }
+ 
++/* Change to the white balance for the flash and back again */
++void Awb::updateFlash(IPAContext &context)
++{
++	const auto &flash = context.activeState.flash;
++	const auto &state = context.activeState.awb;
++
++	if (flash.firing && !withoutFlash_ && flash_ && enabled_) {
++		withoutFlash_ = state.point;
++		setPoint(context, flash_->point(awb_, state.point, state.kelvin, flash.index,
++						flash.influence),
++			 flash.index);
++		LOG(Vfe170Awb, Debug)
++			<< "Flash: " << withoutFlash_->rg << " " << withoutFlash_->bg << " -> "
++			<< state.point.rg << " " << state.point.bg << ", " << state.kelvin << " K";
++	} else if (!flash.firing && withoutFlash_) {
++		const ColourPoint point = *withoutFlash_;
++		withoutFlash_.reset();
++		if (enabled_)
++			setPoint(context, point, context.activeState.agc.index);
++	}
++}
++
++void Awb::stop(IPAContext &context)
++{
++	updateFlash(context);
++	last_.reset();
++}
++
+ void Awb::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		       [[maybe_unused]] IPAFrameContext &frameContext,
+ 		       const ControlList &controls)
+@@ -186,6 +223,7 @@ void Awb::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t fram
+ 		enabled_ = enabled;
+ 	}
+ 
++	updateFlash(context);
+ 	if (enabled_)
+ 		return;
+ 
+@@ -271,7 +309,10 @@ void Awb::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 		       static_cast<float>(frameContext.gains[2]) });
+ 	metadata.set(controls::ColourTemperature, static_cast<int32_t>(frameContext.kelvin));
+ 
+-	if (!enabled_) {
++	updateFlash(context);
++
++	/* The light of the flash does not count */
++	if (!enabled_ || context.activeState.flash.active || frameContext.light != FlashLightNone) {
+ 		last_.reset();
+ 		return;
+ 	}
+diff --git a/src/ipa/vfe170/algorithms/awb.h b/src/ipa/vfe170/algorithms/awb.h
+index 5170845..601c14c 100644
+--- a/src/ipa/vfe170/algorithms/awb.h
++++ b/src/ipa/vfe170/algorithms/awb.h
+@@ -9,6 +9,7 @@
+ #include <optional>
+ #include <vector>
+ 
++#include "../flash_model.h"
+ #include "../light_filter.h"
+ #include "../locus_awb.h"
+ #include "../range_table.h"
+@@ -32,6 +33,7 @@ public:
+ 		     IPAFrameContext &frameContext, const Vfe170Stats *stats,
+ 		     ControlList &metadata) override;
+ 	void background(IPAContext &context) override;
++	void stop(IPAContext &context) override;
+ 
+ private:
+ 	/* A frame whose colour of the light is still to be found */
+@@ -56,6 +58,7 @@ private:
+ 	void finish(IPAContext &context);
+ 	void setPoint(IPAContext &context, const ColourPoint &point, double index);
+ 	void setKelvin(IPAContext &context, double kelvin);
++	void updateFlash(IPAContext &context);
+ 
+ 	/* Without data of the light sources the mean of the image is grey */
+ 	bool calibrated_ = false;
+@@ -75,6 +78,10 @@ private:
+ 	LocusAwb::MixedCounts mixed_{};
+ 	std::optional<Frame> last_;
+ 
++	std::optional<FlashWhite> flash_;
++	/* The colour of the light without the flash, while the one with it is in use */
++	std::optional<ColourPoint> withoutFlash_;
++
+ 	bool enabled_ = true;
+ 	BlockSender<ParamsBlock::WhiteBalance> gains_;
+ 	BlockSender<ParamsBlock::AwbStats> stats_;
+diff --git a/src/ipa/vfe170/data/README.rst b/src/ipa/vfe170/data/README.rst
+index 69d9f6f..a247e4c 100644
+--- a/src/ipa/vfe170/data/README.rst
++++ b/src/ipa/vfe170/data/README.rst
+@@ -61,6 +61,7 @@ is missing covers everything. ``uses`` may hold other lists for ``preview``,
+ ``still`` and ``video``. In place of the list of regions there may be a list of
+ dictionaries with ``compression: [from, to]``, a range of the gain of a dynamic
+ range compression, and the ``regions`` for it. The gain is 1 without any.
++``flash`` may hold another list for images with the light of the flash.
+ 
+ ``PhasePixels``, ``DefectPixels`` and ``NoiseReduction`` select by the gain of the
+ sensor. Their ``gains`` are a list of dictionaries with ``gain: [from, to]``.
+@@ -216,3 +217,52 @@ Agc
+   ``saturatedFrom`` and ``saturatedTo``. It begins after ``waitFrames`` and ends after ``stableFrames`` closer than
+   ``tolerance`` or ``maxFrames``. With an earlier session it only takes place when
+   the light has changed.
++
++Flash
++~~~~~
++
++The exposure and the white balance for the flash come from the last image without
++it and from images with little light of the LEDs, taken before. ``flash`` in Agc
++turns this on:
++
++``meteringCurrent``, ``current``
++  milliamperes for each LED before the flash and for the flash. The flash gives
++  ``ratio`` times the light, and less if the driver allows only a lower current.
++``automatic``
++  exposure indices from which on an automatic flash is off and on, with the last
++  state in between
++``influence``
++  see below
++``cellWeights``
++  the level is the mean of the cells weighted by what the light changes in them. The
++  50 cells it changes most count more, those it saturates less. Without it all cells
++  count the same.
++``holdFrames``
++  images with a steady exposure to wait for with the light on before the one that
++  counts, which is the sixth at least
++
++The exposure stays as it was without the light, unless that saturates a cell that has
++not been bright before. Then it goes to 55 % of the level, or to the target of
++the scene if that is lower. The exposures of the sensor and for the shadows go to the
++normal one meanwhile. With the levels L0 without the light and L1 with it, both
++at the exposure index E0, the flash makes::
++
++  L = L0 + ratio * (L1 - L0)
++  influence = L / L0
++
++The exposure index of the scene with the flash is ``E0 + steps(50 / L)``, but not
++higher than the one without. Its target applies from the upper limit of
++``influence`` on, up to the lower one the one of the scene without the flash, and a mix
++of both in between. The dynamic range compression ends with the influence of
++the flash in the same way.
++
++``flash`` in Awb:
++
++``colour``
++  R/G and B/G of the light of the LEDs, with ``reference`` for the reference module
++``share``
++  rows by ``1 / influence`` with the share of this colour in the mix with the one of
++  the light without the flash
++``factors``
++  factors for R/G and B/G of the mix by ``1 / influence``: a list of dictionaries with
++  an ``index`` range and ``temperatures``, a list with a ``ct`` range and the ``rows``
+diff --git a/src/ipa/vfe170/exposure_model.cpp b/src/ipa/vfe170/exposure_model.cpp
+index c9ba01b..c85c088 100644
+--- a/src/ipa/vfe170/exposure_model.cpp
++++ b/src/ipa/vfe170/exposure_model.cpp
+@@ -247,6 +247,10 @@ ExposureModel::measure(const struct vfe170_stats_grid &stats, double blackLevel,
+ 					     maxLuma);
+ 
+ 		result.cells[cell] += luma;
++		result.saturated[cell] +=
++			1.0 - std::min(1.0, (static_cast<double>(r.count[VFE170_GRID_R]) +
++					     r.count[VFE170_GRID_GR] + r.count[VFE170_GRID_GB] +
++					     r.count[VFE170_GRID_B]) / (4 * samples));
+ 		regions[cell]++;
+ 		result.bright += luma >= brightLuma;
+ 		result.dark += luma <= kDarkLevel;
+@@ -280,8 +284,10 @@ ExposureModel::measure(const struct vfe170_stats_grid &stats, double blackLevel,
+ 	}
+ 
+ 	for (unsigned int i = 0; i < result.cells.size(); i++) {
+-		if (regions[i])
++		if (regions[i]) {
+ 			result.cells[i] /= regions[i];
++			result.saturated[i] /= regions[i];
++		}
+ 		result.mean += result.cells[i] / result.cells.size();
+ 	}
+ 	result.bright /= result.regions.size();
+@@ -474,7 +480,7 @@ ExposureModel::target(double sceneIndex, double luma,
+ 		      const std::optional<Ratios> &held, double compensation) const
+ {
+ 	Target result{};
+-	result.base = interpolate(target_, sceneIndex)[0];
++	result.base = baseTarget(sceneIndex);
+ 
+ 	double limited = result.base;
+ 	double raise = 1.0;
+diff --git a/src/ipa/vfe170/exposure_model.h b/src/ipa/vfe170/exposure_model.h
+index 9766817..0d1fc2c 100644
+--- a/src/ipa/vfe170/exposure_model.h
++++ b/src/ipa/vfe170/exposure_model.h
+@@ -46,6 +46,8 @@ public:
+ 
+ 	struct Measurement {
+ 		Cells cells{};
++		/* Shares of saturated samples */
++		Cells saturated{};
+ 		/* Of the cells */
+ 		double mean = 0.0;
+ 		/* Shares of the regions that are nearly black or saturated */
+@@ -121,6 +123,8 @@ public:
+ 	Exposure sensorExposure(const Exposures &exposures, utils::Duration maxTime,
+ 				utils::Duration flicker) const;
+ 
++	/* The level by the exposure index alone */
++	double baseTarget(double sceneIndex) const { return interpolate(target_, sceneIndex)[0]; }
+ 	const Cells &centreWeights() const { return centreWeights_; }
+ 	double minIndex() const { return table_.front().index; }
+ 	double maxIndex() const { return table_.back().index; }
+diff --git a/src/ipa/vfe170/exposure_regulator.cpp b/src/ipa/vfe170/exposure_regulator.cpp
+index b2f52e5..16871ba 100644
+--- a/src/ipa/vfe170/exposure_regulator.cpp
++++ b/src/ipa/vfe170/exposure_regulator.cpp
+@@ -118,6 +118,57 @@ double ExposureRegulator::start(double target, const std::array<double, 2> &limi
+ 	return current + error * (1.0 + (saturatedFactor_ - 1.0) * share);
+ }
+ 
++/* An image that is nearly black or saturated does not show the whole error */
++double ExposureRegulator::enlarged(double error, double dark, double bright) const
++{
++	if (dark > darkShare_)
++		error *= 1 + darkFactor_;
++	if (bright > brightShare_)
++		error += error * bright * (1 + brightFactor_);
++
++	return error;
++}
++
++/*
++ * The normal exposure goes to the target in one step. The other two follow with
++ * their distances to it, which get smaller: there is only one target.
++ */
++ExposureModel::Exposures ExposureRegulator::jump(double target, const Exposures &measured,
++						 double dark, double bright) const
++{
++	auto toGrid = [&](double index) { return std::floor(index / step_ + 0.5) * step_; };
++	Exposures next = current_;
++
++	if (std::abs(target - current_.normal) >= step_) {
++		const double error = enlarged(target - measured.normal, dark, bright);
++		const double pending = current_.normal - measured.normal;
++		if ((error > 0 && pending < error) || (error < 0 && pending > error)) {
++			const double step = std::trunc(error - pending);
++			next.normal += std::abs(step) < step_ ? std::copysign(step_, error) : step;
++		}
++	}
++	next.normal = toGrid(next.normal);
++
++	auto follow = [&](double Exposures::*which) {
++		const double is = current_.*which - current_.normal;
++		const double error = target - current_.*which;
++		double result = next.normal + is;
++
++		if (is == 0.0 || std::abs(error) < step_ || (target - measured.*which) * error < 0.0)
++			return result;
++
++		double step = -is * differenceSpeed_;
++		if (std::abs(-is - step) < step_)
++			step = -is;
++		step = toGrid(step);
++		return result + (std::abs(step) < step_ ? std::copysign(step_, -is) : step);
++	};
++	next.sensor = std::min(follow(&Exposures::sensor), next.normal);
++	next.shadows = std::max(follow(&Exposures::shadows), next.normal);
++
++	return next;
++}
++
+ /* The next normal exposure in the course of the frames */
+ double ExposureRegulator::converge(double target, double measured, double dark,
+ 				   double bright) const
+@@ -128,10 +179,7 @@ double ExposureRegulator::converge(double target, double measured, double dark,
+ 	if (std::abs(target - current) < tolerance_)
+ 		return current;
+ 
+-	if (dark > darkShare_)
+-		error *= 1 + darkFactor_;
+-	if (bright > brightShare_)
+-		error += error * bright * (1 + brightFactor_);
++	error = enlarged(error, dark, bright);
+ 
+ 	/* What is on its way already */
+ 	const double pending = current - measured;
+diff --git a/src/ipa/vfe170/exposure_regulator.h b/src/ipa/vfe170/exposure_regulator.h
+index 4ba61c4..b8990b4 100644
+--- a/src/ipa/vfe170/exposure_regulator.h
++++ b/src/ipa/vfe170/exposure_regulator.h
+@@ -54,14 +54,19 @@ public:
+ 
+ 	const Exposures &step(const Input &input);
+ 
++	/* The next exposures under the light for metering, with one target for all */
++	Exposures jump(double target, const Exposures &measured, double dark, double bright) const;
++
+ 	const Exposures &current() const { return current_; }
+ 	double startIndex() const { return startIndex_; }
+ 	double tolerance() const { return tolerance_; }
++	double stepSize() const { return step_; }
+ 
+ private:
+ 	/* Frames until a new exposure shows up in the statistics */
+ 	static constexpr unsigned int kDelay = 2;
+ 
++	double enlarged(double error, double dark, double bright) const;
+ 	double start(double target, const std::array<double, 2> &limits);
+ 	double converge(double target, double measured, double dark, double bright) const;
+ 
+diff --git a/src/ipa/vfe170/flash_model.cpp b/src/ipa/vfe170/flash_model.cpp
+new file mode 100644
+index 0000000..2a77a5c
+--- /dev/null
++++ b/src/ipa/vfe170/flash_model.cpp
+@@ -0,0 +1,391 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Exposure and white balance for the light of the flash
++ */
++
++#include "flash_model.h"
++
++#include <algorithm>
++#include <cmath>
++#include <functional>
++
++#include <libcamera/base/log.h>
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(Vfe170Flash)
++
++namespace ipa::vfe170 {
++
++namespace {
++
++constexpr unsigned int kCells = ExposureModel::kCells;
++constexpr unsigned int kNumCells = kCells * kCells;
++
++constexpr double kSceneLevel = 50.0;
++constexpr double kMinLevel = 0.1;
++constexpr double kMaxLevel = 255.0;
++
++/* A cell the metering light saturates: its level, before and with the light */
++constexpr double kBrightBefore = 190.0;
++constexpr double kBrightLit = 220.0;
++constexpr double kSaturatedLit = 0.1;
++/* The level is not lowered below, and the part of it to go to */
++constexpr double kLeastLevel = 15.0;
++constexpr double kLowerLevel = 0.55;
++
++/* Darkest level of a cell the ratio with and without the light is taken of */
++constexpr double kDarkCell = 3.0;
++/* Shares of saturated samples a cell loses its weight between */
++constexpr double kSpotLow = 0.05;
++constexpr double kSpotHigh = 0.35;
++/* So many cells may have got a weight for the flash */
++constexpr unsigned int kWeighted = 50;
++
++/* Frames to wait for the light, for the exposure and for the autofocus */
++constexpr unsigned int kMaxWait = 15;
++constexpr unsigned int kMinMetering = 6;
++constexpr unsigned int kMaxMetering = 30;
++constexpr unsigned int kMinFocusing = 4;
++constexpr unsigned int kMaxFocusing = 60;
++/* Frames after which the scene may have changed */
++constexpr unsigned int kMaxAge = 90;
++
++using Mask = std::array<bool, kNumCells>;
++
++template<typename Func>
++Mask mask(Func func)
++{
++	Mask result;
++	for (unsigned int i = 0; i < kNumCells; i++)
++		result[i] = func(i);
++	return result;
++}
++
++/* Close holes of a single cell */
++Mask closed(const Mask &m)
++{
++	return mask([&](unsigned int i) {
++		const unsigned int x = i % kCells;
++		const unsigned int y = i / kCells;
++		return m[i] || (x > 0 && x < kCells - 1 && y > 0 && y < kCells - 1 &&
++				m[i - 1] && m[i + 1] && m[i - kCells] && m[i + kCells]);
++	});
++}
++
++double weightedMean(const FlashModel::Cells &cells, const FlashModel::Cells &weights)
++{
++	double sum = 0.0;
++	double total = 0.0;
++	for (unsigned int i = 0; i < kNumCells; i++) {
++		sum += cells[i] * weights[i];
++		total += weights[i];
++	}
++
++	return total > 0.0 ? std::clamp(sum / total, kMinLevel, kMaxLevel) : kMinLevel;
++}
++
++} /* namespace */
++
++/**
++ * \class FlashModel
++ * \brief The exposure for the flash
++ *
++ * See data/README.rst for the parameters and the calculation.
++ */
++int FlashModel::init(const ValueNode &data)
++{
++	meteringCurrent_ = data["meteringCurrent"].get<uint32_t>(0);
++	current_ = data["current"].get<uint32_t>(0);
++	ratio_ = data["ratio"].get<double>(0.0);
++	cellWeights_ = data["cellWeights"].get<bool>(false);
++	holdFrames_ = data["holdFrames"].get<uint32_t>(0);
++	const auto automatic = parseNumbers(data["automatic"], 2);
++	const auto influence = parseNumbers(data["influence"], 2);
++
++	if (!meteringCurrent_ || !current_ || ratio_ <= 0.0 || !automatic || !influence ||
++	    (*automatic)[0] > (*automatic)[1] || (*influence)[0] >= (*influence)[1]) {
++		LOG(Vfe170Flash, Error) << "Invalid parameters for the flash";
++		return -EINVAL;
++	}
++
++	automatic_ = { (*automatic)[0], (*automatic)[1] };
++	influence_ = { (*influence)[0], (*influence)[1] };
++
++	return 0;
++}
++
++bool FlashModel::required(double sceneIndex, bool last) const
++{
++	return last ? sceneIndex >= automatic_[0] : sceneIndex > automatic_[1];
++}
++
++std::optional<double> FlashModel::darker(const Reference &reference, const Image &lit,
++					 double luma, double target) const
++{
++	const Image &unlit = reference.image;
++	const Mask before = closed(mask([&](unsigned int i) {
++		return unlit.cells[i] > kBrightBefore && unlit.saturated[i] > 0.0;
++	}));
++
++	bool saturated = false;
++	for (unsigned int i = 0; i < kNumCells; i++)
++		saturated |= !before[i] && (lit.cells[i] > kBrightLit || lit.saturated[i] > kSaturatedLit);
++	if (!saturated || luma < kLeastLevel)
++		return std::nullopt;
++
++	return lit.index + ExposureModel::steps(std::max(std::min(target, kLowerLevel * luma),
++							 kLeastLevel) / luma);
++}
++
++/*
++ * The weights of the cells: the more the flash changes a cell the more it
++ * counts, except for spots it saturates
++ */
++FlashModel::Cells FlashModel::weights(const Image &unlit, const Image &lit, double ratio,
++				      const Cells &centre) const
++{
++	const Mask bright = closed(mask([&](unsigned int i) { return unlit.saturated[i] > 0.0; }));
++	const double exposure = ExposureModel::ratio(unlit.index - lit.index);
++	Cells gain;
++
++	for (unsigned int i = 0; i < kNumCells; i++) {
++		double without = unlit.cells[i];
++		double with = lit.cells[i] * exposure;
++		if (without < kDarkCell) {
++			with += kDarkCell - without;
++			without = kDarkCell;
++		}
++		gain[i] = bright[i] || with <= without ? 1.0 : (with / without - 1.0) * ratio + 1.0;
++	}
++
++	const Mask spots = closed(mask([&](unsigned int i) {
++		return !bright[i] && lit.saturated[i] > kSpotLow;
++	}));
++	for (unsigned int i = kCells; i < kNumCells - kCells; i++) {
++		if (!spots[i])
++			continue;
++
++		double share = std::max(lit.saturated[i], kSpotLow);
++		auto add = [&](unsigned int j) {
++			if (spots[j])
++				share = std::max(share, lit.saturated[j]);
++		};
++		add(i - kCells);
++		add(i + kCells);
++		if (i % kCells)
++			add(i - 1);
++		if (i % kCells != kCells - 1)
++			add(i + 1);
++
++		const double rest = (kSpotHigh - std::min(share, kSpotHigh)) / (kSpotHigh - kSpotLow);
++		gain[i] = std::max((gain[i] - 1.0) * rest * rest * rest + 1.0, 1.0);
++	}
++
++	Cells sorted = gain;
++	std::nth_element(sorted.begin(), sorted.begin() + kWeighted, sorted.end(), std::greater<>());
++	const double base = sorted[kWeighted];
++
++	Cells result;
++	for (unsigned int i = 0; i < kNumCells; i++)
++		result[i] = (std::max(gain[i] - base, 0.0) + 1.0) * centre[i];
++
++	return result;
++}
++
++FlashModel::Result FlashModel::estimate(const Reference &reference, const Image &lit,
++					uint32_t milliamps, const ExposureModel &model) const
++{
++	const Image &unlit = reference.image;
++	/* A current below the one for metering would have limited that one as well */
++	const double ratio = std::max(ratio_ * std::min(milliamps, current_) / current_,
++				      std::min(ratio_, 1.0));
++
++	/* The level with the flash at the exposure of the image without it */
++	auto withFlash = [&](double without, double with) {
++		const double level = with * ExposureModel::ratio(unlit.index - lit.index);
++		return level > without ? without + ratio * (level - without) : level;
++	};
++
++	double without = unlit.mean + 0.01;
++	double with = lit.mean + 0.01;
++	if (cellWeights_) {
++		const Cells w = weights(unlit, lit, ratio, model.centreWeights());
++		without = weightedMean(unlit.cells, w);
++		with = weightedMean(lit.cells, w);
++	}
++
++	const double level = withFlash(without, with);
++	const double mean = std::max(withFlash(unlit.mean, lit.mean), 1e-6);
++
++	Result result;
++	result.influence = level / without;
++	result.sceneIndex = std::min(std::max(unlit.index + ExposureModel::steps(kSceneLevel / mean), 0.0),
++				     reference.sceneIndex);
++
++	/* From the target for the scene without the flash to the one with it */
++	double low = reference.target * without / reference.luma;
++	double high = low * ExposureModel::ratio(std::max(reference.compression, 0.0));
++	const double target = model.baseTarget(result.sceneIndex);
++	if (result.influence > influence_[1]) {
++		low = high = target;
++	} else if (result.influence > influence_[0]) {
++		const double share = (result.influence - influence_[0]) / (influence_[1] - influence_[0]);
++		const double range = high / low;
++		high += (target - high) * share;
++		low = high / (range + (1.0 - range) * share);
++	}
++
++	result.exposures.sensor = unlit.index + ExposureModel::steps(low / level);
++	result.exposures.normal = result.exposures.sensor + ExposureModel::steps(high / low);
++	result.exposures.shadows = result.exposures.normal;
++
++	return result;
++}
++
++/**
++ * \class FlashSequence
++ * \brief The measurement before the flash
++ *
++ * The image without the flash is followed by ones with the light for metering. The
++ * exposure stays the same, unless the light saturates the image. Then the light
++ * stays on for the autofocus if that scans, but not for ever: a scene without
++ * a structure gets the flash without a result of the autofocus.
++ */
++void FlashSequence::start(const FlashModel::Reference &reference)
++{
++	reset();
++	reference_ = reference;
++	state_ = State::Metering;
++}
++
++void FlashSequence::reset()
++{
++	state_ = State::Idle;
++	result_.reset();
++	frames_ = 0;
++	measured_ = false;
++	settled_ = 0;
++}
++
++std::optional<ExposureModel::Exposures>
++FlashSequence::process(const Frame &frame, const FlashModel &model, const ExposureModel &exposure,
++		       const ExposureRegulator &regulator)
++{
++	frames_++;
++
++	switch (state_) {
++	case State::Idle:
++		break;
++
++	case State::Metering: {
++		if (!frame.lit) {
++			if (!measured_ && frames_ > kMaxWait) {
++				LOG(Vfe170Flash, Warning) << "The light for metering does not turn on";
++				reset();
++			}
++			break;
++		}
++
++		measured_ = true;
++		const double target = model.darker(reference_, frame.image, frame.luma,
++						   exposure.baseTarget(reference_.sceneIndex))
++					      .value_or(regulator.current().normal);
++		const ExposureModel::Exposures next =
++			regulator.jump(target, frame.exposures, frame.dark, frame.bright);
++		auto steady = [&](double ExposureModel::Exposures::*which) {
++			return std::abs(next.*which - frame.exposures.*which) <= regulator.stepSize();
++		};
++		settled_ += steady(&ExposureModel::Exposures::normal);
++
++		const bool settled = steady(&ExposureModel::Exposures::sensor) &&
++				     steady(&ExposureModel::Exposures::shadows) &&
++				     settled_ > model.holdFrames() && frames_ >= kMinMetering;
++		if (!settled && frames_ < kMaxMetering)
++			return next;
++
++		result_ = model.estimate(reference_, frame.image, frame.available, exposure);
++		LOG(Vfe170Flash, Debug)
++			<< "Index " << reference_.image.index << " -> " << frame.image.index
++			<< ", mean " << reference_.image.mean << " -> " << frame.image.mean
++			<< ", influence " << result_->influence << ", scene " << reference_.sceneIndex
++			<< " -> " << result_->sceneIndex << ", exposures " << result_->exposures.sensor
++			<< " " << result_->exposures.normal << " after " << frames_ << " frames, "
++			<< frame.available << " mA";
++		state_ = frame.focusing ? State::Focusing : State::Ready;
++		frames_ = 0;
++		break;
++	}
++
++	case State::Focusing:
++		if (frames_ >= kMaxFocusing || (frames_ >= kMinFocusing && !frame.focusing)) {
++			LOG(Vfe170Flash, Debug) << "Autofocus for " << frames_ << " frames";
++			state_ = State::Ready;
++			frames_ = 0;
++		}
++		break;
++
++	case State::Ready:
++		if (frames_ > kMaxAge)
++			reset();
++		break;
++	}
++
++	return std::nullopt;
++}
++
++/**
++ * \class FlashWhite
++ * \brief The white balance for the flash
++ *
++ * See data/README.rst for the parameters and the calculation.
++ */
++int FlashWhite::init(const ValueNode &data)
++{
++	auto invalid = []() {
++		LOG(Vfe170Flash, Error) << "Invalid white balance for the flash";
++		return -EINVAL;
++	};
++
++	const auto colour = parseNumbers(data["colour"], 2);
++	if (!colour || !parse(data["share"], &share_))
++		return invalid();
++	colour_ = { (*colour)[0], (*colour)[1] };
++	reference_ = data["reference"].get<bool>(false);
++
++	for (const ValueNode &row : data["factors"].asList()) {
++		const auto range = parseRange(row["index"]);
++		RangeTable<ValueTable<2>> inner;
++		if (!range || !parse(row["temperatures"], "ct", &inner) ||
++		    !factors_.add((*range)[0], (*range)[1], std::move(inner)))
++			return invalid();
++	}
++
++	return 0;
++}
++
++ColourPoint FlashWhite::point(const LocusAwb &awb, const ColourPoint &unlit, double kelvin,
++			      double sceneIndex, double influence) const
++{
++	const ColourPoint flash = reference_ ? awb.scale(colour_) : colour_;
++	const double rest = 1.0 / influence;
++	const double share = interpolate(share_, rest)[0];
++	std::array<double, 2> factors{ 1.0, 1.0 };
++
++	if (!factors_.empty()) {
++		factors = {};
++		forEachRegion(factors_, std::floor(sceneIndex), kelvin,
++			      [&](const ValueTable<2> &table, double weight) {
++				      const auto f = interpolate(table, rest);
++				      factors[0] += weight * f[0];
++				      factors[1] += weight * f[1];
++			      });
++	}
++
++	return { ((1.0 - share) * unlit.rg + share * flash.rg) * factors[0],
++		 ((1.0 - share) * unlit.bg + share * flash.bg) * factors[1] };
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/flash_model.h b/src/ipa/vfe170/flash_model.h
+new file mode 100644
+index 0000000..57adc02
+--- /dev/null
++++ b/src/ipa/vfe170/flash_model.h
+@@ -0,0 +1,168 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Exposure and white balance for the light of the flash
++ */
++
++#pragma once
++
++#include <array>
++#include <optional>
++#include <stdint.h>
++
++#include "libcamera/internal/value_node.h"
++
++#include "exposure_model.h"
++#include "exposure_regulator.h"
++#include "locus_awb.h"
++#include "range_table.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/* The exposure for the flash from an image without its light and one with little */
++class FlashModel
++{
++public:
++	using Cells = ExposureModel::Cells;
++	using Exposures = ExposureModel::Exposures;
++
++	/* What a frame shows */
++	struct Image {
++		/* Exposure index of the sensor */
++		double index = 0.0;
++		/* Of the cells */
++		double mean = 0.0;
++		Cells cells{};
++		/* Shares of saturated samples in the cells */
++		Cells saturated{};
++	};
++
++	/* The last frame without the flash, with its exposure regulation */
++	struct Reference {
++		Image image;
++		/* Exposure index of the scene */
++		double sceneIndex = 0.0;
++		/* The level for the metering mode, and the one for the sensor */
++		double luma = 0.0;
++		double target = 0.0;
++		/* From the exposure of the sensor to the normal one */
++		double compression = 0.0;
++	};
++
++	struct Result {
++		Exposures exposures;
++		/* Of the scene with the light of the flash */
++		double sceneIndex;
++		/* The brightness in relation to the one without the flash */
++		double influence;
++	};
++
++	int init(const ValueNode &data);
++
++	/* Milliamperes for each LED */
++	uint32_t meteringCurrent() const { return meteringCurrent_; }
++	uint32_t current() const { return current_; }
++	unsigned int holdFrames() const { return holdFrames_; }
++
++	/* Whether an automatic flash fires */
++	bool required(double sceneIndex, bool last) const;
++
++	/* The exposure index the light for metering demands, none when the last one stays */
++	std::optional<double> darker(const Reference &reference, const Image &lit, double luma,
++				     double target) const;
++	/* milliamps: what each LED gets for the flash */
++	Result estimate(const Reference &reference, const Image &lit, uint32_t milliamps,
++			const ExposureModel &model) const;
++
++private:
++	Cells weights(const Image &unlit, const Image &lit, double ratio, const Cells &centre) const;
++
++	uint32_t meteringCurrent_ = 0;
++	uint32_t current_ = 0;
++	/* Of the light of the flash to the one for metering */
++	double ratio_ = 1.0;
++	/* Exposure indices the automatic turns off and on at */
++	std::array<double, 2> automatic_{};
++	/* Range of the influence with a mix of both targets */
++	std::array<double, 2> influence_{};
++	/* The cells the flash reaches count more */
++	bool cellWeights_ = false;
++	/* Frames with a steady exposure before the result counts */
++	unsigned int holdFrames_ = 0;
++};
++
++/* The course of the measurement before the flash */
++class FlashSequence
++{
++public:
++	enum class State {
++		Idle,
++		/* The light is on, the exposure is still being measured */
++		Metering,
++		/* The light is on for the autofocus */
++		Focusing,
++		/* There is a result for the flash, the light is off */
++		Ready,
++	};
++
++	struct Frame {
++		/* The light was on during the whole exposure */
++		bool lit;
++		FlashModel::Image image;
++		double luma;
++		/* Shares of the regions that are nearly black or saturated */
++		double dark;
++		double bright;
++		/* The exposures it was taken with */
++		ExposureModel::Exposures exposures;
++		/* A scan has been asked for or is taking place */
++		bool focusing;
++		/* Milliamperes each LED gets for the flash */
++		uint32_t available;
++	};
++
++	State state() const { return state_; }
++	bool lightOn() const { return state_ == State::Metering || state_ == State::Focusing; }
++	const FlashModel::Reference &reference() const { return reference_; }
++	const std::optional<FlashModel::Result> &result() const { return result_; }
++
++	void start(const FlashModel::Reference &reference);
++	void reset();
++	/* The exposures for the next frame, none when the last ones stay */
++	std::optional<ExposureModel::Exposures> process(const Frame &frame, const FlashModel &model,
++							const ExposureModel &exposure,
++							const ExposureRegulator &regulator);
++
++private:
++	State state_ = State::Idle;
++	FlashModel::Reference reference_;
++	std::optional<FlashModel::Result> result_;
++	unsigned int frames_ = 0;
++	/* There was a frame with the light on */
++	bool measured_ = false;
++	/* The ones with a steady normal exposure */
++	unsigned int settled_ = 0;
++};
++
++/* The colour of the light with the flash */
++class FlashWhite
++{
++public:
++	int init(const ValueNode &data);
++
++	ColourPoint point(const LocusAwb &awb, const ColourPoint &unlit, double kelvin,
++			  double sceneIndex, double influence) const;
++
++private:
++	ColourPoint colour_;
++	/* The colour belongs to the reference module */
++	bool reference_ = false;
++	/* Share of the flash, and factors for the ratios */
++	ValueTable<1> share_;
++	RangeTable<RangeTable<ValueTable<2>>> factors_;
++};
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index d262bca..788df68 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -85,6 +85,26 @@ struct IPAActiveState {
+ 		bool valid;
+ 	} awb;
+ 
++	struct {
++		/* A scan asked for waits for the exposure with the light of the flash */
++		bool waiting = false;
++		bool scanning = false;
++	} af;
++
++	struct {
++		/* The light is on for metering, the autofocus has to wait */
++		bool metering = false;
++		/* The images have got light from the flash, or are about to */
++		bool active = false;
++		/* The settings are the ones for the flash */
++		bool firing = false;
++		/* Brightness and exposure index of the scene with the flash */
++		double influence = 1.0;
++		double index = 0.0;
++		/* Milliamperes each LED gets for the flash, if the driver tells */
++		std::optional<uint32_t> available;
++	} flash;
++
+ 	/* Black level in 14 bit */
+ 	double blackLevel;
+ };
+@@ -106,9 +126,10 @@ struct IPAFrameContext {
+ 	std::array<float, 9> ccm{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+ 
+ 	SensorState sensor{};
++	FlashLight light = FlashLightNone;
+ };
+ 
+-/* Settings for the sensor and the lens, to be sent when set */
++/* Settings for the sensor, the lens and the flash, to be sent when set */
+ struct Outputs {
+ 	struct Sensor {
+ 		int32_t exposure;
+@@ -117,13 +138,26 @@ struct Outputs {
+ 		int32_t vblank;
+ 	};
+ 
++	struct Flash {
++		FlashAction action = FlashActionOff;
++		/* Milliamperes for each LED */
++		uint32_t current = 0;
++		/* The one the frame to light is going to need */
++		uint32_t frameCurrent = 0;
++		/* Of the frame to light */
++		utils::Duration exposureTime;
++		utils::Duration frameDuration;
++	};
++
+ 	std::optional<Sensor> sensor;
+ 	std::optional<int32_t> lens;
++	std::optional<Flash> flash;
+ };
+ 
+ struct IPAContext {
+ 	IPACameraSensorInfo sensorInfo;
+ 	ControlInfoMap lensControls;
++	bool hasFlash = false;
+ 
+ 	IPASessionConfiguration configuration{};
+ 	IPAActiveState activeState{};
+@@ -145,7 +179,8 @@ struct IPAContext {
+ 	Scene scene() const
+ 	{
+ 		return { configuration.use, activeState.agc.compression,
+-			 activeState.agc.index, activeState.awb.kelvin };
++			 activeState.agc.index, activeState.awb.kelvin,
++			 activeState.flash.firing };
+ 	}
+ };
+ 
+diff --git a/src/ipa/vfe170/meson.build b/src/ipa/vfe170/meson.build
+index e259766..e7776d4 100644
+--- a/src/ipa/vfe170/meson.build
++++ b/src/ipa/vfe170/meson.build
+@@ -8,6 +8,7 @@ ipa_name = 'ipa_vfe170'
+ vfe170_ipa_sources = files([
+     'exposure_model.cpp',
+     'exposure_regulator.cpp',
++    'flash_model.cpp',
+     'focus_model.cpp',
+     'focus_regulator.cpp',
+     'light_filter.cpp',
+diff --git a/src/ipa/vfe170/use_table.h b/src/ipa/vfe170/use_table.h
+index ed48ceb..7cf198f 100644
+--- a/src/ipa/vfe170/use_table.h
++++ b/src/ipa/vfe170/use_table.h
+@@ -24,13 +24,16 @@ struct Scene {
+ 	/* Exposure index, larger is darker */
+ 	double index;
+ 	double kelvin;
++	/* With the light of the flash */
++	bool flash = false;
+ };
+ 
+ /*
+  * "regions" lists the values by the exposure index and the colour temperature,
+  * "uses" other ones for "preview", "still" and "video". Instead of a list of
+  * regions there may be a list of dictionaries with a range of the gain of the
+- * dynamic range compression ("compression") and the "regions" for it.
++ * dynamic range compression ("compression") and the "regions" for it. "flash" is
++ * such a list for images with the light of the flash.
+  */
+ template<typename T>
+ class UseTable
+@@ -58,7 +61,7 @@ public:
+ 				return false;
+ 		}
+ 
+-		return true;
++		return !node.contains("flash") || parseTable(node["flash"], &flash_, value);
+ 	}
+ 
+ 	bool empty() const { return default_.empty(); }
+@@ -68,7 +71,9 @@ public:
+ 	void forEach(const Scene &scene, Func func) const
+ 	{
+ 		const auto it = uses_.find(scene.use);
+-		const Table &table = it == uses_.end() ? default_ : it->second;
++		const Table &table = scene.flash && !flash_.empty() ? flash_
++				     : it == uses_.end()	    ? default_
++								    : it->second;
+ 		const auto mix = table.at(scene.compression);
+ 
+ 		for (const auto &[row, w] : { std::pair{ mix.a, 1.0 - mix.share },
+@@ -107,6 +112,7 @@ private:
+ 	}
+ 
+ 	Table default_;
++	Table flash_;
+ 	std::map<StreamUse, Table> uses_;
+ };
+ 
+diff --git a/src/ipa/vfe170/vfe170.cpp b/src/ipa/vfe170/vfe170.cpp
+index 35a2e33..b169058 100644
+--- a/src/ipa/vfe170/vfe170.cpp
++++ b/src/ipa/vfe170/vfe170.cpp
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <map>
+ #include <memory>
+ #include <stdint.h>
+@@ -47,7 +48,7 @@ class IPAVfe170 : public IPAVfe170Interface, public Module
+ public:
+ 	int init(const IPASettings &settings, const IPACameraSensorInfo &sensorInfo,
+ 		 const ControlInfoMap &sensorControls, const ControlInfoMap &lensControls,
+-		 ControlInfoMap *ipaControls) override;
++		 bool hasFlash, ControlInfoMap *ipaControls) override;
+ 	int configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls,
+ 		      bool *rawPhase) override;
+ 	void start(const ControlList &controls, uint32_t paramsBufferId,
+@@ -60,7 +61,8 @@ public:
+ 	void computeParams(uint32_t bufferId) override;
+ 	void paramsApplied(uint32_t bufferId, uint32_t sequence) override;
+ 	void processStats(uint32_t sequence, uint32_t bufferId, uint32_t phaseBufferId,
+-			  const ControlList &sensorControls) override;
++			  const ControlList &sensorControls, FlashLight light) override;
++	void flashAvailable(uint32_t milliamps) override;
+ 
+ protected:
+ 	std::string logPrefix() const override;
+@@ -187,7 +189,7 @@ ControlInfoMap IPAVfe170::controlInfo() const
+ 
+ int IPAVfe170::init(const IPASettings &settings, const IPACameraSensorInfo &sensorInfo,
+ 		    const ControlInfoMap &sensorControls, const ControlInfoMap &lensControls,
+-		    ControlInfoMap *ipaControls)
++		    bool hasFlash, ControlInfoMap *ipaControls)
+ {
+ 	sensorModel_ = settings.sensorModel;
+ 	context_.camHelper = CameraSensorHelperFactoryBase::create(sensorModel_);
+@@ -195,6 +197,7 @@ int IPAVfe170::init(const IPASettings &settings, const IPACameraSensorInfo &sens
+ 		LOG(IPAVfe170, Warning) << "No camera sensor helper for " << sensorModel_;
+ 
+ 	context_.lensControls = lensControls;
++	context_.hasFlash = hasFlash;
+ 	int ret = setSensor(sensorInfo, sensorControls);
+ 	if (ret)
+ 		return ret;
+@@ -286,6 +289,13 @@ void IPAVfe170::sendOutputs()
+ 		setSensorControls.emit(takeSensorControls());
+ 	if (context_.outputs.lens)
+ 		setLensControls.emit(takeLensControls());
++	if (context_.outputs.flash) {
++		const Outputs::Flash flash = *context_.outputs.flash;
++		context_.outputs.flash.reset();
++		setFlash.emit(flash.action, flash.current, flash.frameCurrent,
++			      std::lround(flash.exposureTime.get<std::micro>()),
++			      std::lround(flash.frameDuration.get<std::micro>()));
++	}
+ }
+ 
+ /*
+@@ -310,8 +320,17 @@ void IPAVfe170::start(const ControlList &controls, uint32_t paramsBufferId,
+ 	result->paramsBytes = fillParams(paramsBufferId);
+ }
+ 
++/* The pipeline handler turns off the flash itself */
+ void IPAVfe170::stop()
+ {
++	for (const auto &algo : algorithms())
++		static_cast<vfe170::Algorithm *>(algo.get())->stop(context_);
++	context_.outputs.flash.reset();
++}
++
++void IPAVfe170::flashAvailable(uint32_t milliamps)
++{
++	context_.activeState.flash.available = milliamps;
+ }
+ 
+ void IPAVfe170::mapBuffers(const std::vector<IPABuffer> &buffers)
+@@ -399,7 +418,7 @@ SensorState IPAVfe170::sensorState(const ControlList &controls) const
+ }
+ 
+ void IPAVfe170::processStats(uint32_t sequence, uint32_t bufferId, uint32_t phaseBufferId,
+-			     const ControlList &sensorControls)
++			     const ControlList &sensorControls, FlashLight light)
+ {
+ 	sequence_ = sequence;
+ 
+@@ -410,6 +429,7 @@ void IPAVfe170::processStats(uint32_t sequence, uint32_t bufferId, uint32_t phas
+ 	IPAFrameContext frameContext =
+ 		next == applied_.begin() ? IPAFrameContext{} : applied_.begin()->second;
+ 	frameContext.sensor = sensorState(sensorControls);
++	frameContext.light = light;
+ 
+ 	const auto phase = buffers_.find(phaseBufferId);
+ 	context_.phase.reset();
+diff --git a/src/libcamera/pipeline/camss/camss.cpp b/src/libcamera/pipeline/camss/camss.cpp
+index 75a79a6..a0bbe5e 100644
+--- a/src/libcamera/pipeline/camss/camss.cpp
++++ b/src/libcamera/pipeline/camss/camss.cpp
+@@ -51,6 +51,8 @@
+ #include "libcamera/internal/v4l2_subdevice.h"
+ #include "libcamera/internal/v4l2_videodevice.h"
+ 
++#include "frame_flash.h"
++
+ namespace libcamera {
+ 
+ LOG_DEFINE_CATEGORY(Camss)
+@@ -169,9 +171,13 @@ public:
+ 	void paramsReady(FrameBuffer *buffer);
+ 	void phaseReady(FrameBuffer *buffer);
+ 	void setLensControls(const ControlList &controls);
++	void setFlash(ipa::vfe170::FlashAction action, uint32_t milliamps,
++		      uint32_t frameMilliamps, uint32_t exposureTime,
++		      uint32_t frameDuration);
+ 	void cancelRequests();
+ 
+ 	std::unique_ptr<CameraSensor> sensor_;
++	std::unique_ptr<FrameFlash> flash_;
+ 	std::string csiphy_;
+ 	std::vector<SensorMode> modes_;
+ 	std::unique_ptr<DelayedControls> delayedControls_;
+@@ -185,6 +191,7 @@ public:
+ 	/* The node the data for the phase differences arrives on */
+ 	V4L2VideoDevice *phaseVideo_ = nullptr;
+ 	const SensorMode *mode_ = nullptr;
++	utils::Duration lineDuration_;
+ 	Rectangle scalerCrop_;
+ 
+ 	std::vector<std::unique_ptr<FrameBuffer>> paramsBuffers_;
+@@ -210,6 +217,8 @@ private:
+ 	void computeParams();
+ 	void processStats(FrameBuffer *buffer, FrameBuffer *phase);
+ 	void releasePhase(FrameBuffer *buffer);
++	utils::Duration readoutTime() const;
++	ipa::vfe170::FlashLight flashLight(const ControlList &sensorControls) const;
+ 
+ 	void setSensorControls(const ControlList &controls);
+ 	void paramsComputed(uint32_t bufferId, uint32_t bytesused);
+@@ -222,6 +231,8 @@ private:
+ 	/* The frame the last parameters apply from */
+ 	uint32_t paramsFrame_ = 0;
+ 	std::map<uint32_t, uint64_t> statsTimestamps_;
++	/* The end of the last frame with statistics */
++	utils::time_point frameEnd_;
+ 	/* Statistics that wait for the phase of their frame, and the other way round */
+ 	FrameBuffer *waitingStats_ = nullptr;
+ 	FrameBuffer *waitingPhase_ = nullptr;
+@@ -330,6 +341,7 @@ int CamssCameraData::init(MediaEntity *sensor, const std::string &csiphy)
+ 	if (!sensor_)
+ 		return -ENODEV;
+ 
++	flash_ = std::make_unique<FrameFlash>(sensor_->flashes());
+ 	csiphy_ = csiphy;
+ 	properties_ = sensor_->properties();
+ 
+@@ -405,6 +417,7 @@ int CamssCameraData::loadIPA()
+ 
+ 	ipa_->setSensorControls.connect(this, &CamssCameraData::setSensorControls);
+ 	ipa_->setLensControls.connect(this, &CamssCameraData::setLensControls);
++	ipa_->setFlash.connect(this, &CamssCameraData::setFlash);
+ 	ipa_->paramsComputed.connect(this, &CamssCameraData::paramsComputed);
+ 	ipa_->statsProcessed.connect(this, &CamssCameraData::statsProcessed);
+ 
+@@ -418,7 +431,8 @@ int CamssCameraData::loadIPA()
+ 	const CameraLens *lens = sensor_->focusLens();
+ 
+ 	ret = ipa_->init({ tuning, sensor_->model() }, sensorInfo, sensor_->controls(),
+-			 lens ? lens->controls() : ControlInfoMap(), &ipaControls_);
++			 lens ? lens->controls() : ControlInfoMap(), flash_->available(),
++			 &ipaControls_);
+ 	if (ret)
+ 		LOG(Camss, Error) << "Failed to initialise the IPA";
+ 
+@@ -560,6 +574,49 @@ void CamssCameraData::setLensControls(const ControlList &controls)
+ 		lens->setFocusPosition(position.get<int32_t>());
+ }
+ 
++/* From the end of the exposure of the first line to the one of the last line */
++utils::Duration CamssCameraData::readoutTime() const
++{
++	return mode_->format.size.height * lineDuration_;
++}
++
++void CamssCameraData::setFlash(ipa::vfe170::FlashAction action, uint32_t milliamps,
++			       uint32_t frameMilliamps, uint32_t exposureTime,
++			       uint32_t frameDuration)
++{
++	if (!running_)
++		return;
++
++	switch (action) {
++	case ipa::vfe170::FlashActionSteady: {
++		const std::optional<uint32_t> available =
++			flash_->turnOnSteady(milliamps, frameMilliamps);
++		if (available)
++			ipa_->flashAvailable(*available);
++		break;
++	}
++	case ipa::vfe170::FlashActionFrame:
++		flash_->lightFrame(milliamps,
++				   { frameEnd_, std::chrono::microseconds(frameDuration),
++				     std::chrono::microseconds(exposureTime) + readoutTime() });
++		break;
++	default:
++		flash_->turnOff();
++		break;
++	}
++}
++
++/* The light the last frame has got, the statistics are complete at its end */
++ipa::vfe170::FlashLight CamssCameraData::flashLight(const ControlList &sensorControls) const
++{
++	const ControlValue &lines = sensorControls.get(V4L2_CID_EXPOSURE);
++	const utils::Duration exposure =
++		(lines.isNone() ? 0 : lines.get<int32_t>()) * lineDuration_ + readoutTime();
++
++	return flash_->during(frameEnd_ - std::chrono::duration_cast<utils::clock::duration>(exposure),
++			      frameEnd_);
++}
++
+ void CamssCameraData::computeParams()
+ {
+ 	if (paramsInFlight_ || freeParams_.empty())
+@@ -674,8 +731,11 @@ void CamssCameraData::processStats(FrameBuffer *buffer, FrameBuffer *phase)
+ 	statsTimestamps_[buffer->cookie()] = metadata.timestamp;
+ 	if (phase)
+ 		phaseInUse_[buffer->cookie()] = phase;
++	frameEnd_ = utils::time_point(std::chrono::nanoseconds(metadata.timestamp));
++
++	const ControlList sensorControls = delayedControls_->get(metadata.sequence);
+ 	ipa_->processStats(metadata.sequence, buffer->cookie(), phase ? phase->cookie() : 0,
+-			   delayedControls_->get(metadata.sequence));
++			   sensorControls, flashLight(sensorControls));
+ }
+ 
+ void CamssCameraData::statsProcessed(uint32_t sequence, uint32_t bufferId,
+@@ -1205,6 +1265,9 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
+ 	if (ret)
+ 		return ret;
+ 
++	data->lineDuration_ = std::chrono::duration<double>(configInfo.sensorInfo.minLineLength) /
++			      configInfo.sensorInfo.pixelRate;
++
+ 	const ColorSpace space = video ? *video->colorSpace : ColorSpace::Sycc;
+ 	configInfo.sensorControls = data->sensor_->controls();
+ 	configInfo.use = config->role_ == StreamRole::StillCapture     ? ipa::vfe170::StreamUseStill
+@@ -1355,6 +1418,7 @@ int PipelineHandlerCamss::start(Camera *camera, const ControlList *controls)
+ 	activeCamera_ = camera;
+ 	cleanup += [&]() {
+ 		data->running_ = false;
++		data->flash_->turnOff();
+ 		activeCamera_ = nullptr;
+ 	};
+ 
+@@ -1429,6 +1493,7 @@ void PipelineHandlerCamss::stopDevice(Camera *camera)
+ 
+ 	isp_->setFrameStartEnabled(false);
+ 	data->running_ = false;
++	data->flash_->turnOff();
+ 
+ 	image_->streamOff();
+ 	if (data->rawActive_)
+diff --git a/src/libcamera/pipeline/camss/frame_flash.cpp b/src/libcamera/pipeline/camss/frame_flash.cpp
+new file mode 100644
+index 0000000..eda8910
+--- /dev/null
++++ b/src/libcamera/pipeline/camss/frame_flash.cpp
+@@ -0,0 +1,256 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * The light of the flash in the course of the frames
++ */
++
++#include "frame_flash.h"
++
++#include <cmath>
++
++#include <libcamera/base/log.h>
++
++#include "libcamera/internal/camera_flash.h"
++
++namespace libcamera {
++
++LOG_DECLARE_CATEGORY(Camss)
++
++using namespace std::literals::chrono_literals;
++
++namespace {
++
++/* The light goes on before the exposure and off after it by this time */
++constexpr utils::Duration kMargin = 3ms;
++/* What it takes to turn on the light */
++constexpr utils::Duration kLead = 2ms;
++/* The hardware ends a pulse that has not been ended within this time */
++constexpr utils::Duration kTimeoutMargin = 5ms;
++constexpr utils::Duration kTimeoutStep = 10ms;
++constexpr utils::Duration kMaxPulse = 200ms;
++
++/* The light for metering consists of pulses the hardware would end */
++constexpr utils::Duration kSteadyPulse = 1200ms;
++constexpr utils::Duration kSteadyRenewal = 1000ms;
++constexpr utils::Duration kMaxSteady = 5s;
++
++constexpr unsigned int kIntervals = 4;
++
++FrameFlash::TimePoint after(FrameFlash::TimePoint time, utils::Duration duration)
++{
++	return time + std::chrono::duration_cast<utils::clock::duration>(duration);
++}
++
++} /* namespace */
++
++/*
++ * There is no light without an end in the hardware, so that it does not stay on
++ * when the process ends or hangs. The LEDs are only open while they are in use,
++ * they belong to others the rest of the time.
++ */
++FrameFlash::FrameFlash(std::span<const std::unique_ptr<CameraFlash>> flashes)
++	: flashes_(flashes)
++{
++	timer_.timeout.connect(this, &FrameFlash::timeout);
++}
++
++FrameFlash::~FrameFlash()
++{
++	turnOff();
++}
++
++bool FrameFlash::open()
++{
++	for (const auto &flash : flashes_) {
++		if (flash->open()) {
++			LOG(Camss, Error) << "The flash is not available";
++			turnOff();
++			return false;
++		}
++	}
++
++	return true;
++}
++
++bool FrameFlash::setPulse(uint32_t milliamps, utils::Duration timeout)
++{
++	for (const auto &flash : flashes_) {
++		if (flash->setPulse(milliamps, timeout)) {
++			LOG(Camss, Error) << "Failed to set the flash";
++			turnOff();
++			return false;
++		}
++	}
++
++	return true;
++}
++
++/* All LEDs are set before the first one turns on, they share the battery */
++bool FrameFlash::strobe(utils::Duration timeout)
++{
++	if (!setPulse(milliamps_, timeout))
++		return false;
++
++	for (const auto &flash : flashes_) {
++		if (flash->strobe()) {
++			LOG(Camss, Error) << "Failed to turn on the flash";
++			turnOff();
++			return false;
++		}
++	}
++
++	return true;
++}
++
++/* The lowest current of the LEDs, as far as the drivers report it */
++std::optional<uint32_t> FrameFlash::intensity() const
++{
++	std::optional<uint32_t> lowest;
++	for (const auto &flash : flashes_) {
++		const std::optional<uint32_t> milliamps = flash->intensity();
++		if (milliamps)
++			lowest = std::min(lowest.value_or(*milliamps), *milliamps);
++	}
++
++	return lowest;
++}
++
++/*
++ * Light until it is turned off, for a limited time. Returns the current each LED
++ * would get for a frame.
++ */
++std::optional<uint32_t> FrameFlash::turnOnSteady(uint32_t milliamps, uint32_t frameMilliamps)
++{
++	turnOff();
++	milliamps_ = milliamps;
++	if (!open() || !setPulse(frameMilliamps, kMaxPulse))
++		return std::nullopt;
++
++	const std::optional<uint32_t> available = intensity();
++	if (!strobe(kSteadyPulse))
++		return std::nullopt;
++
++	steadySince_ = utils::clock::now();
++	intervals_.push_back({ *steadySince_, std::nullopt, false });
++	timer_.start(after(*steadySince_, kSteadyRenewal));
++
++	return available;
++}
++
++/*
++ * The time to turn on the light for the next frame it can still cover from the
++ * start to the end
++ */
++std::optional<FrameFlash::TimePoint> FrameFlash::pulseStart(const Frames &frames, TimePoint now)
++{
++	if (frames.duration <= 0s || frames.exposure <= 0s ||
++	    frames.exposure + 2 * kMargin > kMaxPulse)
++		return std::nullopt;
++
++	const TimePoint first = after(frames.end, -frames.exposure - kMargin);
++	const utils::Duration late = after(now, kLead) - first;
++	const double count = std::max(std::ceil(late / frames.duration), 0.0);
++
++	return after(first, count * frames.duration);
++}
++
++/* Light for the whole exposure of one frame, the next possible one */
++void FrameFlash::lightFrame(uint32_t milliamps, const Frames &frames)
++{
++	turnOff();
++	milliamps_ = milliamps;
++	if (!open())
++		return;
++
++	const std::optional<TimePoint> start = pulseStart(frames, utils::clock::now());
++	if (!start) {
++		LOG(Camss, Error) << "No flash for an exposure of " << frames.exposure;
++		turnOff();
++		return;
++	}
++
++	pulse_ = frames.exposure + 2 * kMargin;
++	timer_.start(*start);
++}
++
++void FrameFlash::timeout()
++{
++	const TimePoint now = utils::clock::now();
++
++	if (pulse_) {
++		const utils::Duration length = *pulse_;
++		const utils::Duration limit =
++			std::ceil((length + kTimeoutMargin) / kTimeoutStep) * kTimeoutStep;
++
++		pulse_.reset();
++		if (!strobe(limit))
++			return;
++
++		const TimePoint on = utils::clock::now();
++		LOG(Camss, Debug)
++			<< "Flash with " << milliamps_ << " mA for " << length << ", "
++			<< utils::Duration(now - timer_.deadline()) << " late, on after "
++			<< utils::Duration(on - now);
++		intervals_.push_back({ on, std::nullopt, false });
++		timer_.start(after(timer_.deadline(), length));
++		return;
++	}
++
++	if (steadySince_ && now - *steadySince_ < kMaxSteady) {
++		if (strobe(kSteadyPulse))
++			timer_.start(after(now, kSteadyRenewal));
++		return;
++	}
++
++	if (steadySince_)
++		LOG(Camss, Warning) << "The light for metering was on for too long";
++	turnOff();
++}
++
++/* Turn off the light and leave the LEDs to others */
++void FrameFlash::turnOff()
++{
++	timer_.stop();
++	pulse_.reset();
++	steadySince_.reset();
++
++	const bool on = !intervals_.empty() && !intervals_.back().off;
++	if (on) {
++		for (const auto &flash : flashes_) {
++			const uint32_t faults = flash->faults();
++			if (faults) {
++				LOG(Camss, Warning) << "The flash had a fault: " << utils::hex(faults);
++				intervals_.back().faulty = true;
++			}
++		}
++
++		const std::optional<uint32_t> milliamps = intensity();
++		if (milliamps && *milliamps < milliamps_)
++			LOG(Camss, Info) << "The flash got " << *milliamps << " instead of "
++					 << milliamps_ << " mA";
++	}
++	for (const auto &flash : flashes_)
++		flash->close();
++
++	if (on)
++		intervals_.back().off = utils::clock::now();
++	while (intervals_.size() > kIntervals)
++		intervals_.pop_front();
++}
++
++/* The light during an exposure in the past */
++ipa::vfe170::FlashLight FrameFlash::during(TimePoint start, TimePoint end) const
++{
++	ipa::vfe170::FlashLight light = ipa::vfe170::FlashLightNone;
++
++	for (const Interval &interval : intervals_) {
++		if (interval.on >= end || (interval.off && *interval.off <= start))
++			continue;
++		if (!interval.faulty && interval.on <= start && (!interval.off || *interval.off >= end))
++			return ipa::vfe170::FlashLightFull;
++		light = ipa::vfe170::FlashLightPartly;
++	}
++
++	return light;
++}
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/pipeline/camss/frame_flash.h b/src/libcamera/pipeline/camss/frame_flash.h
+new file mode 100644
+index 0000000..2ec45fe
+--- /dev/null
++++ b/src/libcamera/pipeline/camss/frame_flash.h
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * The light of the flash in the course of the frames
++ */
++
++#pragma once
++
++#include <deque>
++#include <memory>
++#include <optional>
++#include <span>
++#include <stdint.h>
++
++#include <libcamera/base/object.h>
++#include <libcamera/base/timer.h>
++#include <libcamera/base/utils.h>
++
++#include <libcamera/ipa/vfe170_ipa_interface.h>
++
++namespace libcamera {
++
++class CameraFlash;
++
++class FrameFlash : public Object
++{
++public:
++	using TimePoint = utils::time_point;
++
++	/* The timing of the frames, which are all alike */
++	struct Frames {
++		/* The end of one of them */
++		TimePoint end;
++		utils::Duration duration;
++		/* From the start of the exposure of the first line to the end of the last one */
++		utils::Duration exposure;
++	};
++
++	explicit FrameFlash(std::span<const std::unique_ptr<CameraFlash>> flashes);
++	~FrameFlash();
++
++	bool available() const { return !flashes_.empty(); }
++
++	std::optional<uint32_t> turnOnSteady(uint32_t milliamps, uint32_t frameMilliamps);
++	void lightFrame(uint32_t milliamps, const Frames &frames);
++	void turnOff();
++
++	ipa::vfe170::FlashLight during(TimePoint start, TimePoint end) const;
++
++	static std::optional<TimePoint> pulseStart(const Frames &frames, TimePoint now);
++
++private:
++	struct Interval {
++		TimePoint on;
++		std::optional<TimePoint> off;
++		/* The light may have ended before, or was weaker */
++		bool faulty = false;
++	};
++
++	bool open();
++	bool setPulse(uint32_t milliamps, utils::Duration timeout);
++	bool strobe(utils::Duration timeout);
++	std::optional<uint32_t> intensity() const;
++	void timeout();
++
++	std::span<const std::unique_ptr<CameraFlash>> flashes_;
++	Timer timer_;
++
++	uint32_t milliamps_ = 0;
++	/* Of the light for metering */
++	std::optional<TimePoint> steadySince_;
++	/* The length of a pulse still to come */
++	std::optional<utils::Duration> pulse_;
++	/* The last ones the light was on in */
++	std::deque<Interval> intervals_;
++};
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/pipeline/camss/meson.build b/src/libcamera/pipeline/camss/meson.build
+index e165283..06c7781 100644
+--- a/src/libcamera/pipeline/camss/meson.build
++++ b/src/libcamera/pipeline/camss/meson.build
+@@ -2,4 +2,5 @@
+ 
+ libcamera_internal_sources += files([
+     'camss.cpp',
++    'frame_flash.cpp',
+ ])
+diff --git a/test/vfe170/flash.cpp b/test/vfe170/flash.cpp
+new file mode 100644
+index 0000000..d75fc49
+--- /dev/null
++++ b/test/vfe170/flash.cpp
+@@ -0,0 +1,361 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * vfe170 IPA: the measurement before the flash, the exposure and the white
++ * balance for it
++ */
++
++#include <cmath>
++#include <iostream>
++#include <string>
++
++#include <libcamera/base/file.h>
++
++#include "libcamera/internal/yaml_parser.h"
++
++#include "vfe170/flash_model.h"
++
++#include "isp.h"
++#include "test.h"
++
++using namespace libcamera;
++using namespace libcamera::ipa::vfe170;
++
++#define CHECK(condition)                                                                           \
++	do {                                                                                       \
++		if (!(condition)) {                                                                \
++			std::cerr << __func__ << ":" << __LINE__ << ": " #condition << std::endl; \
++			return TestFail;                                                           \
++		}                                                                                  \
++	} while (0)
++
++namespace {
++
++bool near(double a, double b, double limit = 1e-6)
++{
++	return std::abs(a - b) < limit;
++}
++
++FlashModel::Image image(double index, double level)
++{
++	FlashModel::Image image;
++	image.index = index;
++	image.mean = level;
++	image.cells.fill(level);
++	return image;
++}
++
++} /* namespace */
++
++class FlashTest : public Test
++{
++public:
++	FlashTest(const std::string &tuning)
++		: tuning_(tuning), isp_("imx519", tuning, true)
++	{
++	}
++
++protected:
++	int exposure()
++	{
++		File file(tuning_);
++		CHECK(file.open(File::OpenModeFlag::ReadOnly));
++		const std::unique_ptr<ValueNode> data = YamlParser::parse(file);
++		CHECK(data);
++		const ValueNode &agc = (*data)["algorithms"][1]["Agc"];
++
++		FlashModel flash;
++		ExposureModel model;
++		CHECK(!flash.init(agc["flash"]));
++		CHECK(!model.init(agc));
++
++		CHECK(!flash.required(305, false) && flash.required(305, true));
++		CHECK(flash.required(311, false) && !flash.required(299, true));
++
++		/* No light comes back: the exposure of the scene without the flash */
++		FlashModel::Reference reference;
++		reference.image = image(400, 10);
++		reference.sceneIndex = 450;
++		reference.luma = 10;
++		reference.target = 20;
++		reference.compression = 5;
++		FlashModel::Result result = flash.estimate(reference, image(400, 10), 400, model);
++		CHECK(near(result.influence, 1.0));
++		CHECK(near(ExposureModel::ratio(result.exposures.sensor - 400), 2.0, 0.01));
++		CHECK(near(result.exposures.normal - result.exposures.sensor, 5));
++		CHECK(near(result.sceneIndex, 450));
++
++		/* From 10 to 60, the flash makes 10 + 4 * 50 of it: the target is for that */
++		result = flash.estimate(reference, image(400, 60), 400, model);
++		CHECK(near(result.influence, 21.0, 0.1));
++		CHECK(near(result.sceneIndex, 400 + ExposureModel::steps(50.0 / 210), 1e-6));
++		CHECK(near(ExposureModel::ratio(result.exposures.sensor - 400), 40.0 / 210, 1e-4));
++		CHECK(near(result.exposures.normal, result.exposures.sensor));
++
++		/* The same at half of the exposure */
++		const double half = ExposureModel::steps(0.5);
++		result = flash.estimate(reference, image(400 + half, 30), 400, model);
++		CHECK(near(result.influence, 21.0, 0.1));
++
++		/* Half of the current, half of the light */
++		result = flash.estimate(reference, image(400, 60), 200, model);
++		CHECK(near(result.influence, 11.0, 0.1));
++
++		/* In between both targets take part */
++		result = flash.estimate(reference, image(400, 15), 400, model);
++		CHECK(near(result.influence, 3.0, 0.01));
++		CHECK(near(ExposureModel::ratio(result.exposures.normal - 400) * 30,
++			   (20 * ExposureModel::ratio(5) + 40) / 2, 0.1));
++		CHECK(result.exposures.normal - result.exposures.sensor > 2 &&
++		      result.exposures.normal - result.exposures.sensor < 3);
++
++		/* A cell the light saturates lowers the exposure, unless it was bright before */
++		FlashModel::Image lit = image(400, 60);
++		CHECK(!flash.darker(reference, lit, 60, 20));
++		lit.cells[100] = 230;
++		CHECK(near(ExposureModel::ratio(*flash.darker(reference, lit, 60, 20) - 400), 20.0 / 60));
++		CHECK(near(ExposureModel::ratio(*flash.darker(reference, lit, 30, 20) - 400), 16.5 / 30));
++		CHECK(!flash.darker(reference, lit, 14, 20));
++		reference.image.cells[100] = 200;
++		CHECK(flash.darker(reference, lit, 60, 20));
++		reference.image.saturated[100] = 0.05;
++		CHECK(!flash.darker(reference, lit, 60, 20));
++
++		return TestPass;
++	}
++
++	int white()
++	{
++		File file(tuning_);
++		CHECK(file.open(File::OpenModeFlag::ReadOnly));
++		const std::unique_ptr<ValueNode> data = YamlParser::parse(file);
++		const ValueNode &tuning = (*data)["algorithms"][2]["Awb"];
++
++		LocusAwb awb;
++		FlashWhite white;
++		CHECK(!awb.init(tuning));
++		CHECK(!white.init(tuning["flash"]));
++
++		const ColourPoint unlit{ 0.8, 0.4 };
++		ColourPoint p = white.point(awb, unlit, 3000, 100, 1.0);
++		CHECK(near(p.rg, 0.8) && near(p.bg, 0.4));
++		p = white.point(awb, unlit, 3000, 100, 2.0);
++		CHECK(near(p.rg, 0.7) && near(p.bg, 0.5));
++		p = white.point(awb, unlit, 3000, 100, 20.0);
++		CHECK(near(p.rg, 0.54) && near(p.bg, 0.66));
++
++		return TestPass;
++	}
++
++	void settle(unsigned int frames = 60)
++	{
++		for (unsigned int i = 0; i < frames; i++)
++			isp_.run();
++	}
++
++	bool measuring() const
++	{
++		return isp_.metadata.get(controls::draft::AePrecaptureTrigger) ==
++		       controls::draft::AePrecaptureTriggerStart;
++	}
++
++	void request(int32_t trigger, bool focus = false)
++	{
++		ControlList list(controls::controls);
++		list.set(controls::draft::AePrecaptureTrigger, trigger);
++		if (focus) {
++			list.set(controls::AfMode, controls::AfModeAuto);
++			list.set(controls::AfTrigger, controls::AfTriggerStart);
++		}
++		isp_.queue(list);
++	}
++
++	/* Frames until the end of the measurement */
++	unsigned int measure(bool focus = false)
++	{
++		request(controls::draft::AePrecaptureTriggerStart, focus);
++		unsigned int frames = 0;
++		do {
++			isp_.run();
++			frames++;
++		} while (measuring() && frames < 200);
++		return frames;
++	}
++
++	/* The still image with the flash, and back to the preview */
++	int photo(double exposure, double level, double current = 400)
++	{
++		const auto gains = *isp_.metadata.get(controls::ColourGains);
++		const std::array<float, 2> before{ gains[0], gains[1] };
++		const unsigned int pulses = isp_.pulses;
++
++		isp_.stop();
++		CHECK(!isp_.configure(StreamUseStill, { 2592, 1940 }));
++		ControlList list(controls::controls);
++		list.set(controls::draft::FlashMode, controls::draft::FlashModeFlash);
++		CHECK(!isp_.start(list));
++
++		unsigned int frames = 0;
++		do {
++			isp_.run();
++			frames++;
++			const bool lit = isp_.metadata.get(controls::draft::FlashMode) ==
++					 controls::draft::FlashModeFlash;
++			CHECK(lit == (isp_.milliamps() == current));
++		} while (isp_.milliamps() == 0 && frames < 20);
++
++		/* Green with the light of both, on the scale to 255 */
++		const double light = isp_.scene.light[1] + current / 100 * isp_.scene.flash[1];
++		const double got = light * isp_.exposure / 60;
++		const auto lit = *isp_.metadata.get(controls::ColourGains);
++		std::cout << "flash in frame " << frames << ", exposure x "
++			  << isp_.exposure / exposure << ", level " << got << ", gains "
++			  << lit[0] << " " << lit[1] << std::endl;
++		CHECK(isp_.pulses == pulses + 1 && frames < 6);
++		CHECK(got > level * 0.8 && got < level * 1.2);
++		/* The light of the flash is that of 5000 K */
++		CHECK(std::abs(lit[0] / lit[1] - 1.0) < 0.3);
++
++		/* The preview goes on as before the flash */
++		isp_.stop();
++		CHECK(!isp_.configure(StreamUsePreview, { 1296, 970 }));
++		CHECK(!isp_.start());
++		for (unsigned int i = 0; i < 5; i++) {
++			isp_.run();
++			const auto after = *isp_.metadata.get(controls::ColourGains);
++			CHECK(std::abs(isp_.exposure / exposure - 1) < 0.05);
++			CHECK(std::abs(after[0] / before[0] - 1) < 0.02);
++			CHECK(std::abs(after[1] / before[1] - 1) < 0.02);
++		}
++		CHECK(isp_.pulses == pulses + 1);
++		return TestPass;
++	}
++
++	int run() override
++	{
++		int ret = exposure();
++		if (!ret)
++			ret = white();
++		if (ret)
++			return ret;
++
++		/* Without LEDs there is nothing to control */
++		{
++			Isp isp("imx519", tuning_, true);
++			CHECK(!isp.init());
++			CHECK(isp.controls.find(&controls::draft::FlashMode) == isp.controls.end());
++		}
++
++		isp_.hasFlash = true;
++		CHECK(!isp_.init());
++		CHECK(isp_.controls.find(&controls::draft::FlashMode) != isp_.controls.end());
++
++		/* Dark and warm, the flash lights it well */
++		isp_.scene.light = { 0.8, 1.0, 0.4 };
++		isp_.scene.flash = { 1.8, 3.0, 1.8 };
++		CHECK(!isp_.configure(StreamUsePreview, { 1296, 970 }));
++		CHECK(!isp_.start());
++		settle();
++		CHECK(isp_.metadata.get(controls::draft::FlashRequired) == true);
++
++		const double exposure = isp_.exposure;
++		unsigned int frames = measure();
++		std::cout << "measured in " << frames << " frames" << std::endl;
++		CHECK(frames < 20 && !isp_.flashOn());
++		CHECK(isp_.exposure == exposure);
++		ret = photo(exposure, 40);
++		if (ret)
++			return ret;
++
++		/* The battery is weak, the exposure makes up for it */
++		const double before = isp_.exposure;
++		isp_.available = 200;
++		settle(5);
++		measure();
++		ret = photo(before, 40, 200);
++		if (ret)
++			return ret;
++		isp_.available = 400;
++
++		/* The light stays on for the autofocus */
++		isp_.scene.lens = 900;
++		settle();
++		frames = measure(true);
++		std::cout << "with focus in " << frames << " frames" << std::endl;
++		CHECK(frames < 75 && !isp_.flashOn());
++		CHECK(std::abs(isp_.lensPosition - isp_.scene.lens) < 60);
++		settle(5);
++		CHECK(isp_.milliamps() == 0 && std::abs(isp_.exposure / exposure - 1) < 0.05);
++		ret = photo(exposure, 40);
++		if (ret)
++			return ret;
++
++		/* Close by, the light for metering saturates the image */
++		isp_.scene.flash = { 18, 30, 18 };
++		frames = measure();
++		std::cout << "close by in " << frames << " frames, exposure x "
++			  << isp_.exposure / exposure << std::endl;
++		CHECK(frames < 25 && isp_.exposure < 0.5 * exposure);
++		settle(5);
++		CHECK(std::abs(isp_.exposure / exposure - 1) < 0.05);
++		ret = photo(exposure, 45);
++		if (ret)
++			return ret;
++		isp_.scene.flash = { 1.8, 3.0, 1.8 };
++
++		/* A pulse that ends early is no flash, the exposure goes back */
++		settle();
++		measure();
++		ControlList fire(controls::controls);
++		fire.set(controls::draft::FlashMode, controls::draft::FlashModeFlash);
++		isp_.queue(fire);
++		isp_.flashFails = true;
++		for (unsigned int i = 0; i < 15; i++) {
++			isp_.run();
++			CHECK(isp_.metadata.get(controls::draft::FlashMode) ==
++			      controls::draft::FlashModeNone);
++		}
++		isp_.flashFails = false;
++		CHECK(std::abs(isp_.exposure / exposure - 1) < 0.05);
++
++		/* The application gives up, the camera stops */
++		for (bool stop : { false, true }) {
++			settle(5);
++			request(controls::draft::AePrecaptureTriggerStart);
++			settle(2);
++			CHECK(isp_.flashOn() && measuring());
++			if (stop) {
++				isp_.stop();
++				CHECK(!isp_.start());
++			} else {
++				request(controls::draft::AePrecaptureTriggerCancel);
++			}
++			settle(4);
++			CHECK(!isp_.flashOn() && !measuring());
++			CHECK(std::abs(isp_.exposure / exposure - 1) < 0.05);
++		}
++
++		/* No flash without a measurement before */
++		const unsigned int pulses = isp_.pulses;
++		isp_.queue(fire);
++		settle(10);
++		CHECK(isp_.pulses == pulses);
++
++		/* A bright scene does not need it */
++		isp_.scene.light = { 300, 600, 400 };
++		settle();
++		CHECK(isp_.metadata.get(controls::draft::FlashRequired) == false);
++
++		return TestPass;
++	}
++
++private:
++	std::string tuning_;
++	Isp isp_;
++};
++
++int main(int argc, char *argv[])
++{
++	if (argc < 2)
++		return TestFail;
++	return FlashTest(argv[1]).execute();
++}
+diff --git a/test/vfe170/flash.yaml b/test/vfe170/flash.yaml
+new file mode 100644
+index 0000000..e22694e
+--- /dev/null
++++ b/test/vfe170/flash.yaml
+@@ -0,0 +1,42 @@
++# SPDX-License-Identifier: CC0-1.0
++%YAML 1.1
++---
++# Made-up values for the tests, of no camera module
++version: 1
++algorithms:
++  - BlackLevel:
++  - Agc:
++      target: [ [ 0, 200, 50 ], [ 300, 600, 40 ] ]
++      flash:
++        meteringCurrent: 100
++        current: 400
++        ratio: 4.0
++        automatic: [ 300, 310 ]
++        influence: [ 2.0, 4.0 ]
++  - Awb:
++      locus: [ [ 8000, 0.4, 0.8 ], [ 5000, 0.6, 0.6 ], [ 3000, 0.8, 0.4 ], [ 2000, 1.0, 0.2 ] ]
++      illuminantWeights:
++        - { index: [ 0, 1000 ], rows: [ [ 1000, 9000, 1 ] ] }
++      distanceWeights:
++        - index: [ 0, 1000 ]
++          temperatures:
++            - { ct: [ 1000, 9000 ], rows: [ [ -9, 9, 1 ] ] }
++      speed: [ 0.5, 4, 0.25 ]
++      skip: [ [ 0, 2, 3 ], [ 4, 100, 1 ] ]
++      flash:
++        colour: [ 0.6, 0.6 ]
++        share: [ [ 0, 0.2, 1 ], [ 0.8, 1, 0 ] ]
++        factors:
++          - index: [ 0, 1000 ]
++            temperatures:
++              - { ct: [ 1000, 9000 ], rows: [ [ 0, 0.1, 0.9, 1.1 ], [ 0.3, 1, 1, 1 ] ] }
++  - Ccm:
++  - ToneMapping:
++  - Gamma:
++  - ColorConversion:
++  - Af:
++      map: [ 0.0, 0, 10.0, 2047 ]
++      step: 1.0
++      search: scan
++      mode: continuous
++...
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index ec71a1c..544b424 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -57,6 +57,8 @@ public:
+ 		unsigned int confidence = 400;
+ 		/* Relative light at a position (0 to 1) */
+ 		std::function<double(double x, double y)> pattern = [](double, double) { return 1.0; };
++		/* Levels as above for 100 mA of the flash, without the pattern */
++		std::array<double, 3> flash{};
+ 	};
+ 
+ 	Isp(const std::string &model, const std::string &tuning, bool lens)
+@@ -65,6 +67,7 @@ public:
+ 		ipa_.reset(static_cast<libcamera::ipa::vfe170::IPAVfe170Interface *>(ipaCreate()));
+ 		ipa_->setSensorControls.connect(this, &Isp::setSensor);
+ 		ipa_->setLensControls.connect(this, &Isp::setLens);
++		ipa_->setFlash.connect(this, &Isp::setFlash);
+ 		ipa_->paramsComputed.connect(this, &Isp::paramsComputed);
+ 		ipa_->statsProcessed.connect(this, &Isp::statsProcessed);
+ 	}
+@@ -85,7 +88,7 @@ public:
+ 		ipa_->mapBuffers(buffers);
+ 
+ 		return ipa_->init({ tuning_, model_ }, sensorInfo(), sensorControls(), lensControls(),
+-				  &controls);
++				  hasFlash, &controls);
+ 	}
+ 
+ 	int configure(libcamera::ipa::vfe170::StreamUse use, const libcamera::Size &size)
+@@ -117,7 +120,12 @@ public:
+ 		return 0;
+ 	}
+ 
+-	void stop() { ipa_->stop(); }
++	void stop()
++	{
++		ipa_->stop();
++		steady_ = 0;
++		pulse_.reset();
++	}
+ 
+ 	void queue(const libcamera::ControlList &request) { ipa_->queueRequest(request); }
+ 
+@@ -129,6 +137,17 @@ public:
+ 		if (settings_.count(frame))
+ 			current_ = settings_[frame];
+ 
++		using ipa::vfe170::FlashLight;
++		const bool pulse = pulse_ && pulse_->first == frame;
++		const FlashLight light = (pulse && !flashFails) || (steady_ && frame > steadyFrom_) ? ipa::vfe170::FlashLightFull
++					 : steady_ || partly_ || pulse		   ? ipa::vfe170::FlashLightPartly
++										   : ipa::vfe170::FlashLightNone;
++		milliamps_ = (pulse ? pulse_->second : steady_) /
++			     (light == ipa::vfe170::FlashLightPartly ? 2.0 : 1.0);
++		partly_ = false;
++		if (pulse)
++			pulse_.reset();
++
+ 		fillStats();
+ 		if (scene.phase != 0.0)
+ 			fillPhase();
+@@ -138,7 +157,7 @@ public:
+ 		sensor.set(V4L2_CID_DIGITAL_GAIN, current_.digitalGain);
+ 		sensor.set(V4L2_CID_VBLANK, current_.vblank);
+ 		exposure = current_.total();
+-		ipa_->processStats(frame, kStatsId, scene.phase != 0.0 ? kPhaseId : 0, sensor);
++		ipa_->processStats(frame, kStatsId, scene.phase != 0.0 ? kPhaseId : 0, sensor, light);
+ 		frame++;
+ 		ipa_->computeParams(kParamsId);
+ 		return metadata;
+@@ -159,6 +178,18 @@ public:
+ 	}
+ 
+ 	Scene scene;
++	bool hasFlash = false;
++	/* A pulse ends early */
++	bool flashFails = false;
++	/* The most milliamperes the LEDs get */
++	uint32_t available = 400;
++	/* The light for metering is on */
++	bool flashOn() const { return steady_; }
++	/* Pulses fired */
++	unsigned int pulses = 0;
++	/* Milliamperes in the last frame */
++	double milliamps() const { return milliamps_; }
++
+ 	uint32_t frame = 0;
+ 	/* Exposure time in ms times gain of the last frame */
+ 	double exposure = 0.0;
+@@ -291,6 +322,23 @@ private:
+ 		lensPosition = value.get<int32_t>();
+ 	}
+ 
++	void setFlash(libcamera::ipa::vfe170::FlashAction action, uint32_t milliamps,
++		      uint32_t frameMilliamps, [[maybe_unused]] uint32_t exposureTime,
++		      [[maybe_unused]] uint32_t frameDuration)
++	{
++		partly_ = steady_;
++		steady_ = 0;
++		pulse_.reset();
++		if (action == libcamera::ipa::vfe170::FlashActionSteady) {
++			ipa_->flashAvailable(std::min(frameMilliamps, available));
++			steady_ = milliamps;
++			steadyFrom_ = frame + 1;
++		} else if (action == libcamera::ipa::vfe170::FlashActionFrame) {
++			pulse_ = { frame + kDelay, std::min(milliamps, available) };
++			pulses++;
++		}
++	}
++
+ 	void paramsComputed(uint32_t id, uint32_t bytes)
+ 	{
+ 		applyParams(bytes);
+@@ -318,8 +366,9 @@ private:
+ 	/* Level of a channel without the black level, 14 bit */
+ 	double level(unsigned int colour, double x, double y) const
+ 	{
+-		return std::min(scene.light[colour] * current_.total() * scene.pattern(x, y),
+-				kWhite - kBlack);
++		const double light = scene.light[colour] * scene.pattern(x, y) +
++				     scene.flash[colour] * milliamps_ / 100;
++		return std::min(light * current_.total(), kWhite - kBlack);
+ 	}
+ 
+ 	/* As the IMX519 sends it: bytes in 10 bit pixels, a header of 10 bytes */
+@@ -418,4 +467,13 @@ private:
+ 	std::map<uint32_t, libcamera::MappedFrameBuffer> maps_;
+ 	Settings current_;
+ 	std::map<uint32_t, Settings> settings_;
++
++	uint32_t steady_ = 0;
++	/* The frame the light turns on in */
++	uint32_t steadyFrom_ = 0;
++	/* The light has just been turned off */
++	bool partly_ = false;
++	/* Frame and current */
++	std::optional<std::pair<uint32_t, uint32_t>> pulse_;
++	double milliamps_ = 0.0;
+ };
+diff --git a/test/vfe170/meson.build b/test/vfe170/meson.build
+index b670699..259a653 100644
+--- a/test/vfe170/meson.build
++++ b/test/vfe170/meson.build
+@@ -6,7 +6,7 @@ endif
+ 
+ vfe170_ipa_dir = meson.project_source_root() / 'src/ipa/vfe170'
+ 
+-foreach name : ['focus', 'light', 'regulation', 'tone']
++foreach name : ['flash', 'focus', 'light', 'regulation', 'tone']
+     exe = executable('vfe170-' + name,
+                      [name + '.cpp', vfe170_ipa_sources],
+                      dependencies : [libcamera_private, libipa_dep],
+@@ -16,6 +16,10 @@ foreach name : ['focus', 'light', 'regulation', 'tone']
+     set_variable('vfe170_' + name, exe)
+ endforeach
+ 
++test('vfe170-flash', vfe170_flash,
++     args : meson.current_source_dir() / 'flash.yaml',
++     suite : 'vfe170', is_parallel : false)
++
+ test('vfe170-focus', vfe170_focus,
+      args : [meson.current_source_dir() / 'focus.yaml',
+              meson.current_source_dir() / 'phase.yaml'],

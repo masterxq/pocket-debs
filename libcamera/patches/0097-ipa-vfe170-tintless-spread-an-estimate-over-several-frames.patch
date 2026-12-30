@@ -1,0 +1,259 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] ipa: vfe170: tintless: Spread an estimate over several frames
+Description:
+ An estimate took 20 ms and more on a slow CPU core, in the thread that computes the
+ settings of the IPE for the next image too. Every eighth image of a video could be
+ 30 ms late because of that. Make three of the 24 passes per frame, the estimate is
+ finished right before the next one starts.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/src/ipa/vfe170/algorithms/lens_shading.cpp b/src/ipa/vfe170/algorithms/lens_shading.cpp
+index 0e0a990..0fa4356 100644
+--- a/src/ipa/vfe170/algorithms/lens_shading.cpp
++++ b/src/ipa/vfe170/algorithms/lens_shading.cpp
+@@ -40,7 +40,10 @@ namespace {
+ constexpr double kMinGain = 1.0;
+ constexpr double kMaxGain = 7.9;
+ 
+-/* The light changes slowly, an estimate every few frames is enough */
++/*
++ * The light changes slowly, an estimate every few frames is enough. It is made in
++ * parts over these frames.
++ */
+ constexpr unsigned int kTintInterval = 8;
+ 
+ unsigned int divRoundUp(unsigned int a, unsigned int b)
+@@ -342,9 +345,13 @@ void LensShading::process(IPAContext &context, const uint32_t frame,
+ 
+ void LensShading::background(IPAContext &context)
+ {
+-	if (frame_)
+-		tintless_->process(frame_->stats, context.configuration.size, frame_->applied);
++	if (!tintless_)
++		return;
++
++	if (frame_ && !tintless_->busy())
++		tintless_->start(frame_->stats, context.configuration.size, frame_->applied);
+ 	frame_.reset();
++	tintless_->advance();
+ }
+ 
+ void LensShading::stop([[maybe_unused]] IPAContext &context)
+diff --git a/src/ipa/vfe170/tintless.cpp b/src/ipa/vfe170/tintless.cpp
+index 0c79ab5..b1c8da0 100644
+--- a/src/ipa/vfe170/tintless.cpp
++++ b/src/ipa/vfe170/tintless.cpp
+@@ -39,6 +39,8 @@ constexpr double kMinLevel = 64.0;
+ constexpr unsigned int kMinSteps = 200;
+ 
+ constexpr unsigned int kPasses = 12;
++/* Of both colours together, the other calculations of a frame wait for them */
++constexpr unsigned int kPassesPerFrame = 3;
+ /* Change that is taken for the scene at first, and what is always noise */
+ constexpr double kFirstLimit = 0.05;
+ constexpr double kNoise = 0.002;
+@@ -94,57 +96,74 @@ double TintCorrection::gain(unsigned int colour, double distance2) const
+ void Tintless::reset()
+ {
+ 	correction_.reset();
++	estimate_.reset();
+ }
+ 
+-std::array<double, kPowers> Tintless::fit(std::span<const Step> steps)
++/* One pass over the changes of a colour with the factors of the pass before */
++void Tintless::improve(std::span<const Step> steps, double &limit,
++		       std::array<double, kPowers> &factors)
+ {
+-	std::array<double, kPowers> factors{};
+-	std::vector<double> errors(steps.size());
+-	std::vector<double> sizes(steps.size());
+-	double limit = kFirstLimit;
+-
+-	for (unsigned int pass = 0; pass < kPasses; pass++) {
+-		for (size_t i = 0; i < steps.size(); i++) {
+-			errors[i] = steps[i].change;
+-			for (unsigned int k = 0; k < kPowers; k++)
+-				errors[i] -= factors[k] * steps[i].powers[k];
+-		}
++	errors_.resize(steps.size());
++	sizes_.resize(steps.size());
++	for (size_t i = 0; i < steps.size(); i++) {
++		errors_[i] = steps[i].change;
++		for (unsigned int k = 0; k < kPowers; k++)
++			errors_[i] -= factors[k] * steps[i].powers[k];
++	}
+ 
+-		std::transform(errors.begin(), errors.end(), sizes.begin(),
+-			       [](double e) { return std::abs(e); });
+-		std::nth_element(sizes.begin(), sizes.begin() + sizes.size() / 2, sizes.end());
+-		const double noise = std::max(1.5 * sizes[sizes.size() / 2], kNoise);
+-
+-		/* Become stricter from pass to pass */
+-		limit = std::max(limit * 0.7, 2 * noise);
+-
+-		const double scale = 1.0 / (noise * noise * kDependence);
+-		Matrix m{};
+-		for (size_t i = 0; i < steps.size(); i++) {
+-			const double ratio = errors[i] / limit;
+-			const double root = 1.0 + ratio * ratio;
+-			const double weight = scale / (root * root);
+-			for (unsigned int j = 0; j < kPowers; j++) {
+-				const double weighted = weight * steps[i].powers[j];
+-				for (unsigned int k = j; k < kPowers; k++)
+-					m[j][k] += weighted * steps[i].powers[k];
+-				m[j][kPowers] += weighted * steps[i].change;
+-			}
+-		}
++	std::transform(errors_.begin(), errors_.end(), sizes_.begin(),
++		       [](double e) { return std::abs(e); });
++	std::nth_element(sizes_.begin(), sizes_.begin() + sizes_.size() / 2, sizes_.end());
++	const double noise = std::max(1.5 * sizes_[sizes_.size() / 2], kNoise);
++
++	/* Become stricter from pass to pass */
++	limit = std::max(limit * 0.7, 2 * noise);
++
++	const double scale = 1.0 / (noise * noise * kDependence);
++	Matrix m{};
++	for (size_t i = 0; i < steps.size(); i++) {
++		const double ratio = errors_[i] / limit;
++		const double root = 1.0 + ratio * ratio;
++		const double weight = scale / (root * root);
+ 		for (unsigned int j = 0; j < kPowers; j++) {
+-			for (unsigned int k = 0; k < j; k++)
+-				m[j][k] = m[k][j];
+-			m[j][j] += 1.0 / (kExpected * kExpected);
++			const double weighted = weight * steps[i].powers[j];
++			for (unsigned int k = j; k < kPowers; k++)
++				m[j][k] += weighted * steps[i].powers[k];
++			m[j][kPowers] += weighted * steps[i].change;
+ 		}
+-
+-		factors = solve(m);
+ 	}
++	for (unsigned int j = 0; j < kPowers; j++) {
++		for (unsigned int k = 0; k < j; k++)
++			m[j][k] = m[k][j];
++		m[j][j] += 1.0 / (kExpected * kExpected);
++	}
++
++	factors = solve(m);
++}
++
++void Tintless::advance()
++{
++	/* The first estimate is needed soon, the tint is visible until then */
++	const unsigned int passes = correction_ ? kPassesPerFrame : 2 * kPassesPerFrame;
++
++	for (unsigned int i = 0; i < passes && estimate_; i++) {
++		Estimate &e = *estimate_;
++		improve(e.steps[e.colour], e.limit, e.result.factors[e.colour]);
++		if (++e.pass < kPasses)
++			continue;
+ 
+-	return factors;
++		e.pass = 0;
++		e.limit = kFirstLimit;
++		if (++e.colour < e.steps.size())
++			continue;
++
++		finish(e.result);
++		estimate_.reset();
++	}
+ }
+ 
+-void Tintless::process(const struct vfe170_stats_grid &stats, const Size &size,
+-		       const TintCorrection &applied)
++void Tintless::start(const struct vfe170_stats_grid &stats, const Size &size,
++		     const TintCorrection &applied)
+ {
+ 	struct Region {
+ 		bool valid = false;
+@@ -186,9 +205,12 @@ void Tintless::process(const struct vfe170_stats_grid &stats, const Size &size,
+ 		};
+ 	}
+ 
+-	TintCorrection result;
++	estimate_.reset();
++	Estimate estimate;
++	estimate.limit = kFirstLimit;
+ 	for (unsigned int colour = 0; colour < 2; colour++) {
+-		std::vector<Step> steps;
++		std::vector<Step> &steps = estimate.steps[colour];
++		steps.reserve(2 * regions.size());
+ 		auto add = [&](const Region &a, const Region &b) {
+ 			if (!a.valid || !b.valid)
+ 				return;
+@@ -207,9 +229,12 @@ void Tintless::process(const struct vfe170_stats_grid &stats, const Size &size,
+ 		/* Too dark or too bright, the last result stays */
+ 		if (steps.size() < kMinSteps)
+ 			return;
+-		result.factors[colour] = fit(steps);
+ 	}
++	estimate_ = std::move(estimate);
++}
+ 
++void Tintless::finish(const TintCorrection &result)
++{
+ 	if (!correction_) {
+ 		correction_ = result;
+ 		return;
+diff --git a/src/ipa/vfe170/tintless.h b/src/ipa/vfe170/tintless.h
+index d6bbc09..c8af10d 100644
+--- a/src/ipa/vfe170/tintless.h
++++ b/src/ipa/vfe170/tintless.h
+@@ -8,6 +8,7 @@
+ #include <array>
+ #include <optional>
+ #include <span>
++#include <vector>
+ 
+ #include <linux/media/qcom/vfe170-config.h>
+ 
+@@ -39,11 +40,18 @@ public:
+ 
+ 	/*
+ 	 * Take in the statistics of the white balance of an image of @size, whose
+-	 * shading was corrected with @applied in addition to the tables
++	 * shading was corrected with @applied in addition to the tables. The estimate
++	 * takes milliseconds, advance() makes it in parts
+ 	 */
+-	void process(const struct vfe170_stats_grid &stats, const Size &size,
++	void start(const struct vfe170_stats_grid &stats, const Size &size,
+ 		     const TintCorrection &applied);
+ 
++	/* Between start() and the end of the estimate */
++	bool busy() const { return estimate_.has_value(); }
++
++	/* Go on with the estimate, call it for each frame */
++	void advance();
++
+ 	/* What to correct in the next image */
+ 	TintCorrection correction() const { return correction_.value_or(TintCorrection{}); }
+ 
+@@ -55,8 +63,22 @@ private:
+ 		double change;
+ 	};
+ 
+-	static std::array<double, TintCorrection::kPowers> fit(std::span<const Step> steps);
++	/* An estimate that is not finished */
++	struct Estimate {
++		std::array<std::vector<Step>, 2> steps;
++		TintCorrection result;
++		unsigned int colour = 0;
++		unsigned int pass = 0;
++		double limit = 0.0;
++	};
++
++	void improve(std::span<const Step> steps, double &limit,
++		     std::array<double, TintCorrection::kPowers> &factors);
++	void finish(const TintCorrection &result);
+ 
++	std::optional<Estimate> estimate_;
++	std::vector<double> errors_;
++	std::vector<double> sizes_;
+ 	std::optional<TintCorrection> correction_;
+ };
+ 

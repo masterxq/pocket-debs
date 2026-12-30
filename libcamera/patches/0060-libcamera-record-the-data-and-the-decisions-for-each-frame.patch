@@ -1,0 +1,1313 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] libcamera: Record the data and the decisions for each frame
+Description:
+ To find out why an image looks as it does, one needs what the algorithms
+ have got and what they made of it, for the same frame. Add a recorder that
+ pipeline handlers and their IPA write into, and use it for camss: the
+ statistics, the parameters of the VFE, the BPS and the IPE, the decisions
+ of the exposure, the white balance and the autofocus with the settings
+ that select the tables, and the images of all stages of a photo.
+ .
+ Nothing is recorded unless LIBCAMERA_FRAME_RECORD names a directory.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/Documentation/runtime_configuration.rst b/Documentation/runtime_configuration.rst
+index d43b7a1..fd346fb 100644
+--- a/Documentation/runtime_configuration.rst
++++ b/Documentation/runtime_configuration.rst
+@@ -120,6 +120,17 @@ LIBCAMERA_IPA_MODULE_PATH, ipa.module_paths
+ 
+    Example value: ``${HOME}/.libcamera/lib:/opt/libcamera/vendor/lib``
+ 
++LIBCAMERA_FRAME_RECORD
++   Directory for files with the data and the decisions for each frame, of
++   pipeline handlers that support it.
++
++   Example value: ``/tmp/record``
++
++LIBCAMERA_FRAME_RECORD_INTERVAL
++   Also record the images of each so many frames.
++
++   Example value: ``30``
++
+ LIBCAMERA_IPA_PROXY_PATH, ipa.proxy_paths
+    Define custom full path for a proxy worker for a given executable name.
+ 
+diff --git a/include/libcamera/internal/frame_recorder.h b/include/libcamera/internal/frame_recorder.h
+new file mode 100644
+index 0000000..7ce741b
+--- /dev/null
++++ b/include/libcamera/internal/frame_recorder.h
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Record what a pipeline handler and its IPA do with each frame
++ */
++
++#pragma once
++
++#include <initializer_list>
++#include <span>
++#include <stdint.h>
++#include <string>
++#include <string_view>
++
++#include <libcamera/base/class.h>
++#include <libcamera/base/unique_fd.h>
++
++#include <libcamera/framebuffer.h>
++#include <libcamera/geometry.h>
++#include <libcamera/pixel_format.h>
++
++namespace libcamera {
++
++class FrameRecorder
++{
++public:
++	/* How the data of an image lies in its buffer */
++	struct Layout {
++		Size size;
++		unsigned int stride;
++		uint32_t fourcc;
++	};
++
++	FrameRecorder() = default;
++
++	static std::string createFile(std::string_view name);
++
++	bool open(const std::string &path);
++	void close() { fd_.reset(); }
++	bool isOpen() const { return fd_.isValid(); }
++
++	void write(char kind, uint32_t frame,
++		   std::initializer_list<std::span<const uint8_t>> data);
++	void write(char kind, uint32_t frame, std::string_view text);
++	void writeImage(std::string_view stage, uint32_t frame, const Layout &layout,
++			const FrameBuffer &buffer, uint64_t timestamp,
++			std::string_view same = {});
++
++private:
++	LIBCAMERA_DISABLE_COPY_AND_MOVE(FrameRecorder)
++
++	UniqueFD fd_;
++};
++
++} /* namespace libcamera */
+diff --git a/include/libcamera/internal/meson.build b/include/libcamera/internal/meson.build
+index c6f6c26..905d100 100644
+--- a/include/libcamera/internal/meson.build
++++ b/include/libcamera/internal/meson.build
+@@ -23,6 +23,7 @@ libcamera_internal_headers = files([
+     'device_enumerator_udev.h',
+     'dma_buf_allocator.h',
+     'formats.h',
++    'frame_recorder.h',
+     'framebuffer.h',
+     'egl.h',
+     'global_configuration.h',
+diff --git a/include/libcamera/ipa/vfe170.mojom b/include/libcamera/ipa/vfe170.mojom
+index 6f6c6b6..b862926 100644
+--- a/include/libcamera/ipa/vfe170.mojom
++++ b/include/libcamera/ipa/vfe170.mojom
+@@ -89,8 +89,11 @@ interface IPAVfe170Interface {
+ 	/* rawPhase: the phase differences come from the raw image of the frame */
+ 	configure(IPAConfigInfo configInfo)
+ 		=> (int32 ret, libcamera.ControlInfoMap ipaControls, bool rawPhase);
+-	/* The first parameters take effect with the first frame */
+-	start(libcamera.ControlList controls, uint32 paramsBufferId)
++	/*
++	 * The first parameters take effect with the first frame. recordFile: see
++	 * FrameRecorder, empty to not record.
++	 */
++	start(libcamera.ControlList controls, uint32 paramsBufferId, string recordFile)
+ 		=> (StartResult result);
+ 	stop();
+ 	mapBuffers(array<libcamera.IPABuffer> buffers);
+diff --git a/src/ipa/vfe170/algorithms/af.cpp b/src/ipa/vfe170/algorithms/af.cpp
+index 441b271..645de9b 100644
+--- a/src/ipa/vfe170/algorithms/af.cpp
++++ b/src/ipa/vfe170/algorithms/af.cpp
+@@ -575,6 +575,9 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 		setInput(context, frameContext.sensor);
+ 	af_->process(frame, measurement, context.activeState.agc.converged, metadata);
+ 
++	measurement_ = measurement;
++	state_ = static_cast<controls::AfStateEnum>(metadata.get(controls::AfState).value_or(controls::AfStateIdle));
++
+ 	auto &state = context.activeState.af;
+ 	if (waiting_ && !context.activeState.flash.metering) {
+ 		af_->queueRequest(*waiting_);
+@@ -585,6 +588,23 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 	updateLens(context);
+ }
+ 
++void Af::record(const IPAContext &context, Decisions *decisions) const
++{
++	if (!af_)
++		return;
++
++	Decisions out;
++	out.add("state", state_).add("waiting", waiting_.has_value()).add("window", window_)
++	   .add("region", region_).add("area", area_).add("phaseArea", phaseArea_)
++	   .add("darkFilter", dark_).add("lens", context.outputs.lens);
++	if (measurement_)
++		out.add("sharpness", measurement_->sharpness).add("brightness", measurement_->level);
++	if (regulator_)
++		regulator_->record(&out);
++
++	decisions->add("af", out);
++}
++
+ REGISTER_IPA_ALGORITHM(Af, "Af")
+ 
+ } /* namespace ipa::vfe170::algorithms */
+diff --git a/src/ipa/vfe170/algorithms/af.h b/src/ipa/vfe170/algorithms/af.h
+index 79c7b15..d3f4920 100644
+--- a/src/ipa/vfe170/algorithms/af.h
++++ b/src/ipa/vfe170/algorithms/af.h
+@@ -33,6 +33,7 @@ public:
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext, const Vfe170Stats *stats,
+ 		     ControlList &metadata) override;
++	void record(const IPAContext &context, Decisions *decisions) const override;
+ 	void stop(IPAContext &context) override;
+ 
+ private:
+@@ -83,6 +84,9 @@ private:
+ 	Block block_{};
+ 	BlockSender<ParamsBlock::FocusStats> sender_;
+ 
++	std::optional<AfMeasurement> measurement_;
++	controls::AfStateEnum state_ = controls::AfStateIdle;
++
+ 	/* Controls held back until the exposure for the light of the flash is found */
+ 	std::optional<ControlList> waiting_;
+ };
+diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
+index 1409137..fa7369a 100644
+--- a/src/ipa/vfe170/algorithms/agc.cpp
++++ b/src/ipa/vfe170/algorithms/agc.cpp
+@@ -683,6 +683,35 @@ void Agc::endFlash(IPAContext &context)
+ 	setExposures(context, regulated_->exposures);
+ }
+ 
++void Agc::record(const IPAContext &context, Decisions *decisions) const
++{
++	const auto &agc = context.activeState.agc;
++	const auto &flash = context.activeState.flash;
++	const ExposureModel::Exposures &set = regulator_.current();
++	Decisions out;
++
++	out.add("metering", metering_).add("window", window_)
++	   .add("exposureValue", exposureValue_).add("manualTime", manualTime_)
++	   .add("manualGain", manualGain_).add("flicker", flicker_)
++	   .add("sceneIndex", agc.index).add("level", level_)
++	   .add("target", target_.base)
++	   .add("ratios", std::array{ target_.ratios.sensor, target_.ratios.shadows, target_.ratios.normal })
++	   .add("colourFactor", target_.factor).add("histogramLimits", limits_)
++	   .add("exposures", std::array{ set.sensor, set.shadows, set.normal })
++	   .add("exposureTime", agc.exposureTime).add("analogueGain", agc.analogueGain)
++	   .add("digitalGain", agc.digitalGain).add("compression", agc.compression)
++	   .add("darkGain", agc.darkGain).add("converged", agc.converged);
++	if (flash_)
++		out.add("flash", Decisions().add("sequence", flashSequence_.state())
++					    .add("required", flashRequired_)
++					    .add("active", flash.active)
++					    .add("firing", flash.firing)
++					    .add("influence", flash.influence)
++					    .add("share", flash.share));
++
++	decisions->add("agc", out);
++}
++
+ void Agc::stop(IPAContext &context)
+ {
+ 	/* A result is for the next session */
+@@ -815,6 +844,8 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 				      measurement->regions, limits_,
+ 				      hold ? std::optional(ratios_->first) : std::nullopt, exposureValue_);
+ 		limits_ = target.limits;
++		level_ = level;
++		target_ = target;
+ 		if (!hold)
+ 			ratios_ = { target.histogram, exposureValue_ };
+ 
+diff --git a/src/ipa/vfe170/algorithms/agc.h b/src/ipa/vfe170/algorithms/agc.h
+index b4fb5fc..bb9b5cc 100644
+--- a/src/ipa/vfe170/algorithms/agc.h
++++ b/src/ipa/vfe170/algorithms/agc.h
+@@ -34,6 +34,7 @@ public:
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext, const Vfe170Stats *stats,
+ 		     ControlList &metadata) override;
++	void record(const IPAContext &context, Decisions *decisions) const override;
+ 	void stop(IPAContext &context) override;
+ 
+ private:
+@@ -90,6 +91,9 @@ private:
+ 	std::deque<Setting> settings_;
+ 	bool first_ = true;
+ 
++	/* The level and the target of the last frame */
++	double level_ = 0.0;
++	ExposureModel::Target target_{};
+ 	std::optional<ExposureModel::Limits> limits_;
+ 	/* The last ratios of the histogram, and the exposure value they belong to */
+ 	std::optional<std::pair<ExposureModel::Ratios, double>> ratios_;
+diff --git a/src/ipa/vfe170/algorithms/algorithm.h b/src/ipa/vfe170/algorithms/algorithm.h
+index 016ee5c..281d792 100644
+--- a/src/ipa/vfe170/algorithms/algorithm.h
++++ b/src/ipa/vfe170/algorithms/algorithm.h
+@@ -9,6 +9,7 @@
+ 
+ #include <libipa/algorithm.h>
+ 
++#include "../decisions.h"
+ #include "../module.h"
+ 
+ namespace libcamera {
+@@ -50,6 +51,12 @@ public:
+ 	{
+ 	}
+ 
++	/* What process() has decided, and why. Only called while frames are recorded. */
++	virtual void record([[maybe_unused]] const IPAContext &context,
++			    [[maybe_unused]] Decisions *decisions) const
++	{
++	}
++
+ 	/* The camera stops, the state stays for the next session */
+ 	virtual void stop([[maybe_unused]] IPAContext &context) {}
+ 
+diff --git a/src/ipa/vfe170/algorithms/awb.cpp b/src/ipa/vfe170/algorithms/awb.cpp
+index 0b396d1..3a39a1f 100644
+--- a/src/ipa/vfe170/algorithms/awb.cpp
++++ b/src/ipa/vfe170/algorithms/awb.cpp
+@@ -331,6 +331,27 @@ void Awb::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 		last_->regions = regions(*grid, last_->index, &last_->total, &last_->unusable);
+ }
+ 
++void Awb::record(const IPAContext &context, Decisions *decisions) const
++{
++	const auto &awb = context.activeState.awb;
++	Decisions out;
++
++	/* The estimate of a frame is only used after the next one */
++	out.add("enabled", enabled_).add("rg", awb.point.rg).add("bg", awb.point.bg)
++	   .add("kelvin", awb.kelvin).add("gains", awb.gains);
++	if (calibrated_) {
++		Decisions estimate;
++		estimate.add("frame", resultFrame_).add("weight", result_.weight)
++			.add("confidence", result_.confidence).add("trusted", result_.trusted)
++			.add("averageRg", result_.average.rg).add("averageBg", result_.average.bg);
++		if (result_.point)
++			estimate.add("rg", result_.point->rg).add("bg", result_.point->bg);
++		out.add("estimate", estimate);
++	}
++
++	decisions->add("awb", out);
++}
++
+ void Awb::background([[maybe_unused]] IPAContext &context)
+ {
+ 	if (last_)
+@@ -350,6 +371,8 @@ void Awb::estimate(Frame *frame)
+ 			awb_.estimate(frame->regions, frame->total, frame->index,
+ 				      frame->unusable, mixed_);
+ 		mixed_ = result.mixed;
++		result_ = result;
++		resultFrame_ = frame->number;
+ 		frame->point = result.point;
+ 		frame->trusted = result.trusted;
+ 	} else if (!frame->regions.empty()) {
+diff --git a/src/ipa/vfe170/algorithms/awb.h b/src/ipa/vfe170/algorithms/awb.h
+index 601c14c..431c726 100644
+--- a/src/ipa/vfe170/algorithms/awb.h
++++ b/src/ipa/vfe170/algorithms/awb.h
+@@ -33,6 +33,7 @@ public:
+ 		     IPAFrameContext &frameContext, const Vfe170Stats *stats,
+ 		     ControlList &metadata) override;
+ 	void background(IPAContext &context) override;
++	void record(const IPAContext &context, Decisions *decisions) const override;
+ 	void stop(IPAContext &context) override;
+ 
+ private:
+@@ -76,6 +77,9 @@ private:
+ 	double startKelvin_ = 0.0;
+ 	LightFilter filter_;
+ 	LocusAwb::MixedCounts mixed_{};
++	/* The last estimate, and the number of its frame */
++	LocusAwb::Result result_{};
++	uint32_t resultFrame_ = 0;
+ 	std::optional<Frame> last_;
+ 
+ 	std::optional<FlashWhite> flash_;
+diff --git a/src/ipa/vfe170/decisions.h b/src/ipa/vfe170/decisions.h
+new file mode 100644
+index 0000000..6a62116
+--- /dev/null
++++ b/src/ipa/vfe170/decisions.h
+@@ -0,0 +1,101 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * What the algorithms have decided for a frame, as text for FrameRecorder
++ */
++
++#pragma once
++
++#include <array>
++#include <charconv>
++#include <cmath>
++#include <optional>
++#include <ranges>
++#include <string>
++#include <string_view>
++#include <type_traits>
++
++#include <libcamera/base/utils.h>
++
++#include <libcamera/geometry.h>
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/* An object in JSON */
++class Decisions
++{
++public:
++	template<typename T>
++	Decisions &add(std::string_view name, const T &value)
++	{
++		text_ += text_.empty() ? "\"" : ", \"";
++		text_ += name;
++		text_ += "\": ";
++		put(value);
++		return *this;
++	}
++
++	std::string str() const { return "{" + text_ + "}"; }
++
++private:
++	template<typename T>
++	static constexpr bool isOptional = requires(const T &v) { v.has_value(); *v; };
++
++	template<typename T>
++	void put(const T &value)
++	{
++		if constexpr (std::is_same_v<T, Decisions>) {
++			text_ += value.str();
++		} else if constexpr (std::is_same_v<T, bool>) {
++			text_ += (value ? "true" : "false");
++		} else if constexpr (std::is_enum_v<T>) {
++			number(static_cast<int>(value));
++		} else if constexpr (std::is_same_v<T, utils::Duration>) {
++			put(value.template get<std::micro>());
++		} else if constexpr (std::is_floating_point_v<T>) {
++			if (std::isfinite(value))
++				number(value);
++			else
++				text_ += "null";
++		} else if constexpr (std::is_integral_v<T>) {
++			number(value);
++		} else if constexpr (std::is_same_v<T, Rectangle>) {
++			put(std::array<int, 4>{ value.x, value.y, static_cast<int>(value.width),
++						static_cast<int>(value.height) });
++		} else if constexpr (std::is_same_v<T, Size>) {
++			put(std::array{ value.width, value.height });
++		} else if constexpr (std::is_convertible_v<T, std::string_view>) {
++			text_ += "\"" + std::string(std::string_view(value)) + "\"";
++		} else if constexpr (isOptional<T>) {
++			if (value)
++				put(*value);
++			else
++				text_ += "null";
++		} else {
++			static_assert(std::ranges::range<const T>);
++			const char *separator = "[";
++			for (const auto &element : value) {
++				text_ += separator;
++				put(element);
++				separator = ", ";
++			}
++			text_ += (std::ranges::empty(value) ? "[]" : "]");
++		}
++	}
++
++	/* As short as it can be without a loss */
++	template<typename T>
++	void number(T value)
++	{
++		std::array<char, 40> digits;
++		const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), value);
++		text_.append(digits.data(), end.ptr);
++	}
++
++	std::string text_;
++};
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/focus_regulator.cpp b/src/ipa/vfe170/focus_regulator.cpp
+index b800fd3..6e8e432 100644
+--- a/src/ipa/vfe170/focus_regulator.cpp
++++ b/src/ipa/vfe170/focus_regulator.cpp
+@@ -489,6 +489,21 @@ void FocusRegulator::update(const AfMeasurement &m, bool exposureSteady)
+ 	}
+ }
+ 
++void FocusRegulator::record(Decisions *decisions) const
++{
++	decisions->add("phase", phase_).add("stage", stage_).add("position", position_)
++		.add("gain", input_.gain).add("apexBrightness", input_.brightness)
++		.add("defocus", defocus_).add("confidence", confidence_)
++		.add("phasePending", input_.phasePending)
++		.add("range", std::array{ range_.from, range_.to, range_.step })
++		.add("places", places_).add("samples", samples_).add("falls", falls_)
++		.add("beyond", beyond_).add("reference", reference_).add("doubtful", doubtful_)
++		.add("changedFrames", changedFrames_);
++	if (input_.phase)
++		decisions->add("rawPhase", input_.phase->difference)
++			.add("rawConfidence", input_.phase->confidence);
++}
++
+ } /* namespace ipa::vfe170 */
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/vfe170/focus_regulator.h b/src/ipa/vfe170/focus_regulator.h
+index 53bd03b..f5258e7 100644
+--- a/src/ipa/vfe170/focus_regulator.h
++++ b/src/ipa/vfe170/focus_regulator.h
+@@ -9,6 +9,7 @@
+ 
+ #include <libipa/contrast_af.h>
+ 
++#include "decisions.h"
+ #include "focus_model.h"
+ 
+ namespace libcamera {
+@@ -43,6 +44,7 @@ public:
+ 	int init(const ValueNode &tuningData, const IPACameraSensorInfo &sensorInfo,
+ 		 const ControlInfoMap &lensControls, ControlInfoMap::Map &ctrlMap);
+ 	void setInput(const Input &input) { input_ = input; }
++	void record(Decisions *decisions) const;
+ 
+ protected:
+ 	int parseMap(const ValueNode &tuningData) override;
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index f736c23..724d64c 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -162,6 +162,8 @@ struct SensorState {
+ 
+ /* The parameters a frame was processed with */
+ struct IPAFrameContext {
++	/* Of the frames of photos only */
++	uint32_t sequence = 0;
+ 	Scene scene{};
+ 	ImageSetup image{};
+ 	std::array<double, 3> gains{ 1.0, 1.0, 1.0 };
+diff --git a/src/ipa/vfe170/vfe170.cpp b/src/ipa/vfe170/vfe170.cpp
+index 38760de..cc31de2 100644
+--- a/src/ipa/vfe170/vfe170.cpp
++++ b/src/ipa/vfe170/vfe170.cpp
+@@ -27,6 +27,7 @@
+ #include <libipa/camera_sensor_helper.h>
+ #include <libipa/tuning_overlay.h>
+ 
++#include "libcamera/internal/frame_recorder.h"
+ #include "libcamera/internal/mapped_framebuffer.h"
+ #include "libcamera/internal/yaml_parser.h"
+ 
+@@ -45,6 +46,8 @@ namespace ipa::vfe170 {
+ 
+ /* Frames the IPE may be behind the statistics */
+ constexpr uint32_t kIpeDelay = 8;
++/* The part of the phase data in use, for the recorder */
++constexpr size_t kPhaseBytes = 16;
+ 
+ class IPAVfe170 : public IPAVfe170Interface, public Module
+ {
+@@ -57,7 +60,7 @@ public:
+ 	int configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls,
+ 		      bool *rawPhase) override;
+ 	void start(const ControlList &controls, uint32_t paramsBufferId,
+-		   StartResult *result) override;
++		   const std::string &recordFile, StartResult *result) override;
+ 	void stop() override;
+ 	void mapBuffers(const std::vector<IPABuffer> &buffers) override;
+ 	void unmapBuffers(const std::vector<unsigned int> &ids) override;
+@@ -91,6 +94,18 @@ private:
+ 	SensorState sensorState(const ControlList &controls) const;
+ 	IPAFrameContext frameContext(uint32_t sequence, const ControlList &sensorControls) const;
+ 
++	/* The devices that take parameters */
++	enum class Target : uint32_t {
++		Ipe,
++		StillIpe,
++		Bps,
++	};
++	std::span<const uint8_t> content(uint32_t bufferId) const;
++	void recordParams(Target target, uint32_t sequence, uint32_t still, uint32_t bufferId);
++	void recordStats(uint32_t sequence, uint32_t bufferId, const IPAFrameContext &frameContext);
++	static Decisions applied(const IPAFrameContext &frameContext);
++
++	FrameRecorder recorder_;
+ 	std::string sensorModel_;
+ 	ControlInfoMap sensorControls_;
+ 	std::map<unsigned int, MappedFrameBuffer> buffers_;
+@@ -369,8 +384,9 @@ void IPAVfe170::sendOutputs()
+  * it begins here with the state the last one left.
+  */
+ void IPAVfe170::start(const ControlList &controls, uint32_t paramsBufferId,
+-		      StartResult *result)
++		      const std::string &recordFile, StartResult *result)
+ {
++	recorder_.open(recordFile);
+ 	queued_.clear();
+ 	applied_.clear();
+ 	stills_.clear();
+@@ -392,6 +408,7 @@ void IPAVfe170::start(const ControlList &controls, uint32_t paramsBufferId,
+ /* The pipeline handler turns off the flash itself */
+ void IPAVfe170::stop()
+ {
++	recorder_.close();
+ 	for (const auto &algo : algorithms())
+ 		static_cast<vfe170::Algorithm *>(algo.get())->stop(context_);
+ 	context_.outputs.flash.reset();
+@@ -442,7 +459,11 @@ uint32_t IPAVfe170::fillParams(uint32_t bufferId)
+ 	for (const auto &algo : algorithms())
+ 		algo->prepare(context_, sequence_, frameContext, &params);
+ 
+-	return params.empty() ? 0 : params.bytesused();
++	if (params.empty())
++		return 0;
++
++	recorder_.write('P', sequence_, { content(bufferId) });
++	return params.bytesused();
+ }
+ 
+ void IPAVfe170::computeParams(uint32_t bufferId)
+@@ -531,11 +552,68 @@ void IPAVfe170::processStats(uint32_t sequence, uint32_t bufferId, uint32_t phas
+ 	ControlList metadata(controls::controls);
+ 	for (const auto &algo : algorithms())
+ 		algo->process(context_, sequence, frameContext, &stats, metadata);
++	if (recorder_.isOpen()) {
++		if (phase != buffers_.end() && !context_.configuration.rawPhase)
++			recorder_.write('L', sequence, { phase->second.planes()[0].first(kPhaseBytes) });
++		recordStats(sequence, bufferId, frameContext);
++	}
+ 
+ 	sendOutputs();
+ 	statsProcessed.emit(sequence, bufferId, metadata);
+ }
+ 
++/* The used part of a buffer with parameters or statistics */
++std::span<const uint8_t> IPAVfe170::content(uint32_t bufferId) const
++{
++	const std::span<const uint8_t> data = buffers_.at(bufferId).planes()[0];
++	const auto *buffer = reinterpret_cast<const struct v4l2_isp_params_buffer *>(data.data());
++
++	return data.first(std::min(offsetof(struct v4l2_isp_params_buffer, data) + buffer->data_size,
++				   data.size()));
++}
++
++void IPAVfe170::recordParams(Target target, uint32_t sequence, uint32_t still, uint32_t bufferId)
++{
++	const std::array<uint32_t, 2> head{ static_cast<uint32_t>(target), still };
++
++	recorder_.write('Q', sequence, { { reinterpret_cast<const uint8_t *>(head.data()), sizeof(head) },
++					 content(bufferId) });
++}
++
++/* The settings a frame was taken and processed with, which select the tables */
++Decisions IPAVfe170::applied(const IPAFrameContext &frameContext)
++{
++	const auto scene = [](const Scene &s) {
++		return Decisions().add("use", s.use).add("size", s.size).add("scale", s.scale)
++				  .add("compression", s.compression).add("index", s.index)
++				  .add("kelvin", s.kelvin).add("flash", s.flash);
++	};
++	const SensorState &sensor = frameContext.sensor;
++
++	return Decisions()
++		.add("scene", scene(frameContext.scene))
++		.add("gainScene", scene(frameContext.gainScene()))
++		.add("gainSceneBeforeLocal", scene(frameContext.gainScene(true)))
++		.add("exposureTime", sensor.exposureTime).add("analogueGain", sensor.analogueGain)
++		.add("digitalGain", sensor.digitalGain).add("frameDuration", sensor.frameDuration)
++		.add("phaseArea", sensor.phaseArea).add("light", frameContext.light)
++		.add("gains", frameContext.gains).add("kelvin", frameContext.kelvin)
++		.add("compression", frameContext.compression).add("ccm", frameContext.ccm)
++		.add("colourOffset", frameContext.colourOffset)
++		.add("ipeInput", frameContext.image.size);
++}
++
++void IPAVfe170::recordStats(uint32_t sequence, uint32_t bufferId, const IPAFrameContext &frameContext)
++{
++	recorder_.write('S', sequence, { content(bufferId) });
++
++	Decisions decisions;
++	decisions.add("applied", applied(frameContext)).add("blackLevel", context_.activeState.blackLevel);
++	for (const auto &algo : algorithms())
++		static_cast<const vfe170::Algorithm *>(algo.get())->record(context_, &decisions);
++	recorder_.write('E', sequence, decisions.str());
++}
++
+ void IPAVfe170::computeIpeParams(uint32_t sequence, uint32_t bufferId,
+ 				 const ControlList &sensorControls)
+ {
+@@ -547,6 +625,7 @@ void IPAVfe170::computeIpeParams(uint32_t sequence, uint32_t bufferId,
+ 		static_cast<vfe170::Algorithm *>(algo.get())
+ 			->prepareIpe(context_, frameContext, &params);
+ 
++	recordParams(Target::Ipe, sequence, 0, bufferId);
+ 	ipeParamsComputed.emit(bufferId, params.bytesused());
+ }
+ 
+@@ -574,6 +653,12 @@ void IPAVfe170::addStillFrame(uint32_t still, uint32_t sequence,
+ 	for (const auto &algo : algorithms())
+ 		static_cast<vfe170::Algorithm *>(algo.get())->prepareStill(context_, frameContext);
+ 
++	frameContext.sequence = sequence;
++	if (recorder_.isOpen())
++		recorder_.write('E', sequence, Decisions().add("still", still)
++							  .add("index", it->second.size())
++							  .add("applied", applied(frameContext)).str());
++
+ 	it->second.push_back(std::move(frameContext));
+ }
+ 
+@@ -588,6 +673,7 @@ void IPAVfe170::computeBpsParams(uint32_t still, uint32_t index, uint32_t buffer
+ 		static_cast<vfe170::Algorithm *>(algo.get())
+ 			->prepareBps(context_, it->second[index], &params);
+ 
++	recordParams(Target::Bps, it->second[index].sequence, still, bufferId);
+ 	bpsParamsComputed.emit(bufferId, params.bytesused());
+ }
+ 
+@@ -603,6 +689,7 @@ void IPAVfe170::computeStillParams(uint32_t still, [[maybe_unused]] uint32_t pas
+ 		static_cast<vfe170::Algorithm *>(algo.get())
+ 			->prepareIpe(context_, it->second[0], &params);
+ 
++	recordParams(Target::StillIpe, it->second[0].sequence, still, bufferId);
+ 	stillParamsComputed.emit(bufferId, params.bytesused());
+ }
+ 
+diff --git a/src/libcamera/frame_recorder.cpp b/src/libcamera/frame_recorder.cpp
+new file mode 100644
+index 0000000..3e22cbd
+--- /dev/null
++++ b/src/libcamera/frame_recorder.cpp
+@@ -0,0 +1,208 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Record what a pipeline handler and its IPA do with each frame
++ */
++
++#include "libcamera/internal/frame_recorder.h"
++
++#include <fcntl.h>
++#include <iomanip>
++#include <sstream>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/uio.h>
++#include <time.h>
++#include <vector>
++
++#include <libcamera/base/log.h>
++#include <libcamera/base/utils.h>
++
++#include "libcamera/internal/dma_buf_allocator.h"
++#include "libcamera/internal/mapped_framebuffer.h"
++
++/**
++ * \file libcamera/internal/frame_recorder.h
++ * \brief Record what a pipeline handler and its IPA do with each frame
++ */
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(FrameRecorder)
++
++/**
++ * \class FrameRecorder
++ * \brief A file with the data and the decisions for each frame
++ *
++ * This helps to find out why an image looks as it does, or to run the
++ * calculations again. A pipeline handler and its IPA write into the same file, each
++ * with a recorder of its own. Nothing is recorded unless the environment variable
++ * LIBCAMERA_FRAME_RECORD names a directory for the files.
++ *
++ * The file is a series of records: the kind of the data and the number of the frame,
++ * the length in bytes, each with 32 bit in the byte order of the machine, and the
++ * data. The kinds are up to the pipeline handler, except for 'I' for an image: a line
++ * of JSON that tells the stage and the layout, followed by the content of the buffer.
++ */
++
++/**
++ * \struct FrameRecorder::Layout
++ * \brief How the data of an image lies in its buffer
++ *
++ * \var FrameRecorder::Layout::size
++ * \brief The size in pixels
++ *
++ * \var FrameRecorder::Layout::stride
++ * \brief The length of a line in bytes
++ *
++ * \var FrameRecorder::Layout::fourcc
++ * \brief The V4L2 pixel format
++ */
++
++/**
++ * \brief Create a file for a session of a camera
++ * \param[in] name Name of the camera, as a part of the one of the file
++ * \return The path of the file, empty when there is nothing to record
++ */
++std::string FrameRecorder::createFile(std::string_view name)
++{
++	const char *directory = utils::secure_getenv("LIBCAMERA_FRAME_RECORD");
++	if (!directory || !*directory)
++		return {};
++
++	struct timespec now;
++	clock_gettime(CLOCK_REALTIME, &now);
++	struct tm tm;
++	localtime_r(&now.tv_sec, &tm);
++	std::ostringstream path;
++	path << directory << "/" << name << "-" << std::put_time(&tm, "%Y%m%d-%H%M%S") << "-"
++	     << std::setw(3) << std::setfill('0') << now.tv_nsec / 1000000 << ".rec";
++
++	UniqueFD fd(::open(path.str().c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
++	if (!fd.isValid()) {
++		LOG(FrameRecorder, Error)
++			<< "Failed to create " << path.str() << ": " << strerror(errno);
++		return {};
++	}
++
++	LOG(FrameRecorder, Info) << "Recording to " << path.str();
++	return path.str();
++}
++
++/**
++ * \fn FrameRecorder::isOpen()
++ * \brief Whether to record
++ * \return True if there is a file to write to
++ */
++
++/**
++ * \fn FrameRecorder::close()
++ * \brief Stop to record
++ */
++
++/**
++ * \brief Append to a file created with createFile()
++ * \param[in] path The path of the file, or an empty string to not record
++ * \return True if there is a file to write to
++ */
++bool FrameRecorder::open(const std::string &path)
++{
++	fd_.reset();
++	if (!path.empty()) {
++		fd_ = UniqueFD(::open(path.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC));
++		if (!fd_.isValid())
++			LOG(FrameRecorder, Error)
++				<< "Failed to open " << path << ": " << strerror(errno);
++	}
++
++	return isOpen();
++}
++
++/**
++ * \brief Write a record
++ * \param[in] kind What the data is
++ * \param[in] frame Number of the frame
++ * \param[in] data Pieces of the data
++ *
++ * The recorder closes the file when it is full.
++ */
++void FrameRecorder::write(char kind, uint32_t frame,
++			  std::initializer_list<std::span<const uint8_t>> data)
++{
++	if (!isOpen())
++		return;
++
++	std::array<uint32_t, 3> header{ static_cast<uint32_t>(kind), frame, 0 };
++	std::vector<struct iovec> pieces{ { header.data(), sizeof(header) } };
++	for (const std::span<const uint8_t> &piece : data) {
++		header[2] += piece.size();
++		pieces.push_back({ const_cast<uint8_t *>(piece.data()), piece.size() });
++	}
++
++	/* In one go, so that the records of both writers do not mix */
++	const ssize_t length = sizeof(header) + header[2];
++	if (writev(fd_.get(), pieces.data(), pieces.size()) != length) {
++		LOG(FrameRecorder, Error) << "Failed to write a record: " << strerror(errno);
++		close();
++	}
++}
++
++/**
++ * \brief Write a record of text
++ * \param[in] kind What the text is
++ * \param[in] frame Number of the frame
++ * \param[in] text The text
++ */
++void FrameRecorder::write(char kind, uint32_t frame, std::string_view text)
++{
++	write(kind, frame, { { reinterpret_cast<const uint8_t *>(text.data()), text.size() } });
++}
++
++/**
++ * \brief Write the content of an image
++ * \param[in] stage The stage of the processing the image comes from
++ * \param[in] frame Number of the frame
++ * \param[in] layout How the data lies in the buffer
++ * \param[in] buffer The buffer, whose planes have to be in one piece of memory
++ * \param[in] timestamp Time stamp of the frame
++ * \param[in] same Another stage of the frame that is recorded with the same content,
++ * in place of the data
++ */
++void FrameRecorder::writeImage(std::string_view stage, uint32_t frame, const Layout &layout,
++			       const FrameBuffer &buffer, uint64_t timestamp,
++			       std::string_view same)
++{
++	if (!isOpen())
++		return;
++
++	std::ostringstream line;
++	line << "{\"stage\": \"" << stage << "\", \"width\": " << layout.size.width
++	     << ", \"height\": " << layout.size.height << ", \"stride\": " << layout.stride
++	     << ", \"fourcc\": \"";
++	for (unsigned int i = 0; i < 4; i++)
++		line << static_cast<char>(layout.fourcc >> (8 * i) & 0x7f);
++	line << "\", \"timestamp\": " << timestamp
++	     << ", \"sequence\": " << buffer.metadata().sequence;
++	if (!same.empty())
++		line << ", \"same\": \"" << same << "\"";
++	line << "}\n";
++	const std::string text = line.str();
++	const std::span<const uint8_t> head{ reinterpret_cast<const uint8_t *>(text.data()), text.size() };
++
++	if (!same.empty()) {
++		write('I', frame, { head });
++		return;
++	}
++
++	DmaSyncer sync(buffer.planes()[0].fd, DmaSyncer::SyncType::Read);
++	const MappedFrameBuffer mapped(&buffer, MappedFrameBuffer::MapFlag::Read);
++	if (!mapped.isValid()) {
++		LOG(FrameRecorder, Error) << "Failed to map an image";
++		return;
++	}
++
++	const std::span<const uint8_t> first = mapped.planes().front();
++	const std::span<const uint8_t> last = mapped.planes().back();
++	write('I', frame, { head, { first.data(), last.data() + last.size() } });
++}
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/meson.build b/src/libcamera/meson.build
+index 4a925e1..9bbdba8 100644
+--- a/src/libcamera/meson.build
++++ b/src/libcamera/meson.build
+@@ -32,6 +32,7 @@ libcamera_internal_sources = files([
+     'device_enumerator_sysfs.cpp',
+     'dma_buf_allocator.cpp',
+     'formats.cpp',
++    'frame_recorder.cpp',
+     'global_configuration.cpp',
+     'ipa_controls.cpp',
+     'ipa_data_serializer.cpp',
+diff --git a/src/libcamera/pipeline/camss/camss.cpp b/src/libcamera/pipeline/camss/camss.cpp
+index 4018ab4..9c3cfcd 100644
+--- a/src/libcamera/pipeline/camss/camss.cpp
++++ b/src/libcamera/pipeline/camss/camss.cpp
+@@ -44,6 +44,7 @@
+ #include "libcamera/internal/delayed_controls.h"
+ #include "libcamera/internal/device_enumerator.h"
+ #include "libcamera/internal/formats.h"
++#include "libcamera/internal/frame_recorder.h"
+ #include "libcamera/internal/framebuffer.h"
+ #include "libcamera/internal/ipa_manager.h"
+ #include "libcamera/internal/media_device.h"
+@@ -183,6 +184,7 @@ public:
+ 		std::optional<unsigned int> still;
+ 		/* The results of the frame the photo shows */
+ 		std::optional<ControlList> stillMetadata;
++		std::vector<uint32_t> stillSequences;
+ 	};
+ 
+ 	CamssCameraData(PipelineHandler *pipe)
+@@ -204,6 +206,7 @@ public:
+ 	static std::optional<Scaling> scaling(const Size &input, const Size &output);
+ 	Size maxProcessedSize() const;
+ 
++	std::string startRecording();
+ 	void start();
+ 	void imageReady(FrameBuffer *buffer);
+ 	void statsReady(FrameBuffer *buffer);
+@@ -217,6 +220,7 @@ public:
+ 	void releaseRaw(FrameBuffer *buffer);
+ 	int queueStill(Pending *pending, FrameBuffer *output);
+ 	void stillDone(unsigned int id, FrameBuffer *output, FrameMetadata::Status status);
++	void stillDeveloped(unsigned int id, unsigned int index, FrameBuffer *image);
+ 	void setLensControls(const ControlList &controls);
+ 	void setFlash(ipa::vfe170::FlashAction action, uint32_t milliamps,
+ 		      uint32_t frameMilliamps, uint32_t exposureTime,
+@@ -280,6 +284,13 @@ private:
+ 		ControlList metadata;
+ 	};
+ 
++	bool recordsImage(uint32_t sequence) const
++	{
++		return recorder_.isOpen() && recordInterval_ && sequence % recordInterval_ == 0;
++	}
++	void recordImage(std::string_view stage, uint32_t sequence, V4L2VideoDevice *video,
++			 const FrameBuffer &buffer, uint64_t timestamp);
++
+ 	int loadIPA();
+ 	const Result *findResult(const Pending &pending) const;
+ 	void completeRequests();
+@@ -296,6 +307,10 @@ private:
+ 	void bpsParamsComputed(uint32_t bufferId, uint32_t bytesused);
+ 	void stillParamsComputed(uint32_t bufferId, uint32_t bytesused);
+ 
++	FrameRecorder recorder_;
++	/* Record the images of each so many frames, 0 for only those of the photos */
++	unsigned int recordInterval_ = 0;
++
+ 	/* Parameters are being computed or on their way to the ISP */
+ 	bool paramsInFlight_ = false;
+ 	/* The frame whose statistics the last parameters come from */
+@@ -443,6 +458,7 @@ private:
+ 
+ 	void bpsParamsNeeded(unsigned int still, unsigned int index, uint32_t bufferId);
+ 	void stillParamsNeeded(unsigned int still, unsigned int pass, uint32_t bufferId);
++	void stillDeveloped(unsigned int still, unsigned int index, FrameBuffer *image);
+ 	void rawDone(FrameBuffer *buffer);
+ 	void photoDone(unsigned int still, FrameBuffer *output, FrameMetadata::Status status);
+ 
+@@ -761,6 +777,33 @@ Size CamssCameraData::maxProcessedSize() const
+  * completes with the results of the frame its image shows.
+  */
+ 
++/*
++ * With FrameRecorder every stage of the photos is recorded, and with
++ * LIBCAMERA_FRAME_RECORD_INTERVAL the ones of each so many other frames. The
++ * application waits for that.
++ */
++std::string CamssCameraData::startRecording()
++{
++	const std::string path = FrameRecorder::createFile(sensor_->model());
++	recorder_.open(path);
++
++	const char *interval = utils::secure_getenv("LIBCAMERA_FRAME_RECORD_INTERVAL");
++	recordInterval_ = interval ? strtoul(interval, nullptr, 10) : 0;
++
++	return path;
++}
++
++void CamssCameraData::recordImage(std::string_view stage, uint32_t sequence, V4L2VideoDevice *video,
++				  const FrameBuffer &buffer, uint64_t timestamp)
++{
++	V4L2DeviceFormat format;
++	if (video->getFormat(&format))
++		return;
++
++	recorder_.writeImage(stage, sequence, { format.size, format.planes[0].bpl, format.fourcc },
++			     buffer, timestamp);
++}
++
+ void CamssCameraData::start()
+ {
+ 	results_.clear();
+@@ -993,6 +1036,10 @@ void CamssCameraData::processStats(FrameBuffer *buffer, FrameBuffer *phase)
+ 		phaseInUse_[buffer->cookie()] = phase;
+ 	frameEnd_ = utils::time_point(std::chrono::nanoseconds(metadata.timestamp));
+ 
++	if (recorder_.isOpen())
++		recorder_.write('F', metadata.sequence,
++				"{\"timestamp\": " + std::to_string(metadata.timestamp) + "}");
++
+ 	const ControlList sensorControls = delayedControls_->get(metadata.sequence);
+ 	ipa_->processStats(metadata.sequence, buffer->cookie(), phase ? phase->cookie() : 0,
+ 			   sensorControls, flashLight(sensorControls));
+@@ -1056,6 +1103,13 @@ void CamssCameraData::imageReady(FrameBuffer *buffer)
+ 		pending->cancelled = true;
+ 	else if (ipeActive_ && buffer == image)
+ 		countIpeErrors(metadata.status == FrameMetadata::FrameError);
++	if (buffer == image && metadata.status == FrameMetadata::FrameSuccess) {
++		const uint32_t sequence = ipeActive_ ? pending->sequence.value_or(0) : metadata.sequence;
++		if (recordsImage(sequence))
++			recordImage(ipeActive_ ? "ipe0.out0" : "vfe", sequence,
++				    ipeActive_ ? pipe()->ipeOutput_.get() : pipe()->image_.get(),
++				    *buffer, metadata.timestamp);
++	}
+ 	/* With both images the processed one tells which frame it is */
+ 	if (buffer == image && !ipeActive_)
+ 		pending->sequence = metadata.sequence;
+@@ -1121,6 +1175,10 @@ void CamssCameraData::ispImageReady(FrameBuffer *buffer)
+ 		return;
+ 	}
+ 
++	if (recordsImage(metadata.sequence))
++		recordImage("vfe", metadata.sequence, pipe()->image_.get(), *buffer,
++			    metadata.timestamp);
++
+ 	ispImagesReady_.push_back(buffer);
+ 	processFrames();
+ }
+@@ -1266,7 +1324,13 @@ void CamssCameraData::stillPlanned(uint32_t id, uint32_t frames)
+ /* A raw image whose frame is known, for the photo it may be for */
+ void CamssCameraData::offerRaw(FrameBuffer *buffer, const Result &result)
+ {
++	const auto record = [&]() {
++		recordImage("raw", result.sequence, pipe()->raw_.get(), *buffer, result.timestamp);
++	};
++
+ 	if (stills_.empty() || !stills_.front().frames) {
++		if (recordsImage(result.sequence))
++			record();
+ 		releaseRaw(buffer);
+ 		return;
+ 	}
+@@ -1279,8 +1343,11 @@ void CamssCameraData::offerRaw(FrameBuffer *buffer, const Result &result)
+ 		return;
+ 	}
+ 
++	if (recorder_.isOpen())
++		record();
++	Pending *pending = findPending(still.request);
++	pending->stillSequences.push_back(result.sequence);
+ 	if (still.raws.empty()) {
+-		Pending *pending = findPending(still.request);
+ 		pending->stillMetadata = result.metadata;
+ 		pending->stillMetadata->set(controls::SensorTimestamp,
+ 					    static_cast<int64_t>(result.timestamp));
+@@ -1310,6 +1377,20 @@ void CamssCameraData::stillParamsComputed(uint32_t bufferId, uint32_t bytesused)
+ 		pipe()->stillProcessor_->ipeParamsComputed(bufferId, bytesused);
+ }
+ 
++void CamssCameraData::stillDeveloped(unsigned int id, unsigned int index, FrameBuffer *image)
++{
++	const auto pending = std::find_if(pending_.begin(), pending_.end(),
++					  [&](const Pending &p) { return p.still == id; });
++	if (!recorder_.isOpen() || pending == pending_.end())
++		return;
++
++	const uint32_t sequence = pending->stillSequences[index];
++	const uint64_t timestamp = image->metadata().timestamp;
++	const FrameRecorder::Layout &layout = pipe()->stillProcessor_->developedLayout();
++	recorder_.writeImage("bps", sequence, layout, *image, timestamp);
++	recorder_.writeImage("ipe1.in", sequence, layout, *image, timestamp, "bps");
++}
++
+ void CamssCameraData::stillDone(unsigned int id, FrameBuffer *output, FrameMetadata::Status status)
+ {
+ 	const auto pending = std::find_if(pending_.begin(), pending_.end(),
+@@ -1323,6 +1404,11 @@ void CamssCameraData::stillDone(unsigned int id, FrameBuffer *output, FrameMetad
+ 	/* For the application a cancelled buffer is the end of the stream */
+ 	if (status != FrameMetadata::FrameSuccess)
+ 		output->_d()->metadata().status = FrameMetadata::FrameError;
++	else if (recorder_.isOpen())
++		recorder_.writeImage("ipe1.out0", pending->stillSequences.front(),
++				     { stillConfig_->size, stillConfig_->stride,
++				       pipe()->raw_->toV4L2PixelFormat(stillConfig_->pixelFormat) },
++				     *output, output->metadata().timestamp);
+ 	pending->still.reset();
+ 	ipa_->endStill(id);
+ 	pipe()->completeBuffer(pending->request, output);
+@@ -2193,7 +2279,7 @@ int PipelineHandlerCamss::startStreams(Camera *camera, const ControlList *contro
+ 
+ 	ipa::vfe170::StartResult result;
+ 	data->ipa_->start(controls ? *controls : ControlList(controls::controls),
+-			  params->cookie(), &result);
++			  params->cookie(), data->startRecording(), &result);
+ 	if (result.ret) {
+ 		LOG(Camss, Error) << "Failed to start the IPA";
+ 		return result.ret;
+@@ -2466,6 +2552,13 @@ void PipelineHandlerCamss::stillParamsNeeded(unsigned int still, unsigned int pa
+ 		cameraData(activeCamera_)->ipa_->computeStillParams(still, pass, bufferId);
+ }
+ 
++void PipelineHandlerCamss::stillDeveloped(unsigned int still, unsigned int index,
++					  FrameBuffer *image)
++{
++	if (activeCamera_)
++		cameraData(activeCamera_)->stillDeveloped(still, index, image);
++}
++
+ void PipelineHandlerCamss::rawDone(FrameBuffer *buffer)
+ {
+ 	if (activeCamera_)
+@@ -2605,6 +2698,7 @@ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
+ 	if (stillProcessor_) {
+ 		stillProcessor_->bpsParamsNeeded.connect(this, &PipelineHandlerCamss::bpsParamsNeeded);
+ 		stillProcessor_->ipeParamsNeeded.connect(this, &PipelineHandlerCamss::stillParamsNeeded);
++		stillProcessor_->developed.connect(this, &PipelineHandlerCamss::stillDeveloped);
+ 		stillProcessor_->rawDone.connect(this, &PipelineHandlerCamss::rawDone);
+ 		stillProcessor_->photoDone.connect(this, &PipelineHandlerCamss::photoDone);
+ 	}
+diff --git a/src/libcamera/pipeline/camss/still_processor.cpp b/src/libcamera/pipeline/camss/still_processor.cpp
+index 36f3ac2..7fb8bd6 100644
+--- a/src/libcamera/pipeline/camss/still_processor.cpp
++++ b/src/libcamera/pipeline/camss/still_processor.cpp
+@@ -132,6 +132,7 @@ bool StillProcessor::configure(const V4L2PixelFormat &raw, const Size &size, uns
+ 		return false;
+ 	}
+ 
++	developedLayout_ = { size, imageStride, fourcc };
+ 	return true;
+ }
+ 
+@@ -398,6 +399,7 @@ void StillProcessor::bpsOutputReady(FrameBuffer *buffer)
+ 	} else {
+ 		job->images[raw.index] = buffer;
+ 		job->developed++;
++		developed.emit(raw.id, raw.index, buffer);
+ 	}
+ 
+ 	schedule();
+diff --git a/src/libcamera/pipeline/camss/still_processor.h b/src/libcamera/pipeline/camss/still_processor.h
+index f65c33e..153e05f 100644
+--- a/src/libcamera/pipeline/camss/still_processor.h
++++ b/src/libcamera/pipeline/camss/still_processor.h
+@@ -19,6 +19,7 @@
+ #include <libcamera/geometry.h>
+ #include <libcamera/stream.h>
+ 
++#include "libcamera/internal/frame_recorder.h"
+ #include "libcamera/internal/v4l2_videodevice.h"
+ 
+ namespace libcamera {
+@@ -54,6 +55,8 @@ public:
+ 	void stop();
+ 	void release();
+ 
++	const FrameRecorder::Layout &developedLayout() const { return developedLayout_; }
++
+ 	/* The parameter buffers for the IPA, their cookies tell them apart */
+ 	const std::vector<std::unique_ptr<FrameBuffer>> &bpsParams() const { return bpsParamsBuffers_; }
+ 	const std::vector<std::unique_ptr<FrameBuffer>> &ipeParams() const { return ipeParamsBuffers_; }
+@@ -65,6 +68,8 @@ public:
+ 	/* The parameters for an image of a photo, and for the photo */
+ 	Signal<unsigned int, unsigned int, uint32_t> bpsParamsNeeded;
+ 	Signal<unsigned int, unsigned int, uint32_t> ipeParamsNeeded;
++	/* An image from the BPS, before the IPE takes it */
++	Signal<unsigned int, unsigned int, FrameBuffer *> developed;
+ 	Signal<FrameBuffer *> rawDone;
+ 	Signal<unsigned int, FrameBuffer *, FrameMetadata::Status> photoDone;
+ 
+@@ -111,6 +116,7 @@ private:
+ 	std::unique_ptr<V4L2VideoDevice> ipeOutput_;
+ 	std::unique_ptr<V4L2VideoDevice> ipeParams_;
+ 
++	FrameRecorder::Layout developedLayout_{};
+ 	std::vector<std::unique_ptr<FrameBuffer>> images_;
+ 	std::vector<std::unique_ptr<FrameBuffer>> bpsParamsBuffers_;
+ 	std::vector<std::unique_ptr<FrameBuffer>> ipeParamsBuffers_;
+diff --git a/test/vfe170/compression.cpp b/test/vfe170/compression.cpp
+index a93cb72..8913cc2 100644
+--- a/test/vfe170/compression.cpp
++++ b/test/vfe170/compression.cpp
+@@ -4,13 +4,21 @@
+  * and the IPE raise the other ones by all of it
+  */
+ 
++#include <array>
+ #include <cmath>
+ #include <fstream>
+ #include <iostream>
++#include <map>
++#include <memory>
+ #include <stdlib.h>
+ #include <string>
+ #include <unistd.h>
+ 
++#include <libcamera/base/file.h>
++
++#include "libcamera/internal/frame_recorder.h"
++#include "libcamera/internal/yaml_parser.h"
++
+ #include "vfe170/ipe_noise.h"
+ #include "vfe170/ipe_tone.h"
+ 
+@@ -124,6 +132,41 @@ protected:
+ 										     : block->base[0] / 4096.0;
+ 	}
+ 
++	/* The records of some frames and a photo, and that the decisions are JSON */
++	int record(Isp &isp)
++	{
++		CHECK(!setenv("LIBCAMERA_FRAME_RECORD", directory_, 1));
++		isp.recordFile = FrameRecorder::createFile("test");
++		CHECK(!isp.recordFile.empty() && !isp.configure(StreamUsePreview, { 1296, 970 }) &&
++		      !isp.start());
++		for (unsigned int i = 0; i < 5; i++)
++			isp.run();
++		CHECK(!isp.image().empty() && !isp.photo().empty());
++		isp.stop();
++
++		std::ifstream input(isp.recordFile, std::ios::binary);
++		std::array<uint32_t, 3> header;
++		std::map<char, unsigned int> records;
++		while (input.read(reinterpret_cast<char *>(header.data()), sizeof(header))) {
++			std::string data(header[2], '\0');
++			CHECK(input.read(data.data(), data.size()));
++			records[header[0]]++;
++			if (header[0] != 'E')
++				continue;
++
++			std::ofstream(file()) << data;
++			File text(file());
++			CHECK(text.open(File::OpenModeFlag::ReadOnly));
++			const std::unique_ptr<ValueNode> decisions = YamlParser::parse(text);
++			CHECK(decisions && (*decisions)["applied"]["scene"]["scale"].get<double>());
++			CHECK(records['E'] == 6 || (*decisions)["agc"]["level"].get<double>(0.0) > 0.0);
++		}
++		unlink(isp.recordFile.c_str());
++		isp.recordFile.clear();
++		CHECK(records['S'] == 5 && records['E'] == 6 && records['P'] && records['Q'] == 2);
++		return TestPass;
++	}
++
+ 	int run() override
+ 	{
+ 		/* What the scene takes without any compression */
+@@ -178,6 +221,8 @@ protected:
+ 		CHECK(both->image().empty());
+ 		both->stop();
+ 
++		CHECK(!record(*both));
++
+ 		/* A curve for all of it needs no IPE */
+ 		const auto whole = open(tuning(true, "1"), false);
+ 		CHECK(whole);
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index 0f1f8af..9345e41 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -125,7 +125,7 @@ public:
+ 		blocks.clear();
+ 		settings_.clear();
+ 		libcamera::ipa::vfe170::StartResult result;
+-		ipa_->start(request, kParamsId, &result);
++		ipa_->start(request, kParamsId, recordFile, &result);
+ 		if (result.ret)
+ 			return result.ret;
+ 
+@@ -220,6 +220,8 @@ public:
+ 	bool canCorrect = true;
+ 	/* Part of the light the lens loses in the corners */
+ 	double falloff = 0.0;
++	/* For FrameRecorder */
++	std::string recordFile;
+ 	/* The driver gives all statistics */
+ 	bool moreStats = false;
+ 	/* The sensor lets choose the area of the phase */
