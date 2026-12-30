@@ -759,7 +759,7 @@ def same_identifier(b, v4, first, when):
     """Internet and IMS of one SIM at the same time, the network gives both the same IPv6 interface identifier.
 
     v4: the internet has an IPv4 address besides; first: the bearer that starts; when: the interface reports come during
-    the activation, or late in the given order. Returns the bearer for IMS, its request and the time both had their reports.
+    the activation, or late in the given order; "busy": during it, but read together with the reply. Returns the bearer for IMS, its request and the time both had their reports.
     """
     m = b.slots[1]
     m.change = lambda p: p.identifier(0x4711, v4)
@@ -779,11 +779,20 @@ def same_identifier(b, v4, first, when):
         b.wait(lambda: m.held, "first step")
     pause(0.2)
     m.release()
+    if when == "busy":
+        m.hold.add("+EAPNACT=1")
+        b.wait(lambda: m.held, "activation")
+        pause(0.2)
+        b.procs[-1].send_signal(signal.SIGSTOP)
+        b.network.flush()
+        m.release()
+        pause(0.1)
+        b.procs[-1].send_signal(signal.SIGCONT)
     b.wait(lambda: len(m.pdns) == 2, "both PDNs")
     order = [c for c in m.commands if re.match(r"AT\+(EAPNACT|CGCONTRDP)", c)][:2]
     if [c[12:].split('"')[1:2] for c in order] != ([[IMS], [INTERNET]] if first == IMS else [[INTERNET], [IMS]]):
         raise Failed("not one right after the other: %s" % m.commands)
-    if when != "during":
+    if when not in ("during", "busy"):
         pause(0.3)
         b.network.flush(when)
     since = time.monotonic()
@@ -844,6 +853,15 @@ def ims_same_address_internet_first(b):
     both(b, False, INTERNET, "during")
 
 
+def ims_same_address_busy(b):
+    """The report and the reply to the activation are on two channels; ModemManager finds both at once."""
+    both(b, False, IMS, "busy")
+
+
+def ims_same_address_busy_internet_first(b):
+    both(b, False, INTERNET, "busy")
+
+
 def gives_way(b, *how):
     """Late, not even that: the internet gets its interface, without the one of IMS in between; IMS tries again later."""
     ims, request, since = same_identifier(b, *how)
@@ -891,6 +909,30 @@ def ims_same_address_late_one_missing(b):
         lines, b.network.later = b.network.later[0], None
         report(*lines)
         GLib.timeout_add(600, lambda: report(*kept[0]))
+    b.network.flush = flush
+    gives_way(b, False, IMS, 1)
+
+
+def ims_same_address_late_slow_release(b):
+    """The interface of IMS, which gives way, is the only one reported until its PDN is released: not for the internet."""
+    m = b.slots[1]
+    report = b.network.report
+
+    def flush(order):
+        first, second = b.network.later
+        b.network.later = None
+        m.hold.add("+EAPNACT=0")
+        downs = []
+        b.network.report = lambda *lines: downs.append(lines)
+        report(*first)
+
+        def released():
+            b.network.report = report
+            for lines in downs:
+                report(*lines)
+            m.release()
+            report(*second)
+        GLib.timeout_add(900, released)
     b.network.flush = flush
     gives_way(b, False, IMS, 1)
 
