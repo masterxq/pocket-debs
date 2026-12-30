@@ -3,6 +3,7 @@
 # Builds ModemManager with the patches of this recipe and the plugin mtk-eccci for the call tests (run.py), natively
 # and into a directory of its own. Nothing is installed, no package is built.
 # usage: build.sh <orig.tar.xz> <new directory> [last patch number, default all]
+# MESON_OPTIONS: more options for meson setup
 set -eu
 [ $# -ge 2 ] || { sed -n '5s/^# //p' "$0"; exit 2; }
 orig=$(realpath "$1"); dir=$2; last=${3:-9999}
@@ -27,7 +28,7 @@ sed -i 's|port = base_modem_create_virtual_port (self, name);|port = (g_str_has_
 ${MESON:-meson} setup "$dir/build" "$dir/src" --prefix="$dir/inst" --auto-features=disabled \
 	-Dudev=false -Dudevdir="$dir/inst/udev" -Dsystemdsystemunitdir=no -Dsystemd_suspend_resume=false \
 	-Dsystemd_journal=false -Dpolkit=no -Dqmi=false -Dmbim=false -Dqrtr=false -Dintrospection=false -Dman=false \
-	-Dbash_completion=false -Dexamples=false -Dtests=true >"$dir/setup.log" 2>&1 \
+	-Dbash_completion=false -Dexamples=false -Dtests=true ${MESON_OPTIONS:-} >"$dir/setup.log" 2>&1 \
 	|| { tail -20 "$dir/setup.log"; exit 1; }
 ninja -C "$dir/build" >"$dir/build.log" 2>&1 || { grep -A5 'error' "$dir/build.log" | head -40; exit 1; }
 echo "$dir/build"
