@@ -1,0 +1,168 @@
+Description: qmi: an IMS bearer next to the data connection, also on the other SIM
+ For voice over LTE a second bearer for the IMS APN is connected next to the one
+ to the internet, with two SIMs one on each.
+ .
+ bearer-qmi, qcom-soc: a bearer of the APN type IMS does not make its SIM the one
+ for data, and does not keep the other SIM from getting data. IMS works on both
+ subscriptions at the same time.
+ .
+ bearer-qmi: the two modem objects of a dual SIM modem use the same prefix for
+ the names of their links. libqmi finds free mux ids by these names; with a
+ prefix for each modem both took the same id on the common main interface and
+ the kernel refused the second link (EBUSY).
+ .
+ port-qmi: try to add a link again. libqmi looks up the free mux id before it
+ adds the link, two connections at the same time can choose the same one.
+Author: pocket-debs
+Forwarded: no
+Last-Update: 2026-12-30
+License: GPL-2.0-or-later
+---
+--- a/src/mm-bearer-qmi.c
++++ b/src/mm-bearer-qmi.c
+@@ -32,6 +32,7 @@
+ #include "mm-iface-modem.h"
+ #include "mm-iface-modem-3gpp-profile-manager.h"
+ #include "mm-bearer-qmi.h"
++#include "mm-shared-qmi.h"
+ #include "mm-modem-helpers-qmi.h"
+ #include "mm-port-enums-types.h"
+ #include "mm-log-object.h"
+@@ -2061,7 +2062,9 @@
+         /* fall through */
+ 
+     case CONNECT_STEP_DATA_SUBSCRIPTION:
+-        if (MM_IS_BROADBAND_MODEM_QMI (ctx->modem) &&
++        /* IMS is there on both subscriptions, also on the one without data */
++        if (mm_base_bearer_get_apn_type (MM_BASE_BEARER (self)) != MM_BEARER_APN_TYPE_IMS &&
++            MM_IS_BROADBAND_MODEM_QMI (ctx->modem) &&
+             MM_BROADBAND_MODEM_QMI_GET_CLASS (ctx->modem)->prepare_data_subscription) {
+             MM_BROADBAND_MODEM_QMI_GET_CLASS (ctx->modem)->prepare_data_subscription (
+                 MM_BROADBAND_MODEM_QMI (ctx->modem),
+@@ -2613,8 +2616,13 @@
+             return FALSE;
+         }
+ 
+-        /* The link prefix hint given must be modem-specific */
+-        ctx->link_prefix_hint = g_strdup_printf ("qmapmux%u.", mm_base_modem_get_dbus_id (MM_BASE_MODEM (modem)));
++        /* The link prefix hint given must be modem-specific. The free mux ids are
++         * looked up by the names of the links: two modems on the same main
++         * interface (one per SIM) need the same prefix to see each other's. */
++        if (MM_IS_SHARED_QMI (modem) && mm_shared_qmi_get_subscription (MM_SHARED_QMI (modem)) > 0)
++            ctx->link_prefix_hint = g_strdup ("qmapmux0.");
++        else
++            ctx->link_prefix_hint = g_strdup_printf ("qmapmux%u.", mm_base_modem_get_dbus_id (MM_BASE_MODEM (modem)));
+     }
+ 
+     /* If profile id is given, we'll launch the connection specifying the profile id in use
+--- a/src/mm-port-qmi.c
++++ b/src/mm-port-qmi.c
+@@ -835,16 +835,21 @@
+ 
+ /*****************************************************************************/
+ 
++#define SETUP_LINK_ATTEMPTS 5
++
+ typedef struct {
+     MMPort *main;
+     gchar  *link_name;
+     guint   mux_id;
++    gchar *link_prefix_hint;
++    guint  n_attempts;
+ } SetupLinkContext;
+ 
+ static void
+ setup_link_context_free (SetupLinkContext *ctx)
+ {
+     g_free (ctx->link_name);
++    g_free (ctx->link_prefix_hint);
+     g_clear_object (&ctx->main);
+     g_slice_free (SetupLinkContext, ctx);
+ }
+@@ -866,6 +871,8 @@
+     return g_steal_pointer (&ctx->link_name);
+ }
+ 
++static void add_rmnet_link (GTask *task);
++
+ static void
+ device_add_link_ready (QmiDevice    *device,
+                        GAsyncResult *res,
+@@ -878,6 +885,15 @@
+ 
+     ctx->link_name = qmi_device_add_link_with_flags_finish (device, res, &ctx->mux_id, &error);
+     if (!ctx->link_name) {
++        /* The first free mux id was looked up before the link got added: another
++         * connection, maybe of the other modem on the same main interface, may
++         * have taken it in the meantime. The next attempt looks it up again. */
++        if (++ctx->n_attempts < SETUP_LINK_ATTEMPTS) {
++            mm_obj_dbg (g_task_get_source_object (task), "adding link failed, trying again: %s", error->message);
++            g_error_free (error);
++            add_rmnet_link (task);
++            return;
++        }
+         g_prefix_error (&error, "failed to add link for device: ");
+         g_task_return_error (task, error);
+     } else
+@@ -983,6 +999,32 @@
+     return flags;
+ }
+ 
++static void
++add_rmnet_link (GTask *task)
++{
++    MMPortQmi        *self;
++    SetupLinkContext *ctx;
++
++    self = g_task_get_source_object (task);
++    ctx  = g_task_get_task_data (task);
++
++    /* The port may have been closed before another attempt */
++    if (!self->priv->qmi_device) {
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE, "Port is not open");
++        g_object_unref (task);
++        return;
++    }
++
++    qmi_device_add_link_with_flags (self->priv->qmi_device,
++                                    QMI_DEVICE_MUX_ID_AUTOMATIC,
++                                    mm_kernel_device_get_name (mm_port_peek_kernel_device (ctx->main)),
++                                    ctx->link_prefix_hint,
++                                    get_rmnet_device_add_link_flags (self),
++                                    NULL,
++                                    (GAsyncReadyCallback) device_add_link_ready,
++                                    task);
++}
++
+ void
+ mm_port_qmi_setup_link (MMPortQmi           *self,
+                         MMPort              *data,
+@@ -1046,14 +1088,8 @@
+ 
+     /* No preallocated links required and using rmnet, just try to add link in the QmiDevice */
+     if (self->priv->kernel_data_modes & MM_PORT_QMI_KERNEL_DATA_MODE_MUX_RMNET) {
+-        qmi_device_add_link_with_flags (self->priv->qmi_device,
+-                                        QMI_DEVICE_MUX_ID_AUTOMATIC,
+-                                        mm_kernel_device_get_name (mm_port_peek_kernel_device (data)),
+-                                        link_prefix_hint,
+-                                        get_rmnet_device_add_link_flags (self),
+-                                        NULL,
+-                                        (GAsyncReadyCallback) device_add_link_ready,
+-                                        task);
++        ctx->link_prefix_hint = g_strdup (link_prefix_hint);
++        add_rmnet_link (task);
+         return;
+     }
+ 
+--- a/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
++++ b/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
+@@ -100,6 +100,9 @@
+     MMBroadbandModemQmiQcomSoc *self = data[0];
+     MMBearerStatus              status;
+ 
++    if (mm_base_bearer_get_apn_type (bearer) == MM_BEARER_APN_TYPE_IMS)
++        return;
++
+     status = mm_base_bearer_get_status (bearer);
+     if (status == MM_BEARER_STATUS_CONNECTED ||
+         status == MM_BEARER_STATUS_DISCONNECTING ||
