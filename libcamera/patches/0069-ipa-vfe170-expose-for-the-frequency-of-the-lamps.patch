@@ -1,0 +1,216 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Expose for the frequency of the lamps
+Description:
+ Agc takes the frequency from Flicker, and the half period of the tuning only
+ until one has been found. Applications can choose the period themselves or
+ turn this off with the controls for it. A new period gets to the sensor even
+ when the exposure stays as it is.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
+index eff59ac..de1d1ca 100644
+--- a/src/ipa/vfe170/algorithms/agc.cpp
++++ b/src/ipa/vfe170/algorithms/agc.cpp
+@@ -57,7 +57,8 @@ static constexpr std::array<uint16_t, 3> kHistogramChannels{
+  * - metering: "centre" (default) or "matrix", the metering mode without a
+  *   setting of the application
+  * - flicker: half a period of the mains supply in microseconds, exposure times
+- *   from there on are multiples of it; 0 turns this off (default 10000)
++ *   from there on are multiples of it, while Flicker has not found a frequency;
++ *   0 for any exposure time then (default 10000)
+  *
+  * - flash: the parameters of FlashModel, without them there is no flash
+  *
+@@ -72,7 +73,8 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ 	if (ret)
+ 		return ret;
+ 
+-	flicker_ = tuningData["flicker"].get<double>(10000.0) * 1us;
++	defaultFlicker_ = tuningData["flicker"].get<double>(10000.0) * 1us;
++	flicker_ = defaultFlicker_;
+ 
+ 	const std::string metering = tuningData["metering"].get<std::string>("centre");
+ 	if (metering == "matrix") {
+@@ -98,6 +100,12 @@ int Agc::init(IPAContext &context, const ValueNode &tuningData)
+ 				ControlValue(controls::AeMeteringModeSpot),
+ 				ControlValue(controls::AeMeteringModeMatrix) } },
+ 			    ControlValue(defaultMetering_));
++	map[&controls::AeFlickerMode] =
++		ControlInfo({ { ControlValue(controls::AeFlickerModeOff),
++				ControlValue(controls::AeFlickerModeManual),
++				ControlValue(controls::AeFlickerModeAuto) } },
++			    ControlValue(controls::AeFlickerModeAuto));
++	map[&controls::AeFlickerPeriod] = ControlInfo(1000, 100000, 10000);
+ 
+ 	if (tuningData.contains("flash") && context.hasFlash) {
+ 		ret = flash_.emplace().init(tuningData["flash"]);
+@@ -170,6 +178,9 @@ int Agc::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &co
+ 	metering_ = defaultMetering_;
+ 	window_.reset();
+ 	exposureValue_ = 0.0;
++	flickerMode_ = controls::AeFlickerModeAuto;
++	flickerPeriod_ = 0s;
++	updateFlicker(context);
+ 	manualTime_.reset();
+ 	manualGain_.reset();
+ 	setMode(true, true);
+@@ -264,6 +275,17 @@ void Agc::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t fram
+ 	if (metering && *metering != controls::AeMeteringModeCustom)
+ 		metering_ = static_cast<controls::AeMeteringModeEnum>(*metering);
+ 
++	const auto &flickerMode = controls.get(controls::AeFlickerMode);
++	const auto &flickerPeriod = controls.get(controls::AeFlickerPeriod);
++	if (flickerMode)
++		flickerMode_ = static_cast<controls::AeFlickerModeEnum>(*flickerMode);
++	if (flickerPeriod)
++		flickerPeriod_ = std::max(*flickerPeriod, 0) * 1.0us;
++	if (flickerMode || flickerPeriod) {
++		updateFlicker(context);
++		update = true;
++	}
++
+ 	Rectangle window;
+ 	if (controls.contains(controls::AfWindows.id()) &&
+ 	    ContrastAf::readWindow(controls.get(controls::AfWindows.id()), &window)) {
+@@ -445,6 +467,23 @@ void Agc::setMode(bool automaticTime, bool automaticGain)
+ 	compression_ = { 1.0, 1.0 };
+ }
+ 
++void Agc::updateFlicker(const IPAContext &context)
++{
++	const unsigned int frequency = context.activeState.flicker.frequency;
++
++	switch (flickerMode_) {
++	case controls::AeFlickerModeOff:
++		flicker_ = 0s;
++		break;
++	case controls::AeFlickerModeManual:
++		flicker_ = flickerPeriod_;
++		break;
++	case controls::AeFlickerModeAuto:
++		flicker_ = frequency ? utils::Duration(0.5s / frequency) : defaultFlicker_;
++		break;
++	}
++}
++
+ utils::Duration Agc::maxExposureTime(const IPAContext &context) const
+ {
+ 	const auto &sensor = context.configuration.sensor;
+@@ -484,6 +523,7 @@ void Agc::apply(IPAContext &context)
+ 	const utils::Duration minTime = sensor.exposureMin * sensor.lineDuration;
+ 	const utils::Duration margin = sensor.exposureMargin * sensor.lineDuration;
+ 	const utils::Duration maxTime = maxExposureTime(context);
++	appliedFlicker_ = flicker_;
+ 	const ExposureModel::Exposure exposure =
+ 		model_.sensorExposure(regulator_.current(), maxTime, flicker_);
+ 	const double total = exposure.gain * (exposure.time / 1.0us);
+@@ -582,7 +622,7 @@ void Agc::regulate(IPAContext &context, const ExposureModel::Exposures &target,
+ 		return a.sensor == b.sensor && a.shadows == b.shadows && a.normal == b.normal;
+ 	};
+ 	const bool unchanged = equal(next, last);
+-	if (!unchanged)
++	if (!unchanged || flicker_ != appliedFlicker_)
+ 		apply(context);
+ 
+ 	const double wanted = std::clamp(target.normal + compensation, range[0], range[1]);
+@@ -825,6 +865,8 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 	if (grid && grid->grid.columns)
+ 		corrected_ = grid->header.flags & VFE170_GRID_FL_CORRECTED;
+ 
++	updateFlicker(context);
++
+ 	/* The light of the flash, not the one for metering, was on */
+ 	bool flashFrame = false;
+ 
+@@ -942,6 +984,11 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 							   : controls::AnalogueGainModeManual);
+ 	metadata.set(controls::ExposureValue, static_cast<float>(exposureValue_));
+ 	metadata.set(controls::AeMeteringMode, metering_);
++	metadata.set(controls::AeFlickerMode, flickerMode_);
++	const unsigned int frequency = context.activeState.flicker.frequency;
++	if (frequency)
++		metadata.set(controls::AeFlickerDetected,
++			     static_cast<int32_t>(std::lround(5e5 / frequency)));
+ 	metadata.set(controls::AeState, !autoTime_ && !autoGain_ ? controls::AeStateIdle
+ 					: state.converged	 ? controls::AeStateConverged
+ 								 : controls::AeStateSearching);
+diff --git a/src/ipa/vfe170/algorithms/agc.h b/src/ipa/vfe170/algorithms/agc.h
+index 5c6247e..d5439e8 100644
+--- a/src/ipa/vfe170/algorithms/agc.h
++++ b/src/ipa/vfe170/algorithms/agc.h
+@@ -61,11 +61,15 @@ private:
+ 	void setMode(bool automaticTime, bool automaticGain);
+ 	void apply(IPAContext &context);
+ 	void updateControls(IPAContext &context);
++	void updateFlicker(const IPAContext &context);
+ 
+ 	ExposureModel model_;
+ 	ExposureRegulator regulator_;
+-	/* Half a period of the mains supply */
++	/* Half a period of the mains supply, 0 to not care, and without knowing it */
+ 	utils::Duration flicker_;
++	utils::Duration defaultFlicker_;
++	/* What the sensor has got the exposure time for */
++	utils::Duration appliedFlicker_;
+ 	controls::AeMeteringModeEnum defaultMetering_ = controls::AeMeteringModeCentreWeighted;
+ 
+ 	/* Controls */
+@@ -73,6 +77,8 @@ private:
+ 	/* The part of the image to measure, as fractions of its size */
+ 	std::optional<std::array<double, 4>> window_;
+ 	double exposureValue_ = 0.0;
++	controls::AeFlickerModeEnum flickerMode_ = controls::AeFlickerModeAuto;
++	utils::Duration flickerPeriod_;
+ 	std::optional<utils::Duration> manualTime_;
+ 	std::optional<double> manualGain_;
+ 	/* Kept from the regulation when the gain gets manual without a value */
+diff --git a/test/vfe170/flicker.cpp b/test/vfe170/flicker.cpp
+index 832a417..519ff40 100644
+--- a/test/vfe170/flicker.cpp
++++ b/test/vfe170/flicker.cpp
+@@ -201,10 +201,41 @@ protected:
+ 		return TestPass;
+ 	}
+ 
++	/* The exposure times follow the frequency found and the wishes of the application */
++	int exposure()
++	{
++		Isp isp("imx376", tuning_, false);
++		isp.moreStats = true;
++		isp.lightHz = 120;
++		isp.lightDepth = 0.4;
++		isp.scene.light = { 60.0, 120.0, 80.0 };
++		CHECK(!isp.init() && !isp.configure(StreamUsePreview, { 2592, 1940 }) && !isp.start());
++
++		const auto multiple = [&](double period, unsigned int frames) {
++			for (unsigned int i = 0; i < frames; i++)
++				isp.run();
++			const double time = *isp.run().get(controls::ExposureTime);
++			const double rest = std::remainder(time, period);
++			std::cout << "Exposure time " << time << " us" << std::endl;
++			return time > period / 2 && std::abs(rest) < 2 * kLine.get<std::micro>();
++		};
++		CHECK(multiple(1e6 / 120, 300));
++		CHECK(isp.run().get(controls::AeFlickerDetected) == 8333);
++
++		ControlList request(controls::controls);
++		request.set(controls::AeFlickerMode, controls::AeFlickerModeManual);
++		request.set(controls::AeFlickerPeriod, 7000);
++		isp.queue(request);
++		CHECK(multiple(7000, 60));
++		isp.stop();
++
++		return TestPass;
++	}
++
+ 	int run() override
+ 	{
+ 		for (auto test : { &FlickerTest::moving, &FlickerTest::standing, &FlickerTest::nothing,
+-				   &FlickerTest::ipa }) {
++				   &FlickerTest::ipa, &FlickerTest::exposure }) {
+ 			const int ret = (this->*test)();
+ 			if (ret != TestPass)
+ 				return ret;

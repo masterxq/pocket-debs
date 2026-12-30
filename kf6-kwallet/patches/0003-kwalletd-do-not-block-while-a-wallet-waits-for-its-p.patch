@@ -1,0 +1,411 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 05:33:18 +0100
+Subject: [PATCH] kwalletd: do not block while a wallet waits for its password
+Description:
+ Opening a wallet blocked the main thread until the user had typed the
+ password. Meanwhile kwalletd6 answered nobody. The next application got no
+ reply to its first question, gave up after the 25 s of D-Bus and went on
+ without its secrets: Chromium then drops all its cookies.
+ .
+ Unlock and create the collections with asynchronous calls, and reply to
+ open() when the prompt is over. If the Secret Service goes away while its
+ prompt is open, ask the new one instead of reporting a failure. openAsync()
+ now also tells when a wallet could not be opened; the caller waited forever.
+Forwarded: no
+License: LGPL-2.0-or-later (as the patched files; new files the same)
+Last-Update: 2026-12-28
+---
+ src/runtime/kwalletd/CMakeLists.txt          |  1 +
+ src/runtime/kwalletd/kwalletd.cpp            | 66 +++++++++++-------------
+ src/runtime/kwalletd/kwalletd.h              |  5 +-
+ src/runtime/kwalletd/secretserviceclient.cpp | 75 ++++++++++++++++++++++++++++
+ src/runtime/kwalletd/secretserviceclient.h   |  9 ++++
+ src/runtime/kwalletd/secretserviceprompt.cpp | 66 ++++++++++++++++++++++++
+ src/runtime/kwalletd/secretserviceprompt.h   | 40 +++++++++++++++
+ 7 files changed, 225 insertions(+), 37 deletions(-)
+ create mode 100644 src/runtime/kwalletd/secretserviceprompt.cpp
+ create mode 100644 src/runtime/kwalletd/secretserviceprompt.h
+
+diff --git a/src/runtime/kwalletd/CMakeLists.txt b/src/runtime/kwalletd/CMakeLists.txt
+index 5910529..d13d2ae 100644
+--- a/src/runtime/kwalletd/CMakeLists.txt
++++ b/src/runtime/kwalletd/CMakeLists.txt
+@@ -30,6 +30,7 @@ set(kwalletd6_SRCS
+     main.cpp
+     kwalletd.cpp
+     secretserviceclient.cpp
++    secretserviceprompt.cpp
+ )
+ 
+ add_executable(kwalletd6)
+diff --git a/src/runtime/kwalletd/kwalletd.cpp b/src/runtime/kwalletd/kwalletd.cpp
+index 5898b64..edee627 100644
+--- a/src/runtime/kwalletd/kwalletd.cpp
++++ b/src/runtime/kwalletd/kwalletd.cpp
+@@ -292,49 +292,45 @@ bool KWalletD::isEnabled() const
+     return m_enabled && m_backend->isAvailable();
+ }
+ 
+-int KWalletD::openInternal(const QString &wallet, qlonglong wId, const QString &appId)
++void KWalletD::openInternal(const QString &wallet, const QString &appId, std::function<void(int handle)> done)
+ {
+-    if (wId < 0) {
+-        return -1;
+-    }
+-
+-    bool ok;
+-    const QStringList wallets = m_backend->listCollections(&ok);
+-    if (!ok) {
+-        return -1;
+-    }
+-    if (!wallets.contains(wallet)) {
+-        m_backend->createCollection(wallet, &ok);
+-        if (!ok) {
+-            return -1;
++    m_backend->openCollection(wallet, [this, wallet, appId, done](bool opened) {
++        if (!opened) {
++            done(-1);
++            return;
+         }
+-    }
+-    bool unlocked = m_backend->unlockCollection(wallet, &ok);
+-    if (!ok || !unlocked) {
+-        return -1;
+-    }
+ 
+-    for (const QString &folder : m_backend->listFolders(wallet, &ok)) {
+-        m_structure.insert(wallet, folder);
+-    }
++        bool ok;
++        const QStringList knownFolders = m_structure.values(wallet);
++        for (const QString &folder : m_backend->listFolders(wallet, &ok)) {
++            if (!knownFolders.contains(folder)) {
++                m_structure.insert(wallet, folder);
++            }
++        }
+ 
+-    QRandomGenerator rand = QRandomGenerator::securelySeeded();
+-    const int rnd = std::abs(int(rand.generate()));
++        QRandomGenerator rand = QRandomGenerator::securelySeeded();
++        const int rnd = std::abs(int(rand.generate()));
+ 
+-    m_openWallets[QPair<int, QString>(rnd, appId)] = wallet;
++        m_openWallets[QPair<int, QString>(rnd, appId)] = wallet;
+ 
+-    return rnd;
++        done(rnd);
++    });
+ }
+ 
+ int KWalletD::open(const QString &wallet, qlonglong wId, const QString &appId)
+ {
+-    int rnd = openInternal(wallet, wId, appId);
+-    if (rnd < 0) {
++    if (wId < 0) {
+         return -1;
+     }
+ 
+-    Q_EMIT walletOpened(wallet);
+-    return rnd;
++    setDelayedReply(true);
++    openInternal(wallet, appId, [this, wallet, bus = connection(), call = message()](int handle) {
++        bus.send(call.createReply(handle));
++        if (handle >= 0) {
++            Q_EMIT walletOpened(wallet);
++        }
++    });
++    return -1; // not sent
+ }
+ 
+ int KWalletD::openAsync(const QString &wallet, qlonglong wId, const QString &appId, bool handleSession)
+@@ -347,12 +343,10 @@ int KWalletD::openAsync(const QString &wallet, qlonglong wId, const QString &app
+ 
+     const int tid = ++s_lastTransaction;
+ 
+-    QTimer::singleShot(0, [this, wallet, wId, appId, tid]() {
+-        int rnd = openInternal(wallet, wId, appId);
+-        if (rnd < 0) {
+-            return;
+-        }
+-        Q_EMIT walletAsyncOpened(tid, rnd);
++    QTimer::singleShot(0, this, [this, wallet, appId, tid]() {
++        openInternal(wallet, appId, [this, tid](int handle) {
++            Q_EMIT walletAsyncOpened(tid, handle);
++        });
+     });
+ 
+     return tid;
+diff --git a/src/runtime/kwalletd/kwalletd.h b/src/runtime/kwalletd/kwalletd.h
+index 2d07019..aa36f80 100644
+--- a/src/runtime/kwalletd/kwalletd.h
++++ b/src/runtime/kwalletd/kwalletd.h
+@@ -9,6 +9,8 @@
+ #include <QDBusContext>
+ #include <QObject>
+ 
++#include <functional>
++
+ #include "kwalletd_debug.h"
+ 
+ struct Folder {
+@@ -141,7 +143,8 @@ public Q_SLOTS:
+     QString localWallet();
+ 
+ protected:
+-    int openInternal(const QString &wallet, qlonglong wId, const QString &appId);
++    // done gets the handle, or -1
++    void openInternal(const QString &wallet, const QString &appId, std::function<void(int handle)> done);
+     // Migrate a single wallet, returns true on success
+     // sourceWallet is the wallet name on kwallet backend
+     // destWallet is the collection name on secretservice
+diff --git a/src/runtime/kwalletd/secretserviceclient.cpp b/src/runtime/kwalletd/secretserviceclient.cpp
+index 80a4fdb..538302e 100644
+--- a/src/runtime/kwalletd/secretserviceclient.cpp
++++ b/src/runtime/kwalletd/secretserviceclient.cpp
+@@ -6,10 +6,13 @@
+ 
+ #include "secretserviceclient.h"
+ #include "kwalletd_debug.h"
++#include "secretserviceprompt.h"
+ 
+ #include <KLocalizedString>
+ #include <QDBusConnection>
+ #include <QDBusInterface>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
+ #include <QDBusReply>
+ #include <QDBusServiceWatcher>
+ #include <QEventLoop>
+@@ -455,6 +458,78 @@ bool SecretServiceClient::isAvailable() const
+     return m_service != nullptr;
+ }
+ 
++QDBusMessage SecretServiceClient::serviceCall(const QString &method) const
++{
++    return QDBusMessage::createMethodCall(m_serviceBusName,
++                                          QStringLiteral("/org/freedesktop/secrets"),
++                                          QStringLiteral("org.freedesktop.Secret.Service"),
++                                          method);
++}
++
++void SecretServiceClient::openCollection(const QString &collectionName, std::function<void(bool opened)> done)
++{
++    if (!attemptConnection()) {
++        done(false);
++        return;
++    }
++
++    SecretCollection *collection = retrieveCollection(collectionName);
++
++    QDBusMessage call;
++    if (collection) {
++        const QDBusObjectPath path(QString::fromUtf8(g_dbus_proxy_get_object_path(G_DBUS_PROXY(collection))));
++        call = serviceCall(QStringLiteral("Unlock"));
++        call << QVariant::fromValue(QList<QDBusObjectPath>{path});
++    } else {
++        call = serviceCall(QStringLiteral("CreateCollection"));
++        call << QVariantMap{{QStringLiteral("org.freedesktop.Secret.Collection.Label"), collectionName}} << QString();
++    }
++
++    const auto opened = [this, collectionName, done]() {
++        // What libsecret knows about the items is from the time when the collection was locked
++        m_openCollections.clear();
++        m_service.reset();
++        secret_service_disconnect();
++
++        bool ok = false;
++        watchCollection(collectionName, &ok);
++        done(ok);
++    };
++
++    auto *watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(call), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, collectionName, done, opened](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        // Both methods return the prompt last, or "/" if there is nothing to ask
++        if (watcher->isError()) {
++            qCWarning(KWALLETD_LOG) << "Unable to open collection" << collectionName << watcher->error();
++            done(false);
++            return;
++        }
++        const QString promptPath = watcher->reply().arguments().constLast().value<QDBusObjectPath>().path();
++        if (promptPath == QLatin1String("/")) {
++            opened();
++            return;
++        }
++
++        auto *prompt = new SecretServicePrompt(m_serviceBusName, promptPath, this);
++        connect(prompt, &SecretServicePrompt::finished, this, [this, collectionName, done, opened](SecretServicePrompt::Result result) {
++            switch (result) {
++            case SecretServicePrompt::Accepted:
++                opened();
++                break;
++            case SecretServicePrompt::Dismissed:
++                done(false);
++                break;
++            case SecretServicePrompt::ServiceLost:
++                // It was replaced or crashed, which is no answer
++                openCollection(collectionName, done);
++                break;
++            }
++        });
++        prompt->start();
++    });
++}
++
+ bool SecretServiceClient::unlockCollection(const QString &collectionName, bool *ok)
+ {
+     if (!attemptConnection()) {
+diff --git a/src/runtime/kwalletd/secretserviceclient.h b/src/runtime/kwalletd/secretserviceclient.h
+index aa1597e..eadb216 100644
+--- a/src/runtime/kwalletd/secretserviceclient.h
++++ b/src/runtime/kwalletd/secretserviceclient.h
+@@ -9,8 +9,11 @@
+ #include <QDBusObjectPath>
+ #include <QObject>
+ 
++#include <functional>
++
+ #include <libsecret/secret.h>
+ 
++class QDBusMessage;
+ class QDBusServiceWatcher;
+ class QTimer;
+ 
+@@ -50,6 +53,11 @@ public:
+     bool useKSecretBackend() const;
+     bool isAvailable() const;
+ 
++    // Unlocks the collection, or creates it if there is none. Returns at once: it can take
++    // as long as the user wants until the password is typed, and nobody else may wait for that.
++    void openCollection(const QString &collectionName, std::function<void(bool opened)> done);
++
++    // The same, but blocks while the user is asked for a password
+     bool unlockCollection(const QString &collectionName, bool *ok);
+ 
+     QString defaultCollection(bool *ok);
+@@ -93,6 +101,7 @@ Q_SIGNALS:
+ 
+ protected:
+     bool attemptConnection();
++    QDBusMessage serviceCall(const QString &method) const;
+     void watchCollection(const QString &collectionName, bool *ok);
+     void onServiceOwnerChanged(const QString &serviceName, const QString &oldOwner, const QString &newOwner);
+ 
+diff --git a/src/runtime/kwalletd/secretserviceprompt.cpp b/src/runtime/kwalletd/secretserviceprompt.cpp
+new file mode 100644
+index 0000000..42dde10
+--- /dev/null
++++ b/src/runtime/kwalletd/secretserviceprompt.cpp
+@@ -0,0 +1,66 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#include "secretserviceprompt.h"
++#include "kwalletd_debug.h"
++
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusServiceWatcher>
++
++SecretServicePrompt::SecretServicePrompt(const QString &serviceName, const QString &path, QObject *parent)
++    : QObject(parent)
++    , m_serviceName(serviceName)
++    , m_path(path)
++{
++}
++
++void SecretServicePrompt::start()
++{
++    QDBusConnection bus = QDBusConnection::sessionBus();
++
++    auto *serviceWatcher = new QDBusServiceWatcher(m_serviceName, bus, QDBusServiceWatcher::WatchForOwnerChange, this);
++    connect(serviceWatcher, &QDBusServiceWatcher::serviceOwnerChanged, this, [this]() {
++        finish(ServiceLost);
++    });
++
++    bus.connect(m_serviceName,
++                m_path,
++                QStringLiteral("org.freedesktop.Secret.Prompt"),
++                QStringLiteral("Completed"),
++                this,
++                SLOT(completed(bool, QDBusVariant)));
++
++    QDBusMessage call = QDBusMessage::createMethodCall(m_serviceName, m_path, QStringLiteral("org.freedesktop.Secret.Prompt"), QStringLiteral("Prompt"));
++    call << QString();
++    auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(call), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *watcher) {
++        // Some services answer only when the prompt is over; the signal is what counts
++        if (watcher->isError() && watcher->error().type() != QDBusError::NoReply) {
++            qCWarning(KWALLETD_LOG) << "Unable to prompt" << watcher->error();
++            finish(Dismissed);
++        }
++    });
++}
++
++void SecretServicePrompt::completed(bool dismissed, const QDBusVariant &result)
++{
++    Q_UNUSED(result)
++    finish(dismissed ? Dismissed : Accepted);
++}
++
++void SecretServicePrompt::finish(Result result)
++{
++    if (m_finished) {
++        return;
++    }
++    m_finished = true;
++    deleteLater();
++    Q_EMIT finished(result);
++}
++
++#include "moc_secretserviceprompt.cpp"
+diff --git a/src/runtime/kwalletd/secretserviceprompt.h b/src/runtime/kwalletd/secretserviceprompt.h
+new file mode 100644
+index 0000000..9bce7ce
+--- /dev/null
++++ b/src/runtime/kwalletd/secretserviceprompt.h
+@@ -0,0 +1,40 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.0-or-later
++*/
++
++#pragma once
++
++#include <QDBusVariant>
++#include <QObject>
++
++// A prompt of the Secret Service, without blocking. Deletes itself after finished().
++class SecretServicePrompt : public QObject
++{
++    Q_OBJECT
++
++public:
++    enum Result {
++        Accepted,
++        Dismissed,
++        ServiceLost,
++    };
++
++    SecretServicePrompt(const QString &serviceName, const QString &path, QObject *parent);
++
++    void start();
++
++Q_SIGNALS:
++    void finished(SecretServicePrompt::Result result);
++
++private Q_SLOTS:
++    void completed(bool dismissed, const QDBusVariant &result);
++
++private:
++    void finish(Result result);
++
++    const QString m_serviceName;
++    const QString m_path;
++    bool m_finished = false;
++};

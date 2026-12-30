@@ -1,0 +1,450 @@
+From: pocket-debs
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Take the currents of the flash in relation to each other
+Description:
+ A driver may lower the current of the flash and the one of the light for
+ metering. Only the ratio of both counts for the light of the flash, and that
+ the LEDs take their current in steps does not lower it.
+ .
+ Set the current that the kernel would not round up, and pass on the ratio
+ instead of a current.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/include/libcamera/internal/camera_flash.h b/include/libcamera/internal/camera_flash.h
+index cedbdee..e98941a 100644
+--- a/include/libcamera/internal/camera_flash.h
++++ b/include/libcamera/internal/camera_flash.h
+@@ -34,7 +34,7 @@ public:
+ 	int setPulse(uint32_t milliamps, utils::Duration timeout);
+ 	int strobe();
+ 	int stop();
+-	std::optional<uint32_t> intensity() const;
++	std::optional<double> share() const;
+ 	uint32_t faults() const;
+ 
+ 	utils::Duration maxTimeout() const { return maxTimeout_; }
+@@ -51,6 +51,8 @@ private:
+ 	utils::Duration maxTimeout_;
+ 	/* Units of the control per milliampere */
+ 	int32_t unit_ = 1;
++	/* The current asked for, in these units */
++	int32_t requested_ = 0;
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/ipa/vfe170.mojom b/include/libcamera/ipa/vfe170.mojom
+index b508842..9410487 100644
+--- a/include/libcamera/ipa/vfe170.mojom
++++ b/include/libcamera/ipa/vfe170.mojom
+@@ -70,8 +70,11 @@ interface IPAVfe170Interface {
+ 	/* phaseBufferId: phase differences of the sensor or the raw image, 0 for none */
+ 	[async] processStats(uint32 sequence, uint32 bufferId, uint32 phaseBufferId,
+ 			     libcamera.ControlList sensorControls, FlashLight light);
+-	/* The current the light for one frame would get now, for each LED */
+-	[async] flashAvailable(uint32 milliamps);
++	/*
++	 * The light for one frame in relation to the one for metering, 1 when both
++	 * get the current asked for
++	 */
++	[async] flashLimited(double share);
+ };
+ 
+ interface IPAVfe170EventInterface {
+@@ -79,7 +82,7 @@ interface IPAVfe170EventInterface {
+ 	setLensControls(libcamera.ControlList lensControls);
+ 	/*
+ 	 * milliamps: for each LED. frameMilliamps: with the light for metering, what
+-	 * the one for a frame is going to need, for flashAvailable(). The times in
++	 * the one for a frame is going to need, for flashLimited(). The times in
+ 	 * microseconds are the ones of the frame to light, all frames from now on
+ 	 * have got them.
+ 	 */
+diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
+index 4ee44a7..e1aefe0 100644
+--- a/src/ipa/vfe170/algorithms/agc.cpp
++++ b/src/ipa/vfe170/algorithms/agc.cpp
+@@ -559,7 +559,7 @@ void Agc::startMetering(IPAContext &context)
+ {
+ 	flashSequence_.start(regulated_->reference);
+ 	context.activeState.flash.active = true;
+-	context.activeState.flash.available.reset();
++	context.activeState.flash.share = 1.0;
+ 	context.outputs.flash = Outputs::Flash{
+ 		.action = FlashActionSteady,
+ 		.current = flash_->meteringCurrent(),
+@@ -678,7 +678,7 @@ bool Agc::measureFlash(IPAContext &context, const IPAFrameContext &frameContext,
+ 				.bright = measurement.bright,
+ 				.exposures = taken(measured, frameContext.compression),
+ 				.focusing = af.waiting || af.scanning,
+-				.available = flash.available.value_or(flash_->current()),
++				.share = flash.share,
+ 			},
+ 			*flash_, model_, regulator_);
+ 
+diff --git a/src/ipa/vfe170/data/README.rst b/src/ipa/vfe170/data/README.rst
+index a247e4c..6d586f2 100644
+--- a/src/ipa/vfe170/data/README.rst
++++ b/src/ipa/vfe170/data/README.rst
+@@ -227,7 +227,8 @@ turns this on:
+ 
+ ``meteringCurrent``, ``current``
+   milliamperes for each LED before the flash and for the flash. The flash gives
+-  ``ratio`` times the light, and less if the driver allows only a lower current.
++  ``ratio`` times the light, and proportionally less if the driver allows only a lower
++  current. The exposure and the white balance then follow that.
+ ``automatic``
+   exposure indices from which on an automatic flash is off and on, with the last
+   state in between
+diff --git a/src/ipa/vfe170/flash_model.cpp b/src/ipa/vfe170/flash_model.cpp
+index 2a77a5c..c0b0318 100644
+--- a/src/ipa/vfe170/flash_model.cpp
++++ b/src/ipa/vfe170/flash_model.cpp
+@@ -194,12 +194,10 @@ FlashModel::Cells FlashModel::weights(const Image &unlit, const Image &lit, doub
+ }
+ 
+ FlashModel::Result FlashModel::estimate(const Reference &reference, const Image &lit,
+-					uint32_t milliamps, const ExposureModel &model) const
++					double share, const ExposureModel &model) const
+ {
+ 	const Image &unlit = reference.image;
+-	/* A current below the one for metering would have limited that one as well */
+-	const double ratio = std::max(ratio_ * std::min(milliamps, current_) / current_,
+-				      std::min(ratio_, 1.0));
++	const double ratio = ratio_ * share;
+ 
+ 	/* The level with the flash at the exposure of the image without it */
+ 	auto withFlash = [&](double without, double with) {
+@@ -230,10 +228,10 @@ FlashModel::Result FlashModel::estimate(const Reference &reference, const Image
+ 	if (result.influence > influence_[1]) {
+ 		low = high = target;
+ 	} else if (result.influence > influence_[0]) {
+-		const double share = (result.influence - influence_[0]) / (influence_[1] - influence_[0]);
++		const double part = (result.influence - influence_[0]) / (influence_[1] - influence_[0]);
+ 		const double range = high / low;
+-		high += (target - high) * share;
+-		low = high / (range + (1.0 - range) * share);
++		high += (target - high) * part;
++		low = high / (range + (1.0 - range) * part);
+ 	}
+ 
+ 	result.exposures.sensor = unlit.index + ExposureModel::steps(low / level);
+@@ -304,14 +302,14 @@ FlashSequence::process(const Frame &frame, const FlashModel &model, const Exposu
+ 		if (!settled && frames_ < kMaxMetering)
+ 			return next;
+ 
+-		result_ = model.estimate(reference_, frame.image, frame.available, exposure);
++		result_ = model.estimate(reference_, frame.image, frame.share, exposure);
+ 		LOG(Vfe170Flash, Debug)
+ 			<< "Index " << reference_.image.index << " -> " << frame.image.index
+ 			<< ", mean " << reference_.image.mean << " -> " << frame.image.mean
+ 			<< ", influence " << result_->influence << ", scene " << reference_.sceneIndex
+ 			<< " -> " << result_->sceneIndex << ", exposures " << result_->exposures.sensor
+-			<< " " << result_->exposures.normal << " after " << frames_ << " frames, "
+-			<< frame.available << " mA";
++			<< " " << result_->exposures.normal << " after " << frames_ << " frames, share "
++			<< frame.share;
+ 		state_ = frame.focusing ? State::Focusing : State::Ready;
+ 		frames_ = 0;
+ 		break;
+diff --git a/src/ipa/vfe170/flash_model.h b/src/ipa/vfe170/flash_model.h
+index 57adc02..2c1899a 100644
+--- a/src/ipa/vfe170/flash_model.h
++++ b/src/ipa/vfe170/flash_model.h
+@@ -71,8 +71,8 @@ public:
+ 	/* The exposure index the light for metering demands, none when the last one stays */
+ 	std::optional<double> darker(const Reference &reference, const Image &lit, double luma,
+ 				     double target) const;
+-	/* milliamps: what each LED gets for the flash */
+-	Result estimate(const Reference &reference, const Image &lit, uint32_t milliamps,
++	/* share: of the ratio, when the currents are limited */
++	Result estimate(const Reference &reference, const Image &lit, double share,
+ 			const ExposureModel &model) const;
+ 
+ private:
+@@ -118,8 +118,8 @@ public:
+ 		ExposureModel::Exposures exposures;
+ 		/* A scan has been asked for or is taking place */
+ 		bool focusing;
+-		/* Milliamperes each LED gets for the flash */
+-		uint32_t available;
++		/* Of the ratio of the flash to the light for metering */
++		double share;
+ 	};
+ 
+ 	State state() const { return state_; }
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index 788df68..c250922 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -101,8 +101,8 @@ struct IPAActiveState {
+ 		/* Brightness and exposure index of the scene with the flash */
+ 		double influence = 1.0;
+ 		double index = 0.0;
+-		/* Milliamperes each LED gets for the flash, if the driver tells */
+-		std::optional<uint32_t> available;
++		/* The light of the flash to the one for metering, less than 1 when limited */
++		double share = 1.0;
+ 	} flash;
+ 
+ 	/* Black level in 14 bit */
+diff --git a/src/ipa/vfe170/vfe170.cpp b/src/ipa/vfe170/vfe170.cpp
+index b169058..6ec1fb3 100644
+--- a/src/ipa/vfe170/vfe170.cpp
++++ b/src/ipa/vfe170/vfe170.cpp
+@@ -62,7 +62,7 @@ public:
+ 	void paramsApplied(uint32_t bufferId, uint32_t sequence) override;
+ 	void processStats(uint32_t sequence, uint32_t bufferId, uint32_t phaseBufferId,
+ 			  const ControlList &sensorControls, FlashLight light) override;
+-	void flashAvailable(uint32_t milliamps) override;
++	void flashLimited(double share) override;
+ 
+ protected:
+ 	std::string logPrefix() const override;
+@@ -328,9 +328,9 @@ void IPAVfe170::stop()
+ 	context_.outputs.flash.reset();
+ }
+ 
+-void IPAVfe170::flashAvailable(uint32_t milliamps)
++void IPAVfe170::flashLimited(double share)
+ {
+-	context_.activeState.flash.available = milliamps;
++	context_.activeState.flash.share = share;
+ }
+ 
+ void IPAVfe170::mapBuffers(const std::vector<IPABuffer> &buffers)
+diff --git a/src/libcamera/camera_flash.cpp b/src/libcamera/camera_flash.cpp
+index a1405be..684061f 100644
+--- a/src/libcamera/camera_flash.cpp
++++ b/src/libcamera/camera_flash.cpp
+@@ -161,7 +161,7 @@ void CameraFlash::close()
+  * \param[in] timeout The time after which the hardware ends the pulse
+  *
+  * The current and the timeout are limited to what the LED supports. The driver may
+- * lower the current further, depending on all LEDs that are set: see intensity().
++ * lower the current further, depending on all LEDs that are set: see share().
+  *
+  * \return 0 on success or a negative error code otherwise
+  */
+@@ -180,8 +180,14 @@ int CameraFlash::setPulse(uint32_t milliamps, utils::Duration timeout)
+ 	ControlList settings(controls);
+ 	settings.set(V4L2_CID_FLASH_TIMEOUT,
+ 		     limit(V4L2_CID_FLASH_TIMEOUT, timeout.get<std::micro>()));
+-	settings.set(V4L2_CID_FLASH_INTENSITY,
+-		     limit(V4L2_CID_FLASH_INTENSITY, static_cast<int64_t>(milliamps) * unit_));
++
++	/* Down to the next step, the kernel might round up */
++	const struct v4l2_query_ext_ctrl *info = subdev_->controlInfo(V4L2_CID_FLASH_INTENSITY);
++	requested_ = limit(V4L2_CID_FLASH_INTENSITY, static_cast<int64_t>(milliamps) * unit_);
++	if (info && info->step > 1)
++		requested_ -= (requested_ - info->minimum) % info->step;
++	settings.set(V4L2_CID_FLASH_INTENSITY, requested_);
++
+ 	return subdev_->setControls(&settings);
+ }
+ 
+@@ -218,16 +224,18 @@ int CameraFlash::stop()
+ }
+ 
+ /**
+- * \brief Retrieve the current the driver reports
++ * \brief Retrieve the share of the current that the driver allows
+  *
+- * Drivers may use a lower one than asked for, for the sake of the temperature or
+- * the battery.
++ * Drivers may use a lower current than the one set with setPulse(), for the sake
++ * of the temperature or the battery. That the current only comes in steps does not
++ * count.
+  *
+- * \return The current in milliamperes, or std::nullopt when it is not available
++ * \return The current in relation to the one asked for, or std::nullopt when it is
++ * not available
+  */
+-std::optional<uint32_t> CameraFlash::intensity() const
++std::optional<double> CameraFlash::share() const
+ {
+-	if (!subdev_)
++	if (!subdev_ || requested_ <= 0)
+ 		return std::nullopt;
+ 
+ 	const std::vector<uint32_t> ids{ V4L2_CID_FLASH_INTENSITY };
+@@ -235,7 +243,8 @@ std::optional<uint32_t> CameraFlash::intensity() const
+ 	if (controls.empty())
+ 		return std::nullopt;
+ 
+-	return controls.get(V4L2_CID_FLASH_INTENSITY).get<int32_t>() / unit_;
++	const int32_t current = controls.get(V4L2_CID_FLASH_INTENSITY).get<int32_t>();
++	return std::min(static_cast<double>(current) / requested_, 1.0);
+ }
+ 
+ /**
+diff --git a/src/libcamera/pipeline/camss/camss.cpp b/src/libcamera/pipeline/camss/camss.cpp
+index a0bbe5e..471de97 100644
+--- a/src/libcamera/pipeline/camss/camss.cpp
++++ b/src/libcamera/pipeline/camss/camss.cpp
+@@ -589,10 +589,10 @@ void CamssCameraData::setFlash(ipa::vfe170::FlashAction action, uint32_t milliam
+ 
+ 	switch (action) {
+ 	case ipa::vfe170::FlashActionSteady: {
+-		const std::optional<uint32_t> available =
++		const std::optional<double> share =
+ 			flash_->turnOnSteady(milliamps, frameMilliamps);
+-		if (available)
+-			ipa_->flashAvailable(*available);
++		if (share)
++			ipa_->flashLimited(*share);
+ 		break;
+ 	}
+ 	case ipa::vfe170::FlashActionFrame:
+diff --git a/src/libcamera/pipeline/camss/frame_flash.cpp b/src/libcamera/pipeline/camss/frame_flash.cpp
+index eda8910..b804407 100644
+--- a/src/libcamera/pipeline/camss/frame_flash.cpp
++++ b/src/libcamera/pipeline/camss/frame_flash.cpp
+@@ -101,39 +101,44 @@ bool FrameFlash::strobe(utils::Duration timeout)
+ 	return true;
+ }
+ 
+-/* The lowest current of the LEDs, as far as the drivers report it */
+-std::optional<uint32_t> FrameFlash::intensity() const
++/* The current of the LEDs to the one asked for, as far as the drivers report it */
++std::optional<double> FrameFlash::share() const
+ {
+-	std::optional<uint32_t> lowest;
++	double sum = 0.0;
+ 	for (const auto &flash : flashes_) {
+-		const std::optional<uint32_t> milliamps = flash->intensity();
+-		if (milliamps)
+-			lowest = std::min(lowest.value_or(*milliamps), *milliamps);
++		const std::optional<double> share = flash->share();
++		if (!share)
++			return std::nullopt;
++		sum += *share;
+ 	}
+ 
+-	return lowest;
++	return sum / flashes_.size();
+ }
+ 
+ /*
+- * Light until it is turned off, for a limited time. Returns the current each LED
+- * would get for a frame.
++ * Light until it is turned off, for a limited time. Returns the light a frame would get
++ * in relation to this one, 1 when no current is limited.
+  */
+-std::optional<uint32_t> FrameFlash::turnOnSteady(uint32_t milliamps, uint32_t frameMilliamps)
++std::optional<double> FrameFlash::turnOnSteady(uint32_t milliamps, uint32_t frameMilliamps)
+ {
+ 	turnOff();
+ 	milliamps_ = milliamps;
+ 	if (!open() || !setPulse(frameMilliamps, kMaxPulse))
+ 		return std::nullopt;
+ 
+-	const std::optional<uint32_t> available = intensity();
++	const std::optional<double> frame = share();
+ 	if (!strobe(kSteadyPulse))
+ 		return std::nullopt;
++	const std::optional<double> steady = share();
+ 
+ 	steadySince_ = utils::clock::now();
+ 	intervals_.push_back({ *steadySince_, std::nullopt, false });
+ 	timer_.start(after(*steadySince_, kSteadyRenewal));
+ 
+-	return available;
++	if (!frame || !steady || *steady <= 0.0)
++		return std::nullopt;
++
++	return *frame / *steady;
+ }
+ 
+ /*
+@@ -223,10 +228,10 @@ void FrameFlash::turnOff()
+ 			}
+ 		}
+ 
+-		const std::optional<uint32_t> milliamps = intensity();
+-		if (milliamps && *milliamps < milliamps_)
+-			LOG(Camss, Info) << "The flash got " << *milliamps << " instead of "
+-					 << milliamps_ << " mA";
++		const std::optional<double> limited = share();
++		if (limited && *limited < 1.0)
++			LOG(Camss, Info) << "The flash got " << *limited << " of " << milliamps_
++					 << " mA";
+ 	}
+ 	for (const auto &flash : flashes_)
+ 		flash->close();
+diff --git a/src/libcamera/pipeline/camss/frame_flash.h b/src/libcamera/pipeline/camss/frame_flash.h
+index 2ec45fe..089b77e 100644
+--- a/src/libcamera/pipeline/camss/frame_flash.h
++++ b/src/libcamera/pipeline/camss/frame_flash.h
+@@ -40,7 +40,7 @@ public:
+ 
+ 	bool available() const { return !flashes_.empty(); }
+ 
+-	std::optional<uint32_t> turnOnSteady(uint32_t milliamps, uint32_t frameMilliamps);
++	std::optional<double> turnOnSteady(uint32_t milliamps, uint32_t frameMilliamps);
+ 	void lightFrame(uint32_t milliamps, const Frames &frames);
+ 	void turnOff();
+ 
+@@ -59,7 +59,7 @@ private:
+ 	bool open();
+ 	bool setPulse(uint32_t milliamps, utils::Duration timeout);
+ 	bool strobe(utils::Duration timeout);
+-	std::optional<uint32_t> intensity() const;
++	std::optional<double> share() const;
+ 	void timeout();
+ 
+ 	std::span<const std::unique_ptr<CameraFlash>> flashes_;
+diff --git a/test/vfe170/flash.cpp b/test/vfe170/flash.cpp
+index d75fc49..2cea2b2 100644
+--- a/test/vfe170/flash.cpp
++++ b/test/vfe170/flash.cpp
+@@ -78,14 +78,14 @@ protected:
+ 		reference.luma = 10;
+ 		reference.target = 20;
+ 		reference.compression = 5;
+-		FlashModel::Result result = flash.estimate(reference, image(400, 10), 400, model);
++		FlashModel::Result result = flash.estimate(reference, image(400, 10), 1.0, model);
+ 		CHECK(near(result.influence, 1.0));
+ 		CHECK(near(ExposureModel::ratio(result.exposures.sensor - 400), 2.0, 0.01));
+ 		CHECK(near(result.exposures.normal - result.exposures.sensor, 5));
+ 		CHECK(near(result.sceneIndex, 450));
+ 
+ 		/* From 10 to 60, the flash makes 10 + 4 * 50 of it: the target is for that */
+-		result = flash.estimate(reference, image(400, 60), 400, model);
++		result = flash.estimate(reference, image(400, 60), 1.0, model);
+ 		CHECK(near(result.influence, 21.0, 0.1));
+ 		CHECK(near(result.sceneIndex, 400 + ExposureModel::steps(50.0 / 210), 1e-6));
+ 		CHECK(near(ExposureModel::ratio(result.exposures.sensor - 400), 40.0 / 210, 1e-4));
+@@ -93,15 +93,15 @@ protected:
+ 
+ 		/* The same at half of the exposure */
+ 		const double half = ExposureModel::steps(0.5);
+-		result = flash.estimate(reference, image(400 + half, 30), 400, model);
++		result = flash.estimate(reference, image(400 + half, 30), 1.0, model);
+ 		CHECK(near(result.influence, 21.0, 0.1));
+ 
+ 		/* Half of the current, half of the light */
+-		result = flash.estimate(reference, image(400, 60), 200, model);
++		result = flash.estimate(reference, image(400, 60), 0.5, model);
+ 		CHECK(near(result.influence, 11.0, 0.1));
+ 
+ 		/* In between both targets take part */
+-		result = flash.estimate(reference, image(400, 15), 400, model);
++		result = flash.estimate(reference, image(400, 15), 1.0, model);
+ 		CHECK(near(result.influence, 3.0, 0.01));
+ 		CHECK(near(ExposureModel::ratio(result.exposures.normal - 400) * 30,
+ 			   (20 * ExposureModel::ratio(5) + 40) / 2, 0.1));
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index 544b424..943c48a 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -330,7 +330,7 @@ private:
+ 		steady_ = 0;
+ 		pulse_.reset();
+ 		if (action == libcamera::ipa::vfe170::FlashActionSteady) {
+-			ipa_->flashAvailable(std::min(frameMilliamps, available));
++			ipa_->flashLimited(std::min(1.0 * available / frameMilliamps, 1.0));
+ 			steady_ = milliamps;
+ 			steadyFrom_ = frame + 1;
+ 		} else if (action == libcamera::ipa::vfe170::FlashActionFrame) {

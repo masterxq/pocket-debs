@@ -1,0 +1,518 @@
+From: pocket-debs
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] libcamera: camera_sensor: Add the flash LEDs
+Description:
+ The media graph links the LEDs of the flash to a sensor like its lens. Find
+ them and add a class to control them.
+ .
+ It only gives pulses with a timeout in the hardware, so that no light stays
+ on when the process ends unexpectedly, and opens the LEDs only while they are
+ in use: the kernel keeps other users, such as a torch, away as long as the
+ subdevice is open.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/include/libcamera/internal/camera_flash.h b/include/libcamera/internal/camera_flash.h
+new file mode 100644
+index 0000000..cedbdee
+--- /dev/null
++++ b/include/libcamera/internal/camera_flash.h
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A flash LED next to a camera
++ */
++
++#pragma once
++
++#include <memory>
++#include <optional>
++#include <stdint.h>
++#include <string>
++
++#include <libcamera/base/class.h>
++#include <libcamera/base/log.h>
++#include <libcamera/base/utils.h>
++
++namespace libcamera {
++
++class MediaEntity;
++class V4L2Subdevice;
++
++class CameraFlash : protected Loggable
++{
++public:
++	explicit CameraFlash(const MediaEntity *entity);
++	~CameraFlash();
++
++	int init();
++
++	int open();
++	void close();
++	bool isOpen() const { return !!subdev_; }
++
++	int setPulse(uint32_t milliamps, utils::Duration timeout);
++	int strobe();
++	int stop();
++	std::optional<uint32_t> intensity() const;
++	uint32_t faults() const;
++
++	utils::Duration maxTimeout() const { return maxTimeout_; }
++
++protected:
++	std::string logPrefix() const override;
++
++private:
++	LIBCAMERA_DISABLE_COPY_AND_MOVE(CameraFlash)
++
++	const MediaEntity *entity_;
++	std::unique_ptr<V4L2Subdevice> subdev_;
++
++	utils::Duration maxTimeout_;
++	/* Units of the control per milliampere */
++	int32_t unit_ = 1;
++};
++
++} /* namespace libcamera */
+diff --git a/include/libcamera/internal/camera_sensor.h b/include/libcamera/internal/camera_sensor.h
+index 2a2f1f2..98f1845 100644
+--- a/include/libcamera/internal/camera_sensor.h
++++ b/include/libcamera/internal/camera_sensor.h
+@@ -28,6 +28,7 @@
+ 
+ namespace libcamera {
+ 
++class CameraFlash;
+ class CameraLens;
+ class MediaEntity;
+ class SensorConfiguration;
+@@ -48,6 +49,7 @@ public:
+ 	virtual V4L2Subdevice *device() = 0;
+ 
+ 	virtual CameraLens *focusLens() = 0;
++	virtual std::span<const std::unique_ptr<CameraFlash>> flashes() const = 0;
+ 
+ 	virtual const std::vector<unsigned int> &mbusCodes() const = 0;
+ 	virtual std::vector<Size> sizes(unsigned int mbusCode) const = 0;
+diff --git a/include/libcamera/internal/meson.build b/include/libcamera/internal/meson.build
+index fd37513..c6f6c26 100644
+--- a/include/libcamera/internal/meson.build
++++ b/include/libcamera/internal/meson.build
+@@ -7,6 +7,7 @@ libcamera_internal_headers = files([
+     'byte_stream_buffer.h',
+     'camera.h',
+     'camera_controls.h',
++    'camera_flash.h',
+     'camera_lens.h',
+     'camera_manager.h',
+     'camera_sensor.h',
+diff --git a/src/libcamera/camera_flash.cpp b/src/libcamera/camera_flash.cpp
+new file mode 100644
+index 0000000..a1405be
+--- /dev/null
++++ b/src/libcamera/camera_flash.cpp
+@@ -0,0 +1,277 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * A flash LED next to a camera
++ */
++
++#include "libcamera/internal/camera_flash.h"
++
++#include <algorithm>
++
++#include <linux/v4l2-controls.h>
++
++#include <libcamera/controls.h>
++
++#include "libcamera/internal/media_object.h"
++#include "libcamera/internal/v4l2_subdevice.h"
++
++/**
++ * \file camera_flash.h
++ * \brief A flash LED next to a camera
++ */
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(CameraFlash)
++
++/**
++ * \class CameraFlash
++ * \brief A flash LED based on a V4L2 subdevice
++ *
++ * The LED only ever gives pulses that the hardware ends after a timeout. A light
++ * without one would stay on when the process ends unexpectedly.
++ *
++ * While the subdevice is open the kernel keeps all others from the LED, such as a
++ * torch that uses its LED class device. It shall therefore only be open while
++ * the flash is in use.
++ */
++
++/**
++ * \brief Construct a CameraFlash
++ * \param[in] entity The media entity of the flash
++ *
++ * Once constructed the instance must be initialized with init().
++ */
++CameraFlash::CameraFlash(const MediaEntity *entity)
++	: entity_(entity)
++{
++}
++
++/**
++ * \brief Turn off the LED and destroy the CameraFlash
++ */
++CameraFlash::~CameraFlash()
++{
++	close();
++}
++
++/**
++ * \brief Check the controls of the LED
++ *
++ * This function shall be called once and only once after constructing the
++ * instance. The subdevice is closed afterwards.
++ *
++ * \return 0 on success or a negative error code otherwise
++ */
++int CameraFlash::init()
++{
++	static constexpr uint32_t mandatoryControls[] = {
++		V4L2_CID_FLASH_LED_MODE,
++		V4L2_CID_FLASH_STROBE,
++		V4L2_CID_FLASH_STROBE_STOP,
++		V4L2_CID_FLASH_TIMEOUT,
++		V4L2_CID_FLASH_INTENSITY,
++	};
++
++	if (entity_->function() != MEDIA_ENT_F_FLASH) {
++		LOG(CameraFlash, Error)
++			<< "Invalid flash function " << utils::hex(entity_->function());
++		return -EINVAL;
++	}
++
++	V4L2Subdevice subdev(entity_);
++	int ret = subdev.open();
++	if (ret < 0)
++		return ret;
++
++	const ControlInfoMap &controls = subdev.controls();
++	for (uint32_t id : mandatoryControls) {
++		if (controls.find(id) == controls.end()) {
++			LOG(CameraFlash, Error)
++				<< "Mandatory V4L2 control " << utils::hex(id) << " not available";
++			return -EINVAL;
++		}
++	}
++
++	maxTimeout_ = std::chrono::microseconds(
++		controls.at(V4L2_CID_FLASH_TIMEOUT).max().get<int32_t>());
++
++	/*
++	 * The control is in milliamperes if possible, but the LED class passes on
++	 * its microamperes. No LED takes 100 A.
++	 */
++	unit_ = controls.at(V4L2_CID_FLASH_INTENSITY).max().get<int32_t>() > 100000 ? 1000 : 1;
++
++	return 0;
++}
++
++/**
++ * \brief Take the LED into use
++ * \return 0 on success or a negative error code otherwise
++ */
++int CameraFlash::open()
++{
++	if (subdev_)
++		return 0;
++
++	auto subdev = std::make_unique<V4L2Subdevice>(entity_);
++	int ret = subdev->open();
++	if (ret < 0)
++		return ret;
++
++	ControlList mode(subdev->controls());
++	mode.set(V4L2_CID_FLASH_LED_MODE, static_cast<int32_t>(V4L2_FLASH_LED_MODE_FLASH));
++	ret = subdev->setControls(&mode);
++	if (ret)
++		return ret;
++
++	if (subdev->controls().find(V4L2_CID_FLASH_STROBE_SOURCE) != subdev->controls().end()) {
++		ControlList source(subdev->controls());
++		source.set(V4L2_CID_FLASH_STROBE_SOURCE,
++			   static_cast<int32_t>(V4L2_FLASH_STROBE_SOURCE_SOFTWARE));
++		ret = subdev->setControls(&source);
++		if (ret)
++			return ret;
++	}
++
++	subdev_ = std::move(subdev);
++	return 0;
++}
++
++/**
++ * \brief Turn off the LED and leave it to others
++ */
++void CameraFlash::close()
++{
++	if (!subdev_)
++		return;
++
++	stop();
++
++	ControlList mode(subdev_->controls());
++	mode.set(V4L2_CID_FLASH_LED_MODE, static_cast<int32_t>(V4L2_FLASH_LED_MODE_NONE));
++	if (subdev_->setControls(&mode))
++		LOG(CameraFlash, Error) << "Failed to turn off the flash";
++
++	subdev_.reset();
++}
++
++/**
++ * \brief Set the next pulse
++ * \param[in] milliamps The current of the LED
++ * \param[in] timeout The time after which the hardware ends the pulse
++ *
++ * The current and the timeout are limited to what the LED supports. The driver may
++ * lower the current further, depending on all LEDs that are set: see intensity().
++ *
++ * \return 0 on success or a negative error code otherwise
++ */
++int CameraFlash::setPulse(uint32_t milliamps, utils::Duration timeout)
++{
++	if (!subdev_)
++		return -ENODEV;
++
++	const ControlInfoMap &controls = subdev_->controls();
++	auto limit = [&](uint32_t id, int64_t value) {
++		const ControlInfo &info = controls.at(id);
++		return static_cast<int32_t>(std::clamp<int64_t>(value, info.min().get<int32_t>(),
++								info.max().get<int32_t>()));
++	};
++
++	ControlList settings(controls);
++	settings.set(V4L2_CID_FLASH_TIMEOUT,
++		     limit(V4L2_CID_FLASH_TIMEOUT, timeout.get<std::micro>()));
++	settings.set(V4L2_CID_FLASH_INTENSITY,
++		     limit(V4L2_CID_FLASH_INTENSITY, static_cast<int64_t>(milliamps) * unit_));
++	return subdev_->setControls(&settings);
++}
++
++/**
++ * \brief Start the pulse
++ *
++ * A pulse that is still running starts anew, after a gap much shorter than an
++ * exposure. Drivers refuse a pulse the battery is too weak for.
++ *
++ * \return 0 on success or a negative error code otherwise
++ */
++int CameraFlash::strobe()
++{
++	if (!subdev_)
++		return -ENODEV;
++
++	ControlList start(subdev_->controls());
++	start.set(V4L2_CID_FLASH_STROBE, static_cast<int32_t>(1));
++	return subdev_->setControls(&start);
++}
++
++/**
++ * \brief End the pulse
++ * \return 0 on success or a negative error code otherwise
++ */
++int CameraFlash::stop()
++{
++	if (!subdev_)
++		return 0;
++
++	ControlList controls(subdev_->controls());
++	controls.set(V4L2_CID_FLASH_STROBE_STOP, static_cast<int32_t>(1));
++	return subdev_->setControls(&controls);
++}
++
++/**
++ * \brief Retrieve the current the driver reports
++ *
++ * Drivers may use a lower one than asked for, for the sake of the temperature or
++ * the battery.
++ *
++ * \return The current in milliamperes, or std::nullopt when it is not available
++ */
++std::optional<uint32_t> CameraFlash::intensity() const
++{
++	if (!subdev_)
++		return std::nullopt;
++
++	const std::vector<uint32_t> ids{ V4L2_CID_FLASH_INTENSITY };
++	const ControlList controls = subdev_->getControls(ids);
++	if (controls.empty())
++		return std::nullopt;
++
++	return controls.get(V4L2_CID_FLASH_INTENSITY).get<int32_t>() / unit_;
++}
++
++/**
++ * \brief Retrieve the faults the driver reports
++ *
++ * A fault may end a pulse early or lower its current.
++ *
++ * \return The V4L2_FLASH_FAULT_* flags, 0 without a fault and for drivers that do
++ * not report any
++ */
++uint32_t CameraFlash::faults() const
++{
++	if (!subdev_ || subdev_->controls().find(V4L2_CID_FLASH_FAULT) == subdev_->controls().end())
++		return 0;
++
++	const std::vector<uint32_t> ids{ V4L2_CID_FLASH_FAULT };
++	const ControlList controls = subdev_->getControls(ids);
++
++	return controls.empty() ? 0 : controls.get(V4L2_CID_FLASH_FAULT).get<int32_t>();
++}
++
++/**
++ * \fn CameraFlash::isOpen()
++ * \brief Check if the LED is in use
++ * \return True if the LED is in use, false otherwise
++ */
++
++/**
++ * \fn CameraFlash::maxTimeout()
++ * \brief Retrieve the longest pulse the hardware supports
++ * \return The largest timeout
++ */
++
++std::string CameraFlash::logPrefix() const
++{
++	return "'" + entity_->name() + "'";
++}
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/meson.build b/src/libcamera/meson.build
+index 17c1b2c..4a925e1 100644
+--- a/src/libcamera/meson.build
++++ b/src/libcamera/meson.build
+@@ -20,6 +20,7 @@ libcamera_internal_sources = files([
+     'bayer_format.cpp',
+     'byte_stream_buffer.cpp',
+     'camera_controls.cpp',
++    'camera_flash.cpp',
+     'camera_lens.cpp',
+     'clock_recovery.cpp',
+     'control_serializer.cpp',
+diff --git a/src/libcamera/sensor/camera_sensor.cpp b/src/libcamera/sensor/camera_sensor.cpp
+index 580d362..f45ebe3 100644
+--- a/src/libcamera/sensor/camera_sensor.cpp
++++ b/src/libcamera/sensor/camera_sensor.cpp
+@@ -77,6 +77,13 @@ CameraSensor::~CameraSensor() = default;
+  * connected to the sensor
+  */
+ 
++/**
++ * \fn CameraSensor::flashes()
++ * \brief Retrieve the flash LEDs for the camera
++ *
++ * \return The LEDs, which light together. Empty without a flash
++ */
++
+ /**
+  * \fn CameraSensor::mbusCodes()
+  * \brief Retrieve the media bus codes supported by the camera sensor
+diff --git a/src/libcamera/sensor/camera_sensor_legacy.cpp b/src/libcamera/sensor/camera_sensor_legacy.cpp
+index 792e4b0..52ecf37 100644
+--- a/src/libcamera/sensor/camera_sensor_legacy.cpp
++++ b/src/libcamera/sensor/camera_sensor_legacy.cpp
+@@ -31,6 +31,7 @@
+ #include <libcamera/ipa/core_ipa_interface.h>
+ 
+ #include "libcamera/internal/bayer_format.h"
++#include "libcamera/internal/camera_flash.h"
+ #include "libcamera/internal/camera_lens.h"
+ #include "libcamera/internal/camera_sensor.h"
+ #include "libcamera/internal/camera_sensor_properties.h"
+@@ -68,6 +69,10 @@ public:
+ 	V4L2Subdevice *device() override { return subdev_.get(); }
+ 
+ 	CameraLens *focusLens() override { return focusLens_.get(); }
++	std::span<const std::unique_ptr<CameraFlash>> flashes() const override
++	{
++		return flashes_;
++	}
+ 
+ 	const std::vector<unsigned int> &mbusCodes() const override { return mbusCodes_; }
+ 	std::vector<Size> sizes(unsigned int mbusCode) const override;
+@@ -143,6 +148,7 @@ private:
+ 	ControlList properties_;
+ 
+ 	std::unique_ptr<CameraLens> focusLens_;
++	std::vector<std::unique_ptr<CameraFlash>> flashes_;
+ };
+ 
+ /**
+@@ -682,6 +688,16 @@ int CameraSensorLegacy::discoverAncillaryDevices()
+ 			}
+ 			break;
+ 
++		case MEDIA_ENT_F_FLASH: {
++			auto flash = std::make_unique<CameraFlash>(ancillary);
++			if (flash->init())
++				LOG(CameraSensor, Error)
++					<< "Flash initialisation failed, flash disabled";
++			else
++				flashes_.push_back(std::move(flash));
++			break;
++		}
++
+ 		default:
+ 			LOG(CameraSensor, Warning)
+ 				<< "Unsupported ancillary entity function "
+diff --git a/src/libcamera/sensor/camera_sensor_raw.cpp b/src/libcamera/sensor/camera_sensor_raw.cpp
+index 55b386c..c257028 100644
+--- a/src/libcamera/sensor/camera_sensor_raw.cpp
++++ b/src/libcamera/sensor/camera_sensor_raw.cpp
+@@ -32,6 +32,7 @@
+ #include <libcamera/ipa/core_ipa_interface.h>
+ 
+ #include "libcamera/internal/bayer_format.h"
++#include "libcamera/internal/camera_flash.h"
+ #include "libcamera/internal/camera_lens.h"
+ #include "libcamera/internal/camera_sensor.h"
+ #include "libcamera/internal/camera_sensor_properties.h"
+@@ -69,6 +70,10 @@ public:
+ 	V4L2Subdevice *device() override { return subdev_.get(); }
+ 
+ 	CameraLens *focusLens() override { return focusLens_.get(); }
++	std::span<const std::unique_ptr<CameraFlash>> flashes() const override
++	{
++		return flashes_;
++	}
+ 
+ 	const std::vector<unsigned int> &mbusCodes() const override { return mbusCodes_; }
+ 	std::vector<Size> sizes(unsigned int mbusCode) const override;
+@@ -153,6 +158,7 @@ private:
+ 	ControlList properties_;
+ 
+ 	std::unique_ptr<CameraLens> focusLens_;
++	std::vector<std::unique_ptr<CameraFlash>> flashes_;
+ };
+ 
+ /**
+@@ -534,6 +540,16 @@ std::optional<int> CameraSensorRaw::init()
+ 			}
+ 			break;
+ 
++		case MEDIA_ENT_F_FLASH: {
++			auto flash = std::make_unique<CameraFlash>(ancillary);
++			if (flash->init())
++				LOG(CameraSensor, Error)
++					<< "Flash initialisation failed, flash disabled";
++			else
++				flashes_.push_back(std::move(flash));
++			break;
++		}
++
+ 		default:
+ 			LOG(CameraSensor, Warning)
+ 				<< "Unsupported ancillary entity function "

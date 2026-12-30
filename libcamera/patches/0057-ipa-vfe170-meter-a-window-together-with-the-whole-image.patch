@@ -1,0 +1,400 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Meter a window together with the whole image
+Description:
+ Until now only the cells inside of the window of the application counted,
+ so that a small bright or dark object changed the exposure of the whole
+ image by any amount. Let the tuning mix the level of the window with the
+ one of the whole image. The window counts most at its centre, and the
+ regulation can be slower meanwhile. Without these values nothing changes.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
+index dad745f..1409137 100644
+--- a/src/ipa/vfe170/algorithms/agc.cpp
++++ b/src/ipa/vfe170/algorithms/agc.cpp
+@@ -361,12 +361,34 @@ std::array<ExposureModel::Histogram, 3> Agc::histograms(double index) const
+ 	return histograms;
+ }
+ 
++/* How a window is metered, null for the cells in it only or without one */
++const ExposureModel::WindowMetering *Agc::windowMetering() const
++{
++	const auto &metering = model_.windowMetering();
++
++	return metering_ == controls::AeMeteringModeSpot && metering ? &*metering : nullptr;
++}
++
++/* The level of the image for the metering mode */
++double Agc::luma(const ExposureModel::Measurement &measurement, double sceneIndex,
++		 double compression) const
++{
++	const double whole = model_.luma(measurement.regions, weights(), sceneIndex, compression);
++	const ExposureModel::WindowMetering *metering = windowMetering();
++	if (!metering)
++		return whole;
++
++	const std::optional<double> window =
++		model_.windowLuma(measurement.regions, window_ ? *window_ : kSpot);
++	return window ? whole + (*window - whole) * metering->share : whole;
++}
++
+ /* The weights of the cells for the metering mode */
+ ExposureModel::Cells Agc::weights() const
+ {
+ 	static constexpr unsigned int kCells = ExposureModel::kCells;
+ 
+-	if (metering_ == controls::AeMeteringModeCentreWeighted)
++	if (metering_ == controls::AeMeteringModeCentreWeighted || windowMetering())
+ 		return model_.centreWeights();
+ 
+ 	ExposureModel::Cells weights;
+@@ -525,6 +547,8 @@ void Agc::regulate(IPAContext &context, const ExposureModel::Exposures &target,
+ 	const std::array<double, 2> range = limits(context);
+ 	const double compensation = ExposureModel::steps(std::pow(2.0, exposureValue_));
+ 
++	const ExposureModel::WindowMetering *window = windowMetering();
++
+ 	const ExposureRegulator::Input input{
+ 		.target = target,
+ 		.measured = taken(measured, compression),
+@@ -533,6 +557,7 @@ void Agc::regulate(IPAContext &context, const ExposureModel::Exposures &target,
+ 		.limits = range,
+ 		.compensation = compensation,
+ 		.compensationChanged = exposureValue_ != lastExposureValue_,
++		.speed = window ? window->speed : 1.0,
+ 	};
+ 	lastExposureValue_ = exposureValue_;
+ 	const ExposureModel::Exposures &next = regulator_.step(input);
+@@ -710,9 +735,8 @@ bool Agc::measureFlash(IPAContext &context, const IPAFrameContext &frameContext,
+ 				.lit = frameContext.light == FlashLightFull,
+ 				.image = { measured, measurement.mean, measurement.cells,
+ 					   measurement.saturated },
+-				.luma = model_.luma(measurement.regions, weights(),
+-						    context.activeState.agc.index,
+-						    frameContext.compression),
++				.luma = luma(measurement, context.activeState.agc.index,
++					     frameContext.compression),
+ 				.dark = measurement.dark,
+ 				.bright = measurement.bright,
+ 				.exposures = taken(measured, frameContext.compression),
+@@ -783,12 +807,11 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 						first_ ? std::nullopt : std::optional(state.index));
+ 		first_ = false;
+ 
+-		const double luma = model_.luma(measurement->regions, weights(), state.index,
+-					       frameContext.compression);
++		const double level = luma(*measurement, state.index, frameContext.compression);
+ 		/* A wish of the user must not be undone by the histogram */
+ 		const bool hold = ratios_ && exposureValue_ != 0.0 && exposureValue_ != ratios_->second;
+ 		const ExposureModel::Target target =
+-			model_.target(state.index, luma, histograms(measured), context.activeState.awb.gains,
++			model_.target(state.index, level, histograms(measured), context.activeState.awb.gains,
+ 				      measurement->regions, limits_,
+ 				      hold ? std::optional(ratios_->first) : std::nullopt, exposureValue_);
+ 		limits_ = target.limits;
+@@ -796,7 +819,7 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 			ratios_ = { target.histogram, exposureValue_ };
+ 
+ 		const bool automatic = autoTime_ && autoGain_;
+-		ExposureModel::Exposures wanted = model_.exposures(measured, luma, target, flicker_);
++		ExposureModel::Exposures wanted = model_.exposures(measured, level, target, flicker_);
+ 		if (!automatic || !compress_)
+ 			wanted.sensor = wanted.shadows = wanted.normal;
+ 
+@@ -813,7 +836,7 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 					 ExposureModel::ratio(set.shadows - set.normal) };
+ 
+ 		LOG(Vfe170Agc, Debug)
+-			<< "Frame " << frame << ": scene " << state.index << ", level " << luma
++			<< "Frame " << frame << ": scene " << state.index << ", level " << level
+ 			<< ", target " << target.base * target.ratios.normal * target.factor
+ 			<< ", index " << measured << " -> " << wanted.sensor << " " << wanted.normal
+ 			<< " " << wanted.shadows << ", set " << set.sensor << " " << set.normal
+@@ -829,8 +852,8 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 					.image = { measured, measurement->mean, measurement->cells,
+ 						   measurement->saturated },
+ 					.sceneIndex = state.index,
+-					.luma = luma,
+-					.target = luma * ExposureModel::ratio(wanted.sensor - measured),
++					.luma = level,
++					.target = level * ExposureModel::ratio(wanted.sensor - measured),
+ 					.compression = shown.normal - shown.sensor,
+ 				},
+ 				.exposures = set,
+diff --git a/src/ipa/vfe170/algorithms/agc.h b/src/ipa/vfe170/algorithms/agc.h
+index c0416c0..b4fb5fc 100644
+--- a/src/ipa/vfe170/algorithms/agc.h
++++ b/src/ipa/vfe170/algorithms/agc.h
+@@ -40,6 +40,9 @@ private:
+ 	void takeHistogram(const struct vfe170_stats_hist &stats, double index);
+ 	std::array<ExposureModel::Histogram, 3> histograms(double index) const;
+ 	ExposureModel::Cells weights() const;
++	const ExposureModel::WindowMetering *windowMetering() const;
++	double luma(const ExposureModel::Measurement &measurement, double sceneIndex,
++		    double compression) const;
+ 	void regulate(IPAContext &context, const ExposureModel::Exposures &target,
+ 		      double measured, double compression,
+ 		      const ExposureModel::Measurement &measurement);
+diff --git a/src/ipa/vfe170/data/README.rst b/src/ipa/vfe170/data/README.rst
+index 7d1db51..b6b4ac0 100644
+--- a/src/ipa/vfe170/data/README.rst
++++ b/src/ipa/vfe170/data/README.rst
+@@ -236,6 +236,11 @@ Agc
+   ``greenBlue`` (B/G) and the diagonal ``greenDiagonal`` of the area these two
+   make. The factor grows with the ``share`` of the image ``[from, to]``, regions
+   darker or brighter than ``levels`` count less.
++``window``
++  How a window of the application is metered: its ``share`` in the level, the
++  rest is the whole image; the ``falloff`` of the weights from its centre to
++  the ellipse that fits into it; the ``speed`` of the regulation meanwhile,
++  relative to the usual one. Without it, only the window counts.
+ ``convergence``
+   smaller distances than ``tolerance`` are left alone, others are reduced by the
+   part ``speed``, in multiples of ``step``. The distances of the exposure of the
+diff --git a/src/ipa/vfe170/exposure_model.cpp b/src/ipa/vfe170/exposure_model.cpp
+index 96f3242..6e09d28 100644
+--- a/src/ipa/vfe170/exposure_model.cpp
++++ b/src/ipa/vfe170/exposure_model.cpp
+@@ -124,6 +124,15 @@ int ExposureModel::init(const ValueNode &data)
+ 	    !parseCells(data["darkCells"], &darkCells_))
+ 		return invalid("brightCells or darkCells");
+ 
++	const ValueNode &window = data["window"];
++	if (window) {
++		window_ = { window["share"].get<double>(1.0), window["falloff"].get<double>(0.0),
++			    window["speed"].get<double>(1.0) };
++		if (window_->share < 0.0 || window_->share > 1.0 || window_->falloff < 0.0 ||
++		    window_->falloff > 1.0 || window_->speed <= 0.0)
++			return invalid("window");
++	}
++
+ 	const ValueNode &histogram = data["histogram"];
+ 	if (histogram) {
+ 		if (!parse(histogram["limits"], &histogram_))
+@@ -233,7 +242,8 @@ ExposureModel::measure(const struct vfe170_stats_grid &stats, double blackLevel,
+ 	result.regions.reserve(count);
+ 	std::array<unsigned int, kCells * kCells> regions{};
+ 
+-	auto measureRegion = [&](const struct vfe170_grid_region &r, unsigned int cell) {
++	auto measureRegion = [&](unsigned int x, unsigned int y, unsigned int cell) {
++		const struct vfe170_grid_region &r = stats.region[y * grid.columns + x];
+ 		/* The samples left out are above the limit */
+ 		auto level = [&](unsigned int channel) {
+ 			const double missing = std::max(samples - r.count[channel], 0.0);
+@@ -270,7 +280,8 @@ ExposureModel::measure(const struct vfe170_stats_grid &stats, double blackLevel,
+ 				 : 0.0;
+ 		};
+ 		result.regions.push_back({ luma, colour ? ratio(VFE170_GRID_R) : 0.0,
+-					   colour ? ratio(VFE170_GRID_B) : 0.0, cell });
++					   colour ? ratio(VFE170_GRID_B) : 0.0, cell,
++					   (x + 0.5) / grid.columns, (y + 0.5) / grid.rows });
+ 	};
+ 
+ 	std::array<unsigned int, VFE170_GRID_MAX_REGIONS> cellColumns;
+@@ -278,10 +289,9 @@ ExposureModel::measure(const struct vfe170_stats_grid &stats, double blackLevel,
+ 		cellColumns[x] = x * kCells / grid.columns;
+ 
+ 	for (unsigned int y = 0; y < grid.rows; y++) {
+-		const struct vfe170_grid_region *row = &stats.region[y * grid.columns];
+ 		const unsigned int cells = y * kCells / grid.rows * kCells;
+ 		for (unsigned int x = 0; x < grid.columns; x += columnStep_)
+-			measureRegion(row[x], cells + cellColumns[x]);
++			measureRegion(x, y, cells + cellColumns[x]);
+ 	}
+ 
+ 	for (unsigned int i = 0; i < result.cells.size(); i++) {
+@@ -297,6 +307,36 @@ ExposureModel::measure(const struct vfe170_stats_grid &stats, double blackLevel,
+ 	return result;
+ }
+ 
++/*
++ * The mean level in the ellipse that fits into a window ([left, top, right, bottom],
++ * parts of the image), null when there is no region in it
++ */
++std::optional<double> ExposureModel::windowLuma(std::span<const Region> regions,
++						const std::array<double, 4> &window) const
++{
++	const auto [left, top, right, bottom] = window;
++	const double falloff = window_ ? window_->falloff : 0.0;
++	double sum = 0.0;
++	double total = 0.0;
++
++	if (!(right > left && bottom > top))
++		return std::nullopt;
++
++	for (const Region &region : regions) {
++		const double x = (2 * region.x - left - right) / (right - left);
++		const double y = (2 * region.y - top - bottom) / (bottom - top);
++		const double distance = x * x + y * y;
++		if (!(distance <= 1.0))
++			continue;
++
++		const double weight = 1.0 - falloff * distance;
++		sum += region.luma * weight;
++		total += weight;
++	}
++
++	return total > 0.0 ? std::optional(sum / total) : std::nullopt;
++}
++
+ /* The mean level of the regions, weighted by the cells they are in */
+ double ExposureModel::luma(std::span<const Region> regions, const Cells &weights,
+ 			   double sceneIndex, double compression) const
+diff --git a/src/ipa/vfe170/exposure_model.h b/src/ipa/vfe170/exposure_model.h
+index 0d1fc2c..6efab80 100644
+--- a/src/ipa/vfe170/exposure_model.h
++++ b/src/ipa/vfe170/exposure_model.h
+@@ -42,6 +42,19 @@ public:
+ 		double bg;
+ 		/* The cell it is in */
+ 		unsigned int cell = 0;
++		/* Its centre, from 0 to 1 */
++		double x = 0.0;
++		double y = 0.0;
++	};
++
++	/* What a window counts for */
++	struct WindowMetering {
++		/* Share of the window in the level, the rest is the whole image */
++		double share;
++		/* Decrease of the weight from its centre to the ellipse that fits into it */
++		double falloff;
++		/* Speed of the regulation, relative to the usual one */
++		double speed;
+ 	};
+ 
+ 	struct Measurement {
+@@ -112,6 +125,9 @@ public:
+ 					   double blackLevel, double compression) const;
+ 	double luma(std::span<const Region> regions, const Cells &weights,
+ 		    double sceneIndex, double compression) const;
++	std::optional<double> windowLuma(std::span<const Region> regions,
++					 const std::array<double, 4> &window) const;
++	const std::optional<WindowMetering> &windowMetering() const { return window_; }
+ 	Target target(double sceneIndex, double luma,
+ 		      const std::array<Histogram, 3> &histograms,
+ 		      const std::array<double, 3> &gains, std::span<const Region> regions,
+@@ -171,6 +187,7 @@ private:
+ 	ValueTable<1> target_;
+ 	std::optional<CellWeights> brightCells_;
+ 	std::optional<CellWeights> darkCells_;
++	std::optional<WindowMetering> window_;
+ 
+ 	/*
+ 	 * Lowest and highest share of the base target, the two levels for the
+diff --git a/src/ipa/vfe170/exposure_regulator.cpp b/src/ipa/vfe170/exposure_regulator.cpp
+index 6670fcf..53475a7 100644
+--- a/src/ipa/vfe170/exposure_regulator.cpp
++++ b/src/ipa/vfe170/exposure_regulator.cpp
+@@ -171,7 +171,7 @@ ExposureModel::Exposures ExposureRegulator::jump(double target, const Exposures
+ 
+ /* The next normal exposure in the course of the frames */
+ double ExposureRegulator::converge(double target, double measured, double dark,
+-				   double bright) const
++				   double bright, double speed) const
+ {
+ 	const double current = current_.normal;
+ 	double error = target - measured;
+@@ -187,7 +187,7 @@ double ExposureRegulator::converge(double target, double measured, double dark,
+ 		return current;
+ 
+ 	const double limit = error / kDelay;
+-	double step = std::trunc((error - pending) * speed_);
++	double step = std::trunc((error - pending) * speed_ * speed);
+ 	if ((error > 0 && limit < step) || (error < 0 && limit > step))
+ 		step = limit;
+ 	if (std::abs(step) < step_)
+@@ -257,7 +257,7 @@ const ExposureModel::Exposures &ExposureRegulator::step(const Input &input)
+ 	} else {
+ 		const double next = toGrid(starting_ ? start(target.normal, input.limits)
+ 						     : converge(target.normal, measured.normal,
+-								input.dark, input.bright));
++								input.dark, input.bright, input.speed));
+ 		current_ = { follow(&Exposures::sensor, next),
+ 			     starting_ ? next : follow(&Exposures::shadows, next), next };
+ 	}
+diff --git a/src/ipa/vfe170/exposure_regulator.h b/src/ipa/vfe170/exposure_regulator.h
+index b8990b4..7ac50aa 100644
+--- a/src/ipa/vfe170/exposure_regulator.h
++++ b/src/ipa/vfe170/exposure_regulator.h
+@@ -38,6 +38,8 @@ public:
+ 		double compensation;
+ 		/* It differs from the one of the last frame */
+ 		bool compensationChanged;
++		/* Speed of the regulation, relative to the usual one */
++		double speed = 1.0;
+ 	};
+ 
+ 	enum class Start {
+@@ -68,7 +70,8 @@ private:
+ 
+ 	double enlarged(double error, double dark, double bright) const;
+ 	double start(double target, const std::array<double, 2> &limits);
+-	double converge(double target, double measured, double dark, double bright) const;
++	double converge(double target, double measured, double dark, double bright,
++			double speed) const;
+ 
+ 	double tolerance_ = 1.0;
+ 	double speed_ = 0.5;
+diff --git a/test/vfe170/table.cpp b/test/vfe170/table.cpp
+index 1a1efe9..016256c 100644
+--- a/test/vfe170/table.cpp
++++ b/test/vfe170/table.cpp
+@@ -3,14 +3,18 @@
+  * vfe170 IPA: tables by the scene and values for the IPE
+  */
+ 
++#include <array>
+ #include <cmath>
+ #include <iostream>
++#include <optional>
+ #include <string>
++#include <vector>
+ 
+ #include <libcamera/base/file.h>
+ 
+ #include "libcamera/internal/yaml_parser.h"
+ 
++#include "vfe170/exposure_model.h"
+ #include "vfe170/ipe_values.h"
+ 
+ #include "test.h"
+@@ -94,6 +98,22 @@ protected:
+ 		UseTable<Values> wrong;
+ 		CHECK(!parseTable((*data)["incomplete"], &wrong));
+ 
++		/* Regions at the centre, half way to the edge, on it and in the corner */
++		ExposureModel model;
++		CHECK(!model.init((*data)["window"]) && model.windowMetering());
++		std::vector<ExposureModel::Region> regions(4);
++		const std::array<std::array<double, 3>, 4> samples{ {
++			{ 0.5, 0.5, 100 }, { 0.6, 0.5, 50 }, { 0.5, 0.75, 10 }, { 0.69, 0.74, 200 },
++		} };
++		for (unsigned int i = 0; i < regions.size(); i++) {
++			regions[i].x = samples[i][0];
++			regions[i].y = samples[i][1];
++			regions[i].luma = samples[i][2];
++		}
++		const std::optional<double> luma = model.windowLuma(regions, { 0.3, 0.25, 0.7, 0.75 });
++		CHECK(luma && std::abs(*luma - (100 + 0.9 * 50 + 0.6 * 10) / 2.5) < 1e-6);
++		CHECK(!model.windowLuma(regions, { 0.0, 0.0, 0.1, 0.1 }));
++
+ 		return TestPass;
+ 	}
+ 
+diff --git a/test/vfe170/table.yaml b/test/vfe170/table.yaml
+index 3e873b0..cd242d4 100644
+--- a/test/vfe170/table.yaml
++++ b/test/vfe170/table.yaml
+@@ -18,6 +18,8 @@ table:
+     - size: [ 200, 100 ]
+       regions:
+         - { level: 300 }
++window:
++  window: { share: 0.7, falloff: 0.4, speed: 0.6 }
+ incomplete:
+   regions:
+     - { level: 300 }

@@ -1,0 +1,1394 @@
+From: pocket-debs
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] ipa: libipa: Share the calibration files over the tuning
+Description:
+ mtkisp50 lays the calibration of the single camera module over its tuning
+ file. Move this to libipa and allow for more than one such file, as for
+ the kind of the module and the single one.
+ .
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/src/ipa/libipa/meson.build b/src/ipa/libipa/meson.build
+index 8c20167..40358f6 100644
+--- a/src/ipa/libipa/meson.build
++++ b/src/ipa/libipa/meson.build
+@@ -27,6 +27,7 @@ libipa_headers = files([
+     'module.h',
+     'pwl.h',
+     'quantized.h',
++    'tuning_overlay.h',
+     'v4l2_params.h',
+     'v4l2_stats.h',
+ ])
+@@ -58,6 +59,7 @@ libipa_sources = files([
+     'module.cpp',
+     'pwl.cpp',
+     'quantized.cpp',
++    'tuning_overlay.cpp',
+     'v4l2_params.cpp',
+     'v4l2_stats.cpp',
+ ])
+diff --git a/src/ipa/libipa/tuning_overlay.cpp b/src/ipa/libipa/tuning_overlay.cpp
+new file mode 100644
+index 0000000..e144eca
+--- /dev/null
++++ b/src/ipa/libipa/tuning_overlay.cpp
+@@ -0,0 +1,231 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Calibration of the device over the tuning
++ */
++
++#include "tuning_overlay.h"
++
++#include <algorithm>
++#include <ctype.h>
++#include <errno.h>
++#include <memory>
++#include <string.h>
++#include <sys/stat.h>
++
++#include <libcamera/base/file.h>
++#include <libcamera/base/log.h>
++#include <libcamera/base/utils.h>
++
++#include "libcamera/internal/yaml_parser.h"
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(IPATuningOverlay)
++
++namespace ipa {
++
++namespace {
++
++/* The only version of the file so far */
++constexpr uint32_t kUnitVersion = 1;
++
++std::unique_ptr<ValueNode> copyNode(const ValueNode &node)
++{
++	auto copy = std::make_unique<ValueNode>();
++
++	if (node.isValue()) {
++		copy->set(node.get<std::string>(""));
++	} else if (node.isList()) {
++		for (const ValueNode &child : node.asList())
++			copy->add(copyNode(child));
++	} else if (node.isDictionary()) {
++		for (const auto &[key, child] : node.asDict())
++			copy->add(key, copyNode(child));
++	}
++
++	return copy;
++}
++
++/* The algorithms of the file, or nullptr when the file is not valid */
++const ValueNode *unitAlgorithms(const ValueNode &unit, std::string *error)
++{
++	if (!unit.isDictionary()) {
++		*error = "not a dictionary";
++		return nullptr;
++	}
++
++	std::optional<uint32_t> version = unit["version"].get<uint32_t>();
++	if (!version) {
++		*error = "no version";
++		return nullptr;
++	}
++	if (*version != kUnitVersion) {
++		*error = "unknown version " + unit["version"].get<std::string>("");
++		return nullptr;
++	}
++
++	const ValueNode &algorithms = unit["algorithms"];
++	if (!algorithms.isList()) {
++		*error = "no list of algorithms";
++		return nullptr;
++	}
++
++	for (const ValueNode &algo : algorithms.asList()) {
++		if (!algo.isDictionary() || algo.size() != 1) {
++			*error = "an algorithm entry is not a single dictionary key";
++			return nullptr;
++		}
++
++		const auto &[name, params] = *algo.asDict().begin();
++		if (!params.isDictionary()) {
++			*error = "the parameters of " + name + " are not a dictionary";
++			return nullptr;
++		}
++	}
++
++	return &algorithms;
++}
++
++/*
++ * The parameters of an algorithm with the keys of the file in place of its
++ * own, in the order of the tuning, keys only the file has at the end
++ */
++std::unique_ptr<ValueNode> mergeParams(const ValueNode &params, const ValueNode &unit)
++{
++	auto merged = std::make_unique<ValueNode>();
++
++	for (const auto &[key, value] : params.asDict())
++		merged->add(key, copyNode(unit.contains(key) ? unit[key] : value));
++
++	for (const auto &[key, value] : unit.asDict()) {
++		if (!params.contains(key))
++			merged->add(key, copyNode(value));
++	}
++
++	return merged;
++}
++
++} /* namespace */
++
++/**
++ * \brief The path of the file of a \a layer for the sensor \a sensorModel
++ *
++ * The file is <sensor>-<layer>.yaml in the directory of the IPA \a ipaName below
++ * the state directory of libcamera (var/lib/libcamera/ipa/<ipa>), or in the
++ * directory named by the environment variable LIBCAMERA_<IPA>_<LAYER>_DIR.
++ */
++std::string TuningOverlay::file(const std::string &ipaName, const std::string &sensorModel,
++				const std::string &layer)
++{
++	std::string variable = "LIBCAMERA_" + ipaName + "_" + layer + "_DIR";
++	std::transform(variable.begin(), variable.end(), variable.begin(), ::toupper);
++
++	std::string dir = IPA_STATE_DIR "/" + ipaName;
++	const char *env = utils::secure_getenv(variable.c_str());
++	if (env && *env != '\0')
++		dir = env;
++
++	return dir + "/" + sensorModel + "-" + layer + ".yaml";
++}
++
++/**
++ * \brief Lay the file at \a path over the algorithms of \a tuning
++ *
++ * A missing file leaves the tuning as it is, as does a file that is not
++ * valid as a whole (syntax, version, structure); the camera works with the
++ * tuning alone then. An algorithm the tuning does not have is left out with a
++ * warning, the others are applied.
++ */
++TuningOverlay TuningOverlay::apply(ValueNode &tuning, const std::string &path)
++{
++	TuningOverlay result;
++
++	struct stat st;
++	if (stat(path.c_str(), &st) && errno == ENOENT) {
++		LOG(IPATuningOverlay, Info) << "No calibration " << path;
++		return result;
++	}
++
++	result.status = Status::Invalid;
++
++	File file(path);
++	if (!file.open(File::OpenModeFlag::ReadOnly)) {
++		LOG(IPATuningOverlay, Warning)
++			<< "Calibration " << path << " not readable: "
++			<< strerror(-file.error()) << ", tuning alone";
++		return result;
++	}
++
++	std::unique_ptr<ValueNode> unit = YamlParser::parse(file);
++	if (!unit) {
++		LOG(IPATuningOverlay, Warning)
++			<< "Calibration " << path << " not valid YAML, tuning alone";
++		return result;
++	}
++
++	std::string error;
++	const ValueNode *unitAlgos = unitAlgorithms(*unit, &error);
++	ValueNode *algorithms = tuning.at("algorithms");
++	if (!unitAlgos || !algorithms || !algorithms->isList()) {
++		LOG(IPATuningOverlay, Warning)
++			<< "Calibration " << path << " not used: "
++			<< (unitAlgos ? "tuning without a list of algorithms" : error)
++			<< ", tuning alone";
++		return result;
++	}
++
++	result.status = Status::Applied;
++
++	std::string applied;
++	for (const ValueNode &unitAlgo : unitAlgos->asList()) {
++		const auto &[name, unitParams] = *unitAlgo.asDict().begin();
++		bool found = false;
++
++		for (std::size_t i = 0; i < algorithms->size(); i++) {
++			ValueNode *entry = algorithms->at(i);
++			if (!entry->isDictionary() || !entry->contains(name))
++				continue;
++
++			const ValueNode &params = (*entry)[name];
++			if (!params.isDictionary() && !params.isEmpty() &&
++			    !(params.isValue() && params.get<std::string>("").empty())) {
++				LOG(IPATuningOverlay, Warning)
++					<< "Parameters of " << name
++					<< " in the tuning are not a dictionary, calibration left out";
++				found = true;
++				continue;
++			}
++
++			std::unique_ptr<ValueNode> merged = mergeParams(params, unitParams);
++			const std::string key{ name };
++			entry->erase(key);
++			entry->add(key, std::move(merged));
++			found = true;
++		}
++
++		if (!found) {
++			LOG(IPATuningOverlay, Warning)
++				<< "Calibration " << path << ": algorithm " << name
++				<< " not in the tuning, left out";
++			result.unknown.push_back(name);
++			continue;
++		}
++
++		std::string keys;
++		for (const auto &[key, value] : unitParams.asDict()) {
++			result.keys.push_back(name + "." + key);
++			keys += (keys.empty() ? "" : ", ") + key;
++		}
++		applied += (applied.empty() ? "" : ", ") + name + " (" + keys + ")";
++	}
++
++	LOG(IPATuningOverlay, Info)
++		<< "Calibration " << path << ": "
++		<< (applied.empty() ? "nothing applied" : applied);
++
++	return result;
++}
++
++} /* namespace ipa */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/libipa/tuning_overlay.h b/src/ipa/libipa/tuning_overlay.h
+new file mode 100644
+index 0000000..8498f9c
+--- /dev/null
++++ b/src/ipa/libipa/tuning_overlay.h
+@@ -0,0 +1,52 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Calibration of the device over the tuning
++ */
++
++#pragma once
++
++#include <string>
++#include <vector>
++
++#include "libcamera/internal/value_node.h"
++
++namespace libcamera {
++
++namespace ipa {
++
++/*
++ * The tuning file holds the values of a reference module. Files per sensor
++ * written on the device, outside the tuning directories, hold the values
++ * calibrated for the kind of camera module ("model") or for the single module
++ * ("unit"):
++ *
++ *   version: 1
++ *   algorithms:
++ *     - Awb:
++ *         colourGains: ...
++ *
++ * Each key of an algorithm there replaces the key of the same name at the top
++ * level of that algorithm in the tuning; other keys and algorithms stay. An
++ * algorithm the tuning does not have is not added.
++ */
++struct TuningOverlay {
++	enum class Status {
++		Missing,
++		Invalid,
++		Applied,
++	};
++
++	Status status = Status::Missing;
++	/* "Algorithm.key" for every key taken from the file */
++	std::vector<std::string> keys;
++	/* Algorithms of the file the tuning does not have */
++	std::vector<std::string> unknown;
++
++	static std::string file(const std::string &ipaName, const std::string &sensorModel,
++				const std::string &layer = "unit");
++	static TuningOverlay apply(ValueNode &tuning, const std::string &path);
++};
++
++} /* namespace ipa */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/mtkisp50/meson.build b/src/ipa/mtkisp50/meson.build
+index c049a01..aeee716 100644
+--- a/src/ipa/mtkisp50/meson.build
++++ b/src/ipa/mtkisp50/meson.build
+@@ -14,7 +14,6 @@ mtkisp50_ipa_sources = files([
+     'mtkisp50.cpp',
+     'statistics.cpp',
+     'temporal_nr.cpp',
+-    'unit_tuning.cpp',
+ ])
+ 
+ mtkisp50_ipa_sources += mtkisp50_ipa_algorithms
+diff --git a/src/ipa/mtkisp50/mtkisp50.cpp b/src/ipa/mtkisp50/mtkisp50.cpp
+index 8a31e0b..1e13a37 100644
+--- a/src/ipa/mtkisp50/mtkisp50.cpp
++++ b/src/ipa/mtkisp50/mtkisp50.cpp
+@@ -38,11 +38,11 @@
+ 
+ #include "algorithms/adjust.h"
+ #include "libipa/camera_sensor_helper.h"
++#include "libipa/tuning_overlay.h"
+ 
+ #include "dip_params.h"
+ #include "module.h"
+ #include "statistics.h"
+-#include "unit_tuning.h"
+ 
+ namespace libcamera {
+ 
+@@ -200,10 +200,11 @@ int IPAMtkIsp50::init(const IPASettings &settings,
+ 	 * The calibration of the single camera module over the reference
+ 	 * values; values of it the algorithms refuse leave the tuning alone.
+ 	 */
+-	const UnitTuning unit = UnitTuning::apply(*data, UnitTuning::file(settings.sensorModel));
++	const TuningOverlay unit =
++		TuningOverlay::apply(*data, TuningOverlay::file("mtkisp50", settings.sensorModel));
+ 
+ 	int ret = createAlgorithms(context_, (*data)["algorithms"]);
+-	if (ret && unit.status == UnitTuning::Status::Applied) {
++	if (ret && unit.status == TuningOverlay::Status::Applied) {
+ 		LOG(IPAMtkIsp50, Warning)
+ 			<< "Algorithms refuse the unit calibration, tuning alone";
+ 		file.seek(0);
+diff --git a/src/ipa/mtkisp50/unit_tuning.cpp b/src/ipa/mtkisp50/unit_tuning.cpp
+deleted file mode 100644
+index 2ecd683..0000000
+--- a/src/ipa/mtkisp50/unit_tuning.cpp
++++ /dev/null
+@@ -1,226 +0,0 @@
+-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+-/*
+- * Calibration of the single camera module over the tuning
+- */
+-
+-#include "unit_tuning.h"
+-
+-#include <errno.h>
+-#include <memory>
+-#include <string.h>
+-#include <sys/stat.h>
+-
+-#include <libcamera/base/file.h>
+-#include <libcamera/base/log.h>
+-#include <libcamera/base/utils.h>
+-
+-#include "libcamera/internal/yaml_parser.h"
+-
+-namespace libcamera {
+-
+-LOG_DEFINE_CATEGORY(IPAMtkIsp50Unit)
+-
+-namespace ipa::mtkisp50 {
+-
+-namespace {
+-
+-/* The only version of the file so far */
+-constexpr uint32_t kUnitVersion = 1;
+-
+-std::unique_ptr<ValueNode> copyNode(const ValueNode &node)
+-{
+-	auto copy = std::make_unique<ValueNode>();
+-
+-	if (node.isValue()) {
+-		copy->set(node.get<std::string>(""));
+-	} else if (node.isList()) {
+-		for (const ValueNode &child : node.asList())
+-			copy->add(copyNode(child));
+-	} else if (node.isDictionary()) {
+-		for (const auto &[key, child] : node.asDict())
+-			copy->add(key, copyNode(child));
+-	}
+-
+-	return copy;
+-}
+-
+-/* The algorithms of the file, or nullptr when the file is not valid */
+-const ValueNode *unitAlgorithms(const ValueNode &unit, std::string *error)
+-{
+-	if (!unit.isDictionary()) {
+-		*error = "not a dictionary";
+-		return nullptr;
+-	}
+-
+-	std::optional<uint32_t> version = unit["version"].get<uint32_t>();
+-	if (!version) {
+-		*error = "no version";
+-		return nullptr;
+-	}
+-	if (*version != kUnitVersion) {
+-		*error = "unknown version " + unit["version"].get<std::string>("");
+-		return nullptr;
+-	}
+-
+-	const ValueNode &algorithms = unit["algorithms"];
+-	if (!algorithms.isList()) {
+-		*error = "no list of algorithms";
+-		return nullptr;
+-	}
+-
+-	for (const ValueNode &algo : algorithms.asList()) {
+-		if (!algo.isDictionary() || algo.size() != 1) {
+-			*error = "an algorithm entry is not a single dictionary key";
+-			return nullptr;
+-		}
+-
+-		const auto &[name, params] = *algo.asDict().begin();
+-		if (!params.isDictionary()) {
+-			*error = "the parameters of " + name + " are not a dictionary";
+-			return nullptr;
+-		}
+-	}
+-
+-	return &algorithms;
+-}
+-
+-/*
+- * The parameters of an algorithm with the keys of the file in place of its
+- * own, in the order of the tuning, keys only the file has at the end
+- */
+-std::unique_ptr<ValueNode> mergeParams(const ValueNode &params, const ValueNode &unit)
+-{
+-	auto merged = std::make_unique<ValueNode>();
+-
+-	for (const auto &[key, value] : params.asDict())
+-		merged->add(key, copyNode(unit.contains(key) ? unit[key] : value));
+-
+-	for (const auto &[key, value] : unit.asDict()) {
+-		if (!params.contains(key))
+-			merged->add(key, copyNode(value));
+-	}
+-
+-	return merged;
+-}
+-
+-} /* namespace */
+-
+-/**
+- * \brief The path of the file of the camera module with sensor \a sensorModel
+- *
+- * The file is <sensor>-unit.yaml in the directory of the IPA below the state
+- * directory of libcamera (var/lib/libcamera/ipa/mtkisp50), or in the directory
+- * named by the environment variable LIBCAMERA_MTKISP50_UNIT_DIR.
+- */
+-std::string UnitTuning::file(const std::string &sensorModel)
+-{
+-	std::string dir = IPA_STATE_DIR "/mtkisp50";
+-
+-	const char *env = utils::secure_getenv("LIBCAMERA_MTKISP50_UNIT_DIR");
+-	if (env && *env != '\0')
+-		dir = env;
+-
+-	return dir + "/" + sensorModel + "-unit.yaml";
+-}
+-
+-/**
+- * \brief Lay the file at \a path over the algorithms of \a tuning
+- *
+- * A missing file leaves the tuning as it is, as does a file that is not
+- * valid as a whole (syntax, version, structure); the camera works with the
+- * tuning alone then. An algorithm the tuning does not have is left out with a
+- * warning, the others are applied.
+- */
+-UnitTuning UnitTuning::apply(ValueNode &tuning, const std::string &path)
+-{
+-	UnitTuning result;
+-
+-	struct stat st;
+-	if (stat(path.c_str(), &st) && errno == ENOENT) {
+-		LOG(IPAMtkIsp50Unit, Info) << "No unit calibration " << path;
+-		return result;
+-	}
+-
+-	result.status = Status::Invalid;
+-
+-	File file(path);
+-	if (!file.open(File::OpenModeFlag::ReadOnly)) {
+-		LOG(IPAMtkIsp50Unit, Warning)
+-			<< "Unit calibration " << path << " not readable: "
+-			<< strerror(-file.error()) << ", tuning alone";
+-		return result;
+-	}
+-
+-	std::unique_ptr<ValueNode> unit = YamlParser::parse(file);
+-	if (!unit) {
+-		LOG(IPAMtkIsp50Unit, Warning)
+-			<< "Unit calibration " << path << " not valid YAML, tuning alone";
+-		return result;
+-	}
+-
+-	std::string error;
+-	const ValueNode *unitAlgos = unitAlgorithms(*unit, &error);
+-	ValueNode *algorithms = tuning.at("algorithms");
+-	if (!unitAlgos || !algorithms || !algorithms->isList()) {
+-		LOG(IPAMtkIsp50Unit, Warning)
+-			<< "Unit calibration " << path << " not used: "
+-			<< (unitAlgos ? "tuning without a list of algorithms" : error)
+-			<< ", tuning alone";
+-		return result;
+-	}
+-
+-	result.status = Status::Applied;
+-
+-	std::string applied;
+-	for (const ValueNode &unitAlgo : unitAlgos->asList()) {
+-		const auto &[name, unitParams] = *unitAlgo.asDict().begin();
+-		bool found = false;
+-
+-		for (std::size_t i = 0; i < algorithms->size(); i++) {
+-			ValueNode *entry = algorithms->at(i);
+-			if (!entry->isDictionary() || !entry->contains(name))
+-				continue;
+-
+-			const ValueNode &params = (*entry)[name];
+-			if (!params.isDictionary() && !params.isEmpty() &&
+-			    !(params.isValue() && params.get<std::string>("").empty())) {
+-				LOG(IPAMtkIsp50Unit, Warning)
+-					<< "Parameters of " << name
+-					<< " in the tuning are not a dictionary, unit calibration left out";
+-				found = true;
+-				continue;
+-			}
+-
+-			std::unique_ptr<ValueNode> merged = mergeParams(params, unitParams);
+-			const std::string key{ name };
+-			entry->erase(key);
+-			entry->add(key, std::move(merged));
+-			found = true;
+-		}
+-
+-		if (!found) {
+-			LOG(IPAMtkIsp50Unit, Warning)
+-				<< "Unit calibration " << path << ": algorithm " << name
+-				<< " not in the tuning, left out";
+-			result.unknown.push_back(name);
+-			continue;
+-		}
+-
+-		std::string keys;
+-		for (const auto &[key, value] : unitParams.asDict()) {
+-			result.keys.push_back(name + "." + key);
+-			keys += (keys.empty() ? "" : ", ") + key;
+-		}
+-		applied += (applied.empty() ? "" : ", ") + name + " (" + keys + ")";
+-	}
+-
+-	LOG(IPAMtkIsp50Unit, Info)
+-		<< "Unit calibration " << path << ": "
+-		<< (applied.empty() ? "nothing applied" : applied);
+-
+-	return result;
+-}
+-
+-} /* namespace ipa::mtkisp50 */
+-
+-} /* namespace libcamera */
+diff --git a/src/ipa/mtkisp50/unit_tuning.h b/src/ipa/mtkisp50/unit_tuning.h
+deleted file mode 100644
+index 76300e4..0000000
+--- a/src/ipa/mtkisp50/unit_tuning.h
++++ /dev/null
+@@ -1,50 +0,0 @@
+-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+-/*
+- * Calibration of the single camera module over the tuning
+- */
+-
+-#pragma once
+-
+-#include <string>
+-#include <vector>
+-
+-#include "libcamera/internal/value_node.h"
+-
+-namespace libcamera {
+-
+-namespace ipa::mtkisp50 {
+-
+-/*
+- * The tuning file holds the values of a reference module. A file per camera
+- * module next to it (written on the device, outside the tuning directories)
+- * holds the values calibrated for the single module:
+- *
+- *   version: 1
+- *   algorithms:
+- *     - Awb:
+- *         colourGains: ...
+- *
+- * Each key of an algorithm there replaces the key of the same name at the top
+- * level of that algorithm in the tuning; other keys and algorithms stay. An
+- * algorithm the tuning does not have is not added.
+- */
+-struct UnitTuning {
+-	enum class Status {
+-		Missing,
+-		Invalid,
+-		Applied,
+-	};
+-
+-	Status status = Status::Missing;
+-	/* "Algorithm.key" for every key taken from the file */
+-	std::vector<std::string> keys;
+-	/* Algorithms of the file the tuning does not have */
+-	std::vector<std::string> unknown;
+-
+-	static std::string file(const std::string &sensorModel);
+-	static UnitTuning apply(ValueNode &tuning, const std::string &path);
+-};
+-
+-} /* namespace ipa::mtkisp50 */
+-
+-} /* namespace libcamera */
+diff --git a/test/ipa/libipa/meson.build b/test/ipa/libipa/meson.build
+index c3e2558..8e032d9 100644
+--- a/test/ipa/libipa/meson.build
++++ b/test/ipa/libipa/meson.build
+@@ -6,6 +6,7 @@ libipa_test = [
+     {'name': 'interpolator', 'sources': ['interpolator.cpp']},
+     {'name': 'pwl', 'sources': ['pwl.cpp'] },
+     {'name': 'quantized', 'sources': ['quantized.cpp']},
++    {'name': 'tuning_overlay', 'sources': ['tuning_overlay.cpp']},
+ ]
+ 
+ foreach test : libipa_test
+diff --git a/test/ipa/libipa/tuning_overlay.cpp b/test/ipa/libipa/tuning_overlay.cpp
+new file mode 100644
+index 0000000..5ccd417
+--- /dev/null
++++ b/test/ipa/libipa/tuning_overlay.cpp
+@@ -0,0 +1,325 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * The calibration of the device over the tuning:
++ * single keys replaced, missing, broken and unknown files, algorithms the
++ * tuning does not have
++ */
++
++#include <cstring>
++#include <fstream>
++#include <iostream>
++#include <memory>
++#include <stdlib.h>
++#include <string>
++#include <unistd.h>
++#include <vector>
++
++#include <libcamera/base/file.h>
++#include <libcamera/base/memfd.h>
++
++#include "libcamera/internal/yaml_parser.h"
++
++#include "tuning_overlay.h"
++
++#include "test.h"
++
++using namespace libcamera;
++using namespace libcamera::ipa;
++
++namespace {
++
++/* Round values of our own, no values of a device */
++const char *kTuning = R"(
++version: 1
++algorithms:
++  - BlackLevel:
++  - Awb:
++      colourGains: [1.0, 1.0]
++      sensitivity: [1.0, 1.0, 1.0]
++      speed: 0.5
++  - LensShadingCorrection:
++      grid: [4, 4]
++      sets:
++        - ct: 3000
++          r: [1, 2, 3, 4]
++  - Ccm:
++      ccms:
++        - ct: 5000
++          ccm: [1, 0, 0, 0, 1, 0, 0, 0, 1]
++)";
++
++const char *kUnit = R"(
++version: 1
++source: 0123456789abcdef
++algorithms:
++  - Awb:
++      colourGains: [2.0, 1.5]
++      offset: 7
++  - LensShadingCorrection:
++      sets:
++        - ct: 4000
++          r: [5, 6, 7, 8]
++)";
++
++/* Broken files, each of them leaves the tuning as it is */
++const std::vector<std::pair<const char *, const char *>> kBroken = {
++	{ "syntax", "version: 1\nalgorithms: [ { Awb: { colourGains: [2.0, 1.5 } } ]\n" },
++	{ "empty", "" },
++	{ "list", "- version: 1\n" },
++	{ "no version", "algorithms:\n  - Awb:\n      colourGains: [2.0, 1.5]\n" },
++	{ "version 2", "version: 2\nalgorithms:\n  - Awb:\n      colourGains: [2.0, 1.5]\n" },
++	{ "version text", "version: one\nalgorithms:\n  - Awb:\n      colourGains: [2.0, 1.5]\n" },
++	{ "no algorithms", "version: 1\n" },
++	{ "algorithms no list", "version: 1\nalgorithms:\n  Awb:\n    colourGains: [2.0, 1.5]\n" },
++	{ "two keys", "version: 1\nalgorithms:\n  - Awb: { colourGains: [2.0, 1.5] }\n    Ccm: { ccms: [] }\n" },
++	{ "params no dictionary", "version: 1\nalgorithms:\n  - Awb: [2.0, 1.5]\n" },
++	/* A valid first algorithm does not get through with a broken second one */
++	{ "second broken", "version: 1\nalgorithms:\n  - Awb: { colourGains: [2.0, 1.5] }\n  - Ccm: 3\n" },
++};
++
++/* The tree as text, to compare whole tunings */
++void dump(const ValueNode &node, std::string &out)
++{
++	if (node.isValue()) {
++		out += "'" + node.get<std::string>("") + "'";
++	} else if (node.isList()) {
++		out += "[";
++		for (const ValueNode &child : node.asList()) {
++			dump(child, out);
++			out += ",";
++		}
++		out += "]";
++	} else if (node.isDictionary()) {
++		out += "{";
++		for (const auto &[key, child] : node.asDict()) {
++			out += key + ":";
++			dump(child, out);
++			out += ",";
++		}
++		out += "}";
++	} else {
++		out += "~";
++	}
++}
++
++std::string dump(const ValueNode &node)
++{
++	std::string out;
++	dump(node, out);
++	return out;
++}
++
++const ValueNode &algorithm(const ValueNode &tuning, const std::string &name)
++{
++	static const ValueNode empty;
++
++	for (const ValueNode &algo : tuning["algorithms"].asList()) {
++		if (algo.contains(name))
++			return algo[name];
++	}
++	return empty;
++}
++
++} /* namespace */
++
++class TuningOverlayTest : public Test
++{
++protected:
++	int init() override
++	{
++		char dir[] = "/tmp/libcamera.mtkisp50.XXXXXX";
++		if (!mkdtemp(dir))
++			return TestFail;
++		dir_ = dir;
++		tuning_ = parse(kTuning);
++		return tuning_ ? TestPass : TestFail;
++	}
++
++	int run() override
++	{
++		if (testFile() != TestPass || testApply() != TestPass ||
++		    testMissing() != TestPass || testBroken() != TestPass ||
++		    testUnknown() != TestPass)
++			return TestFail;
++		return TestPass;
++	}
++
++	void cleanup() override
++	{
++		unlink(path().c_str());
++		rmdir(dir_.c_str());
++	}
++
++private:
++	std::unique_ptr<ValueNode> parse(const char *text)
++	{
++		UniqueFD fd = MemFd::create("mtkisp50-unit-tuning", 0);
++		if (!fd.isValid() || write(fd.get(), text, strlen(text)) < 0)
++			return nullptr;
++		File file("/proc/self/fd/" + std::to_string(fd.get()));
++		if (!file.open(File::OpenModeFlag::ReadOnly))
++			return nullptr;
++		return YamlParser::parse(file);
++	}
++
++	std::string path() const
++	{
++		return dir_ + "/sensor-unit.yaml";
++	}
++
++	bool writeUnit(const char *text)
++	{
++		std::ofstream out(path(), std::ios::trunc);
++		out << text;
++		return out.good();
++	}
++
++	int testFile()
++	{
++		setenv("LIBCAMERA_MTKISP50_UNIT_DIR", dir_.c_str(), 1);
++		if (TuningOverlay::file("mtkisp50", "sensor") != path())
++			return fail("directory of the environment not used: " +
++				    TuningOverlay::file("mtkisp50", "sensor"));
++
++		unsetenv("LIBCAMERA_MTKISP50_UNIT_DIR");
++		const std::string def = TuningOverlay::file("mtkisp50", "sensor");
++		if (def.find("/libcamera/ipa/mtkisp50/sensor-unit.yaml") == std::string::npos)
++			return fail("default path " + def);
++
++		return TestPass;
++	}
++
++	int testApply()
++	{
++		std::unique_ptr<ValueNode> tuning = parse(kTuning);
++		if (!tuning || !writeUnit(kUnit))
++			return fail("test data");
++
++		TuningOverlay r = TuningOverlay::apply(*tuning, path());
++		if (r.status != TuningOverlay::Status::Applied || !r.unknown.empty())
++			return fail("valid file not applied");
++
++		const std::vector<std::string> keys = {
++			"Awb.colourGains", "Awb.offset", "LensShadingCorrection.sets",
++		};
++		if (r.keys != keys)
++			return fail("wrong list of keys");
++
++		/* Replaced keys */
++		const ValueNode &awb = algorithm(*tuning, "Awb");
++		if (awb["colourGains"].get<std::vector<double>>() != std::vector<double>{ 2.0, 1.5 })
++			return fail("colourGains not replaced");
++		const ValueNode &lsc = algorithm(*tuning, "LensShadingCorrection");
++		if (lsc["sets"].size() != 1 || lsc["sets"][0]["ct"].get<int>(0) != 4000 ||
++		    lsc["sets"][0]["r"].get<std::vector<int>>() != std::vector<int>{ 5, 6, 7, 8 })
++			return fail("sets not replaced as a whole");
++
++		/* A key only the file has */
++		if (awb["offset"].get<int>(0) != 7)
++			return fail("key of the file missing");
++
++		/* Keys and algorithms the file does not name */
++		if (awb["sensitivity"].get<std::vector<double>>() != std::vector<double>{ 1.0, 1.0, 1.0 } ||
++		    awb["speed"].get<double>(0.0) != 0.5 ||
++		    lsc["grid"].get<std::vector<int>>() != std::vector<int>{ 4, 4 })
++			return fail("key the file does not name changed");
++		if (dump(algorithm(*tuning, "Ccm")) != dump(algorithm(*tuning_, "Ccm")) ||
++		    dump(algorithm(*tuning, "BlackLevel")) != dump(algorithm(*tuning_, "BlackLevel")))
++			return fail("algorithm the file does not name changed");
++
++		/* Order of the algorithms and of the keys kept, one key per entry */
++		const char *order[] = { "BlackLevel", "Awb", "LensShadingCorrection", "Ccm" };
++		const ValueNode &algorithms = (*tuning)["algorithms"];
++		if (algorithms.size() != 4)
++			return fail("number of algorithms changed");
++		for (unsigned int i = 0; i < 4; i++) {
++			if (algorithms[i].size() != 1 || !algorithms[i].contains(order[i]))
++				return fail("order of the algorithms changed");
++		}
++		std::string awbKeys;
++		for (const auto &[key, value] : awb.asDict())
++			awbKeys += key + " ";
++		if (awbKeys != "colourGains sensitivity speed offset ")
++			return fail("order of the keys: " + awbKeys);
++
++		/* The same file once more gives the same tuning */
++		const std::string once = dump(*tuning);
++		TuningOverlay::apply(*tuning, path());
++		if (dump(*tuning) != once)
++			return fail("second application differs");
++
++		return TestPass;
++	}
++
++	int testMissing()
++	{
++		std::unique_ptr<ValueNode> tuning = parse(kTuning);
++		unlink(path().c_str());
++
++		TuningOverlay r = TuningOverlay::apply(*tuning, path());
++		if (r.status != TuningOverlay::Status::Missing || dump(*tuning) != dump(*tuning_))
++			return fail("missing file changed the tuning");
++
++		return TestPass;
++	}
++
++	int testBroken()
++	{
++		for (const auto &[what, text] : kBroken) {
++			std::unique_ptr<ValueNode> tuning = parse(kTuning);
++			if (!tuning || !writeUnit(text))
++				return fail("test data");
++
++			TuningOverlay r = TuningOverlay::apply(*tuning, path());
++			if (r.status != TuningOverlay::Status::Invalid)
++				return fail(std::string("broken file accepted: ") + what);
++			if (dump(*tuning) != dump(*tuning_))
++				return fail(std::string("broken file changed the tuning: ") + what);
++		}
++
++		/* A directory in place of the file */
++		std::unique_ptr<ValueNode> tuning = parse(kTuning);
++		TuningOverlay r = TuningOverlay::apply(*tuning, dir_);
++		if (r.status != TuningOverlay::Status::Invalid || dump(*tuning) != dump(*tuning_))
++			return fail("directory accepted");
++
++		return TestPass;
++	}
++
++	int testUnknown()
++	{
++		std::unique_ptr<ValueNode> tuning = parse(kTuning);
++		if (!tuning || !writeUnit("version: 1\n"
++					  "algorithms:\n"
++					  "  - Foo:\n"
++					  "      bar: 3\n"
++					  "  - Awb:\n"
++					  "      speed: 0.25\n"))
++			return fail("test data");
++
++		TuningOverlay r = TuningOverlay::apply(*tuning, path());
++		if (r.status != TuningOverlay::Status::Applied ||
++		    r.unknown != std::vector<std::string>{ "Foo" } ||
++		    r.keys != std::vector<std::string>{ "Awb.speed" })
++			return fail("unknown algorithm not left out");
++
++		if ((*tuning)["algorithms"].size() != 4 || algorithm(*tuning, "Foo"))
++			return fail("unknown algorithm added");
++		if (algorithm(*tuning, "Awb")["speed"].get<double>(0.0) != 0.25)
++			return fail("known algorithm next to an unknown one not applied");
++
++		return TestPass;
++	}
++
++	int fail(const std::string &what)
++	{
++		std::cerr << what << std::endl;
++		return TestFail;
++	}
++
++	std::string dir_;
++	/* The tuning as read, to compare */
++	std::unique_ptr<ValueNode> tuning_;
++};
++
++TEST_REGISTER(TuningOverlayTest)
+diff --git a/test/mtkisp50/awb.cpp b/test/mtkisp50/awb.cpp
+index 91737a9..147f244 100644
+--- a/test/mtkisp50/awb.cpp
++++ b/test/mtkisp50/awb.cpp
+@@ -24,7 +24,8 @@
+ #include "mtkisp50/algorithms/ccm.h"
+ #include "mtkisp50/awb_preference.h"
+ #include "mtkisp50/ipa_context.h"
+-#include "mtkisp50/unit_tuning.h"
++
++#include <libipa/tuning_overlay.h>
+ 
+ #include "test.h"
+ 
+@@ -524,15 +525,15 @@ protected:
+ 			if (file.open(File::OpenModeFlag::ReadOnly))
+ 				tuning = YamlParser::parse(file);
+ 		}
+-		const UnitTuning r = tuning ? UnitTuning::apply(*tuning, path)
+-					    : UnitTuning{};
++		const ipa::TuningOverlay r = tuning ? ipa::TuningOverlay::apply(*tuning, path)
++					    : ipa::TuningOverlay{};
+ 		unlink(path.c_str());
+ 		rmdir(dir);
+ 		if (!tuning)
+ 			return fail("module tuning");
+ 
+ 		const std::vector<std::string> keys = { "Awb.colourGains", "Awb.sensitivity" };
+-		if (r.status != UnitTuning::Status::Applied || r.keys != keys)
++		if (r.status != ipa::TuningOverlay::Status::Applied || r.keys != keys)
+ 			return fail("calibration of the module not applied");
+ 
+ 		const ValueNode &awbNode = algorithm(*tuning, "Awb");
+diff --git a/test/mtkisp50/meson.build b/test/mtkisp50/meson.build
+index 2425dca..241ab6f 100644
+--- a/test/mtkisp50/meson.build
++++ b/test/mtkisp50/meson.build
+@@ -88,7 +88,6 @@ mtkisp50_tests += {
+         '../../src/ipa/mtkisp50/awb_curve.cpp',
+         '../../src/ipa/mtkisp50/awb_preference.cpp',
+         '../../src/ipa/mtkisp50/ipa_context.cpp',
+-        '../../src/ipa/mtkisp50/unit_tuning.cpp',
+     ],
+     'ipa': true,
+ }
+@@ -140,16 +139,6 @@ mtkisp50_tests += {
+     'ipa': true,
+ }
+ 
+-# The calibration of the camera module over the tuning
+-mtkisp50_tests += {
+-    'name': 'mtkisp50-unit-tuning',
+-    'sources': [
+-        'unit_tuning.cpp',
+-        '../../src/ipa/mtkisp50/unit_tuning.cpp',
+-    ],
+-    'ipa': true,
+-}
+-
+ foreach test : mtkisp50_tests
+     exe = executable(test['name'], test['sources'],
+                      dependencies : test.get('ipa', false)
+diff --git a/test/mtkisp50/unit_tuning.cpp b/test/mtkisp50/unit_tuning.cpp
+deleted file mode 100644
+index 79a8e48..0000000
+--- a/test/mtkisp50/unit_tuning.cpp
++++ /dev/null
+@@ -1,325 +0,0 @@
+-/* SPDX-License-Identifier: GPL-2.0-or-later */
+-/*
+- * The calibration of the single camera module over the tuning of mtkisp50:
+- * single keys replaced, missing, broken and unknown files, algorithms the
+- * tuning does not have
+- */
+-
+-#include <cstring>
+-#include <fstream>
+-#include <iostream>
+-#include <memory>
+-#include <stdlib.h>
+-#include <string>
+-#include <unistd.h>
+-#include <vector>
+-
+-#include <libcamera/base/file.h>
+-#include <libcamera/base/memfd.h>
+-
+-#include "libcamera/internal/yaml_parser.h"
+-
+-#include "unit_tuning.h"
+-
+-#include "test.h"
+-
+-using namespace libcamera;
+-using namespace libcamera::ipa::mtkisp50;
+-
+-namespace {
+-
+-/* Round values of our own, no values of a device */
+-const char *kTuning = R"(
+-version: 1
+-algorithms:
+-  - BlackLevel:
+-  - Awb:
+-      colourGains: [1.0, 1.0]
+-      sensitivity: [1.0, 1.0, 1.0]
+-      speed: 0.5
+-  - LensShadingCorrection:
+-      grid: [4, 4]
+-      sets:
+-        - ct: 3000
+-          r: [1, 2, 3, 4]
+-  - Ccm:
+-      ccms:
+-        - ct: 5000
+-          ccm: [1, 0, 0, 0, 1, 0, 0, 0, 1]
+-)";
+-
+-const char *kUnit = R"(
+-version: 1
+-source: 0123456789abcdef
+-algorithms:
+-  - Awb:
+-      colourGains: [2.0, 1.5]
+-      offset: 7
+-  - LensShadingCorrection:
+-      sets:
+-        - ct: 4000
+-          r: [5, 6, 7, 8]
+-)";
+-
+-/* Broken files, each of them leaves the tuning as it is */
+-const std::vector<std::pair<const char *, const char *>> kBroken = {
+-	{ "syntax", "version: 1\nalgorithms: [ { Awb: { colourGains: [2.0, 1.5 } } ]\n" },
+-	{ "empty", "" },
+-	{ "list", "- version: 1\n" },
+-	{ "no version", "algorithms:\n  - Awb:\n      colourGains: [2.0, 1.5]\n" },
+-	{ "version 2", "version: 2\nalgorithms:\n  - Awb:\n      colourGains: [2.0, 1.5]\n" },
+-	{ "version text", "version: one\nalgorithms:\n  - Awb:\n      colourGains: [2.0, 1.5]\n" },
+-	{ "no algorithms", "version: 1\n" },
+-	{ "algorithms no list", "version: 1\nalgorithms:\n  Awb:\n    colourGains: [2.0, 1.5]\n" },
+-	{ "two keys", "version: 1\nalgorithms:\n  - Awb: { colourGains: [2.0, 1.5] }\n    Ccm: { ccms: [] }\n" },
+-	{ "params no dictionary", "version: 1\nalgorithms:\n  - Awb: [2.0, 1.5]\n" },
+-	/* A valid first algorithm does not get through with a broken second one */
+-	{ "second broken", "version: 1\nalgorithms:\n  - Awb: { colourGains: [2.0, 1.5] }\n  - Ccm: 3\n" },
+-};
+-
+-/* The tree as text, to compare whole tunings */
+-void dump(const ValueNode &node, std::string &out)
+-{
+-	if (node.isValue()) {
+-		out += "'" + node.get<std::string>("") + "'";
+-	} else if (node.isList()) {
+-		out += "[";
+-		for (const ValueNode &child : node.asList()) {
+-			dump(child, out);
+-			out += ",";
+-		}
+-		out += "]";
+-	} else if (node.isDictionary()) {
+-		out += "{";
+-		for (const auto &[key, child] : node.asDict()) {
+-			out += key + ":";
+-			dump(child, out);
+-			out += ",";
+-		}
+-		out += "}";
+-	} else {
+-		out += "~";
+-	}
+-}
+-
+-std::string dump(const ValueNode &node)
+-{
+-	std::string out;
+-	dump(node, out);
+-	return out;
+-}
+-
+-const ValueNode &algorithm(const ValueNode &tuning, const std::string &name)
+-{
+-	static const ValueNode empty;
+-
+-	for (const ValueNode &algo : tuning["algorithms"].asList()) {
+-		if (algo.contains(name))
+-			return algo[name];
+-	}
+-	return empty;
+-}
+-
+-} /* namespace */
+-
+-class MtkIsp50UnitTuningTest : public Test
+-{
+-protected:
+-	int init() override
+-	{
+-		char dir[] = "/tmp/libcamera.mtkisp50.XXXXXX";
+-		if (!mkdtemp(dir))
+-			return TestFail;
+-		dir_ = dir;
+-		tuning_ = parse(kTuning);
+-		return tuning_ ? TestPass : TestFail;
+-	}
+-
+-	int run() override
+-	{
+-		if (testFile() != TestPass || testApply() != TestPass ||
+-		    testMissing() != TestPass || testBroken() != TestPass ||
+-		    testUnknown() != TestPass)
+-			return TestFail;
+-		return TestPass;
+-	}
+-
+-	void cleanup() override
+-	{
+-		unlink(path().c_str());
+-		rmdir(dir_.c_str());
+-	}
+-
+-private:
+-	std::unique_ptr<ValueNode> parse(const char *text)
+-	{
+-		UniqueFD fd = MemFd::create("mtkisp50-unit-tuning", 0);
+-		if (!fd.isValid() || write(fd.get(), text, strlen(text)) < 0)
+-			return nullptr;
+-		File file("/proc/self/fd/" + std::to_string(fd.get()));
+-		if (!file.open(File::OpenModeFlag::ReadOnly))
+-			return nullptr;
+-		return YamlParser::parse(file);
+-	}
+-
+-	std::string path() const
+-	{
+-		return dir_ + "/sensor-unit.yaml";
+-	}
+-
+-	bool writeUnit(const char *text)
+-	{
+-		std::ofstream out(path(), std::ios::trunc);
+-		out << text;
+-		return out.good();
+-	}
+-
+-	int testFile()
+-	{
+-		setenv("LIBCAMERA_MTKISP50_UNIT_DIR", dir_.c_str(), 1);
+-		if (UnitTuning::file("sensor") != path())
+-			return fail("directory of the environment not used: " +
+-				    UnitTuning::file("sensor"));
+-
+-		unsetenv("LIBCAMERA_MTKISP50_UNIT_DIR");
+-		const std::string def = UnitTuning::file("sensor");
+-		if (def.find("/libcamera/ipa/mtkisp50/sensor-unit.yaml") == std::string::npos)
+-			return fail("default path " + def);
+-
+-		return TestPass;
+-	}
+-
+-	int testApply()
+-	{
+-		std::unique_ptr<ValueNode> tuning = parse(kTuning);
+-		if (!tuning || !writeUnit(kUnit))
+-			return fail("test data");
+-
+-		UnitTuning r = UnitTuning::apply(*tuning, path());
+-		if (r.status != UnitTuning::Status::Applied || !r.unknown.empty())
+-			return fail("valid file not applied");
+-
+-		const std::vector<std::string> keys = {
+-			"Awb.colourGains", "Awb.offset", "LensShadingCorrection.sets",
+-		};
+-		if (r.keys != keys)
+-			return fail("wrong list of keys");
+-
+-		/* Replaced keys */
+-		const ValueNode &awb = algorithm(*tuning, "Awb");
+-		if (awb["colourGains"].get<std::vector<double>>() != std::vector<double>{ 2.0, 1.5 })
+-			return fail("colourGains not replaced");
+-		const ValueNode &lsc = algorithm(*tuning, "LensShadingCorrection");
+-		if (lsc["sets"].size() != 1 || lsc["sets"][0]["ct"].get<int>(0) != 4000 ||
+-		    lsc["sets"][0]["r"].get<std::vector<int>>() != std::vector<int>{ 5, 6, 7, 8 })
+-			return fail("sets not replaced as a whole");
+-
+-		/* A key only the file has */
+-		if (awb["offset"].get<int>(0) != 7)
+-			return fail("key of the file missing");
+-
+-		/* Keys and algorithms the file does not name */
+-		if (awb["sensitivity"].get<std::vector<double>>() != std::vector<double>{ 1.0, 1.0, 1.0 } ||
+-		    awb["speed"].get<double>(0.0) != 0.5 ||
+-		    lsc["grid"].get<std::vector<int>>() != std::vector<int>{ 4, 4 })
+-			return fail("key the file does not name changed");
+-		if (dump(algorithm(*tuning, "Ccm")) != dump(algorithm(*tuning_, "Ccm")) ||
+-		    dump(algorithm(*tuning, "BlackLevel")) != dump(algorithm(*tuning_, "BlackLevel")))
+-			return fail("algorithm the file does not name changed");
+-
+-		/* Order of the algorithms and of the keys kept, one key per entry */
+-		const char *order[] = { "BlackLevel", "Awb", "LensShadingCorrection", "Ccm" };
+-		const ValueNode &algorithms = (*tuning)["algorithms"];
+-		if (algorithms.size() != 4)
+-			return fail("number of algorithms changed");
+-		for (unsigned int i = 0; i < 4; i++) {
+-			if (algorithms[i].size() != 1 || !algorithms[i].contains(order[i]))
+-				return fail("order of the algorithms changed");
+-		}
+-		std::string awbKeys;
+-		for (const auto &[key, value] : awb.asDict())
+-			awbKeys += key + " ";
+-		if (awbKeys != "colourGains sensitivity speed offset ")
+-			return fail("order of the keys: " + awbKeys);
+-
+-		/* The same file once more gives the same tuning */
+-		const std::string once = dump(*tuning);
+-		UnitTuning::apply(*tuning, path());
+-		if (dump(*tuning) != once)
+-			return fail("second application differs");
+-
+-		return TestPass;
+-	}
+-
+-	int testMissing()
+-	{
+-		std::unique_ptr<ValueNode> tuning = parse(kTuning);
+-		unlink(path().c_str());
+-
+-		UnitTuning r = UnitTuning::apply(*tuning, path());
+-		if (r.status != UnitTuning::Status::Missing || dump(*tuning) != dump(*tuning_))
+-			return fail("missing file changed the tuning");
+-
+-		return TestPass;
+-	}
+-
+-	int testBroken()
+-	{
+-		for (const auto &[what, text] : kBroken) {
+-			std::unique_ptr<ValueNode> tuning = parse(kTuning);
+-			if (!tuning || !writeUnit(text))
+-				return fail("test data");
+-
+-			UnitTuning r = UnitTuning::apply(*tuning, path());
+-			if (r.status != UnitTuning::Status::Invalid)
+-				return fail(std::string("broken file accepted: ") + what);
+-			if (dump(*tuning) != dump(*tuning_))
+-				return fail(std::string("broken file changed the tuning: ") + what);
+-		}
+-
+-		/* A directory in place of the file */
+-		std::unique_ptr<ValueNode> tuning = parse(kTuning);
+-		UnitTuning r = UnitTuning::apply(*tuning, dir_);
+-		if (r.status != UnitTuning::Status::Invalid || dump(*tuning) != dump(*tuning_))
+-			return fail("directory accepted");
+-
+-		return TestPass;
+-	}
+-
+-	int testUnknown()
+-	{
+-		std::unique_ptr<ValueNode> tuning = parse(kTuning);
+-		if (!tuning || !writeUnit("version: 1\n"
+-					  "algorithms:\n"
+-					  "  - Foo:\n"
+-					  "      bar: 3\n"
+-					  "  - Awb:\n"
+-					  "      speed: 0.25\n"))
+-			return fail("test data");
+-
+-		UnitTuning r = UnitTuning::apply(*tuning, path());
+-		if (r.status != UnitTuning::Status::Applied ||
+-		    r.unknown != std::vector<std::string>{ "Foo" } ||
+-		    r.keys != std::vector<std::string>{ "Awb.speed" })
+-			return fail("unknown algorithm not left out");
+-
+-		if ((*tuning)["algorithms"].size() != 4 || algorithm(*tuning, "Foo"))
+-			return fail("unknown algorithm added");
+-		if (algorithm(*tuning, "Awb")["speed"].get<double>(0.0) != 0.25)
+-			return fail("known algorithm next to an unknown one not applied");
+-
+-		return TestPass;
+-	}
+-
+-	int fail(const std::string &what)
+-	{
+-		std::cerr << what << std::endl;
+-		return TestFail;
+-	}
+-
+-	std::string dir_;
+-	/* The tuning as read, to compare */
+-	std::unique_ptr<ValueNode> tuning_;
+-};
+-
+-TEST_REGISTER(MtkIsp50UnitTuningTest)

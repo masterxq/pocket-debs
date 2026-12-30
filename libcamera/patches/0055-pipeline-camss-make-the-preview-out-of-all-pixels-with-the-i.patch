@@ -1,0 +1,492 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] pipeline: camss: Make the preview out of all pixels with the IPE
+Description:
+ A preview with the IPE came from the mode of the sensor with binning, in its
+ full size of 2328x1748 for the imx519. The IPE reduced the noise of that and
+ made the image smaller afterwards.
+ .
+ The calibration has no values of its own for the preview in that mode. The
+ ones for a preview belong to images with all pixels, which the VFE scales to
+ 1440x1080 in front of the IPE. That averages most of the noise, and leaves the
+ IPE less than half of the work.
+ .
+ Let the calibration name the images for a preview: the size the sensor sends
+ and the one the IPE gets. Take them when the application asks for no more
+ than that. Without the IPE, with a raw stream and for larger images all stays
+ as it was.
+ .
+ The sensor sends all pixels with 30 frames per second at another link
+ frequency only. Collect its modes for each of them, but use the additional
+ ones for this preview alone. Set the first one again when the camera is
+ released, other programs expect all modes there.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/include/libcamera/ipa/vfe170.mojom b/include/libcamera/ipa/vfe170.mojom
+index 628052c..b760c18 100644
+--- a/include/libcamera/ipa/vfe170.mojom
++++ b/include/libcamera/ipa/vfe170.mojom
+@@ -67,6 +67,11 @@ interface IPAVfe170Interface {
+ 	 * otherwise. The size is the one of the image of the sensor.
+ 	 */
+ 	usesIpe(StreamUse use, libcamera.Size size) => (bool uses);
++	/*
++	 * The images of the sensor to take for a use with the IPE, and the size the
++	 * VFE has to give them before. Empty when it does not matter.
++	 */
++	ipeImages(StreamUse use) => (libcamera.Size sensor, libcamera.Size input);
+ 	/* rawPhase: the phase differences come from the raw image of the frame */
+ 	configure(IPAConfigInfo configInfo)
+ 		=> (int32 ret, libcamera.ControlInfoMap ipaControls, bool rawPhase);
+diff --git a/src/ipa/vfe170/algorithms/ipe.cpp b/src/ipa/vfe170/algorithms/ipe.cpp
+index 275bb23..ce72c81 100644
+--- a/src/ipa/vfe170/algorithms/ipe.cpp
++++ b/src/ipa/vfe170/algorithms/ipe.cpp
+@@ -54,6 +54,9 @@ bool parseStages(const ValueNode &tuningData, UseTable<Stages> *table)
+  * temperature. "stages" of a region holds the values of the full size, of a
+  * quarter and of a sixteenth of it, see struct NoiseStage. Without regions, and
+  * for uses with an empty list, the images do not go through the IPE at all.
++ *
++ * "preview" tells which images a preview needs for these values: the size of the
++ * ones of the sensor ("sensor") and the one the VFE scales them to ("input").
+  */
+ int IpeNoiseReduction::init(IPAContext &context, const ValueNode &tuningData)
+ {
+@@ -71,6 +74,18 @@ int IpeNoiseReduction::init(IPAContext &context, const ValueNode &tuningData)
+ 		return regions_.applies(scene);
+ 	};
+ 
++	const ValueNode &preview = tuningData["preview"];
++	if (preview.isDictionary()) {
++		const auto sensor = parseNumbers(preview["sensor"], 2);
++		const auto input = parseNumbers(preview["input"], 2);
++		if (!sensor || !input) {
++			LOG(Vfe170Ipe, Error) << "Invalid sizes for the preview";
++			return -EINVAL;
++		}
++		context.tuned.previewSensor = Size((*sensor)[0], (*sensor)[1]);
++		context.tuned.previewInput = Size((*input)[0], (*input)[1]);
++	}
++
+ 	return 0;
+ }
+ 
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index 380ac33..c4f9cbc 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -230,6 +230,9 @@ struct IPAContext {
+ 		/* The curve for the compression, and that it can do all of it */
+ 		bool toneCurve = false;
+ 		bool wholeToneCurve = false;
++		/* See IPAVfe170Interface::ipeImages() */
++		Size previewSensor;
++		Size previewInput;
+ 	} tuned;
+ 
+ 	/* The tone curve of the VFE in front of the IPE, and the inverse one */
+diff --git a/src/ipa/vfe170/vfe170.cpp b/src/ipa/vfe170/vfe170.cpp
+index c3a4599..5f41ad9 100644
+--- a/src/ipa/vfe170/vfe170.cpp
++++ b/src/ipa/vfe170/vfe170.cpp
+@@ -53,6 +53,7 @@ public:
+ 		 const ControlInfoMap &sensorControls, const ControlInfoMap &lensControls,
+ 		 bool hasFlash, ControlInfoMap *ipaControls) override;
+ 	bool usesIpe(StreamUse use, const Size &size) override;
++	void ipeImages(StreamUse use, Size *sensor, Size *input) override;
+ 	int configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls,
+ 		      bool *rawPhase) override;
+ 	void start(const ControlList &controls, uint32_t paramsBufferId,
+@@ -245,6 +246,16 @@ bool IPAVfe170::usesIpe(StreamUse use, const Size &size)
+ 	return context_.tuned.ipe && context_.tuned.ipe(use, size);
+ }
+ 
++void IPAVfe170::ipeImages(StreamUse use, Size *sensor, Size *input)
++{
++	*sensor = *input = {};
++	if (use != StreamUse::StreamUsePreview)
++		return;
++
++	*sensor = context_.tuned.previewSensor;
++	*input = context_.tuned.previewInput;
++}
++
+ int IPAVfe170::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls,
+ 			 bool *rawPhase)
+ {
+@@ -257,14 +268,16 @@ int IPAVfe170::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCon
+ 	context_.configuration.rawPhase = false;
+ 	context_.outputs = {};
+ 
+-	/* The scale is the one of the direction that needs less of it */
++	/* The scale is the one of the direction that needs less of it, with that of the VFE */
++	const auto scale = [](const Size &from, const Size &to) {
++		return std::min(static_cast<double>(from.width) / to.width,
++				static_cast<double>(from.height) / to.height);
++	};
+ 	auto &ipe = context_.configuration.ipe;
+ 	ipe.size = configInfo.ipeInput;
+ 	ipe.scale = ipe.size.isNull() ? 1.0
+-				      : std::min(static_cast<double>(configInfo.ipeCrop.width) /
+-							 configInfo.ipeOutput.width,
+-						 static_cast<double>(configInfo.ipeCrop.height) /
+-							 configInfo.ipeOutput.height);
++				      : scale(configInfo.ipeCrop, configInfo.ipeOutput) *
++						scale(configInfo.sensorInfo.outputSize, ipe.size);
+ 	/* The local tone mapping undoes the flat curve, and works on noise reduced images */
+ 	ipe.colours = !ipe.size.isNull() && context_.tuned.localToneMapping &&
+ 		      context_.tuned.flatGamma;
+diff --git a/src/libcamera/pipeline/camss/camss.cpp b/src/libcamera/pipeline/camss/camss.cpp
+index 96ed24e..3453004 100644
+--- a/src/libcamera/pipeline/camss/camss.cpp
++++ b/src/libcamera/pipeline/camss/camss.cpp
+@@ -143,6 +143,8 @@ public:
+ 		double frameRate;
+ 		/* Lines of phase differences the sensor adds, 0 once it turned out not to */
+ 		mutable unsigned int phaseLines;
++		/* The entry in the menu of the sensor, if that offers more than one */
++		std::optional<int32_t> linkFrequency;
+ 	};
+ 
+ 	/* How the ISP makes an image of the size asked for */
+@@ -175,8 +177,12 @@ public:
+ 
+ 	int init(MediaEntity *sensor, const std::string &csiphy);
+ 	void updateControls();
++	void addModes(std::optional<int32_t> frequency);
++	static int32_t resetLinkFrequency(V4L2Device *device);
++	int setLinkFrequency(std::optional<int32_t> index);
+ 
+ 	const SensorMode *findMode(const Size &size) const;
++	const SensorMode *findPreviewMode(const Size &size) const;
+ 	const SensorMode *findRawMode(const Size &size) const;
+ 	static std::optional<Scaling> scaling(const Size &input, const Size &output);
+ 	Size maxProcessedSize() const;
+@@ -200,6 +206,9 @@ public:
+ 	std::unique_ptr<FrameFlash> flash_;
+ 	std::string csiphy_;
+ 	std::vector<SensorMode> modes_;
++	/* Of the sensor for a preview with the IPE, and what the VFE makes of it */
++	Size previewSensor_;
++	Size previewInput_;
+ 	std::unique_ptr<DelayedControls> delayedControls_;
+ 	std::unique_ptr<ipa::vfe170::IPAProxyVfe170> ipa_;
+ 	ControlInfoMap ipaControls_;
+@@ -320,12 +329,17 @@ public:
+ 	std::unique_ptr<CameraConfiguration>
+ 	generateConfiguration(Camera *camera, std::span<const StreamRole> roles) override;
+ 	int configure(Camera *camera, CameraConfiguration *config) override;
++	void releaseDevice(Camera *camera) override;
+ 	int exportFrameBuffers(Camera *camera, Stream *stream,
+ 			       std::vector<std::unique_ptr<FrameBuffer>> *buffers) override;
+ 	int start(Camera *camera, const ControlList *controls) override;
+ 	void stopDevice(Camera *camera) override;
+ 	int queueRequestDevice(Camera *camera, Request *request) override;
+ 
++	/* Whether images of the sensor of this size can go through the IPE */
++	bool ipeAvailable(const CamssCameraData &data, ipa::vfe170::StreamUse use,
++			  const Size &size) const;
++
+ 	std::unique_ptr<V4L2VideoDevice> image_;
+ 	std::unique_ptr<V4L2VideoDevice> raw_;
+ 	std::unique_ptr<V4L2VideoDevice> params_;
+@@ -401,6 +415,13 @@ PipelineHandlerCamss *CamssCameraData::pipe()
+ 
+ int CamssCameraData::init(MediaEntity *sensor, const std::string &csiphy)
+ {
++	/* The sensor may still have the link frequency of another program */
++	V4L2Subdevice subdev(sensor);
++	if (!subdev.open()) {
++		resetLinkFrequency(&subdev);
++		subdev.close();
++	}
++
+ 	sensor_ = CameraSensorFactoryBase::create(sensor);
+ 	if (!sensor_)
+ 		return -ENODEV;
+@@ -409,6 +430,51 @@ int CamssCameraData::init(MediaEntity *sensor, const std::string &csiphy)
+ 	csiphy_ = csiphy;
+ 	properties_ = sensor_->properties();
+ 
++	/* Some sensors only send all pixels at a full frame rate with another one */
++	const int32_t last = resetLinkFrequency(sensor_->device());
++	if (last > 0) {
++		for (int32_t i = 0; i <= last; i++)
++			addModes(i);
++		setLinkFrequency(0);
++	} else {
++		addModes(std::nullopt);
++	}
++
++	if (modes_.empty()) {
++		LOG(Camss, Error) << sensor_->id() << " has no mode the ISP supports";
++		return -EINVAL;
++	}
++
++	const CameraSensorProperties::SensorDelays &delays = sensor_->sensorDelays();
++	std::unordered_map<uint32_t, DelayedControls::ControlParams> params = {
++		{ V4L2_CID_EXPOSURE, { delays.exposureDelay, false } },
++		{ V4L2_CID_ANALOGUE_GAIN, { delays.gainDelay, false } },
++		{ V4L2_CID_VBLANK, { delays.vblankDelay, true } },
++	};
++	const ControlInfoMap &controls = sensor_->controls();
++	if (controls.find(V4L2_CID_DIGITAL_GAIN) != controls.end())
++		params[V4L2_CID_DIGITAL_GAIN] = { delays.gainDelay, false };
++	if (controls.find(V4L2_CID_IMX519_PHASE_AREA) != controls.end())
++		params[V4L2_CID_IMX519_PHASE_AREA] = { kPhaseAreaDelay, false };
++	delayedControls_ = std::make_unique<DelayedControls>(sensor_->device(), params);
++
++	int ret = loadIPA();
++	if (ret)
++		return ret;
++
++	updateControls();
++
++	return 0;
++}
++
++/* The modes of the sensor with an entry in the menu of the link frequencies */
++void CamssCameraData::addModes(std::optional<int32_t> frequency)
++{
++	const size_t known = modes_.size();
++
++	if (setLinkFrequency(frequency))
++		return;
++
+ 	for (unsigned int code : sensor_->mbusCodes()) {
+ 		if (!kRawFormats.count(code))
+ 			continue;
+@@ -428,6 +494,7 @@ int CamssCameraData::init(MediaEntity *sensor, const std::string &csiphy)
+ 				continue;
+ 
+ 			mode.rawFormat = format->second;
++			mode.linkFrequency = frequency;
+ 			mode.crop = info.analogCrop;
+ 			const auto phase = kPhaseLines.find(sensor_->model());
+ 			if (phase != kPhaseLines.end() && sensor_->focusLens())
+@@ -442,35 +509,31 @@ int CamssCameraData::init(MediaEntity *sensor, const std::string &csiphy)
+ 		}
+ 
+ 		/* Another order of the colours gives the same modes again */
+-		if (!modes_.empty())
++		if (modes_.size() > known)
+ 			break;
+ 	}
++}
+ 
+-	if (modes_.empty()) {
+-		LOG(Camss, Error) << sensor_->id() << " has no mode the ISP supports";
+-		return -EINVAL;
+-	}
+-
+-	const CameraSensorProperties::SensorDelays &delays = sensor_->sensorDelays();
+-	std::unordered_map<uint32_t, DelayedControls::ControlParams> params = {
+-		{ V4L2_CID_EXPOSURE, { delays.exposureDelay, false } },
+-		{ V4L2_CID_ANALOGUE_GAIN, { delays.gainDelay, false } },
+-		{ V4L2_CID_VBLANK, { delays.vblankDelay, true } },
+-	};
+-	const ControlInfoMap &controls = sensor_->controls();
+-	if (controls.find(V4L2_CID_DIGITAL_GAIN) != controls.end())
+-		params[V4L2_CID_DIGITAL_GAIN] = { delays.gainDelay, false };
+-	if (controls.find(V4L2_CID_IMX519_PHASE_AREA) != controls.end())
+-		params[V4L2_CID_IMX519_PHASE_AREA] = { kPhaseAreaDelay, false };
+-	delayedControls_ = std::make_unique<DelayedControls>(sensor_->device(), params);
++/* Go back to the first link frequency, returns the last index of the menu */
++int32_t CamssCameraData::resetLinkFrequency(V4L2Device *device)
++{
++	const auto menu = device->controls().find(V4L2_CID_LINK_FREQ);
++	if (menu == device->controls().end() || menu->second.max().get<int32_t>() <= 0)
++		return 0;
+ 
+-	int ret = loadIPA();
+-	if (ret)
+-		return ret;
++	ControlList controls(device->controls());
++	controls.set(V4L2_CID_LINK_FREQ, 0);
++	return device->setControls(&controls) ? 0 : menu->second.max().get<int32_t>();
++}
+ 
+-	updateControls();
++int CamssCameraData::setLinkFrequency(std::optional<int32_t> index)
++{
++	if (!index)
++		return 0;
+ 
+-	return 0;
++	ControlList controls(sensor_->controls());
++	controls.set(V4L2_CID_LINK_FREQ, *index);
++	return sensor_->setControls(&controls);
+ }
+ 
+ int CamssCameraData::loadIPA()
+@@ -500,10 +563,14 @@ int CamssCameraData::loadIPA()
+ 	ret = ipa_->init({ tuning, sensor_->model() }, sensorInfo, sensor_->controls(),
+ 			 lens ? lens->controls() : ControlInfoMap(), flash_->available(),
+ 			 &ipaControls_);
+-	if (ret)
++	if (ret) {
+ 		LOG(Camss, Error) << "Failed to initialise the IPA";
++		return ret;
++	}
+ 
+-	return ret;
++	ipa_->ipeImages(ipa::vfe170::StreamUsePreview, &previewSensor_, &previewInput_);
++
++	return 0;
+ }
+ 
+ void CamssCameraData::updateControls()
+@@ -546,7 +613,8 @@ CamssCameraData::scaling(const Size &input, const Size &output)
+ 
+ /*
+  * The mode with the largest field of view for an image, of equal ones the one
+- * with the fewest pixels. A smooth frame rate goes first.
++ * with the fewest pixels. A smooth frame rate goes first. The modes with other
++ * link frequencies only serve for the preview, see findPreviewMode().
+  */
+ const CamssCameraData::SensorMode *CamssCameraData::findMode(const Size &size) const
+ {
+@@ -556,7 +624,7 @@ const CamssCameraData::SensorMode *CamssCameraData::findMode(const Size &size) c
+ 
+ 	for (const SensorMode &mode : modes_) {
+ 		const std::optional<Scaling> s = scaling(mode.format.size, size);
+-		if (!s)
++		if (!s || mode.linkFrequency.value_or(0))
+ 			continue;
+ 
+ 		const double view = static_cast<double>(mode.crop.width) * mode.crop.height /
+@@ -578,6 +646,26 @@ const CamssCameraData::SensorMode *CamssCameraData::findMode(const Size &size) c
+ 	return best;
+ }
+ 
++/*
++ * With the IPE the VFE makes a small image out of all pixels for a preview. That
++ * takes most of the noise before the IPE looks at it, and is what the values for
++ * the noise reduction of a preview are made for.
++ */
++const CamssCameraData::SensorMode *CamssCameraData::findPreviewMode(const Size &size) const
++{
++	if (previewInput_.isNull() || !scaling(previewInput_, size))
++		return nullptr;
++
++	const auto mode = std::find_if(modes_.begin(), modes_.end(), [&](const SensorMode &m) {
++		return m.format.size == previewSensor_ && m.frameRate >= kMinFrameRate;
++	});
++	if (mode == modes_.end() || !scaling(previewSensor_, previewInput_) ||
++	    !scaling(previewSensor_, size))
++		return nullptr;
++
++	return &*mode;
++}
++
+ /* The mode whose raw image is closest to a size */
+ const CamssCameraData::SensorMode *CamssCameraData::findRawMode(const Size &size) const
+ {
+@@ -1211,7 +1299,13 @@ CameraConfiguration::Status CamssCameraConfiguration::validate()
+ 	} else if (raw) {
+ 		mode_ = data_->findRawMode(raw->size);
+ 	} else {
+-		mode_ = data_->findMode(processed->size);
++		mode_ = role_ == StreamRole::Viewfinder &&
++					data_->pipe()->ipeAvailable(*data_, ipa::vfe170::StreamUsePreview,
++								    data_->previewSensor_)
++				? data_->findPreviewMode(processed->size)
++				: nullptr;
++		if (!mode_)
++			mode_ = data_->findMode(processed->size);
+ 		if (!mode_)
+ 			mode_ = data_->findRawMode(processed->size);
+ 	}
+@@ -1265,8 +1359,10 @@ PipelineHandlerCamss::generateConfiguration(Camera *camera, std::span<const Stre
+ 		}
+ 
+ 		if (role == StreamRole::Raw) {
+-			for (const CamssCameraData::SensorMode &mode : data->modes_)
+-				formats[mode.rawFormat].emplace_back(mode.format.size);
++			for (const CamssCameraData::SensorMode &mode : data->modes_) {
++				if (!mode.linkFrequency.value_or(0))
++					formats[mode.rawFormat].emplace_back(mode.format.size);
++			}
+ 
+ 			StreamConfiguration cfg{ StreamFormats{ formats } };
+ 			cfg.pixelFormat = data->modes_[0].rawFormat;
+@@ -1496,6 +1592,8 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
+ 								   : ipa::vfe170::StreamUsePreview;
+ 
+ 	int ret = setupLinks(*data);
++	if (!ret)
++		ret = data->setLinkFrequency(mode.linkFrequency);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -1514,6 +1612,12 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
+ 	return configureImages(data, true);
+ }
+ 
++bool PipelineHandlerCamss::ipeAvailable(const CamssCameraData &data, ipa::vfe170::StreamUse use,
++					const Size &size) const
++{
++	return ipeInput_ && ipeErrors_ < kMaxIpeErrors && data.ipa_->usesIpe(use, size);
++}
++
+ /* The way of the images behind the sensor, and the IPA for it */
+ int PipelineHandlerCamss::configureImages(CamssCameraData *data, bool useIpe)
+ {
+@@ -1535,16 +1639,23 @@ int PipelineHandlerCamss::configureImages(CamssCameraData *data, bool useIpe)
+ 	ipa::vfe170::IPAConfigInfo configInfo;
+ 	configInfo.use = data->use_;
+ 
+-	/* The IPE scales and crops if it takes part, in the same way */
+-	data->ipeActive_ = useIpe && video && ipeInput_ && ipeErrors_ < kMaxIpeErrors &&
+-			   data->ipa_->usesIpe(configInfo.use, mode.format.size);
+-	if (data->ipeActive_)
+-		scaling = CamssCameraData::Scaling{ mode.format.size, Rectangle(mode.format.size) };
++	/* The IPE scales and crops if it takes part, for a preview the VFE does so before */
++	Size ipeInput = mode.format.size;
++	data->ipeActive_ = useIpe && video && ipeAvailable(*data, configInfo.use, mode.format.size);
++	if (data->ipeActive_) {
++		if (configInfo.use == ipa::vfe170::StreamUsePreview &&
++		    mode.format.size == data->previewSensor_ &&
++		    CamssCameraData::scaling(data->previewInput_, size))
++			ipeInput = data->previewInput_;
++		scaling = CamssCameraData::scaling(mode.format.size, ipeInput);
++		if (!scaling)
++			return -EINVAL;
++	}
+ 	int ret = setScaling(*scaling);
+ 	if (ret)
+ 		return ret;
+ 
+-	if (data->ipeActive_ && !setupIpe(mode.format.size, *video)) {
++	if (data->ipeActive_ && !setupIpe(ipeInput, *video)) {
+ 		data->ipeActive_ = false;
+ 		scaling = CamssCameraData::scaling(mode.format.size, size);
+ 		ret = setScaling(*scaling);
+@@ -1580,8 +1691,8 @@ int PipelineHandlerCamss::configureImages(CamssCameraData *data, bool useIpe)
+ 	configInfo.rec709 = space.ycbcrEncoding == ColorSpace::YcbcrEncoding::Rec709;
+ 	configInfo.limitedRange = space.range == ColorSpace::Range::Limited;
+ 	if (data->ipeActive_) {
+-		configInfo.ipeInput = mode.format.size;
+-		configInfo.ipeCrop = mode.format.size.boundedToAspectRatio(size);
++		configInfo.ipeInput = ipeInput;
++		configInfo.ipeCrop = ipeInput.boundedToAspectRatio(size);
+ 		configInfo.ipeOutput = size;
+ 	}
+ 
+@@ -1606,6 +1717,14 @@ int PipelineHandlerCamss::configureImages(CamssCameraData *data, bool useIpe)
+  * Buffers and streaming
+  */
+ 
++/* Other programs expect the sensor with all its modes */
++void PipelineHandlerCamss::releaseDevice(Camera *camera)
++{
++	CamssCameraData *data = cameraData(camera);
++
++	data->setLinkFrequency(data->modes_[0].linkFrequency);
++}
++
+ int PipelineHandlerCamss::exportFrameBuffers(Camera *camera, Stream *stream,
+ 					     std::vector<std::unique_ptr<FrameBuffer>> *buffers)
+ {

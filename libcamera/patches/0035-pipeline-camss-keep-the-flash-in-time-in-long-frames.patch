@@ -1,0 +1,124 @@
+From: pocket-debs
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] pipeline: camss: Keep the flash in time in long frames
+Description:
+ A driver that limits the current to the battery reads the fuel gauge again
+ at the strobe when the pulse was set too long before, a second for
+ leds-qcom-flash. Set the pulse again shortly before the strobe when the frame
+ is that far away.
+ .
+ Log how long before the exposure the light goes on and how long after it the
+ light goes off.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/src/libcamera/pipeline/camss/frame_flash.cpp b/src/libcamera/pipeline/camss/frame_flash.cpp
+index cde9765..2e8af8e 100644
+--- a/src/libcamera/pipeline/camss/frame_flash.cpp
++++ b/src/libcamera/pipeline/camss/frame_flash.cpp
+@@ -23,6 +23,11 @@ namespace {
+ constexpr utils::Duration kMargin = 3ms;
+ /* What it takes at most to turn on the light once the pulse has been set */
+ constexpr utils::Duration kLead = 3ms;
++/*
++ * Drivers ask the battery again when a pulse was set too long before its strobe.
++ * Set it again this time before one that is farther away than twice of it.
++ */
++constexpr utils::Duration kRefresh = 200ms;
+ /* The hardware ends a pulse that has not been ended within this time */
+ constexpr utils::Duration kTimeoutMargin = 5ms;
+ constexpr utils::Duration kTimeoutStep = 10ms;
+@@ -177,15 +182,16 @@ void FrameFlash::lightFrame(uint32_t milliamps, const Frames &frames)
+ 	if (!open() || !setPulse(milliamps, limit))
+ 		return;
+ 
+-	const std::optional<TimePoint> start = pulseStart(frames, utils::clock::now());
++	const TimePoint now = utils::clock::now();
++	const std::optional<TimePoint> start = pulseStart(frames, now);
+ 	if (!start) {
+ 		LOG(Camss, Error) << "No flash for an exposure of " << frames.exposure;
+ 		turnOff();
+ 		return;
+ 	}
+ 
+-	pulse_ = length;
+-	timer_.start(*start);
++	pulse_ = { *start, length, limit };
++	timer_.start(*start - now > 2 * kRefresh ? after(*start, -kRefresh) : *start);
+ }
+ 
+ void FrameFlash::timeout()
+@@ -193,18 +199,26 @@ void FrameFlash::timeout()
+ 	const TimePoint now = utils::clock::now();
+ 
+ 	if (pulse_) {
+-		const utils::Duration length = *pulse_;
++		const Pulse pulse = *pulse_;
++		if (now < pulse.start) {
++			if (setPulse(milliamps_, pulse.limit))
++				timer_.start(pulse.start);
++			return;
++		}
++
+ 		pulse_.reset();
+ 		if (!strobe())
+ 			return;
+ 
+ 		const TimePoint on = utils::clock::now();
+ 		LOG(Camss, Debug)
+-			<< "Flash with " << milliamps_ << " mA for " << length << ", "
+-			<< utils::Duration(now - timer_.deadline()) << " late, on after "
+-			<< utils::Duration(on - now);
++			<< "Flash with " << milliamps_ << " mA for " << pulse.length << ", "
++			<< utils::Duration(now - pulse.start) << " late, on after "
++			<< utils::Duration(on - now) << ", "
++			<< utils::Duration(after(pulse.start, kLead + kMargin) - on)
++			<< " before the exposure";
+ 		intervals_.push_back({ on, std::nullopt, false });
+-		timer_.start(after(timer_.deadline(), length));
++		timer_.start(after(pulse.start, pulse.length));
+ 		return;
+ 	}
+ 
+@@ -258,6 +272,11 @@ ipa::vfe170::FlashLight FrameFlash::during(TimePoint start, TimePoint end) const
+ 	for (const Interval &interval : intervals_) {
+ 		if (interval.on >= end || (interval.off && *interval.off <= start))
+ 			continue;
++		LOG(Camss, Debug)
++			<< "Light on " << utils::Duration(start - interval.on)
++			<< " before the start of a frame, off "
++			<< (interval.off ? utils::Duration(*interval.off - end) : utils::Duration(0s))
++			<< " after its end" << (interval.off ? "" : " or later");
+ 		if (!interval.faulty && interval.on <= start && (!interval.off || *interval.off >= end))
+ 			return ipa::vfe170::FlashLightFull;
+ 		light = ipa::vfe170::FlashLightPartly;
+diff --git a/src/libcamera/pipeline/camss/frame_flash.h b/src/libcamera/pipeline/camss/frame_flash.h
+index f2e81b4..da30349 100644
+--- a/src/libcamera/pipeline/camss/frame_flash.h
++++ b/src/libcamera/pipeline/camss/frame_flash.h
+@@ -57,6 +57,13 @@ private:
+ 		bool faulty = false;
+ 	};
+ 
++	struct Pulse {
++		TimePoint start;
++		utils::Duration length;
++		/* The hardware ends it by then */
++		utils::Duration limit;
++	};
++
+ 	bool open();
+ 	bool setPulse(uint32_t milliamps, utils::Duration timeout);
+ 	bool strobe();
+@@ -69,8 +76,8 @@ private:
+ 	uint32_t milliamps_ = 0;
+ 	/* Of the light for metering */
+ 	std::optional<TimePoint> steadySince_;
+-	/* The length of a pulse still to come */
+-	std::optional<utils::Duration> pulse_;
++	/* Still to come */
++	std::optional<Pulse> pulse_;
+ 	/* The last ones the light was on in */
+ 	std::deque<Interval> intervals_;
+ };

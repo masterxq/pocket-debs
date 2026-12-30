@@ -1,0 +1,328 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 10:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Measure the exposure behind the lens shading correction
+Description:
+ The statistics in front of the correction get darker towards the corners
+ with the loss of the lens, which makes the exposure too long. Ask the
+ driver for the samples behind it.
+ .
+ A driver that does not know the flag ignores it and does not give it
+ back, so take the scale of the samples from the flag of each buffer.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/include/linux/media/qcom/vfe170-config.h b/include/linux/media/qcom/vfe170-config.h
+index 9d900c2..dab3e73 100644
+--- a/include/linux/media/qcom/vfe170-config.h
++++ b/include/linux/media/qcom/vfe170-config.h
+@@ -414,7 +414,8 @@ struct vfe170_params_color_conversion {
+  *
+  * The white balance statistics compare 14 bit samples and leave out all four
+  * samples of a Bayer quad when one of them is outside of the limits. The
+- * exposure statistics compare 13 bit samples, each one on its own.
++ * exposure statistics compare each sample on its own, 13 bit ones or, with
++ * VFE170_GRID_FL_CORRECTED, 14 bit ones.
+  */
+ struct vfe170_grid {
+ 	__u16 left;
+@@ -427,6 +428,13 @@ struct vfe170_grid {
+ 	__u16 max_level;
+ } __attribute__((aligned(8)));
+ 
++/*
++ * Flag in the header of VFE170_PARAMS_AE_STATS and VFE170_STATS_AE: The samples
++ * are taken behind the lens shading correction. They have got 14 bit and no
++ * black level any more.
++ */
++#define VFE170_GRID_FL_CORRECTED	(1U << 8)
++
+ /**
+  * struct vfe170_params_grid_stats - Setup of the grid statistics
+  *
+@@ -640,7 +648,7 @@ enum vfe170_grid_channel {
+  *
+  * @sum: Sum of the samples per channel, in the order of enum
+  *	vfe170_grid_channel. White balance: 14 bit samples, exposure: 13 bit
+- *	samples.
++ *	samples, 14 bit ones with VFE170_GRID_FL_CORRECTED.
+  * @count: Number of samples in the sum
+  */
+ struct vfe170_grid_region {
+diff --git a/src/ipa/vfe170/algorithms/af.cpp b/src/ipa/vfe170/algorithms/af.cpp
+index a6adaba..7688c58 100644
+--- a/src/ipa/vfe170/algorithms/af.cpp
++++ b/src/ipa/vfe170/algorithms/af.cpp
+@@ -426,8 +426,8 @@ std::optional<AfMeasurement> Af::measure(const Vfe170Stats &stats, double blackL
+ 	if (count <= 0.0)
+ 		return std::nullopt;
+ 
+-	/* From 13 to 8 bit */
+-	const double level = (sum / count - blackLevel / 2) / 32;
++	const ExposureSamples scaling(*exposure, blackLevel);
++	const double level = (sum / count - scaling.black) * 256 / scaling.fullScale;
+ 	if (level < 1.0)
+ 		return AfMeasurement{ -1.0, std::max(level, 0.0) };
+ 
+diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
+index 1ca52df..c3b3e61 100644
+--- a/src/ipa/vfe170/algorithms/agc.cpp
++++ b/src/ipa/vfe170/algorithms/agc.cpp
+@@ -27,8 +27,8 @@ static constexpr unsigned int kRows = 48;
+ /* Longest frame of a video without limits of the application */
+ static constexpr utils::Duration kVideoFrameDuration = 1.0s / 30;
+ 
+-/* Samples above count as saturated, 13 bit */
+-static constexpr uint16_t kSaturated = 7648;
++/* Samples above this part of the full scale count as saturated */
++static constexpr double kSaturated = 7648.0 / 8192.0;
+ 
+ /* Settings to remember until the statistics show them */
+ static constexpr unsigned int kSettings = 8;
+@@ -299,8 +299,9 @@ void Agc::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 
+ 	struct vfe170_params_grid_stats stats{};
+ 	stats.grid = grid(size, kColumns, kRows);
+-	stats.grid.max_level = kSaturated;
+-	stats_.send(params, stats);
++	const ExposureSamples scaling(corrected_, 0.0);
++	stats.grid.max_level = std::lround(kSaturated * scaling.fullScale);
++	stats_.send(params, stats, VFE170_GRID_FL_CORRECTED);
+ 
+ 	struct vfe170_params_hist_stats histogram{};
+ 	histogram.config.width = size.width & ~1U;
+@@ -739,6 +740,10 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 	const SensorState &sensor = frameContext.sensor;
+ 	const auto *grid = stats ? stats->block<StatsBlock::Ae>() : nullptr;
+ 	const auto *histogram = stats ? stats->block<StatsBlock::Hist>() : nullptr;
++	/* A driver that does not know the flag does not give it back */
++	if (grid && grid->grid.columns)
++		corrected_ = grid->header.flags & VFE170_GRID_FL_CORRECTED;
++
+ 	/* The light of the flash, not the one for metering, was on */
+ 	bool flashFrame = false;
+ 
+diff --git a/src/ipa/vfe170/algorithms/agc.h b/src/ipa/vfe170/algorithms/agc.h
+index e328708..9bc8b41 100644
+--- a/src/ipa/vfe170/algorithms/agc.h
++++ b/src/ipa/vfe170/algorithms/agc.h
+@@ -117,6 +117,8 @@ private:
+ 	/* The last frame has got some light from it */
+ 	bool flashSeen_ = false;
+ 
++	/* The driver takes the statistics behind the lens shading correction */
++	bool corrected_ = true;
+ 	BlockSender<ParamsBlock::AeStats> stats_;
+ 	BlockSender<ParamsBlock::HistStats> histogram_;
+ };
+diff --git a/src/ipa/vfe170/exposure_model.cpp b/src/ipa/vfe170/exposure_model.cpp
+index c85c088..96f3242 100644
+--- a/src/ipa/vfe170/exposure_model.cpp
++++ b/src/ipa/vfe170/exposure_model.cpp
+@@ -11,6 +11,8 @@
+ 
+ #include <libcamera/base/log.h>
+ 
++#include "params.h"
++
+ namespace libcamera {
+ 
+ LOG_DEFINE_CATEGORY(Vfe170Exposure)
+@@ -31,8 +33,6 @@ constexpr double kMaxLevel = 255.0;
+ constexpr double kMaxRegionLevel = 220.0;
+ constexpr double kDarkLevel = 8.0;
+ constexpr double kBrightLevel = 215.0;
+-/* The samples of the statistics have got 13 bit */
+-constexpr double kFullScale = 8192.0;
+ constexpr double kMaxCompression = 16.0;
+ constexpr double kMaxDarkGain = 2.0;
+ 
+@@ -201,8 +201,8 @@ double ExposureModel::sceneIndex(double index, double mean,
+ 
+ /**
+  * \brief The levels of the regions and cells from the statistics
+- * \param[in] stats Statistics with samples of 13 bit
+- * \param[in] blackLevel Black level they still contain, in 14 bit
++ * \param[in] stats Statistics, in front of or behind the corrections
++ * \param[in] blackLevel Black level of the sensor, in 14 bit
+  * \param[in] compression Dynamic range compression of the frame
+  *
+  * The compression leaves room above the levels it raises, so that the limits
+@@ -218,10 +218,11 @@ ExposureModel::measure(const struct vfe170_stats_grid &stats, double blackLevel,
+ 	if (!count || count > VFE170_GRID_MAX_REGIONS)
+ 		return std::nullopt;
+ 
+-	const double black = blackLevel / 2;
++	const ExposureSamples scaling(stats, blackLevel);
++	const double black = scaling.black;
+ 	const double samples = grid.width * grid.height / 4.0;
+ 	/* From the sum of a region to its level */
+-	const double scale = 256.0 / (kFullScale - black) / samples;
++	const double scale = 256.0 / (scaling.fullScale - black) / samples;
+ 	const double blackSum = black * samples;
+ 	/* A colour takes this many samples that are not saturated */
+ 	const double least = std::max(std::floor(samples / 10), 1.0);
+diff --git a/src/ipa/vfe170/params.h b/src/ipa/vfe170/params.h
+index 6c567d9..ac8ea81 100644
+--- a/src/ipa/vfe170/params.h
++++ b/src/ipa/vfe170/params.h
+@@ -128,6 +128,28 @@ public:
+ 	}
+ };
+ 
++/* The scale of the samples of the exposure statistics */
++struct ExposureSamples {
++	/**
++	 * \brief The scale the driver has used
++	 * \param[in] stats The exposure statistics
++	 * \param[in] blackLevel Black level of the sensor, in 14 bit
++	 */
++	ExposureSamples(const struct vfe170_stats_grid &stats, double blackLevel)
++		: ExposureSamples(stats.header.flags & VFE170_GRID_FL_CORRECTED, blackLevel)
++	{
++	}
++
++	ExposureSamples(bool corrected, double blackLevel)
++		: fullScale(corrected ? 16384.0 : 8192.0), black(corrected ? 0.0 : blackLevel / 2)
++	{
++	}
++
++	double fullScale;
++	/* Black level the samples still contain */
++	double black;
++};
++
+ /* Adds a block to the parameters when it differs from the last one sent */
+ template<ParamsBlock Id>
+ class BlockSender
+@@ -135,15 +157,18 @@ class BlockSender
+ public:
+ 	using Type = ParamsBlockType<Id>;
+ 
+-	/* The header of @value is not used */
+-	void send(Vfe170Params *params, const Type &value)
++	/* The header of @value is not used, @flags are those of the driver */
++	void send(Vfe170Params *params, const Type &value, uint16_t flags = 0)
+ 	{
+-		if (!params->all() && last_ && !memcmp(payload(*last_), payload(value), kSize))
++		if (!params->all() && last_ && flags == flags_ &&
++		    !memcmp(payload(*last_), payload(value), kSize))
+ 			return;
+ 
+ 		last_ = value;
++		flags_ = flags;
+ 		disabled_ = false;
+ 		auto block = params->block<Id>();
++		block->header.flags |= flags;
+ 		memcpy(reinterpret_cast<uint8_t *>(&*block) + kHeader, payload(value), kSize);
+ 	}
+ 
+@@ -168,6 +193,7 @@ private:
+ 	}
+ 
+ 	std::optional<Type> last_;
++	uint16_t flags_ = 0;
+ 	bool disabled_ = true;
+ };
+ 
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index 943c48a..a9fcc81 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -178,6 +178,10 @@ public:
+ 	}
+ 
+ 	Scene scene;
++	/* The driver can take the exposure statistics behind the corrections */
++	bool canCorrect = true;
++	/* Part of the light the lens loses in the corners */
++	double falloff = 0.0;
+ 	bool hasFlash = false;
+ 	/* A pulse ends early */
+ 	bool flashFails = false;
+@@ -399,18 +403,25 @@ private:
+ 			const auto *setup = params<struct vfe170_params_grid_stats>(in);
+ 			if (!setup)
+ 				continue;
+-			const bool awb = in == VFE170_PARAMS_AWB_STATS;
++			const bool corrected = in == VFE170_PARAMS_AWB_STATS ||
++					       (canCorrect &&
++						setup->header.flags & VFE170_GRID_FL_CORRECTED);
++			if (corrected && in == VFE170_PARAMS_AE_STATS)
++				stats->header.flags |= VFE170_GRID_FL_CORRECTED;
+ 			stats->grid = setup->grid;
+ 			const unsigned int samples = stats->grid.width * stats->grid.height / 4;
+ 			for (unsigned int i = 0; i < stats->grid.columns * stats->grid.rows; i++) {
+ 				const double x = (i % stats->grid.columns + 0.5) / stats->grid.columns;
+ 				const double y = (i / stats->grid.columns + 0.5) / stats->grid.rows;
++				const double loss = falloff * 2 * (std::pow(x - 0.5, 2) +
++								   std::pow(y - 0.5, 2));
+ 				bool saturated = false;
+ 				for (unsigned int c = 0; c < 4; c++) {
+ 					const double l = level(kColours[c], x, y);
+ 					/* The black level is gone and the range filled again */
+-					const unsigned int value = awb ? l * kWhite / (kWhite - kBlack)
+-								       : (l + kBlack) / 2;
++					const unsigned int value =
++						corrected ? l * kWhite / (kWhite - kBlack)
++							  : (l * (1 - loss) + kBlack) / 2;
+ 					saturated |= value > stats->grid.max_level;
+ 					stats->region[i].count[c] = samples;
+ 					stats->region[i].sum[c] = value * samples;
+diff --git a/test/vfe170/regulation.cpp b/test/vfe170/regulation.cpp
+index e5777c4..7cf246a 100644
+--- a/test/vfe170/regulation.cpp
++++ b/test/vfe170/regulation.cpp
+@@ -80,6 +80,43 @@ protected:
+ 		return TestPass;
+ 	}
+ 
++	/*
++	 * The lens does not change the exposure when the driver corrects the
++	 * statistics. An older one ignores the flag and measures too dark.
++	 */
++	int corners()
++	{
++		const auto *grid = isp_.params<struct vfe170_params_grid_stats>(VFE170_PARAMS_AE_STATS);
++		CHECK(grid->header.flags & VFE170_GRID_FL_CORRECTED && grid->grid.max_level == 15296);
++		const double exposure = isp_.exposure;
++
++		isp_.falloff = 0.7;
++		CHECK(settle() < 5);
++		CHECK(std::abs(isp_.exposure / exposure - 1) < 0.001);
++
++		isp_.falloff = 0.0;
++		isp_.canCorrect = false;
++		settle();
++		std::cout << "older driver: exposure x " << isp_.exposure / exposure << std::endl;
++		CHECK(std::abs(isp_.exposure / exposure - 1) < 0.02);
++		grid = isp_.params<struct vfe170_params_grid_stats>(VFE170_PARAMS_AE_STATS);
++		CHECK(grid->grid.max_level == 7648);
++
++		isp_.falloff = 0.7;
++		settle();
++		std::cout << "older driver with the lens: exposure x " << isp_.exposure / exposure
++			  << std::endl;
++		CHECK(isp_.exposure > 1.1 * exposure);
++
++		isp_.falloff = 0.0;
++		isp_.canCorrect = true;
++		CHECK(settle() < 90);
++		std::cout << "corrected again: exposure x " << isp_.exposure / exposure << std::endl;
++		/* It stops at the edge of the tolerance it comes from */
++		CHECK(std::abs(isp_.exposure / exposure - 1) < 0.06);
++		return TestPass;
++	}
++
+ 	/* From the preview to a still image: no jump and no search */
+ 	int still()
+ 	{
+@@ -263,6 +300,8 @@ protected:
+ 		int ret = parameters();
+ 		if (!ret)
+ 			ret = converge();
++		if (!ret)
++			ret = corners();
+ 		if (!ret)
+ 			ret = still();
+ 		if (!ret)
