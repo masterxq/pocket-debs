@@ -52,6 +52,41 @@
  * disconnects the bearer using the interface. After a resume the bearer
  * checks with AT+CGACT? that its PDN is still active.
  *
+ * A bearer for IMS (APN type ims) is a second PDN next to the one for the
+ * internet, on the data SIM or on the other one:
+ *
+ *   - an APN of its own, with a table entry of the type ims that stays next
+ *     to the entry of the internet bearer,
+ *   - no AT+EDALLOW: the modem exempts exactly the type ims from the
+ *     permission, and asking for it would take data from the other SIM,
+ *   - AT+EIMSCFG=1,0,0,0,0,0 instead: voice over LTE on, for this SIM. The
+ *     modem refuses the type ims without it (+CME ERROR: 5873) and has it off
+ *     after each start. It cannot be read, so it is sent before every
+ *     activation; without a change it does nothing. Never sent with 0,
+ *   - AT+EAPNACT=1,"<apn>","ims",0,,"dnn=<apn>",,0,
+ *   - the P-CSCF addresses from AT+CGCONTRDP=<aid>, given as additional items
+ *     "pcscf1", "pcscf2", ... in the Ip4Config and Ip6Config properties. They
+ *     are no DNS servers and no routes; those are up to the IMS service.
+ *
+ * Once a bearer for IMS was used, two PDNs can be set up at the same time, on
+ * two SIMs, with their reports in any order. A PDN id only means something
+ * together with the SIM (both can have PDN 1) and is used again after a
+ * release, and the interface reports name neither. Every bearer, also the one
+ * for the internet, then proves what belongs to it before it uses it
+ * ("strict"):
+ *
+ *   - the PDN id is the one whose APN is the requested one, asked on the
+ *     channel of the SIM; the modem has an APN active only once per SIM,
+ *   - the interface is the one reported with the addresses of that PDN, else
+ *     the one the modem names for the PDN id (AT+EPDN); an IMS bearer does
+ *     not take the driver's word,
+ *   - what could not be proven is neither used nor released. The PDN is then
+ *     released by the next attempt, see "Identify a PDN by its APN",
+ *   - a report that a PDN id is gone is checked: it can be about the PDN that
+ *     had the id before.
+ *
+ * Without a bearer for IMS all commands are the ones above.
+ *
  * The net device is RAWIP without ARP: IPv4 is static (/32 unless the modem
  * reports a mask), IPv6 is SLAAC with the interface identifier of the
  * address the modem reports (given as link-local address).
@@ -79,6 +114,7 @@
 #include "mm-log-object.h"
 #include "mm-log.h"
 #include "mm-modem-helpers.h"
+#include "mm-modem-helpers-mtk-eccci.h"
 /* MMBind (logging/ownership of the bearer) exists since ModemManager 1.25 */
 #if MM_CHECK_VERSION (1, 25, 0)
 # include "mm-bind.h"
@@ -94,113 +130,33 @@
 /* waits for the packet service attach, 10 s each */
 #define IN_PROGRESS_WAIT_MS 500
 #define IN_PROGRESS_TRIES   10 /* 5 s for the modem to finish its own PDN procedure */
+/* voice over LTE on; video, both over Wi-Fi, SMS and emergency calls over IMS off */
+#define IMS_SWITCH        "+EIMSCFG=1,0,0,0,0,0"
 #define ATTACH_WAITS_BEFORE 3
 #define ATTACH_WAITS_RETRY  6
+/* the APN table is written by another bearer */
+#define TABLE_WAIT_MS       50
 
 struct _MMBroadbandBearerMtkEccciPrivate {
     gint aid;    /* active PDN, -1: none */
     gint eif_id; /* interface id from +EIF of that PDN, -1: none */
     gint released_eif_id; /* interface of the last PDN this bearer deactivated, -1: none */
+
+    gboolean   ims;            /* APN type ims */
+    gchar     *apn;            /* requested for the PDN */
+    gchar     *pdn_apn;        /* ... and as the modem reports it, NULL: not read */
+    gint       pending_eif_id; /* strict: interface of the PDN being set up, -1: none */
+    gboolean   pending_down;   /* ... and it went down again */
+    GPtrArray *pcscf4;         /* of the active PDN */
+    GPtrArray *pcscf6;
+    gboolean   down_verified;  /* the PDN is known to be gone */
+    guint      generation;     /* counts the connections */
 };
 
 G_DEFINE_TYPE_WITH_PRIVATE (MMBroadbandBearerMtkEccci, mm_broadband_bearer_mtk_eccci, MM_TYPE_BROADBAND_BEARER)
 
 /*****************************************************************************/
 /* Address helpers */
-
-/* Number of leading one bits of a contiguous netmask, 0 if not one */
-static guint
-mask_to_prefix (const guint8 *mask,
-                guint         len)
-{
-    guint    prefix = 0, i;
-    gboolean zero = FALSE;
-
-    for (i = 0; i < len * 8; i++) {
-        gboolean bit = (mask[i / 8] >> (7 - i % 8)) & 1;
-
-        if (bit && zero)
-            return 0;
-        if (bit)
-            prefix++;
-        else
-            zero = TRUE;
-    }
-    return prefix;
-}
-
-/*
- * One address field as the modem reports it: IPv4 "a.b.c.d", IPv4 with
- * mask "a.b.c.d.m.m.m.m", IPv6 in colon form, or IPv6 (with mask) as 16
- * (32) dotted decimal bytes. Unspecified addresses are ignored.
- */
-static gboolean
-parse_address (const gchar  *field,
-               gchar       **out_v4,
-               guint        *out_v4_prefix,
-               gchar       **out_v6)
-{
-    g_autofree gchar        *s = NULL;
-    g_auto(GStrv)            parts = NULL;
-    g_autoptr(GInetAddress)  a = NULL;
-    guint8                   bytes[32];
-    guint                    n, i;
-    gboolean                 any = FALSE;
-
-    if (!field)
-        return FALSE;
-    s = g_strdup (field);
-    g_strstrip (s);
-    mm_strip_quotes (s);
-    g_strstrip (s);
-    if (!s[0])
-        return FALSE;
-
-    if (strchr (s, ':')) {
-        a = g_inet_address_new_from_string (s);
-        if (!a || g_inet_address_get_family (a) != G_SOCKET_FAMILY_IPV6 || g_inet_address_get_is_any (a))
-            return FALSE;
-        if (out_v6)
-            *out_v6 = g_inet_address_to_string (a);
-        return TRUE;
-    }
-
-    parts = g_strsplit (s, ".", -1);
-    n = g_strv_length (parts);
-    if (n != 4 && n != 8 && n != 16 && n != 32)
-        return FALSE;
-    for (i = 0; i < n; i++) {
-        gchar  *end;
-        gulong  v;
-
-        v = strtoul (parts[i], &end, 10);
-        if (end == parts[i] || *end || v > 255)
-            return FALSE;
-        bytes[i] = (guint8) v;
-    }
-
-    if (n == 4 || n == 8) {
-        for (i = 0; i < 4; i++)
-            any |= (bytes[i] != 0);
-        if (!any)
-            return FALSE;
-        a = g_inet_address_new_from_bytes (bytes, G_SOCKET_FAMILY_IPV4);
-        if (out_v4)
-            *out_v4 = g_inet_address_to_string (a);
-        if (out_v4_prefix && n == 8)
-            *out_v4_prefix = mask_to_prefix (&bytes[4], 4);
-        return TRUE;
-    }
-
-    for (i = 0; i < 16; i++)
-        any |= (bytes[i] != 0);
-    if (!any)
-        return FALSE;
-    a = g_inet_address_new_from_bytes (bytes, G_SOCKET_FAMILY_IPV6);
-    if (out_v6)
-        *out_v6 = g_inet_address_to_string (a);
-    return TRUE;
-}
 
 /* fe80:: plus the interface identifier (lower 64 bits) of addr */
 static gchar *
@@ -225,23 +181,6 @@ ipv6_link_local_from (const gchar *addr)
     memset (&bytes[2], 0, 6);
     ll = g_inet_address_new_from_bytes (bytes, G_SOCKET_FAMILY_IPV6);
     return g_inet_address_to_string (ll);
-}
-
-/* Fields of an information response line after its tag, trimmed and unquoted */
-static GStrv
-split_fields (const gchar *line,
-              const gchar *tag)
-{
-    GStrv fields;
-    guint i;
-
-    fields = g_strsplit (mm_strip_tag (line, tag), ",", -1);
-    for (i = 0; fields[i]; i++) {
-        g_strstrip (fields[i]);
-        mm_strip_quotes (fields[i]);
-        g_strstrip (fields[i]);
-    }
-    return fields;
 }
 
 static gboolean
@@ -279,6 +218,90 @@ error_is_syntax (const GError *error)
             !strstr (error->message, "error: "));
 }
 
+/* The modem gives an error code of its own: "...: 5847" */
+static gboolean
+error_is_code (const GError *error,
+               const gchar  *code)
+{
+    return (g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN) &&
+            g_str_has_suffix (error->message, code));
+}
+
+/*****************************************************************************/
+/* Other bearers */
+
+typedef struct {
+    MMBroadbandBearerMtkEccci *self;
+    gint                       aid;   /* -1: any */
+    gint                       netif; /* -1: any */
+    const gchar               *apn;   /* NULL: any */
+    MMBroadbandBearerMtkEccci *found; /* not a reference */
+} BearerSearch;
+
+static void
+bearer_search_cb (MMBaseBearer *base,
+                  BearerSearch *search)
+{
+    MMBroadbandBearerMtkEccci *bearer;
+    gint                       eif_id;
+
+    if (!MM_IS_BROADBAND_BEARER_MTK_ECCCI (base))
+        return;
+    bearer = MM_BROADBAND_BEARER_MTK_ECCCI (base);
+    if (bearer == search->self)
+        return;
+    eif_id = bearer->priv->eif_id >= 0 ? bearer->priv->eif_id : bearer->priv->pending_eif_id;
+    if ((search->aid >= 0 && bearer->priv->aid != search->aid) ||
+        (search->netif >= 0 && (eif_id < 0 || eif_id % 100 != search->netif)) ||
+        (search->apn && (!bearer->priv->apn || g_ascii_strcasecmp (bearer->priv->apn, search->apn) != 0)))
+        return;
+    search->found = bearer;
+}
+
+/* Another bearer of this SIM with that PDN id */
+static MMBroadbandBearerMtkEccci *
+bearer_with_aid (MMBroadbandBearerMtkEccci *self,
+                 MMBroadbandModemMtkEccci  *modem,
+                 gint                       aid)
+{
+    BearerSearch search = { self, aid, -1, NULL, NULL };
+
+    if (aid >= 0)
+        mm_broadband_modem_mtk_eccci_foreach_bearer (modem, (MMBearerListForeachFunc) bearer_search_cb, &search);
+    return search.found;
+}
+
+/* Another bearer of either SIM on that net port */
+static MMBroadbandBearerMtkEccci *
+bearer_with_netif (MMBroadbandBearerMtkEccci *self,
+                   gint                       netif)
+{
+    BearerSearch search = { self, -1, netif, NULL, NULL };
+
+    if (netif >= 0)
+        mm_broadband_modem_mtk_eccci_foreach_bearer (NULL, (MMBearerListForeachFunc) bearer_search_cb, &search);
+    return search.found;
+}
+
+/* Another bearer of this SIM that sets up, has or releases a PDN of that APN */
+static gboolean
+apn_in_use (MMBroadbandBearerMtkEccci *self,
+            MMBroadbandModemMtkEccci  *modem,
+            const gchar               *apn)
+{
+    BearerSearch search = { self, -1, -1, apn, NULL };
+
+    mm_broadband_modem_mtk_eccci_foreach_bearer (modem, (MMBearerListForeachFunc) bearer_search_cb, &search);
+    return search.found && mm_base_bearer_get_status (MM_BASE_BEARER (search.found)) != MM_BEARER_STATUS_DISCONNECTED;
+}
+
+static void
+pdn_verified_down (MMBroadbandBearerMtkEccci *self)
+{
+    self->priv->down_verified = TRUE;
+    mm_base_bearer_report_connection_status (MM_BASE_BEARER (self), MM_BEARER_CONNECTION_STATUS_DISCONNECTED);
+}
+
 /*****************************************************************************/
 /* Connection */
 
@@ -290,6 +313,8 @@ typedef enum {
     CONNECT_STEP_WAIT_ATTACH,
     CONNECT_STEP_ACTIVATE,
     CONNECT_STEP_AID,
+    CONNECT_STEP_STRICT_DETAILS, /* strict: APN and addresses of the PDN before its interface */
+    CONNECT_STEP_STRICT_CGPADDR,
     CONNECT_STEP_IFST,
     CONNECT_STEP_DATA_PORT,
     CONNECT_STEP_EIF_UP,
@@ -312,8 +337,9 @@ typedef struct {
     guint                     authtype;
     const gchar              *protocol;
     guint                     pdn_class;
-    gchar                    *table_key;   /* NULL: no table write needed */
-    GPtrArray                *table_cmds;
+    gboolean                  ims;
+    MMMtkEccciApnEntry       *entry;       /* in the APN table, NULL: the attach APN */
+    GPtrArray                *table_cmds;  /* NULL: not started */
 
     /* progress */
     gint64                    edallow_deadline;
@@ -327,6 +353,10 @@ typedef struct {
     guint                     attach_waits; /* left for the current wait */
     gboolean                  retried;
     gboolean                  activated;
+    gboolean                  identified;  /* strict: the PDN id is proven */
+    gboolean                  details_retried;
+    gboolean                  searched;    /* the active PDNs were looked through */
+    gint                      hint;        /* strict: reported PDN with an unexpected APN, -1: none */
     gint                      aid;
     guint                     step_wait_id;
     guint                     aid_wait_tries;
@@ -348,6 +378,9 @@ typedef struct {
     const gchar              *ipv6_source;
     GPtrArray                *dns4;
     GPtrArray                *dns6;
+    GPtrArray                *pcscf4;
+    GPtrArray                *pcscf6;
+    gint                      signalling;
 } ConnectContext;
 
 static void
@@ -355,6 +388,8 @@ connect_context_free (ConnectContext *ctx)
 {
     if (ctx->step_wait_id)
         g_source_remove (ctx->step_wait_id);
+    /* never left in the hands of a bearer that is gone */
+    mm_broadband_modem_mtk_eccci_end_table_write (ctx->modem, ctx, ctx->ims, NULL, FALSE);
     g_clear_object (&ctx->modem);
     g_clear_object (&ctx->primary);
     g_clear_object (&ctx->data);
@@ -362,7 +397,8 @@ connect_context_free (ConnectContext *ctx)
     g_free (ctx->apn);
     g_free (ctx->user);
     g_free (ctx->password);
-    g_free (ctx->table_key);
+    if (ctx->entry)
+        mm_broadband_modem_mtk_eccci_apn_entry_free (ctx->entry);
     if (ctx->table_cmds)
         g_ptr_array_unref (ctx->table_cmds);
     g_free (ctx->ipv4);
@@ -370,6 +406,8 @@ connect_context_free (ConnectContext *ctx)
     g_free (ctx->ipv6);
     g_ptr_array_unref (ctx->dns4);
     g_ptr_array_unref (ctx->dns6);
+    g_ptr_array_unref (ctx->pcscf4);
+    g_ptr_array_unref (ctx->pcscf6);
     g_slice_free (ConnectContext, ctx);
 }
 
@@ -383,6 +421,21 @@ static gboolean
 want_ipv6 (ConnectContext *ctx)
 {
     return !!(ctx->ip_family & (MM_BEARER_IP_FAMILY_IPV6 | MM_BEARER_IP_FAMILY_IPV4V6));
+}
+
+/* Nothing left to ask for. IMS: the network decides on the IP family. */
+static gboolean
+has_addresses (ConnectContext *ctx)
+{
+    return (ctx->ims && (ctx->ipv4 || ctx->ipv6)) ||
+           ((!want_ipv4 (ctx) || ctx->ipv4) && (!want_ipv6 (ctx) || ctx->ipv6));
+}
+
+/* see the beginning of this file */
+static gboolean
+strict (ConnectContext *ctx)
+{
+    return ctx->ims || mm_broadband_modem_mtk_eccci_get_ims_used ();
 }
 
 static void connect_step (GTask *task);
@@ -422,7 +475,7 @@ connect_next (GTask *task)
  * AT+EIF=<id>,"ifst","down",0 after the deactivation. Without the "down" the
  * modem keeps the interface id in use. <id> is the full id, not id % 100.
  */
-/* dual SIM: the network command channel of the data SIM's modem object, else the given port */
+/* dual SIM: the network command channel at the data SIM's modem object, else the given port */
 static MMPortSerialAt *
 eif_port (MMBaseModem    *modem,
           MMPortSerialAt *port)
@@ -459,11 +512,16 @@ connect_deactivate (GTask *task)
 
     if (!ctx->activated)
         return;
-    if (ctx->aid < 0) {
+    if (self->priv->pending_down) {
+        /* gone already, another PDN may have the id by now */
+        eif_down (MM_BASE_MODEM (ctx->modem), ctx->primary, ctx->trans_id);
+        return;
+    }
+    if (ctx->aid < 0 || (strict (ctx) && !ctx->identified)) {
         /* the AT side keeps using the APN: the next activation is refused
          * as in use (+CME ERROR: 5847), which then releases it */
         mm_obj_warn (self, "PDN was activated but its id is unknown: released at the next attempt");
-        mm_broadband_modem_mtk_eccci_set_pdn_inherited (ctx->modem, TRUE);
+        mm_broadband_modem_mtk_eccci_set_pdn_inherited (ctx->modem, ctx->ims, TRUE);
         return;
     }
     cmd = g_strdup_printf ("+EAPNACT=0,%d,1", ctx->aid);
@@ -476,7 +534,16 @@ static void
 connect_fail (GTask  *task,
               GError *error)
 {
+    MMBroadbandBearerMtkEccci *self = g_task_get_source_object (task);
+    ConnectContext            *ctx = g_task_get_task_data (task);
+
     connect_deactivate (task);
+    /* a late "ifdown" is about this bearer */
+    if (strict (ctx) && ctx->trans_id >= 0)
+        self->priv->released_eif_id = ctx->trans_id;
+    self->priv->pending_eif_id = -1;
+    self->priv->pending_down = FALSE;
+    g_clear_pointer (&self->priv->apn, g_free);
     g_task_return_error (task, error);
     g_object_unref (task);
 }
@@ -491,7 +558,7 @@ take_address (MMBroadbandBearerMtkEccci *self,
     g_autofree gchar *v6 = NULL;
     guint             prefix = 0;
 
-    if (!parse_address (field, &v4, &prefix, &v6))
+    if (!mm_mtk_eccci_parse_address (field, &v4, &prefix, &v6))
         return;
     if (v4 && !ctx->ipv4) {
         ctx->ipv4 = g_steal_pointer (&v4);
@@ -507,22 +574,67 @@ take_address (MMBroadbandBearerMtkEccci *self,
     }
 }
 
+/* the addresses of src not yet in dest */
 static void
-add_dns (ConnectContext *ctx,
-         const gchar    *field)
+add_addresses (GPtrArray *dest,
+               GPtrArray *src)
 {
-    g_autofree gchar *v4 = NULL;
-    g_autofree gchar *v6 = NULL;
+    guint i;
 
-    if (!parse_address (field, &v4, NULL, &v6))
-        return;
-    if (v4 && !g_ptr_array_find_with_equal_func (ctx->dns4, v4, g_str_equal, NULL))
-        g_ptr_array_add (ctx->dns4, g_steal_pointer (&v4));
-    if (v6 && !g_ptr_array_find_with_equal_func (ctx->dns6, v6, g_str_equal, NULL))
-        g_ptr_array_add (ctx->dns6, g_steal_pointer (&v6));
+    for (i = 0; i < src->len; i++)
+        if (!g_ptr_array_find_with_equal_func (dest, g_ptr_array_index (src, i), g_str_equal, NULL))
+            g_ptr_array_add (dest, g_strdup (g_ptr_array_index (src, i)));
 }
 
 /* --- result ------------------------------------------------------------- */
+
+/* The P-CSCF addresses as additional items of an IP configuration */
+static GVariant *
+ip_config_with_pcscf (GVariant  *config,
+                      GPtrArray *addresses)
+{
+    GVariantDict dict;
+    guint        i;
+
+    g_variant_dict_init (&dict, config);
+    for (i = 0; i < addresses->len; i++) {
+        g_autofree gchar *key = g_strdup_printf ("pcscf%u", i + 1);
+
+        g_variant_dict_insert (&dict, key, "s", g_ptr_array_index (addresses, i));
+    }
+    return g_variant_dict_end (&dict);
+}
+
+/* The interface went down after the last step, before the bearer was connected */
+static gboolean
+down_while_connecting_cb (MMBroadbandBearerMtkEccci *self)
+{
+    if (mm_base_bearer_get_status (MM_BASE_BEARER (self)) == MM_BEARER_STATUS_CONNECTED)
+        pdn_verified_down (self);
+    return G_SOURCE_REMOVE;
+}
+
+/* MMBearerIpConfig has no P-CSCF. The base class has set the properties right
+ * before the status, and D-Bus signals go out from the main loop later: the
+ * clients see one change with everything. */
+static void
+status_changed (MMBroadbandBearerMtkEccci *self)
+{
+    if (mm_base_bearer_get_status (MM_BASE_BEARER (self)) != MM_BEARER_STATUS_CONNECTED)
+        return;
+    if (self->priv->pending_down) {
+        self->priv->pending_down = FALSE;
+        g_idle_add_full (G_PRIORITY_HIGH, (GSourceFunc) down_while_connecting_cb, g_object_ref (self), g_object_unref);
+    }
+    if (self->priv->pcscf4 && self->priv->pcscf4->len)
+        mm_gdbus_bearer_set_ip4_config (MM_GDBUS_BEARER (self),
+                                        ip_config_with_pcscf (mm_gdbus_bearer_get_ip4_config (MM_GDBUS_BEARER (self)),
+                                                              self->priv->pcscf4));
+    if (self->priv->pcscf6 && self->priv->pcscf6->len)
+        mm_gdbus_bearer_set_ip6_config (MM_GDBUS_BEARER (self),
+                                        ip_config_with_pcscf (mm_gdbus_bearer_get_ip6_config (MM_GDBUS_BEARER (self)),
+                                                              self->priv->pcscf6));
+}
 
 static void
 connect_finish_success (GTask *task)
@@ -588,6 +700,23 @@ connect_finish_success (GTask *task)
 
     self->priv->aid = ctx->aid;
     self->priv->eif_id = ctx->trans_id;
+    self->priv->pending_eif_id = -1;
+    self->priv->down_verified = FALSE;
+    self->priv->generation++;
+    g_clear_pointer (&self->priv->pcscf4, g_ptr_array_unref);
+    g_clear_pointer (&self->priv->pcscf6, g_ptr_array_unref);
+    if (ctx->ims) {
+        guint n = (ipv4 ? ctx->pcscf4->len : 0) + (ipv6 ? ctx->pcscf6->len : 0);
+
+        if (ipv4)
+            self->priv->pcscf4 = g_ptr_array_ref (ctx->pcscf4);
+        if (ipv6)
+            self->priv->pcscf6 = g_ptr_array_ref (ctx->pcscf6);
+        if (n)
+            mm_obj_info (self, "PDN %d for IMS: %u P-CSCF, signalling flag %d", ctx->aid, n, ctx->signalling);
+        else
+            mm_obj_warn (self, "PDN %d for IMS: the network gave no P-CSCF address", ctx->aid);
+    }
     result = mm_bearer_connect_result_new (ctx->data, ipv4, ipv6);
     /* the generic +CGEV PDN DEACT handling matches bearers by profile id */
     mm_bearer_connect_result_set_profile_id (result, ctx->aid);
@@ -598,6 +727,30 @@ connect_finish_success (GTask *task)
 /* --- 5. addresses and DNS ---------------------------------------------- */
 
 static void
+take_details (MMBroadbandBearerMtkEccci *self,
+              ConnectContext            *ctx,
+              MMMtkEccciPdnDetails      *details)
+{
+    if (details->ipv4 && !ctx->ipv4) {
+        ctx->ipv4 = g_strdup (details->ipv4);
+        ctx->ipv4_prefix = details->ipv4_prefix;
+        ctx->ipv4_source = "+CGCONTRDP";
+    }
+    if (details->ipv6 && !ctx->ipv6) {
+        ctx->ipv6 = g_strdup (details->ipv6);
+        ctx->ipv6_source = "+CGCONTRDP";
+    }
+    if (!ctx->ipv4_gateway)
+        ctx->ipv4_gateway = g_strdup (details->ipv4_gateway);
+    add_addresses (ctx->dns4, details->dns4);
+    add_addresses (ctx->dns6, details->dns6);
+    add_addresses (ctx->pcscf4, details->pcscf4);
+    add_addresses (ctx->pcscf6, details->pcscf6);
+    if (details->signalling >= 0)
+        ctx->signalling = details->signalling;
+}
+
+static void
 cgcontrdp_ready (MMBaseModem  *modem,
                  GAsyncResult *res,
                  GTask        *task)
@@ -605,9 +758,8 @@ cgcontrdp_ready (MMBaseModem  *modem,
     MMBroadbandBearerMtkEccci *self = g_task_get_source_object (task);
     ConnectContext            *ctx = g_task_get_task_data (task);
     g_autoptr(GError)          error = NULL;
-    g_auto(GStrv)              lines = NULL;
+    g_autoptr(MMMtkEccciPdnDetails) details = NULL;
     const gchar               *response;
-    guint                      i;
 
     response = mm_base_modem_at_command_full_finish (modem, res, &error);
     if (!response) {
@@ -616,53 +768,10 @@ cgcontrdp_ready (MMBaseModem  *modem,
         return;
     }
 
-    /*
-     * +CGCONTRDP: <cid>,<bearer_id>,<apn>,<addr[.mask]>,<gw>,<dns1>,<dns2>,...
-     * one line per address family. Parsed here instead of with
-     * mm_3gpp_parse_cgcontrdp_response(), which takes an IPv4 address
-     * without mask for the pre-9.4.0 layout (separate mask field) and then
-     * shifts gateway and DNS by one. Here the old layout is only assumed
-     * when the field after a plain IPv4 address really is a netmask.
-     */
-    lines = g_strsplit_set (response, "\r\n", -1);
-    for (i = 0; lines[i]; i++) {
-        g_auto(GStrv)     fields = NULL;
-        g_autofree gchar *v4 = NULL;
-        guint             n, off = 0, prefix = 0;
-        gboolean          had_ipv4;
-
-        if (!g_str_has_prefix (lines[i], "+CGCONTRDP:"))
-            continue;
-        fields = split_fields (lines[i], "+CGCONTRDP:");
-        n = g_strv_length (fields);
-        if (!cid_matches (fields[0], ctx->aid))
-            continue;
-
-        had_ipv4 = !!ctx->ipv4;
-        if (n > 3)
-            take_address (self, ctx, fields[3], "+CGCONTRDP");
-        if (n > 4 && parse_address (fields[3], &v4, &prefix, NULL) && v4 && !prefix &&
-            g_str_has_prefix (fields[4], "255.")) {
-            g_autofree gchar *with_mask = NULL;
-
-            with_mask = g_strdup_printf ("%s.%s", v4, fields[4]);
-            if (parse_address (with_mask, NULL, &prefix, NULL) && prefix) {
-                off = 1;
-                if (!had_ipv4 && ctx->ipv4 && !ctx->ipv4_prefix)
-                    ctx->ipv4_prefix = prefix;
-            }
-        }
-        if (n > 4 + off && !ctx->ipv4_gateway) {
-            g_autofree gchar *gw4 = NULL;
-
-            if (parse_address (fields[4 + off], &gw4, NULL, NULL) && gw4)
-                ctx->ipv4_gateway = g_steal_pointer (&gw4);
-        }
-        if (n > 5 + off)
-            add_dns (ctx, fields[5 + off]);
-        if (n > 6 + off)
-            add_dns (ctx, fields[6 + off]);
-    }
+    details = mm_mtk_eccci_pdn_details_new (response, (guint) ctx->aid);
+    g_free (self->priv->pdn_apn);
+    self->priv->pdn_apn = details->apn_differs ? NULL : g_strdup (details->apn);
+    take_details (self, ctx, details);
     mm_obj_dbg (self, "PDN %d: %u IPv4 and %u IPv6 DNS server(s) from +CGCONTRDP",
                 ctx->aid, ctx->dns4->len, ctx->dns6->len);
     connect_next (task);
@@ -692,7 +801,7 @@ cgpaddr_ready (MMBaseModem  *modem,
 
         if (!g_str_has_prefix (lines[i], "+CGPADDR:"))
             continue;
-        fields = split_fields (lines[i], "+CGPADDR:");
+        fields = mm_mtk_eccci_split_fields (lines[i], "+CGPADDR:");
         if (!cid_matches (fields[0], ctx->aid))
             continue;
         for (f = 1; fields[f]; f++)
@@ -726,12 +835,93 @@ epdn_addr_ready (MMBaseModem  *modem,
 
         if (!g_str_has_prefix (lines[i], "+EPDN:"))
             continue;
-        fields = split_fields (lines[i], "+EPDN:");
+        fields = mm_mtk_eccci_split_fields (lines[i], "+EPDN:");
         if (g_strv_length (fields) < 4 || !cid_matches (fields[0], ctx->aid) ||
             !g_str_equal (fields[1], "addr"))
             continue;
         take_address (self, ctx, fields[3], "+EPDN addr");
     }
+    connect_next (task);
+}
+
+/* --- strict: APN and addresses before the interface ---------------------- */
+
+static void cgact_query_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task);
+static gboolean retry_step_cb (GTask *task);
+
+/* The PDN of this bearer is known. Another bearer that still claims the id
+ * had it before and missed the end of its PDN. */
+static void
+pdn_identified (GTask *task)
+{
+    MMBroadbandBearerMtkEccci *self = g_task_get_source_object (task);
+    ConnectContext            *ctx = g_task_get_task_data (task);
+    MMBroadbandBearerMtkEccci *other;
+
+    ctx->identified = TRUE;
+    other = bearer_with_aid (self, ctx->modem, ctx->aid);
+    if (other) {
+        mm_obj_msg (self, "PDN id %d was given to this bearer, the PDN of %s with that id is gone",
+                    ctx->aid, mm_base_bearer_get_path (MM_BASE_BEARER (other)));
+        pdn_verified_down (other);
+    }
+}
+
+/* The network can give the internet PDN another APN than the requested one.
+ * Taken for it when no PDN has the requested one, and never the one for IMS. */
+static gboolean
+may_be_renamed (ConnectContext *ctx,
+                const gchar    *reported)
+{
+    const gchar *ims = mm_broadband_modem_mtk_eccci_get_table_apn (ctx->modem, TRUE);
+
+    return !ims || !mm_mtk_eccci_apn_matches (ims, reported);
+}
+
+static void
+strict_details_ready (MMBaseModem  *modem,
+                      GAsyncResult *res,
+                      GTask        *task)
+{
+    MMBroadbandBearerMtkEccci      *self = g_task_get_source_object (task);
+    ConnectContext                 *ctx = g_task_get_task_data (task);
+    g_autoptr(GError)               error = NULL;
+    g_autoptr(MMMtkEccciPdnDetails) details = NULL;
+    const gchar                    *response;
+
+    response = mm_base_modem_at_command_full_finish (modem, res, &error);
+    if (response)
+        details = mm_mtk_eccci_pdn_details_new (response, (guint) ctx->aid);
+    if (!details || (!details->apn && !details->apn_differs)) {
+        /* may be too early */
+        if (!ctx->details_retried) {
+            ctx->details_retried = TRUE;
+            ctx->step_wait_id = g_timeout_add_seconds (1, (GSourceFunc) retry_step_cb, task);
+            return;
+        }
+        connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
+                                         "couldn't tell whose PDN %d is: %s", ctx->aid,
+                                         error ? error->message : "no APN reported"));
+        return;
+    }
+    if (details->apn_differs ||
+        (!mm_mtk_eccci_apn_matches (ctx->apn, details->apn) && ctx->hint != ctx->aid)) {
+        if (ctx->searched) {
+            connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
+                                             "PDN %d has another APN", ctx->aid));
+            return;
+        }
+        mm_obj_dbg (self, "PDN %d has another APN: looking for the one of this bearer", ctx->aid);
+        if (!ctx->ims && !details->apn_differs && may_be_renamed (ctx, details->apn))
+            ctx->hint = ctx->aid;
+        ctx->aid = -1;
+        connect_at (task, "+CGACT?", 5, (GAsyncReadyCallback) cgact_query_ready);
+        return;
+    }
+    g_free (self->priv->pdn_apn);
+    self->priv->pdn_apn = g_strdup (details->apn);
+    pdn_identified (task);
+    take_details (self, ctx, details);
     connect_next (task);
 }
 
@@ -772,6 +962,8 @@ select_data_port (MMBroadbandBearerMtkEccci *self,
      * A CID is not an interface index. */
     if (ctx->trans_id >= 0)
         netif = ctx->trans_id % 100;
+    else if (ctx->ims)
+        return FALSE;
     else {
         gint seq = read_eccci_param ("pdn_seq");
 
@@ -783,8 +975,12 @@ select_data_port (MMBroadbandBearerMtkEccci *self,
         mm_obj_dbg (self, "driver reports the new PDN on ccmni%d", netif);
     }
     name = g_strdup_printf ("ccmni%d", netif);
-    port = mm_base_modem_peek_port (MM_BASE_MODEM (ctx->modem), name);
-    if (!port || mm_port_get_port_type (port) != MM_PORT_TYPE_NET)
+    if (strict (ctx) && bearer_with_netif (self, netif)) {
+        mm_obj_warn (self, "%s is in use by another bearer", name);
+        return FALSE;
+    }
+    port = mm_broadband_modem_mtk_eccci_peek_net_port (ctx->modem, name);
+    if (!port)
         return FALSE;
     ctx->data = g_object_ref (port);
     return TRUE;
@@ -861,7 +1057,7 @@ ifst_ready (MMBaseModem  *modem,
 
         if (!g_str_has_prefix (lines[i], "+EPDN:"))
             continue;
-        fields = split_fields (lines[i], "+EPDN:");
+        fields = mm_mtk_eccci_split_fields (lines[i], "+EPDN:");
         seen = parse_epdn_interface (ctx, fields);
         if (!seen && g_strv_length (fields) >= 3 && cid_matches (fields[0], ctx->aid) &&
             g_str_equal (fields[1], "err"))
@@ -874,17 +1070,14 @@ ifst_ready (MMBaseModem  *modem,
 
 /* --- 3. activation ------------------------------------------------------ */
 
-static void cgact_query_ready (MMBaseModem *modem, GAsyncResult *res, GTask *task);
-
 /* Unknown numeric CME codes are carried in the message by ModemManager.
  * A busy PDN alone says nothing about who owns it. */
 static gboolean
 may_recover_pdn (ConnectContext *ctx,
                  const GError   *error)
 {
-    return (mm_broadband_modem_mtk_eccci_get_pdn_inherited (ctx->modem) &&
-            g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN) &&
-            g_str_has_suffix (error->message, ": 5847"));
+    return (mm_broadband_modem_mtk_eccci_get_pdn_inherited (ctx->modem, ctx->ims) &&
+            error_is_code (error, ": 5847"));
 }
 
 static gboolean
@@ -948,7 +1141,7 @@ parse_eif (const gchar *response,
 
         if (!g_str_has_prefix (l, "+EIF:"))
             continue;
-        f = split_fields (l, "+EIF:");
+        f = mm_mtk_eccci_split_fields (l, "+EIF:");
         if (g_strv_length (f) < 3 || !mm_get_uint_from_str (f[0], &interface_id) ||
             interface_id > G_MAXINT || !mm_get_uint_from_str (f[2], &value))
             continue;
@@ -981,14 +1174,17 @@ activate_ready (MMBaseModem  *modem,
             return;
         }
         /* the modem is still busy with this PDN (+CME ERROR: 5843, for
-         * about a second after a release right after a call): same command
-         * again shortly */
+         * about a second after a release right after a call), or it has not
+         * applied the switch for IMS yet (5873; also without support of the
+         * network for voice over IMS, then it stays so): same command again
+         * shortly */
         if (g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN) &&
-            g_str_has_suffix (error->message, ": 5843") &&
+            (g_str_has_suffix (error->message, ": 5843") ||
+             (ctx->ims && g_str_has_suffix (error->message, ": 5873"))) &&
             ctx->in_progress_tries < IN_PROGRESS_TRIES &&
             !g_cancellable_is_cancelled (g_task_get_cancellable (task))) {
             ctx->in_progress_tries++;
-            mm_obj_dbg (self, "PDN procedure still in progress (%s): activating again", error->message);
+            mm_obj_dbg (self, "modem not ready for this PDN (%s): activating again", error->message);
             g_error_free (error);
             ctx->step_wait_id = g_timeout_add (IN_PROGRESS_WAIT_MS, (GSourceFunc) retry_step_cb, task);
             return;
@@ -1014,6 +1210,9 @@ activate_ready (MMBaseModem  *modem,
             connect_at (task, "+CGACT?", 5, (GAsyncReadyCallback) cgact_query_ready);
             return;
         }
+        /* no answer from the modem: the PDN may come up all the same */
+        if (ctx->ims && error->domain != MM_MOBILE_EQUIPMENT_ERROR && error->domain != MM_CONNECTION_ERROR)
+            mm_broadband_modem_mtk_eccci_set_pdn_inherited (ctx->modem, TRUE, TRUE);
         mm_base_modem_at_command_full (modem, MM_IFACE_PORT_AT (ctx->primary), "+CEER", 5,
                                        FALSE, FALSE, NULL, (GAsyncReadyCallback) ceer_ready, NULL);
         g_prefix_error (&error, "PDN activation failed: ");
@@ -1021,13 +1220,18 @@ activate_ready (MMBaseModem  *modem,
         return;
     }
 
-    mm_broadband_modem_mtk_eccci_set_pdn_inherited (ctx->modem, FALSE);
+    mm_broadband_modem_mtk_eccci_set_pdn_inherited (ctx->modem, ctx->ims, FALSE);
     ctx->activated = TRUE;
     ctx->aid = mm_broadband_modem_mtk_eccci_pdn_act_take (ctx->modem);
     if (ctx->aid >= 0)
         mm_obj_dbg (self, "PDN id %d from +CGEV (URC handler)", ctx->aid);
     else if ((ctx->aid = parse_pdn_act (response)) >= 0)
         mm_obj_dbg (self, "PDN id %d from +CGEV (response text)", ctx->aid);
+    if (strict (ctx)) {
+        /* the id is only a hint yet, and the interface follows from the addresses */
+        connect_next (task);
+        return;
+    }
     parse_eif (response, &ctx->trans_id, &ctx->eif_type, &ctx->mtu);
     /* the URC handler of the modem usually takes the lines out of the reply;
      * it also keeps a report from before the command (reused attach PDN) */
@@ -1057,6 +1261,12 @@ apn_table_ready (MMBaseModem  *modem,
 
     if (!mm_base_modem_at_command_full_finish (modem, res, &error)) {
         if (ctx->apn_cmd == 0) {
+            mm_broadband_modem_mtk_eccci_end_table_write (ctx->modem, ctx, ctx->ims, NULL, FALSE);
+            if (ctx->ims) {
+                connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                                 "APN table not writable: %s", error->message));
+                return;
+            }
             mm_obj_warn (self, "AT+EAPNLOCK=1 failed (%s): APN table left unchanged", error->message);
             connect_next (task);
             return;
@@ -1070,8 +1280,12 @@ apn_table_ready (MMBaseModem  *modem,
         connect_step (task); /* same step, next command */
         return;
     }
-    if (ctx->apn_table_ok)
-        mm_broadband_modem_mtk_eccci_set_table_extra (ctx->modem, ctx->table_key);
+    mm_broadband_modem_mtk_eccci_end_table_write (ctx->modem, ctx, ctx->ims, ctx->entry, ctx->apn_table_ok);
+    if (ctx->ims && !ctx->apn_table_ok) {
+        connect_fail (task, g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                                 "APN for IMS not accepted by the modem"));
+        return;
+    }
     connect_next (task);
 }
 
@@ -1105,6 +1319,20 @@ attach_wait_ready (MMIfaceModem3gpp *modem,
         ctx->attach_waits--;
     /* connect_step() handles a cancellation and the next wait */
     connect_step (task);
+}
+
+static void
+ims_switch_ready (MMBaseModem  *modem,
+                  GAsyncResult *res,
+                  GTask        *task)
+{
+    MMBroadbandBearerMtkEccci *self = g_task_get_source_object (task);
+    g_autoptr(GError)          error = NULL;
+
+    /* it may be on already; if not, the activation tells */
+    if (!mm_base_modem_at_command_full_finish (modem, res, &error))
+        mm_obj_warn (self, "AT" IMS_SWITCH " failed: %s", error->message);
+    connect_next (task);
 }
 
 static void
@@ -1145,7 +1373,9 @@ edallow_ready (MMBaseModem  *modem,
  * with an unknown id). The modem counts PDNs for the AT side of the SIM,
  * not for a process, and refuses an APN the AT side already uses. Only the
  * PDN of that APN is released (AT+EAPNACT=0 gives up the use of the AT side
- * only), after a running call, and the activation is tried once more.
+ * only), after a running call, and the activation is tried once more. IMS
+ * and the internet are marked separately: after a restart each of the two
+ * bearers releases its own old PDN.
  *
  * Without exactly one matching PDN the attempt fails and can be repeated.
  */
@@ -1164,7 +1394,7 @@ inherited_deactivate_ready (MMBaseModem  *modem,
         return;
     }
     /* Retry activation once. A second refusal cannot trigger another release. */
-    mm_broadband_modem_mtk_eccci_set_pdn_inherited (ctx->modem, FALSE);
+    mm_broadband_modem_mtk_eccci_set_pdn_inherited (ctx->modem, ctx->ims, FALSE);
     connect_step (task);
 }
 
@@ -1184,7 +1414,7 @@ release_if_idle_ready (MMBaseModem  *modem,
         return;
     }
     if (response[strspn (response, " \t\r\n")] ||
-        !mm_broadband_modem_mtk_eccci_get_pdn_inherited (ctx->modem)) {
+        !mm_broadband_modem_mtk_eccci_get_pdn_inherited (ctx->modem, ctx->ims)) {
         connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
                                          "modem state changed during PDN recovery"));
         return;
@@ -1195,21 +1425,6 @@ release_if_idle_ready (MMBaseModem  *modem,
     }
     cmd = g_strdup_printf ("+EAPNACT=0,%d,1", ctx->candidate);
     connect_at (task, cmd, 20, (GAsyncReadyCallback) inherited_deactivate_ready);
-}
-
-/* Both address families may be reported for a CID. Require consistent
- * replies. Only accept the complete operator suffix for a prefix match. */
-static gboolean
-pdn_apn_matches (const gchar *apn,
-                 const gchar *reported)
-{
-    const gchar *suffix;
-
-    if (!mm_3gpp_cmp_apn_name (apn, reported))
-        return FALSE;
-    suffix = reported + strlen (apn);
-    return !*suffix || g_regex_match_simple ("^[.]mnc[0-9]{3}[.]mcc[0-9]{3}[.]gprs$",
-                                             suffix, G_REGEX_CASELESS, 0);
 }
 
 /* A successful activation may have no CID yet. Retry identification
@@ -1248,6 +1463,22 @@ pdn_details_ready (MMBaseModem  *modem,
     guint                   i;
 
     response = mm_base_modem_at_command_full_finish (modem, res, &error);
+    if (strict (ctx)) {
+        /* contexts of others, also the ones for the media of an IMS call: what does not have the APN is not of interest */
+        g_autoptr(MMMtkEccciPdnDetails) details = NULL;
+
+        g_clear_error (&error);
+        if (response)
+            details = mm_mtk_eccci_pdn_details_new (response, pdp->cid);
+        if (details && details->apn && !details->apn_differs && mm_mtk_eccci_apn_matches (ctx->apn, details->apn)) {
+            if (ctx->candidate >= 0)
+                goto invalid;
+            ctx->candidate = pdp->cid;
+        }
+        ctx->pending = ctx->pending->next;
+        inspect_next_pdn (task);
+        return;
+    }
     if (!response) {
         pdn_lookup_failed (task, error);
         return;
@@ -1260,11 +1491,11 @@ pdn_details_ready (MMBaseModem  *modem,
 
         if (!g_str_has_prefix (lines[i], "+CGCONTRDP:"))
             continue;
-        fields = split_fields (lines[i], "+CGCONTRDP:");
+        fields = mm_mtk_eccci_split_fields (lines[i], "+CGCONTRDP:");
         if (g_strv_length (fields) < 3 || !mm_get_uint_from_str (fields[0], &id) ||
             id != pdp->cid || !fields[2][0])
             goto invalid;
-        current = pdn_apn_matches (ctx->apn, fields[2]);
+        current = mm_mtk_eccci_apn_matches (ctx->apn, fields[2]);
         if (match >= 0 && current != match)
             goto invalid;
         match = current;
@@ -1287,7 +1518,8 @@ inspect_next_pdn (GTask *task)
 {
     ConnectContext *ctx = g_task_get_task_data (task);
 
-    if (g_cancellable_is_cancelled (g_task_get_cancellable (task))) {
+    /* strict, activated: first find out what has to be released */
+    if (!(strict (ctx) && ctx->activated) && g_cancellable_is_cancelled (g_task_get_cancellable (task))) {
         connect_step (task);
         return;
     }
@@ -1306,6 +1538,10 @@ inspect_next_pdn (GTask *task)
         return;
     }
     g_clear_pointer (&ctx->contexts, mm_3gpp_pdp_context_active_list_free);
+    ctx->searched = TRUE;
+    if (ctx->candidate < 0 && ctx->activated && ctx->hint >= 0 &&
+        !bearer_with_aid (g_task_get_source_object (task), ctx->modem, ctx->hint))
+        ctx->candidate = ctx->hint;
     if (ctx->candidate < 0) {
         pdn_lookup_failed (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
                                               "no active PDN matches the requested APN"));
@@ -1313,7 +1549,18 @@ inspect_next_pdn (GTask *task)
     }
     if (ctx->activated) {
         ctx->aid = ctx->candidate;
+        if (strict (ctx)) {
+            /* its details from the beginning, also after another PDN was looked at */
+            ctx->step = CONNECT_STEP_STRICT_DETAILS;
+            connect_step (task);
+            return;
+        }
         connect_next (task);
+        return;
+    }
+    if (strict (ctx) && bearer_with_aid (g_task_get_source_object (task), ctx->modem, ctx->candidate)) {
+        connect_fail (task, g_error_new_literal (MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                                 "another bearer uses the APN"));
         return;
     }
     /* A call may have arrived during activation or the lookup. */
@@ -1379,7 +1626,16 @@ connect_step (GTask *task)
     GCancellable              *cancellable = g_task_get_cancellable (task);
     g_autofree gchar          *cmd = NULL;
 
-    if (cancellable && g_cancellable_is_cancelled (cancellable)) {
+    if (self->priv->pending_down) {
+        connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                         "PDN %d went down again while it was set up", ctx->aid));
+        return;
+    }
+    /* Not in the middle: neither with half an APN table, which is the one of
+     * the other bearers, too, nor with an active PDN nobody knows the id of. */
+    if (cancellable && g_cancellable_is_cancelled (cancellable) &&
+        !(strict (ctx) && ((ctx->step == CONNECT_STEP_APN_TABLE && ctx->table_cmds) ||
+                           (ctx->activated && !ctx->identified)))) {
         connect_fail (task, g_error_new (G_IO_ERROR, G_IO_ERROR_CANCELLED,
                                          "connection attempt cancelled"));
         return;
@@ -1393,19 +1649,18 @@ connect_step (GTask *task)
         /* fall through */
 
     case CONNECT_STEP_APN_TABLE:
-        if (ctx->apn_cmd == 0) {
-            if (!ctx->table_key) {
+        if (!ctx->table_cmds) {
+            if (strict (ctx) && mm_broadband_modem_mtk_eccci_is_table_busy (ctx->modem)) {
+                ctx->step_wait_id = g_timeout_add (TABLE_WAIT_MS, (GSourceFunc) retry_step_cb, task);
+                return;
+            }
+            ctx->table_cmds = mm_broadband_modem_mtk_eccci_begin_table_write (ctx->modem, ctx, ctx->ims, ctx->entry);
+            if (!ctx->table_cmds) {
                 mm_obj_dbg (self, "APN table already set up for this APN");
                 ctx->step++;
                 connect_step (task);
                 return;
             }
-            ctx->table_cmds = mm_broadband_modem_mtk_eccci_apn_table_commands (ctx->modem,
-                                                                               ctx->apn,
-                                                                               ctx->protocol,
-                                                                               ctx->user,
-                                                                               ctx->password,
-                                                                               ctx->authtype);
             mm_obj_dbg (self, "updating the APN table (attach APN kept)");
         }
         connect_at (task, g_ptr_array_index (ctx->table_cmds, ctx->apn_cmd), 10,
@@ -1413,6 +1668,11 @@ connect_step (GTask *task)
         return;
 
     case CONNECT_STEP_EDALLOW:
+        /* not for IMS, see the beginning of this file */
+        if (ctx->ims) {
+            connect_at (task, IMS_SWITCH, 5, (GAsyncReadyCallback) ims_switch_ready);
+            return;
+        }
         /* Keep the same bearer and its requested IP family for up to 30 s. */
         if (!ctx->edallow_deadline)
             ctx->edallow_deadline = g_get_monotonic_time () + 30 * G_USEC_PER_SEC;
@@ -1420,7 +1680,7 @@ connect_step (GTask *task)
         return;
 
     case CONNECT_STEP_INHERITED:
-        if (mm_broadband_modem_mtk_eccci_get_pdn_inherited (ctx->modem)) {
+        if (mm_broadband_modem_mtk_eccci_get_pdn_inherited (ctx->modem, ctx->ims)) {
             if (!ctx->recovery_deadline)
                 ctx->recovery_deadline = g_get_monotonic_time () + 90 * G_USEC_PER_SEC;
             connect_at (task, "+CLCC", 5, (GAsyncReadyCallback) inherited_calls_ready);
@@ -1451,9 +1711,10 @@ connect_step (GTask *task)
         ctx->pdn_seq0 = read_eccci_param ("pdn_seq");
         mm_broadband_modem_mtk_eccci_pdn_act_watch (ctx->modem, ctx->primary);
         if (!ctx->short_form)
-            cmd = g_strdup_printf ("+EAPNACT=1,\"%s\",\"default\",0,,\"dnn=%s\",,0", ctx->apn, ctx->apn);
+            cmd = g_strdup_printf ("+EAPNACT=1,\"%s\",\"%s\",0,,\"dnn=%s\",,0", ctx->apn,
+                                   ctx->ims ? "ims" : "default", ctx->apn);
         else
-            cmd = g_strdup_printf ("+EAPNACT=1,\"%s\",\"default\",0", ctx->apn);
+            cmd = g_strdup_printf ("+EAPNACT=1,\"%s\",\"%s\",0", ctx->apn, ctx->ims ? "ims" : "default");
         connect_at (task, cmd, EAPNACT_TIMEOUT, (GAsyncReadyCallback) activate_ready);
         return;
 
@@ -1462,7 +1723,7 @@ connect_step (GTask *task)
             connect_next (task);
             return;
         }
-        if (ctx->aid_wait_tries < AID_WAIT_TRIES) {
+        if (ctx->aid_wait_tries < AID_WAIT_TRIES && !strict (ctx)) {
             ctx->step_wait_id = g_timeout_add (AID_WAIT_MS, (GSourceFunc) aid_wait_cb, task);
             return;
         }
@@ -1470,8 +1731,41 @@ connect_step (GTask *task)
         connect_at (task, "+CGACT?", 5, (GAsyncReadyCallback) cgact_query_ready);
         return;
 
+    case CONNECT_STEP_STRICT_DETAILS:
+        if (strict (ctx)) {
+            if (ctx->aid < 0) {
+                connect_at (task, "+CGACT?", 5, (GAsyncReadyCallback) cgact_query_ready);
+                return;
+            }
+            cmd = g_strdup_printf ("+CGCONTRDP=%d", ctx->aid);
+            connect_at (task, cmd, 10, (GAsyncReadyCallback) strict_details_ready);
+            return;
+        }
+        ctx->step++;
+        /* fall through */
+
+    case CONNECT_STEP_STRICT_CGPADDR:
+        if (ctx->identified && !ctx->ipv4 && !ctx->ipv6) {
+            cmd = g_strdup_printf ("+CGPADDR=%d", ctx->aid);
+            connect_at (task, cmd, 5, (GAsyncReadyCallback) cgpaddr_ready);
+            return;
+        }
+        ctx->step++;
+        /* fall through */
+
     case CONNECT_STEP_IFST:
-        if (ctx->trans_id < 0 &&
+        if (strict (ctx)) {
+            /* a bearer for IMS started in the meantime */
+            if (!ctx->identified && ctx->trans_id < 0) {
+                ctx->step = CONNECT_STEP_STRICT_DETAILS;
+                connect_step (task);
+                return;
+            }
+            if (ctx->trans_id < 0 &&
+                mm_broadband_modem_mtk_eccci_eif_take_matching (ctx->modem, ctx->ipv4, ctx->ipv6, &ctx->trans_id,
+                                                                &ctx->eif_type, &ctx->mtu))
+                mm_obj_msg (self, "+EIF: interface id %d has the addresses of PDN %d", ctx->trans_id, ctx->aid);
+        } else if (ctx->trans_id < 0 &&
             mm_broadband_modem_mtk_eccci_eif_take (ctx->modem, &ctx->trans_id, &ctx->eif_type, &ctx->mtu))
             mm_obj_msg (self, "+EIF: interface id %d from the network channel", ctx->trans_id);
         if (ctx->trans_id >= 0) {
@@ -1479,7 +1773,8 @@ connect_step (GTask *task)
             return;
         }
         /* dual SIM: the report may come shortly after the answer */
-        if (mm_broadband_modem_mtk_eccci_has_nw_urc_port (ctx->modem) && ctx->eif_wait_tries < EIF_WAIT_TRIES) {
+        if ((strict (ctx) || mm_broadband_modem_mtk_eccci_has_nw_urc_port (ctx->modem)) &&
+            ctx->eif_wait_tries < EIF_WAIT_TRIES) {
             ctx->eif_wait_tries++;
             ctx->step_wait_id = g_timeout_add (EIF_WAIT_MS, (GSourceFunc) retry_step_cb, task);
             return;
@@ -1492,6 +1787,9 @@ connect_step (GTask *task)
 
     case CONNECT_STEP_DATA_PORT:
         if (!select_data_port (self, ctx)) {
+            /* of the other bearer, or of nobody: not to be taken down here */
+            if (strict (ctx) && ctx->trans_id >= 0 && bearer_with_netif (self, ctx->trans_id % 100))
+                ctx->trans_id = -1;
             connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND,
                                              "PDN %d is active, but no matching ccmni net port "
                                              "(transIntfId %d) belongs to this modem",
@@ -1500,6 +1798,8 @@ connect_step (GTask *task)
         }
         mm_obj_dbg (self, "PDN %d uses %s (transIntfId %d, MTU %u)",
                     ctx->aid, mm_port_get_device (ctx->data), ctx->trans_id, ctx->mtu);
+        if (strict (ctx))
+            self->priv->pending_eif_id = ctx->trans_id;
         connect_next (task);
         return;
 
@@ -1517,12 +1817,16 @@ connect_step (GTask *task)
         return;
 
     case CONNECT_STEP_EPDN_ADDR:
+        if (ctx->identified && has_addresses (ctx)) {
+            connect_next (task);
+            return;
+        }
         cmd = g_strdup_printf ("+EPDN=%d,\"addr\"", ctx->aid);
         connect_at (task, cmd, 10, (GAsyncReadyCallback) epdn_addr_ready);
         return;
 
     case CONNECT_STEP_CGPADDR:
-        if ((!want_ipv4 (ctx) || ctx->ipv4) && (!want_ipv6 (ctx) || ctx->ipv6)) {
+        if (has_addresses (ctx)) {
             connect_next (task);
             return;
         }
@@ -1531,6 +1835,10 @@ connect_step (GTask *task)
         return;
 
     case CONNECT_STEP_CGCONTRDP:
+        if (ctx->identified) {
+            connect_next (task);
+            return;
+        }
         cmd = g_strdup_printf ("+CGCONTRDP=%d", ctx->aid);
         connect_at (task, cmd, 10, (GAsyncReadyCallback) cgcontrdp_ready);
         return;
@@ -1598,12 +1906,12 @@ connect_3gpp (MMBroadbandBearer   *_self,
     MMBroadbandBearerMtkEccci *self = MM_BROADBAND_BEARER_MTK_ECCCI (_self);
     MMBearerProperties        *config;
     MMBearerAllowedAuth        auth;
+    MMBearerIpFamily           ip_type;
     ConnectContext            *ctx;
     GTask                     *task;
     const gchar               *apn;
     const gchar               *ia_apn = NULL;
     const gchar               *ia_protocol = NULL;
-    gboolean                   table_loaded;
     gboolean                   is_attach_apn;
 
     g_assert (primary != NULL);
@@ -1617,8 +1925,14 @@ connect_3gpp (MMBroadbandBearer   *_self,
 
     config = mm_base_bearer_peek_config (MM_BASE_BEARER (self));
     apn = mm_bearer_properties_get_apn (config);
-    table_loaded = mm_broadband_modem_mtk_eccci_get_attach_apn (MM_BROADBAND_MODEM_MTK_ECCCI (modem),
-                                                                &ia_apn, &ia_protocol);
+    mm_broadband_modem_mtk_eccci_get_attach_apn (MM_BROADBAND_MODEM_MTK_ECCCI (modem), &ia_apn, &ia_protocol);
+    if (self->priv->ims && (!apn || !apn[0] || g_ascii_strcasecmp (apn, ia_apn) == 0)) {
+        /* else the PDN of the attach would be shared with the internet */
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_INVALID_ARGS,
+                                 "a bearer for IMS needs an APN of its own");
+        g_object_unref (task);
+        return;
+    }
     if (!apn || !apn[0]) {
         /* no APN in the connection: the attach APN of the SIM */
         mm_obj_dbg (self, "no APN given: using the attach APN");
@@ -1639,7 +1953,37 @@ connect_3gpp (MMBroadbandBearer   *_self,
         return;
     }
 
+    /* The modem has an APN active only once per SIM, and the bearers are told apart by it */
+    if (self->priv->ims || mm_broadband_modem_mtk_eccci_get_ims_used ()) {
+        MMBroadbandModemMtkEccci *mtk = MM_BROADBAND_MODEM_MTK_ECCCI (modem);
+        const gchar              *other = mm_broadband_modem_mtk_eccci_get_table_apn (mtk, !self->priv->ims);
+
+        if (apn_in_use (self, mtk, apn)) {
+            g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                     "the APN is in use by another bearer of this SIM");
+            g_object_unref (task);
+            return;
+        }
+        /* left by an earlier bearer of the other kind */
+        if (other && g_ascii_strcasecmp (other, apn) == 0)
+            mm_broadband_modem_mtk_eccci_forget_table_apn (mtk, !self->priv->ims);
+    }
+    if (self->priv->ims && !mm_broadband_modem_mtk_eccci_peek_net_port (MM_BROADBAND_MODEM_MTK_ECCCI (modem), "ccmni0")) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE,
+                                 "no net ports: the modem object of the data SIM is not there");
+        g_object_unref (task);
+        return;
+    }
+    if (self->priv->ims)
+        mm_broadband_modem_mtk_eccci_set_ims_used ();
+    g_free (self->priv->apn);
+    self->priv->apn = g_strdup (apn);
+    g_clear_pointer (&self->priv->pdn_apn, g_free);
+    self->priv->pending_eif_id = -1;
+    self->priv->pending_down = FALSE;
+
     ctx = g_slice_new0 (ConnectContext);
+    ctx->ims = self->priv->ims;
     ctx->modem = MM_BROADBAND_MODEM_MTK_ECCCI (g_object_ref (modem));
     ctx->primary = g_object_ref (primary);
     ctx->step = CONNECT_STEP_FIRST;
@@ -1653,6 +1997,10 @@ connect_3gpp (MMBroadbandBearer   *_self,
     ctx->attach_waits = ATTACH_WAITS_BEFORE;
     ctx->dns4 = g_ptr_array_new_with_free_func (g_free);
     ctx->dns6 = g_ptr_array_new_with_free_func (g_free);
+    ctx->pcscf4 = g_ptr_array_new_with_free_func (g_free);
+    ctx->pcscf6 = g_ptr_array_new_with_free_func (g_free);
+    ctx->signalling = -1;
+    ctx->hint = -1;
     g_task_set_task_data (task, ctx, (GDestroyNotify) connect_context_free);
 
     /* the attach APN: its PDN is reused, whatever credentials are given (the attach goes without them) */
@@ -1679,14 +2027,15 @@ connect_3gpp (MMBroadbandBearer   *_self,
                          (both == 2) ? MM_BEARER_IP_FAMILY_IPV6 : MM_BEARER_IP_FAMILY_IPV4;
         ctx->pdn_class = (have == 3) ? 4 : (have == 2) ? 2 : 1;
         ctx->authtype = 0;
-        /* "" = the table holds the attach APN only */
-        if (!table_loaded)
-            ctx->table_key = g_strdup ("");
         connect_step (task);
         return;
     }
 
-    switch (mm_bearer_properties_get_ip_type (config)) {
+    ip_type = mm_bearer_properties_get_ip_type (config);
+    /* IMS is IPv6 in many networks: whatever the network gives unless asked otherwise */
+    if (ctx->ims && (ip_type == MM_BEARER_IP_FAMILY_NONE || ip_type == MM_BEARER_IP_FAMILY_ANY))
+        ip_type = MM_BEARER_IP_FAMILY_IPV4V6;
+    switch (ip_type) {
     case MM_BEARER_IP_FAMILY_IPV6:
         ctx->ip_family = MM_BEARER_IP_FAMILY_IPV6;
         ctx->protocol = "IPV6";
@@ -1719,14 +2068,8 @@ connect_3gpp (MMBroadbandBearer   *_self,
     else
         ctx->authtype = 3;
 
-    /* the additional table entry for this APN, unless the table has it */
-    ctx->table_key = g_strdup_printf ("%s %s %s %s %u", ctx->apn, ctx->protocol,
-                                      ctx->user ? ctx->user : "", ctx->password ? ctx->password : "",
-                                      ctx->authtype);
-    if (table_loaded &&
-        g_strcmp0 (mm_broadband_modem_mtk_eccci_get_table_extra (ctx->modem), ctx->table_key) == 0)
-        g_clear_pointer (&ctx->table_key, g_free);
-
+    ctx->entry = mm_broadband_modem_mtk_eccci_apn_entry_new (ctx->ims, ctx->apn, ctx->protocol,
+                                                             ctx->user, ctx->password, ctx->authtype);
     connect_step (task);
 }
 
@@ -1796,6 +2139,20 @@ eapnact_deactivate_ready (MMBaseModem  *modem,
         g_object_unref (task);
         return;
     }
+    /* AT+CGACT=0 deactivates whatever PDN has the id. The modem has none of
+     * the AT side with it (5842), or it is not certain: then left alone. */
+    if (mm_broadband_modem_mtk_eccci_get_ims_used () &&
+        (error_is_code (error, ": 5842") || (self->priv->ims && error_from_modem (error)))) {
+        if (!error_is_code (error, ": 5842")) {
+            mm_obj_warn (self, "PDN %d for IMS not released (%s): released at the next attempt", ctx->aid, error->message);
+            mm_broadband_modem_mtk_eccci_set_pdn_inherited (MM_BROADBAND_MODEM_MTK_ECCCI (modem), TRUE, TRUE);
+        } else
+            mm_obj_dbg (self, "PDN %d was gone already", ctx->aid);
+        eif_down (modem, mm_base_modem_peek_port_primary (modem), ctx->eif_id);
+        g_task_return_boolean (task, TRUE);
+        g_object_unref (task);
+        return;
+    }
     mm_obj_info (self, "AT+EAPNACT=0,%d,1 failed (%s), falling back to AT+CGACT=0", ctx->aid, error->message);
     primary = mm_base_modem_peek_port_primary (modem);
     if (!primary) {
@@ -1846,54 +2203,25 @@ disconnect_3gpp (MMBroadbandBearer   *_self,
 
 /*****************************************************************************/
 
+/* Is the PDN of the bearer active? Its id is listed in +CGACT?; strict: and
+ * it is still the PDN with the APN of the bearer. */
+
+typedef struct {
+    gint   aid;
+    gchar *apn; /* NULL: not checked */
+} PdnCheck;
+
 static void
-report_connection_status (MMBaseBearer             *self,
-                          MMBearerConnectionStatus  status,
-                          const GError             *connection_error)
+pdn_check_free (PdnCheck *check)
 {
-    MMBroadbandBearerMtkEccci *bearer = MM_BROADBAND_BEARER_MTK_ECCCI (self);
-
-    if (status == MM_BEARER_CONNECTION_STATUS_DISCONNECTED) {
-        /* deactivated by the network: the AP side of the interface goes down too */
-        if (bearer->priv->eif_id >= 0) {
-            g_autoptr(MMBaseModem) modem = NULL;
-
-            g_object_get (self, MM_BASE_BEARER_MODEM, &modem, NULL);
-            if (modem)
-                eif_down (modem, mm_base_modem_peek_port_primary (modem), bearer->priv->eif_id);
-        }
-        bearer->priv->aid = -1;
-        bearer->priv->eif_id = -1;
-    }
-    MM_BASE_BEARER_CLASS (mm_broadband_bearer_mtk_eccci_parent_class)->report_connection_status (self, status, connection_error);
+    g_free (check->apn);
+    g_free (check);
 }
-
-/* Returns whether the interface is the one of this bearer */
-gboolean
-mm_broadband_bearer_mtk_eccci_eif_ifdown (MMBroadbandBearerMtkEccci *self,
-                                          gint                       eif_id)
-{
-    if (eif_id < 0)
-        return FALSE;
-    /* the bearer deactivated that PDN and confirms the interface itself */
-    if (eif_id == self->priv->released_eif_id)
-        return TRUE;
-    if (self->priv->eif_id != eif_id)
-        return FALSE;
-    if (mm_base_bearer_get_status (MM_BASE_BEARER (self)) != MM_BEARER_STATUS_CONNECTED)
-        return TRUE;
-    mm_obj_msg (self, "PDN %d: the modem took interface %d down", self->priv->aid, eif_id);
-    mm_base_bearer_report_connection_status (MM_BASE_BEARER (self), MM_BEARER_CONNECTION_STATUS_DISCONNECTED);
-    return TRUE;
-}
-
-#if defined WITH_SUSPEND_RESUME
-/* After a resume: is the PDN of the bearer still listed as active in +CGACT? */
 
 static MMBearerConnectionStatus
-reload_connection_status_finish (MMBaseBearer  *self,
-                                 GAsyncResult  *res,
-                                 GError       **error)
+pdn_check_finish (MMBaseBearer  *self,
+                  GAsyncResult  *res,
+                  GError       **error)
 {
     GError *inner_error = NULL;
     gssize  value;
@@ -1907,17 +2235,45 @@ reload_connection_status_finish (MMBaseBearer  *self,
 }
 
 static void
-cgact_reload_ready (MMBaseModem  *modem,
-                    GAsyncResult *res,
-                    GTask        *task)
+pdn_check_apn_ready (MMBaseModem  *modem,
+                     GAsyncResult *res,
+                     GTask        *task)
 {
-    MMBroadbandBearerMtkEccci *self = g_task_get_source_object (task);
-    gint                       aid = GPOINTER_TO_INT (g_task_get_task_data (task));
-    const gchar               *response;
-    GError                    *error = NULL;
-    GList                     *list = NULL;
-    GList                     *l;
-    gboolean                   active = FALSE;
+    MMBroadbandBearerMtkEccci      *self = g_task_get_source_object (task);
+    PdnCheck                       *check = g_task_get_task_data (task);
+    g_autoptr(MMMtkEccciPdnDetails) details = NULL;
+    const gchar                    *response;
+    GError                         *error = NULL;
+    gboolean                        same;
+
+    response = mm_base_modem_at_command_full_finish (modem, res, &error);
+    if (!response) {
+        g_prefix_error (&error, "couldn't read the APN of PDN %d: ", check->aid);
+        g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+    details = mm_mtk_eccci_pdn_details_new (response, (guint) check->aid);
+    same = details->apn && !details->apn_differs && mm_mtk_eccci_apn_matches (check->apn, details->apn);
+    if (!same)
+        mm_obj_msg (self, "PDN id %d belongs to another PDN now", check->aid);
+    g_task_return_int (task, same ? MM_BEARER_CONNECTION_STATUS_CONNECTED
+                                  : MM_BEARER_CONNECTION_STATUS_DISCONNECTED);
+    g_object_unref (task);
+}
+
+static void
+pdn_check_active_ready (MMBaseModem  *modem,
+                        GAsyncResult *res,
+                        GTask        *task)
+{
+    PdnCheck       *check = g_task_get_task_data (task);
+    MMPortSerialAt *primary;
+    const gchar    *response;
+    GError         *error = NULL;
+    GList          *list = NULL;
+    GList          *l;
+    gboolean        active = FALSE;
 
     response = mm_base_modem_at_command_full_finish (modem, res, &error);
     if (response)
@@ -1931,29 +2287,35 @@ cgact_reload_ready (MMBaseModem  *modem,
     for (l = list; l; l = g_list_next (l)) {
         MM3gppPdpContextActive *pdp = l->data;
 
-        if (pdp->cid == (guint) aid) {
+        if (pdp->cid == (guint) check->aid) {
             active = pdp->active;
             break;
         }
     }
     mm_3gpp_pdp_context_active_list_free (list);
 
-    if (!active)
-        mm_obj_msg (self, "PDN %d is no longer active after the resume", aid);
+    primary = mm_base_modem_peek_port_primary (modem);
+    if (active && check->apn && primary) {
+        g_autofree gchar *cmd = g_strdup_printf ("+CGCONTRDP=%d", check->aid);
+
+        mm_base_modem_at_command_full (modem, MM_IFACE_PORT_AT (primary), cmd, 10, FALSE, FALSE, NULL,
+                                       (GAsyncReadyCallback) pdn_check_apn_ready, task);
+        return;
+    }
     g_task_return_int (task, active ? MM_BEARER_CONNECTION_STATUS_CONNECTED
                                     : MM_BEARER_CONNECTION_STATUS_DISCONNECTED);
     g_object_unref (task);
 }
 
 static void
-reload_connection_status (MMBaseBearer        *_self,
-                          GAsyncReadyCallback  callback,
-                          gpointer             user_data)
+pdn_check (MMBroadbandBearerMtkEccci *self,
+           GAsyncReadyCallback        callback,
+           gpointer                   user_data)
 {
-    MMBroadbandBearerMtkEccci *self = MM_BROADBAND_BEARER_MTK_ECCCI (_self);
-    g_autoptr(MMBaseModem)     modem = NULL;
-    MMPortSerialAt            *primary = NULL;
-    GTask                     *task;
+    g_autoptr(MMBaseModem) modem = NULL;
+    MMPortSerialAt        *primary = NULL;
+    PdnCheck              *check;
+    GTask                 *task;
 
     task = g_task_new (self, NULL, callback, user_data);
     if (self->priv->aid < 0) {
@@ -1970,10 +2332,130 @@ reload_connection_status (MMBaseBearer        *_self,
         g_object_unref (task);
         return;
     }
-    g_task_set_task_data (task, GINT_TO_POINTER (self->priv->aid), NULL);
+    check = g_new0 (PdnCheck, 1);
+    check->aid = self->priv->aid;
+    if (mm_broadband_modem_mtk_eccci_get_ims_used ())
+        check->apn = g_strdup (self->priv->pdn_apn);
+    g_task_set_task_data (task, check, (GDestroyNotify) pdn_check_free);
     mm_base_modem_at_command_full (modem, MM_IFACE_PORT_AT (primary), "+CGACT?", 10,
                                    FALSE, FALSE, NULL,
-                                   (GAsyncReadyCallback) cgact_reload_ready, task);
+                                   (GAsyncReadyCallback) pdn_check_active_ready, task);
+}
+
+static void
+reported_down_check_ready (MMBroadbandBearerMtkEccci *self,
+                           GAsyncResult              *res,
+                           gpointer                   generation)
+{
+    MMBearerConnectionStatus status;
+
+    status = pdn_check_finish (MM_BASE_BEARER (self), res, NULL);
+    if (self->priv->generation != GPOINTER_TO_UINT (generation) ||
+        mm_base_bearer_get_status (MM_BASE_BEARER (self)) != MM_BEARER_STATUS_CONNECTED)
+        return;
+    if (status == MM_BEARER_CONNECTION_STATUS_CONNECTED) {
+        mm_obj_msg (self, "the report was about an earlier PDN with the id %d", self->priv->aid);
+        return;
+    }
+    pdn_verified_down (self);
+}
+
+static void
+report_connection_status (MMBaseBearer             *self,
+                          MMBearerConnectionStatus  status,
+                          const GError             *connection_error)
+{
+    MMBroadbandBearerMtkEccci *bearer = MM_BROADBAND_BEARER_MTK_ECCCI (self);
+
+    /* strict: "+CGEV: ... PDN DEACT <aid>" can be late, and about another PDN */
+    if (status == MM_BEARER_CONNECTION_STATUS_DISCONNECTED && mm_broadband_modem_mtk_eccci_get_ims_used () &&
+        !bearer->priv->down_verified && bearer->priv->aid >= 0 &&
+        mm_base_bearer_get_status (self) == MM_BEARER_STATUS_CONNECTED) {
+        pdn_check (bearer, (GAsyncReadyCallback) reported_down_check_ready,
+                   GUINT_TO_POINTER (bearer->priv->generation));
+        return;
+    }
+
+    if (status == MM_BEARER_CONNECTION_STATUS_DISCONNECTED) {
+        /* deactivated by the network: the AP side of the interface goes down too */
+        if (bearer->priv->eif_id >= 0) {
+            g_autoptr(MMBaseModem) modem = NULL;
+
+            g_object_get (self, MM_BASE_BEARER_MODEM, &modem, NULL);
+            if (modem)
+                eif_down (modem, mm_base_modem_peek_port_primary (modem), bearer->priv->eif_id);
+        }
+        bearer->priv->aid = -1;
+        bearer->priv->eif_id = -1;
+        g_clear_pointer (&bearer->priv->apn, g_free);
+    }
+    MM_BASE_BEARER_CLASS (mm_broadband_bearer_mtk_eccci_parent_class)->report_connection_status (self, status, connection_error);
+}
+
+/* Returns whether the interface is the one of this bearer */
+gboolean
+mm_broadband_bearer_mtk_eccci_eif_ifdown (MMBroadbandBearerMtkEccci *self,
+                                          gint                       eif_id)
+{
+    if (eif_id < 0)
+        return FALSE;
+    /* the bearer deactivated that PDN and confirms the interface itself */
+    if (eif_id == self->priv->released_eif_id)
+        return TRUE;
+    /* strict: the PDN went down while it was set up, connect_step() ends the attempt */
+    if (eif_id == self->priv->pending_eif_id) {
+        self->priv->pending_down = TRUE;
+        return TRUE;
+    }
+    if (self->priv->eif_id != eif_id)
+        return FALSE;
+    if (mm_base_bearer_get_status (MM_BASE_BEARER (self)) != MM_BEARER_STATUS_CONNECTED) {
+        if (mm_broadband_modem_mtk_eccci_get_ims_used () &&
+            mm_base_bearer_get_status (MM_BASE_BEARER (self)) == MM_BEARER_STATUS_CONNECTING)
+            self->priv->pending_down = TRUE;
+        return TRUE;
+    }
+    mm_obj_msg (self, "PDN %d: the modem took interface %d down", self->priv->aid, eif_id);
+    pdn_verified_down (self);
+    return TRUE;
+}
+
+#if defined WITH_SUSPEND_RESUME
+/* After a resume: is the PDN of the bearer still active? */
+
+static void
+reload_ready (MMBroadbandBearerMtkEccci *self,
+              GAsyncResult              *res,
+              GTask                     *task)
+{
+    GError                   *error = NULL;
+    MMBearerConnectionStatus  status;
+    gint                      aid = GPOINTER_TO_INT (g_task_get_task_data (task));
+
+    status = pdn_check_finish (MM_BASE_BEARER (self), res, &error);
+    if (error)
+        g_task_return_error (task, error);
+    else {
+        if (status == MM_BEARER_CONNECTION_STATUS_DISCONNECTED && aid >= 0) {
+            mm_obj_msg (self, "PDN %d is no longer active after the resume", aid);
+            if (self->priv->aid == aid)
+                self->priv->down_verified = TRUE;
+        }
+        g_task_return_int (task, status);
+    }
+    g_object_unref (task);
+}
+
+static void
+reload_connection_status (MMBaseBearer        *_self,
+                          GAsyncReadyCallback  callback,
+                          gpointer             user_data)
+{
+    MMBroadbandBearerMtkEccci *self = MM_BROADBAND_BEARER_MTK_ECCCI (_self);
+    GTask                     *task = g_task_new (self, NULL, callback, user_data);
+
+    g_task_set_task_data (task, GINT_TO_POINTER (self->priv->aid), NULL);
+    pdn_check (self, (GAsyncReadyCallback) reload_ready, task);
 }
 #endif
 
@@ -1988,6 +2470,8 @@ mm_broadband_bearer_mtk_eccci_new_finish (GAsyncResult  *res,
     bearer = g_async_initable_new_finish (G_ASYNC_INITABLE (source), res, error);
     if (!bearer)
         return NULL;
+    MM_BROADBAND_BEARER_MTK_ECCCI (bearer)->priv->ims =
+        mm_base_bearer_get_apn_type (MM_BASE_BEARER (bearer)) == MM_BEARER_APN_TYPE_IMS;
 
     /* Only export valid bearers */
     mm_base_bearer_export (MM_BASE_BEARER (bearer));
@@ -2021,6 +2505,21 @@ mm_broadband_bearer_mtk_eccci_init (MMBroadbandBearerMtkEccci *self)
     self->priv->aid = -1;
     self->priv->eif_id = -1;
     self->priv->released_eif_id = -1;
+    self->priv->pending_eif_id = -1;
+    /* before any handler of others */
+    g_signal_connect (self, "notify::" MM_BASE_BEARER_STATUS, G_CALLBACK (status_changed), NULL);
+}
+
+static void
+finalize (GObject *object)
+{
+    MMBroadbandBearerMtkEccci *self = MM_BROADBAND_BEARER_MTK_ECCCI (object);
+
+    g_free (self->priv->apn);
+    g_free (self->priv->pdn_apn);
+    g_clear_pointer (&self->priv->pcscf4, g_ptr_array_unref);
+    g_clear_pointer (&self->priv->pcscf6, g_ptr_array_unref);
+    G_OBJECT_CLASS (mm_broadband_bearer_mtk_eccci_parent_class)->finalize (object);
 }
 
 static void
@@ -2029,6 +2528,7 @@ mm_broadband_bearer_mtk_eccci_class_init (MMBroadbandBearerMtkEccciClass *klass)
     MMBaseBearerClass      *base_bearer_class = MM_BASE_BEARER_CLASS (klass);
     MMBroadbandBearerClass *broadband_bearer_class = MM_BROADBAND_BEARER_CLASS (klass);
 
+    G_OBJECT_CLASS (klass)->finalize = finalize;
     base_bearer_class->report_connection_status = report_connection_status;
 
     /* No periodic +CGACT? polling: disconnections come as +EIF ifdown and
@@ -2037,7 +2537,7 @@ mm_broadband_bearer_mtk_eccci_class_init (MMBroadbandBearerMtkEccciClass *klass)
     base_bearer_class->load_connection_status_finish = NULL;
 #if defined WITH_SUSPEND_RESUME
     base_bearer_class->reload_connection_status = reload_connection_status;
-    base_bearer_class->reload_connection_status_finish = reload_connection_status_finish;
+    base_bearer_class->reload_connection_status_finish = pdn_check_finish;
 #endif
 
     /* the whole sequence: no profile selection, so no +CGDCONT writes */
