@@ -1,0 +1,232 @@
+/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* All addresses are from the ranges for documentation. */
+
+#include <config.h>
+#include <locale.h>
+
+#include <glib.h>
+
+#include <ModemManager.h>
+#define _LIBMM_INSIDE_MM
+#include <libmm-glib.h>
+
+#include "mm-log-test.h"
+#include "mm-modem-helpers-mtk-eccci.h"
+
+/* 2001:db8:0:1::<last> as the modem writes it */
+#define V6(last) "32.1.13.184.0.0.0.1.0.0.0.0.0.0.0." last
+#define MASK64   ".255.255.255.255.255.255.255.255.0.0.0.0.0.0.0.0"
+
+static void
+test_address (void)
+{
+    static const struct {
+        const gchar *field, *v4, *v6;
+        guint        prefix;
+    } t[] = {
+        { "\"192.0.2.10\"",               "192.0.2.10", NULL, 0 },
+        { "192.0.2.10.255.255.255.0",     "192.0.2.10", NULL, 24 },
+        { "192.0.2.10.255.0.255.0",       "192.0.2.10", NULL, 0 },
+        { V6 ("10"),                      NULL, "2001:db8:0:1::a", 0 },
+        { V6 ("10") MASK64,               NULL, "2001:db8:0:1::a", 0 },
+        { "2001:db8::1",                  NULL, "2001:db8::1", 0 },
+        { "FE:80:0:0:0:0:0:0:0:0:0:0:0:0:12:34", NULL, "fe80::1234", 0 },
+        { "FE:80:0:0:0:0:0:0:0:0:0:0:0:0:12",    NULL, NULL, 0 },
+        { "FE:80:0:0:0:0:0:0:0:0:0:0:0:0:12:134", NULL, NULL, 0 },
+        { "0.0.0.0", NULL, NULL, 0 }, { "::", NULL, NULL, 0 }, { "", NULL, NULL, 0 }, { "0", NULL, NULL, 0 },
+        { "192.0.2", NULL, NULL, 0 }, { "192.0.2.256", NULL, NULL, 0 }, { NULL, NULL, NULL, 0 },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (t); i++) {
+        g_autofree gchar *v4 = NULL;
+        g_autofree gchar *v6 = NULL;
+        guint             prefix = 0;
+
+        g_assert_cmpint (mm_mtk_eccci_parse_address (t[i].field, &v4, &prefix, &v6), ==, t[i].v4 || t[i].v6);
+        g_assert_cmpstr (v4, ==, t[i].v4);
+        g_assert_cmpstr (v6, ==, t[i].v6);
+        g_assert_cmpuint (prefix, ==, t[i].prefix);
+    }
+}
+
+static void
+check_list (GPtrArray   *list,
+            const gchar *expected)
+{
+    GString *s = g_string_new (NULL);
+    guint    i;
+
+    for (i = 0; i < list->len; i++)
+        g_string_append_printf (s, "%s%s", i ? " " : "", (const gchar *) g_ptr_array_index (list, i));
+    g_assert_cmpstr (s->str, ==, expected);
+    g_string_free (s, TRUE);
+}
+
+static void
+test_details (void)
+{
+    static const struct {
+        const gchar *response, *apn, *v4, *gateway, *v6, *dns4, *dns6, *pcscf4, *pcscf6;
+        guint        lines, prefix;
+        gint         signalling;
+        gboolean     differs;
+    } t[] = {
+        /* three P-CSCF need a second line, and one is repeated */
+        { "+CGCONTRDP: 1,6,\"ims.mnc001.mcc001.gprs\",\"" V6 ("10") MASK64 "\",\"\",\"\",\"\",\"" V6 ("81") "\",\"" V6 ("82") "\",1\r\n"
+          "+CGCONTRDP: 1,6,\"ims.mnc001.mcc001.gprs\",\"" V6 ("10") MASK64 "\",\"\",\"\",\"\",\"" V6 ("83") "\",\"" V6 ("81") "\",1",
+          "ims.mnc001.mcc001.gprs", NULL, NULL, "2001:db8:0:1::a", "", "", "",
+          "2001:db8:0:1::51 2001:db8:0:1::52 2001:db8:0:1::53", 2, 0, 1, FALSE },
+        /* both families, DNS and P-CSCF stay apart */
+        { "+CGCONTRDP: 1,5,\"ims\",\"192.0.2.10.255.255.255.0\",\"192.0.2.1\",\"192.0.2.53\",\"\",\"192.0.2.81\",\"\",0\r\n"
+          "+CGCONTRDP: 1,5,\"ims\",\"" V6 ("10") "\",\"\",\"" V6 ("53") "\",\"\",\"" V6 ("81") "\"",
+          "ims", "192.0.2.10", "192.0.2.1", "2001:db8:0:1::a", "192.0.2.53", "2001:db8:0:1::35", "192.0.2.81",
+          "2001:db8:0:1::51", 2, 24, 0, FALSE },
+        /* the mask as a field of its own shifts the rest by one */
+        { "+CGCONTRDP: 1,5,\"ims\",\"192.0.2.10\",\"255.255.255.0\",\"192.0.2.1\",\"192.0.2.53\",\"192.0.2.54\",\"192.0.2.81\",\"192.0.2.82\",1",
+          "ims", "192.0.2.10", "192.0.2.1", NULL, "192.0.2.53 192.0.2.54", "", "192.0.2.81 192.0.2.82", "", 1, 24, 1, FALSE },
+        /* missing fields */
+        { "+CGCONTRDP: 1,5,\"ims\",\"" V6 ("10") "\"", "ims", NULL, NULL, "2001:db8:0:1::a", "", "", "", "", 1, 0, -1, FALSE },
+        { "+CGCONTRDP: 1,5,\"ims\"", "ims", NULL, NULL, NULL, "", "", "", "", 1, 0, -1, FALSE },
+        { "+CGCONTRDP: 1", NULL, NULL, NULL, NULL, "", "", "", "", 1, 0, -1, FALSE },
+        { "+CGCONTRDP: 1,5,\"ims\",\"\",\"\",\"\",\"\",\"\",\"\",7", "ims", NULL, NULL, NULL, "", "", "", "", 1, 0, -1, FALSE },
+        { "", NULL, NULL, NULL, NULL, "", "", "", "", 0, 0, -1, FALSE },
+        /* another PDN, and one line of each */
+        { "+CGCONTRDP: 11,5,\"internet\",\"192.0.2.10\"", NULL, NULL, NULL, NULL, "", "", "", "", 0, 0, -1, FALSE },
+        { "+CGCONTRDP: 1,5,\"ims\"\r\n+CGCONTRDP: 1,5,\"internet\"", "ims", NULL, NULL, NULL, "", "", "", "", 2, 0, -1, TRUE },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (t); i++) {
+        g_autoptr(MMMtkEccciPdnDetails) d = mm_mtk_eccci_pdn_details_new (t[i].response, 1);
+
+        g_assert_cmpuint (d->lines, ==, t[i].lines);
+        g_assert_cmpstr (d->apn, ==, t[i].apn);
+        g_assert_cmpint (d->apn_differs, ==, t[i].differs);
+        g_assert_cmpstr (d->ipv4, ==, t[i].v4);
+        g_assert_cmpuint (d->ipv4_prefix, ==, t[i].prefix);
+        g_assert_cmpstr (d->ipv4_gateway, ==, t[i].gateway);
+        g_assert_cmpstr (d->ipv6, ==, t[i].v6);
+        check_list (d->dns4, t[i].dns4);
+        check_list (d->dns6, t[i].dns6);
+        check_list (d->pcscf4, t[i].pcscf4);
+        check_list (d->pcscf6, t[i].pcscf6);
+        g_assert_cmpint (d->signalling, ==, t[i].signalling);
+    }
+}
+
+static void
+test_apn (void)
+{
+    g_assert_true (mm_mtk_eccci_apn_matches ("ims", "ims"));
+    g_assert_true (mm_mtk_eccci_apn_matches ("ims", "IMS.mnc001.mcc001.gprs"));
+    g_assert_false (mm_mtk_eccci_apn_matches ("ims", "imsx"));
+    g_assert_false (mm_mtk_eccci_apn_matches ("ims", "ims.mnc001"));
+    g_assert_false (mm_mtk_eccci_apn_matches ("ims", "ims.internet"));
+    g_assert_false (mm_mtk_eccci_apn_matches ("ims", "im"));
+    g_assert_false (mm_mtk_eccci_apn_matches ("ims", ""));
+}
+
+static void
+test_same_pdn (void)
+{
+    static const struct {
+        const gchar *a4, *a6, *b4, *b6;
+        MMMtkEccciAddresses result;
+    } t[] = {
+        { "192.0.2.10", NULL, "192.0.2.10", NULL, MM_MTK_ECCCI_ADDRESSES_SAME },
+        { "192.0.2.10", NULL, "192.0.2.11", NULL, MM_MTK_ECCCI_ADDRESSES_DIFFERENT },
+        { NULL, "fe80::a", NULL, "2001:db8::a", MM_MTK_ECCCI_ADDRESSES_SAME },
+        { NULL, "fe80::a", NULL, "2001:db8::b", MM_MTK_ECCCI_ADDRESSES_DIFFERENT },
+        { NULL, "2001:db8:0:1::a", NULL, "2001:db8:0:2::a", MM_MTK_ECCCI_ADDRESSES_DIFFERENT },
+        { NULL, "::a", NULL, "2001:db8:0:2::a", MM_MTK_ECCCI_ADDRESSES_SAME },
+        { NULL, "2001:db8::", NULL, "2001:db8::", MM_MTK_ECCCI_ADDRESSES_UNKNOWN },
+        /* one family the same is not enough */
+        { "192.0.2.10", "fe80::a", "192.0.2.10", "fe80::b", MM_MTK_ECCCI_ADDRESSES_DIFFERENT },
+        { "192.0.2.10", "fe80::a", NULL, "fe80::a", MM_MTK_ECCCI_ADDRESSES_SAME },
+        { "192.0.2.10", NULL, NULL, "fe80::a", MM_MTK_ECCCI_ADDRESSES_UNKNOWN },
+        { NULL, NULL, NULL, NULL, MM_MTK_ECCCI_ADDRESSES_UNKNOWN },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (t); i++) {
+        g_assert_cmpint (mm_mtk_eccci_compare_addresses (t[i].a4, t[i].a6, t[i].b4, t[i].b6), ==, t[i].result);
+        g_assert_cmpint (mm_mtk_eccci_compare_addresses (t[i].b4, t[i].b6, t[i].a4, t[i].a6), ==, t[i].result);
+    }
+}
+
+static void
+test_eif (void)
+{
+    static const struct {
+        const gchar *fields, *v4, *v6;
+    } t[] = {
+        { ", \"192.0.2.10\", 0", "192.0.2.10", NULL },
+        { ", FE:80:0:0:0:0:0:0:0:0:0:0:0:0:12:34, 0", NULL, "fe80::1234" },
+        { ", 192.0.2.10, FE:80:0:0:0:0:0:0:0:0:0:0:0:0:12:34, 0", "192.0.2.10", "fe80::1234" },
+        { ", \"192.0.2.10\", \"\"", "192.0.2.10", NULL },
+        { ", 0", NULL, NULL }, { "", NULL, NULL },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (t); i++) {
+        g_autofree gchar *v4 = NULL;
+        g_autofree gchar *v6 = NULL;
+
+        mm_mtk_eccci_parse_eif_addresses (t[i].fields, &v4, &v6);
+        g_assert_cmpstr (v4, ==, t[i].v4);
+        g_assert_cmpstr (v6, ==, t[i].v6);
+    }
+}
+
+static void
+test_cireg (void)
+{
+    static const struct {
+        const gchar   *response;
+        MMMtkEccciIms  registered, voice;
+    } t[] = {
+        { "+CIREG: 0,0",            MM_MTK_ECCCI_IMS_NO,  MM_MTK_ECCCI_IMS_NO },
+        { "+CIREG: 2,1,00000005",   MM_MTK_ECCCI_IMS_YES, MM_MTK_ECCCI_IMS_YES },
+        { "\r\n+CIREG: 0,1,\"4\"\r\n", MM_MTK_ECCCI_IMS_YES, MM_MTK_ECCCI_IMS_NO },
+        { "+CIREG: 0,1",            MM_MTK_ECCCI_IMS_YES, MM_MTK_ECCCI_IMS_UNKNOWN },
+        { "+CIREG: 2,0,1",          MM_MTK_ECCCI_IMS_NO,  MM_MTK_ECCCI_IMS_NO },
+        /* no complete or no unique reply */
+        { "",                       MM_MTK_ECCCI_IMS_UNKNOWN, MM_MTK_ECCCI_IMS_UNKNOWN },
+        { "+CIREG: 1",              MM_MTK_ECCCI_IMS_UNKNOWN, MM_MTK_ECCCI_IMS_UNKNOWN },
+        { "+CIREG: 0,2",            MM_MTK_ECCCI_IMS_UNKNOWN, MM_MTK_ECCCI_IMS_UNKNOWN },
+        { "+CIREG: 0,1,xyz",        MM_MTK_ECCCI_IMS_UNKNOWN, MM_MTK_ECCCI_IMS_UNKNOWN },
+        { "+CIREG: 0,1,123456789",  MM_MTK_ECCCI_IMS_UNKNOWN, MM_MTK_ECCCI_IMS_UNKNOWN },
+        { "+CIREGU: 1,5",           MM_MTK_ECCCI_IMS_UNKNOWN, MM_MTK_ECCCI_IMS_UNKNOWN },
+        { "+CIREG: 0,1\r\n+CIREG: 0,0", MM_MTK_ECCCI_IMS_UNKNOWN, MM_MTK_ECCCI_IMS_UNKNOWN },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (t); i++) {
+        g_autoptr(GError) error = NULL;
+        MMMtkEccciIms     registered, voice;
+        gboolean          ok;
+
+        ok = mm_mtk_eccci_parse_cireg_response (t[i].response, &registered, &voice, &error);
+        g_assert_cmpint (ok, ==, t[i].registered != MM_MTK_ECCCI_IMS_UNKNOWN);
+        g_assert_cmpint (ok, ==, !error);
+        g_assert_cmpint (registered, ==, t[i].registered);
+        g_assert_cmpint (voice, ==, t[i].voice);
+    }
+}
+
+int main (int argc, char **argv)
+{
+    setlocale (LC_ALL, "");
+    g_test_init (&argc, &argv, NULL);
+
+    g_test_add_func ("/MM/mtk-eccci/address", test_address);
+    g_test_add_func ("/MM/mtk-eccci/cgcontrdp", test_details);
+    g_test_add_func ("/MM/mtk-eccci/apn", test_apn);
+    g_test_add_func ("/MM/mtk-eccci/same-pdn", test_same_pdn);
+    g_test_add_func ("/MM/mtk-eccci/eif", test_eif);
+    g_test_add_func ("/MM/mtk-eccci/cireg", test_cireg);
+
+    return g_test_run ();
+}

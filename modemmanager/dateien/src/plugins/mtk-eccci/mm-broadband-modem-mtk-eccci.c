@@ -73,6 +73,7 @@
 #include "mm-kernel-device.h"
 #include "mm-log-object.h"
 #include "mm-modem-helpers.h"
+#include "mm-modem-helpers-mtk-eccci.h"
 #include "mm-sms-part.h"
 #include "mm-sms-part-3gpp.h"
 #include "mm-ussd-mtk-eccci.h"
@@ -128,7 +129,7 @@
 #define CALL_END_REGEX "\\r\\n(NO CARRIER|BUSY|NO ANSWER|NO DIALTONE)(\\r)?\\r\\n$"
 /* The same on the URC channel, where nothing is dialled and more can follow in the same piece */
 #define CALL_END_URC_REGEX "\\r\\n(NO CARRIER|BUSY|NO ANSWER|NO DIALTONE)\\r\\n"
-#define EIF_REGEX "\\r\\n\\+EIF:\\s*(\\d+)\\s*,\\s*(ifup|ifdown|mtu)\\s*(?:,\\s*(\\d+))?[^\\r\\n]*\\r\\n"
+#define EIF_REGEX "\\r\\n\\+EIF:\\s*(\\d+)\\s*,\\s*(ifup|ifdown|mtu)\\s*(?:,\\s*(\\d+))?([^\\r\\n]*)\\r\\n"
 /* SIM slot reports (see "SIM hot swap" below): +ESIMS: <SIM present>,<cause> */
 #define ESIMS_REGEX "\\r\\n\\+ESIMS:\\s*(\\d+)\\s*,\\s*(\\d+)\\s*\\r\\n"
 /* SIM state reports the modem sends while a SIM starts up (also after a hot plug); the SIM part of
@@ -187,9 +188,14 @@ struct _MMBroadbandModemMtkEccciPrivate {
     gboolean sim_event_sent;
     /* the registration on 2G after the modem start was done (or tried) */
     gboolean two_g_done;
-    /* the radio stayed on when this object took the modem: PDNs may still be active */
+    /* the radio stayed on when this object took the modem: PDNs may still be active;
+     * for IMS on its own, each PDN has to be released */
     gboolean pdn_inherited;
+    gboolean pdn_inherited_ims;
     gint    eif_id;
+    /* all interfaces brought up and not yet taken (EifReport), see "+EIF
+     * interface reports" */
+    GList  *eif_reports;
     /* outgoing calls (bit = call id) the network plays in-band tones for */
     guint   inband_calls;
     /* counts the progress reports that change the call list, see "Voice: call list" */
@@ -202,11 +208,16 @@ struct _MMBroadbandModemMtkEccciPrivate {
     guint   eif_mtu;
 
     /* attach APN as loaded at the last power-up (NULL: not yet) and the
-     * key of the additional APN table entry (NULL: none) */
+     * additional APN table entries (NULL: none) */
     gchar   *ia_apn;
     gchar   *ia_protocol;
     gboolean table_loaded;
-    gchar   *table_extra;
+    MMMtkEccciApnEntry *table_extra;
+    MMMtkEccciApnEntry *table_ims;
+    /* a write of the table did not succeed: the next bearer writes it again */
+    gboolean table_dirty;
+    /* the bearer writing the table, not a reference; NULL: none */
+    gpointer table_writer;
 
     /* codes from the dial pad (see "USSD and service codes"): the request the caller waits for, the timer for the
      * reply of the network, and the channel a service code occupies until the modem answers it */
@@ -225,6 +236,64 @@ G_DEFINE_TYPE_EXTENDED (MMBroadbandModemMtkEccci, mm_broadband_modem_mtk_eccci, 
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP_USSD, iface_modem_3gpp_ussd_init)
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_MESSAGING, iface_modem_messaging_init)
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, iface_modem_voice_init))
+
+/*****************************************************************************/
+/* The modem objects of both SIMs
+ *
+ * The net ports and the network channels belong to the modem object of the
+ * data SIM, also those a PDN for IMS of the other SIM gets: its bearer finds
+ * them here. Nothing is moved between the objects: which SIM has the data
+ * role stays a decision of the system service. */
+
+static GList *modem_objects; /* not references, from new() to dispose() */
+
+/* An IMS bearer was connected since the start: from then on two PDNs can be
+ * set up at the same time, and every bearer proves which reports are its own.
+ * Without one nothing changes in the commands of the internet bearer. */
+static gboolean ims_used;
+
+void
+mm_broadband_modem_mtk_eccci_set_ims_used (void)
+{
+    ims_used = TRUE;
+}
+
+gboolean
+mm_broadband_modem_mtk_eccci_get_ims_used (void)
+{
+    return ims_used;
+}
+
+void
+mm_broadband_modem_mtk_eccci_foreach_bearer (MMBroadbandModemMtkEccci *only,
+                                             MMBearerListForeachFunc   func,
+                                             gpointer                  user_data)
+{
+    GList *l;
+
+    for (l = modem_objects; l; l = g_list_next (l)) {
+        g_autoptr(MMBearerList) list = NULL;
+
+        if (only && l->data != only)
+            continue;
+        g_object_get (l->data, MM_IFACE_MODEM_BEARER_LIST, &list, NULL);
+        if (list)
+            mm_bearer_list_foreach (list, func, user_data);
+    }
+}
+
+MMPort *
+mm_broadband_modem_mtk_eccci_peek_net_port (MMBroadbandModemMtkEccci *self,
+                                            const gchar              *name)
+{
+    MMPort *port;
+    GList  *l;
+
+    port = mm_base_modem_peek_port (MM_BASE_MODEM (self), name);
+    for (l = modem_objects; l && !port; l = g_list_next (l))
+        port = mm_base_modem_peek_port (MM_BASE_MODEM (l->data), name);
+    return (port && mm_port_get_port_type (port) == MM_PORT_TYPE_NET) ? port : NULL;
+}
 
 /*****************************************************************************/
 /* Dual SIM settings */
@@ -413,16 +482,21 @@ mm_broadband_modem_mtk_eccci_pdn_act_take (MMBroadbandModemMtkEccci *self)
 }
 
 gboolean
-mm_broadband_modem_mtk_eccci_get_pdn_inherited (MMBroadbandModemMtkEccci *self)
+mm_broadband_modem_mtk_eccci_get_pdn_inherited (MMBroadbandModemMtkEccci *self,
+                                                gboolean                  ims)
 {
-    return self->priv->pdn_inherited;
+    return ims ? self->priv->pdn_inherited_ims : self->priv->pdn_inherited;
 }
 
 void
 mm_broadband_modem_mtk_eccci_set_pdn_inherited (MMBroadbandModemMtkEccci *self,
+                                                gboolean                  ims,
                                                 gboolean                  inherited)
 {
-    self->priv->pdn_inherited = inherited;
+    if (ims)
+        self->priv->pdn_inherited_ims = inherited;
+    else
+        self->priv->pdn_inherited = inherited;
 }
 
 /*****************************************************************************/
@@ -434,7 +508,60 @@ mm_broadband_modem_mtk_eccci_set_pdn_inherited (MMBroadbandModemMtkEccci *self,
  * handler is installed with the ports, so both cases end up here; it also
  * removes the lines from command responses. "ifdown" for the interface of a
  * connected bearer means its PDN is gone (deactivated by the network or from
- * another channel): the bearer is disconnected. */
+ * another channel): the bearer is disconnected.
+ *
+ * The reports name neither the SIM nor the PDN, and both SIMs share one
+ * channel and one pool of interfaces. With an IMS bearer around the last
+ * report can be the one of another PDN, so then the reports are told apart by
+ * the addresses in them (see eif_take_matching()), and an "ifdown" is looked
+ * up in the bearers of both SIMs. */
+
+typedef struct {
+    gint   id;
+    guint  type;
+    guint  mtu;
+    gchar *v4;
+    gchar *v6;
+} EifReport;
+
+static void
+eif_report_free (EifReport *report)
+{
+    g_free (report->v4);
+    g_free (report->v6);
+    g_free (report);
+}
+
+/* same_interface: also older reports for the same ccmni, it carries one PDN at a time */
+static void
+eif_report_drop (MMBroadbandModemMtkEccci *self,
+                 gint                      id,
+                 gboolean                  same_interface)
+{
+    GList *l, *next;
+
+    for (l = self->priv->eif_reports; l; l = next) {
+        EifReport *report = l->data;
+
+        next = g_list_next (l);
+        if (report->id != id && !(same_interface && report->id % 100 == id % 100))
+            continue;
+        eif_report_free (report);
+        self->priv->eif_reports = g_list_delete_link (self->priv->eif_reports, l);
+    }
+}
+
+static EifReport *
+eif_report_find (MMBroadbandModemMtkEccci *self,
+                 gint                      id)
+{
+    GList *l;
+
+    for (l = self->priv->eif_reports; l; l = g_list_next (l))
+        if (((EifReport *) l->data)->id == id)
+            return l->data;
+    return NULL;
+}
 
 typedef struct {
     gint     id;
@@ -466,23 +593,38 @@ eif_received (MMPortSerialAt           *port,
     has_val = mm_get_uint_from_match_info (match_info, 3, &val);
     mm_obj_dbg (self, "+EIF: %u, %s%s%u", id, what, has_val ? ", " : "", has_val ? val : 0);
 
+    if (id > G_MAXINT)
+        return;
+
     if (g_str_equal (what, "ifup")) {
+        g_autofree gchar *rest = g_match_info_fetch (match_info, 4);
+        EifReport        *report = g_new0 (EifReport, 1);
+
+        report->id = (gint) id;
+        report->type = has_val ? val : 0;
+        if (rest)
+            mm_mtk_eccci_parse_eif_addresses (rest, &report->v4, &report->v6);
+        eif_report_drop (self, (gint) id, TRUE);
+        self->priv->eif_reports = g_list_append (self->priv->eif_reports, report);
+
         self->priv->eif_id = (gint) id;
         self->priv->eif_type = has_val ? val : 0;
         self->priv->eif_mtu = 0;
     } else if (g_str_equal (what, "mtu")) {
+        EifReport *report = eif_report_find (self, (gint) id);
+
+        if (report && has_val)
+            report->mtu = val;
         if (self->priv->eif_id == (gint) id && has_val)
             self->priv->eif_mtu = val;
     } else {
-        g_autoptr(MMBearerList) list = NULL;
-        EifIfdownContext        ctx = { (gint) id, FALSE };
+        EifIfdownContext ctx = { (gint) id, FALSE };
 
         /* ifdown */
+        eif_report_drop (self, (gint) id, FALSE);
         if (self->priv->eif_id == (gint) id)
             self->priv->eif_id = -1;
-        g_object_get (self, MM_IFACE_MODEM_BEARER_LIST, &list, NULL);
-        if (list)
-            mm_bearer_list_foreach (list, (MMBearerListForeachFunc) bearer_eif_ifdown, &ctx);
+        mm_broadband_modem_mtk_eccci_foreach_bearer (NULL, (MMBearerListForeachFunc) bearer_eif_ifdown, &ctx);
         /* The interface of a PDN no bearer knows, e.g. one set up before
          * ModemManager started: confirmed as down all the same, else the
          * modem keeps its interface in use and moves the next PDNs to
@@ -513,8 +655,103 @@ mm_broadband_modem_mtk_eccci_eif_take (MMBroadbandModemMtkEccci *self,
     *id = self->priv->eif_id;
     *type = self->priv->eif_type;
     *mtu = self->priv->eif_mtu;
+    eif_report_drop (self, self->priv->eif_id, FALSE);
     self->priv->eif_id = -1;
     return TRUE;
+}
+
+gboolean
+mm_broadband_modem_mtk_eccci_eif_take_matching (MMBroadbandModemMtkEccci *self,
+                                                const gchar              *v4,
+                                                const gchar              *v6,
+                                                gint                     *id,
+                                                guint                    *type,
+                                                guint                    *mtu)
+{
+    MMBroadbandModemMtkEccci *owner = NULL;
+    EifReport                *found = NULL;
+    GList                    *l, *r;
+
+    for (l = modem_objects; l; l = g_list_next (l)) {
+        MMBroadbandModemMtkEccci *modem = l->data;
+
+        for (r = modem->priv->eif_reports; r; r = g_list_next (r)) {
+            EifReport *report = r->data;
+
+            if (mm_mtk_eccci_compare_addresses (report->v4, report->v6, v4, v6) != MM_MTK_ECCCI_ADDRESSES_SAME)
+                continue;
+            if (found) {
+                mm_obj_dbg (self, "+EIF: interfaces %d and %d have the addresses of the PDN", found->id, report->id);
+                return FALSE;
+            }
+            found = report;
+            owner = modem;
+        }
+    }
+    if (!found)
+        return FALSE;
+    *id = found->id;
+    *type = found->type;
+    *mtu = found->mtu;
+    if (owner->priv->eif_id == found->id)
+        owner->priv->eif_id = -1;
+    eif_report_drop (owner, found->id, FALSE);
+    return TRUE;
+}
+
+/*****************************************************************************/
+/* IMS registration (+CIREG), read only
+ *
+ * One query on the command channel of the SIM, in the queue of all other
+ * commands. Reports (AT+CIREG=<n>) are not switched on here, and nothing calls
+ * this by itself. */
+
+gboolean
+mm_broadband_modem_mtk_eccci_load_ims_registration_finish (MMBroadbandModemMtkEccci  *self,
+                                                           GAsyncResult              *res,
+                                                           MMMtkEccciIms             *registered,
+                                                           MMMtkEccciIms             *voice,
+                                                           GError                   **error)
+{
+    g_autofree gchar *response = NULL;
+
+    *registered = MM_MTK_ECCCI_IMS_UNKNOWN;
+    *voice = MM_MTK_ECCCI_IMS_UNKNOWN;
+    response = g_task_propagate_pointer (G_TASK (res), error);
+    return response && mm_mtk_eccci_parse_cireg_response (response, registered, voice, error);
+}
+
+static void
+cireg_ready (MMBaseModem  *modem,
+             GAsyncResult *res,
+             GTask        *task)
+{
+    const gchar *response;
+    GError      *error = NULL;
+
+    response = mm_base_modem_at_command_full_finish (modem, res, &error);
+    if (!response)
+        g_task_return_error (task, error);
+    else
+        g_task_return_pointer (task, g_strdup (response), g_free);
+    g_object_unref (task);
+}
+
+void
+mm_broadband_modem_mtk_eccci_load_ims_registration (MMBroadbandModemMtkEccci *self,
+                                                    GAsyncReadyCallback       callback,
+                                                    gpointer                  user_data)
+{
+    MMPortSerialAt *primary = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
+    GTask          *task = g_task_new (self, NULL, callback, user_data);
+
+    if (!primary) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "primary port gone");
+        g_object_unref (task);
+        return;
+    }
+    mm_base_modem_at_command_full (MM_BASE_MODEM (self), MM_IFACE_PORT_AT (primary), "+CIREG?", 5,
+                                   FALSE, FALSE, NULL, (GAsyncReadyCallback) cireg_ready, task);
 }
 
 /*****************************************************************************/
@@ -1003,7 +1240,9 @@ voice_create_call (MMIfaceModemVoice *self,
  * ports (udev: ID_MM_MTK_ECCCI_NETAGENT=urc|cmd, physdev uid of the data
  * SIM, see 77-mm-mtk-eccci.rules). ModemManager opens only the primary and
  * secondary port by itself, so these two are opened here with the ports and
- * stay open while the modem object lives; the port table owns them. */
+ * stay open while the modem object lives; the port table owns them. An IMS
+ * bearer of the other SIM uses them there (see "The modem objects of both
+ * SIMs"). */
 
 static MMPortSerialAt *
 find_nw_port (MMBroadbandModemMtkEccci *self,
@@ -1049,13 +1288,27 @@ open_nw_port (MMBroadbandModemMtkEccci *self,
 MMPortSerialAt *
 mm_broadband_modem_mtk_eccci_peek_nw_cmd_port (MMBroadbandModemMtkEccci *self)
 {
-    return self->priv->nw_cmd;
+    GList *l;
+
+    if (self->priv->nw_cmd)
+        return self->priv->nw_cmd;
+    for (l = modem_objects; self->priv->sim && l; l = g_list_next (l))
+        if (MM_BROADBAND_MODEM_MTK_ECCCI (l->data)->priv->nw_cmd)
+            return MM_BROADBAND_MODEM_MTK_ECCCI (l->data)->priv->nw_cmd;
+    return NULL;
 }
 
 gboolean
 mm_broadband_modem_mtk_eccci_has_nw_urc_port (MMBroadbandModemMtkEccci *self)
 {
-    return self->priv->nw_urc != NULL;
+    GList *l;
+
+    if (self->priv->nw_urc)
+        return TRUE;
+    for (l = modem_objects; self->priv->sim && l; l = g_list_next (l))
+        if (MM_BROADBAND_MODEM_MTK_ECCCI (l->data)->priv->nw_urc)
+            return TRUE;
+    return FALSE;
 }
 
 static void
@@ -1063,12 +1316,13 @@ setup_nw_ports (MMBroadbandModemMtkEccci *self)
 {
     if (!self->priv->sim || self->priv->nw_urc)
         return;
-    self->priv->nw_urc = open_nw_port (self, "urc");
+    /* weak: the other modem object must not use them once they are gone */
+    g_set_weak_pointer (&self->priv->nw_urc, open_nw_port (self, "urc"));
     if (self->priv->nw_urc)
         mm_port_serial_at_add_unsolicited_msg_handler (self->priv->nw_urc, self->priv->eif_regex,
                                                        (MMPortSerialAtUnsolicitedMsgFn) eif_received,
                                                        self, NULL);
-    self->priv->nw_cmd = open_nw_port (self, "cmd");
+    g_set_weak_pointer (&self->priv->nw_cmd, open_nw_port (self, "cmd"));
     if (self->priv->nw_cmd)
         /* echo off, verbose result codes, as on the other channels */
         mm_port_serial_at_run_init_sequence (self->priv->nw_cmd);
@@ -1283,11 +1537,14 @@ modem_cleanup_sim_hot_swap (MMIfaceModem *_self)
  * the APN table has no attach entry. Some networks refuse a data
  * connection with another APN than the attach APN (+CME ERROR: 4102 on
  * AT+EAPNACT); a connection with the attach APN reuses the PDN of the attach,
- * whatever credentials it gives. MM compares user and auth but ignores the
- * password for initial EPS settings. Keep the password in NetworkManager
- * only. Neither user nor password is given to the modem for the
- * attach: with PAP/CHAP credentials of a provider database in the attach APN
- * entry the network did not take the LTE attach and the modem fell back to 2G
+ * whatever credentials it gives. The entry of an IMS bearer is a third one
+ * with the type ims, next to the one of the internet bearer: neither removes
+ * the other.
+ *
+ * MM compares user and auth but ignores the password for initial EPS
+ * settings. Keep the password in NetworkManager only. Neither user nor
+ * password is given to the modem for the attach: with PAP/CHAP credentials of
+ * a provider database in the attach APN entry the network did not take the LTE attach and the modem fell back to 2G
  * after some 45 s, with the same APN without credentials it attached at once. */
 
 typedef struct {
@@ -1395,45 +1652,91 @@ mm_broadband_modem_mtk_eccci_get_attach_apn (MMBroadbandModemMtkEccci  *self,
     return self->priv->table_loaded;
 }
 
-const gchar *
-mm_broadband_modem_mtk_eccci_get_table_extra (MMBroadbandModemMtkEccci *self)
+MMMtkEccciApnEntry *
+mm_broadband_modem_mtk_eccci_apn_entry_new (gboolean     ims,
+                                            const gchar *apn,
+                                            const gchar *protocol,
+                                            const gchar *user,
+                                            const gchar *password,
+                                            guint        authtype)
 {
-    return self->priv->table_extra;
+    MMMtkEccciApnEntry *entry = g_new0 (MMMtkEccciApnEntry, 1);
+
+    entry->apn = g_strdup (apn);
+    entry->credentials = g_strdup_printf ("+EAPNSET=\"%s\",1,\"%s\",\"%s\"",
+                                          apn, user ? user : "", password ? password : "");
+    entry->settings = g_strdup_printf ("+EAPNSET=\"%s\",2,\"type=%s;protocol=%s;roaming_protocol=%s;"
+                                       "authtype=%u;carrier_enabled=1;max_conns=0;max_conns_time=0;"
+                                       "wait_time=0;bearer_bitmask=" PS_ANY_BEARER ";inactive_timer=0\"",
+                                       apn, ims ? "ims" : "default", protocol, protocol, authtype);
+    return entry;
 }
 
 void
-mm_broadband_modem_mtk_eccci_set_table_extra (MMBroadbandModemMtkEccci *self,
-                                              const gchar              *key)
+mm_broadband_modem_mtk_eccci_apn_entry_free (MMMtkEccciApnEntry *entry)
 {
-    /* every table write includes the attach APN entry */
-    self->priv->table_loaded = TRUE;
-    g_free (self->priv->table_extra);
-    self->priv->table_extra = g_strdup (key);
+    g_free (entry->apn);
+    g_free (entry->credentials);
+    g_free (entry->settings);
+    g_free (entry);
+}
+
+static MMMtkEccciApnEntry *
+apn_entry_copy (const MMMtkEccciApnEntry *entry)
+{
+    MMMtkEccciApnEntry *copy;
+
+    if (!entry)
+        return NULL;
+    copy = g_new0 (MMMtkEccciApnEntry, 1);
+    copy->apn = g_strdup (entry->apn);
+    copy->credentials = g_strdup (entry->credentials);
+    copy->settings = g_strdup (entry->settings);
+    return copy;
+}
+
+static gboolean
+apn_entry_equal (const MMMtkEccciApnEntry *a,
+                 const MMMtkEccciApnEntry *b)
+{
+    return a && b && g_str_equal (a->credentials, b->credentials) && g_str_equal (a->settings, b->settings);
+}
+
+const gchar *
+mm_broadband_modem_mtk_eccci_get_table_apn (MMBroadbandModemMtkEccci *self,
+                                            gboolean                  ims)
+{
+    MMMtkEccciApnEntry *entry = ims ? self->priv->table_ims : self->priv->table_extra;
+
+    return entry ? entry->apn : NULL;
+}
+
+void
+mm_broadband_modem_mtk_eccci_forget_table_apn (MMBroadbandModemMtkEccci *self,
+                                               gboolean                  ims)
+{
+    MMMtkEccciApnEntry **slot = ims ? &self->priv->table_ims : &self->priv->table_extra;
+
+    if (!*slot)
+        return;
+    g_clear_pointer (slot, mm_broadband_modem_mtk_eccci_apn_entry_free);
+    self->priv->table_dirty = TRUE;
 }
 
 static void
-add_apn_entry (GPtrArray   *cmds,
-               const gchar *apn,
-               const gchar *protocol,
-               const gchar *user,
-               const gchar *password,
-               guint        authtype)
+add_apn_entry (GPtrArray                *cmds,
+               const MMMtkEccciApnEntry *entry)
 {
-    g_ptr_array_add (cmds, g_strdup_printf ("+EAPNSET=\"%s\",1,\"%s\",\"%s\"",
-                                            apn, user ? user : "", password ? password : ""));
-    g_ptr_array_add (cmds, g_strdup_printf ("+EAPNSET=\"%s\",2,\"type=default;protocol=%s;roaming_protocol=%s;"
-                                            "authtype=%u;carrier_enabled=1;max_conns=0;max_conns_time=0;"
-                                            "wait_time=0;bearer_bitmask=" PS_ANY_BEARER ";inactive_timer=0\"",
-                                            apn, protocol, protocol, authtype));
+    if (!entry)
+        return;
+    g_ptr_array_add (cmds, g_strdup (entry->credentials));
+    g_ptr_array_add (cmds, g_strdup (entry->settings));
 }
 
-GPtrArray *
-mm_broadband_modem_mtk_eccci_apn_table_commands (MMBroadbandModemMtkEccci *self,
-                                                 const gchar              *apn,
-                                                 const gchar              *protocol,
-                                                 const gchar              *user,
-                                                 const gchar              *password,
-                                                 guint                     authtype)
+static GPtrArray *
+apn_table_commands (MMBroadbandModemMtkEccci *self,
+                    const MMMtkEccciApnEntry *extra,
+                    const MMMtkEccciApnEntry *ims)
 {
     GPtrArray   *cmds;
     const gchar *ia_apn, *ia_protocol;
@@ -1443,12 +1746,67 @@ mm_broadband_modem_mtk_eccci_apn_table_commands (MMBroadbandModemMtkEccci *self,
     g_ptr_array_add (cmds, g_strdup ("+EAPNLOCK=1"));
     g_ptr_array_add (cmds, g_strdup ("+EAPNSET"));
     /* the attach APN entry without credentials, see above */
-    if (ia_apn[0])
-        add_apn_entry (cmds, ia_apn, ia_protocol, NULL, NULL, 0);
-    if (apn && apn[0] && g_ascii_strcasecmp (apn, ia_apn) != 0)
-        add_apn_entry (cmds, apn, protocol, user, password, authtype);
+    if (ia_apn[0]) {
+        MMMtkEccciApnEntry *attach;
+
+        attach = mm_broadband_modem_mtk_eccci_apn_entry_new (FALSE, ia_apn, ia_protocol, NULL, NULL, 0);
+        add_apn_entry (cmds, attach);
+        mm_broadband_modem_mtk_eccci_apn_entry_free (attach);
+    }
+    add_apn_entry (cmds, extra);
+    add_apn_entry (cmds, ims);
     g_ptr_array_add (cmds, g_strdup ("+EAPNLOCK=0"));
     return cmds;
+}
+
+/* An internet bearer brings its own entry (NULL: the attach APN), an IMS
+ * bearer always one. The other entry stays in the table. */
+GPtrArray *
+mm_broadband_modem_mtk_eccci_begin_table_write (MMBroadbandModemMtkEccci *self,
+                                                gpointer                  writer,
+                                                gboolean                  ims,
+                                                const MMMtkEccciApnEntry *entry)
+{
+    const gchar *ia_apn, *ia_protocol;
+    gboolean     current;
+
+    current = mm_broadband_modem_mtk_eccci_get_attach_apn (self, &ia_apn, &ia_protocol) && !self->priv->table_dirty;
+    if (current && (!entry || apn_entry_equal (entry, ims ? self->priv->table_ims : self->priv->table_extra)))
+        return NULL;
+    self->priv->table_writer = writer;
+    return ims ? apn_table_commands (self, self->priv->table_extra, entry) :
+                 apn_table_commands (self, entry, self->priv->table_ims);
+}
+
+gboolean
+mm_broadband_modem_mtk_eccci_is_table_busy (MMBroadbandModemMtkEccci *self)
+{
+    return self->priv->table_writer != NULL;
+}
+
+void
+mm_broadband_modem_mtk_eccci_end_table_write (MMBroadbandModemMtkEccci *self,
+                                              gpointer                  writer,
+                                              gboolean                  ims,
+                                              const MMMtkEccciApnEntry *entry,
+                                              gboolean                  written)
+{
+    MMMtkEccciApnEntry **slot = ims ? &self->priv->table_ims : &self->priv->table_extra;
+
+    if (self->priv->table_writer != writer)
+        return;
+    self->priv->table_writer = NULL;
+    if (!written) {
+        /* the entries of the other bearers may be missing now, too */
+        if (ims_used)
+            self->priv->table_dirty = TRUE;
+        return;
+    }
+    /* every table write includes the attach APN entry */
+    self->priv->table_loaded = TRUE;
+    self->priv->table_dirty = FALSE;
+    g_clear_pointer (slot, mm_broadband_modem_mtk_eccci_apn_entry_free);
+    *slot = apn_entry_copy (entry);
 }
 
 /* bearer properties of attach settings */
@@ -2282,8 +2640,10 @@ modem_power_up (MMIfaceModem        *_self,
 
     /* the attach APN of the SIM is read again at every power-up */
     load_attach_settings (self);
-    g_clear_pointer (&self->priv->table_extra, g_free);
+    g_clear_pointer (&self->priv->table_extra, mm_broadband_modem_mtk_eccci_apn_entry_free);
+    g_clear_pointer (&self->priv->table_ims, mm_broadband_modem_mtk_eccci_apn_entry_free);
     self->priv->table_loaded = FALSE;
+    self->priv->table_dirty = FALSE;
 
     ctx->cmds = g_ptr_array_new_with_free_func (g_free);
     /* Call set-up before the radio goes on: no auto answer, call waiting,
@@ -2325,7 +2685,7 @@ modem_power_up (MMIfaceModem        *_self,
         mm_obj_info (self, "dual SIM: SIM %u, %s SIM, radio access %s", self->priv->sim,
                      ds == self->priv->sim ? "data" : "phone", sim_erat (self));
     }
-    table = mm_broadband_modem_mtk_eccci_apn_table_commands (self, NULL, NULL, NULL, NULL, 0);
+    table = apn_table_commands (self, NULL, NULL);
     for (i = 0; i < table->len; i++)
         g_ptr_array_add (ctx->cmds, g_strdup (g_ptr_array_index (table, i)));
     g_ptr_array_unref (table);
@@ -2362,6 +2722,7 @@ init_flight_mode_ready (MMBaseModem  *self,
         /* The flight mode would have deactivated the PDNs a previous
          * ModemManager left active. */
         MM_BROADBAND_MODEM_MTK_ECCCI (self)->priv->pdn_inherited = TRUE;
+        MM_BROADBAND_MODEM_MTK_ECCCI (self)->priv->pdn_inherited_ims = TRUE;
     } else
         mm_obj_dbg (self, "flight mode until the modem is enabled");
     g_task_return_pointer (task, g_task_get_task_data (task), NULL);
@@ -2586,7 +2947,12 @@ bearer_new_ready (GObject      *source,
 /* Data SIM (dual SIM)
  *
  * Only the data SIM owns the network ports. An activation on another
- * modem can be an automatic retry. Never change roles from this path. */
+ * modem can be an automatic retry. Never change roles from this path.
+ *
+ * A bearer for IMS (APN type ims and nothing else) is there on both SIMs: the
+ * modem allows its PDN also on the SIM without data (AT+EDALLOW=0), and the
+ * bearer uses the net port and the network channels at the modem object of
+ * the data SIM. */
 
 static void
 call_running_cb (MMBaseCall *call,
@@ -2615,9 +2981,16 @@ modem_create_bearer (MMIfaceModem        *self,
                      gpointer             user_data)
 {
     MMBroadbandModemMtkEccci *modem = MM_BROADBAND_MODEM_MTK_ECCCI (self);
+    MMBearerApnType           apn_type = mm_bearer_properties_get_apn_type (props);
 
+    if ((apn_type & MM_BEARER_APN_TYPE_IMS) && apn_type != MM_BEARER_APN_TYPE_IMS) {
+        g_task_report_new_error (self, callback, user_data, modem_create_bearer,
+                                 MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                 "a bearer for IMS cannot have other APN types");
+        return;
+    }
     /* dual SIM: only the data SIM has the net ports */
-    if (modem->priv->sim && modem->priv->sim != data_sim ()) {
+    if (modem->priv->sim && modem->priv->sim != data_sim () && apn_type != MM_BEARER_APN_TYPE_IMS) {
         g_task_report_new_error (self, callback, user_data, modem_create_bearer,
                                  MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
                                  "SIM %u is not the data SIM (slot %u)",
@@ -4574,6 +4947,7 @@ mm_broadband_modem_mtk_eccci_new (const gchar  *device,
                          MM_IFACE_MODEM_SIM_HOT_SWAP_SUPPORTED, TRUE,
                          NULL);
     self->priv->sim = sim;
+    modem_objects = g_list_append (modem_objects, self);
     return self;
 }
 
@@ -4614,6 +4988,17 @@ mm_broadband_modem_mtk_eccci_init (MMBroadbandModemMtkEccci *self)
 }
 
 static void
+dispose (GObject *object)
+{
+    MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (object);
+
+    modem_objects = g_list_remove (modem_objects, self);
+    g_clear_weak_pointer (&self->priv->nw_urc);
+    g_clear_weak_pointer (&self->priv->nw_cmd);
+    G_OBJECT_CLASS (mm_broadband_modem_mtk_eccci_parent_class)->dispose (object);
+}
+
+static void
 finalize (GObject *object)
 {
     MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (object);
@@ -4642,7 +5027,9 @@ finalize (GObject *object)
         g_source_remove (self->priv->ussd_timer);
     g_free (self->priv->ia_apn);
     g_free (self->priv->ia_protocol);
-    g_free (self->priv->table_extra);
+    g_clear_pointer (&self->priv->table_extra, mm_broadband_modem_mtk_eccci_apn_entry_free);
+    g_clear_pointer (&self->priv->table_ims, mm_broadband_modem_mtk_eccci_apn_entry_free);
+    g_list_free_full (self->priv->eif_reports, (GDestroyNotify) eif_report_free);
     G_OBJECT_CLASS (mm_broadband_modem_mtk_eccci_parent_class)->finalize (object);
 }
 
@@ -4763,6 +5150,7 @@ mm_broadband_modem_mtk_eccci_class_init (MMBroadbandModemMtkEccciClass *klass)
     GObjectClass          *object_class = G_OBJECT_CLASS (klass);
     MMBroadbandModemClass *broadband_modem_class = MM_BROADBAND_MODEM_CLASS (klass);
 
+    object_class->dispose = dispose;
     object_class->finalize = finalize;
 #if defined WITH_SUSPEND_RESUME
     MM_BASE_MODEM_CLASS (klass)->sync = modem_sync;
