@@ -216,6 +216,71 @@ test_cireg (void)
     }
 }
 
+#define RES8  "0001020304050607"
+#define KEY_C "101112131415161718191A1B1C1D1E1F"
+#define KEY_I "202122232425262728292a2b2c2d2e2f"
+#define AUTS  "3031323334353637383940414243"
+
+static void
+test_cgla (void)
+{
+    /* the number of digits is put in front */
+    static const struct {
+        const gchar         *data;
+        MMMtkEccciAkaResult  result;
+        const gchar         *res;
+        guint                more;
+    } t[] = {
+        { "DB08" RES8 "10" KEY_C "10" KEY_I "9000",                   MM_MTK_ECCCI_AKA_OK, RES8, 0 },
+        { "db04AABBCCDD10" KEY_C "10" KEY_I "0800112233445566779000", MM_MTK_ECCCI_AKA_OK, "AABBCCDD", 0 },
+        { "DB08" RES8 "10" KEY_C "10" KEY_I "9112",                   MM_MTK_ECCCI_AKA_OK, RES8, 0 },
+        { "DC0E" AUTS "9000",                                         MM_MTK_ECCCI_AKA_SYNC, NULL, 0 },
+        { "9862",                                                     MM_MTK_ECCCI_AKA_MAC, NULL, 0 },
+        { "6985",                                                     MM_MTK_ECCCI_AKA_REFUSED, NULL, 0 },
+        { "6a82",                                                     MM_MTK_ECCCI_AKA_REFUSED, NULL, 0 },
+        { "6135",                                                     MM_MTK_ECCCI_AKA_ERROR, NULL, 0x35 },
+        /* wrong lengths, incomplete, something else */
+        { "DB08" RES8 "10" KEY_C "102021229000",                      MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "DB08" RES8 "10" KEY_C "10202122232425262728292a2b2c2d9000", MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "DB08" RES8 "0F" KEY_C "10" KEY_I "9000",                   MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "DB03AABBCC10" KEY_C "10" KEY_I "9000",                     MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "DB11" RES8 RES8 "00" "10" KEY_C "10" KEY_I "9000",         MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "DC0D" AUTS "9000",                                         MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "DB08" RES8 "10" KEY_C "x" KEY_I "9000",                    MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "DB9000",                                                   MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "9000",                                                     MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "",                                                         MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+    };
+    static const gchar *other[] = {
+        "", "+CGLA:", "+CGLA: 4", "+CGLA: 4,", "+CGLA: 4,\"", "+CGLA: 4,\"9862", "+CGLA: 4,9862", "+CGLA: 6,\"9862\"",
+        "+CGLA: ,\"9862\"", "+CGLA: -4,\"9862\"", "+ESIMAPP: 1,0",
+    };
+    MMMtkEccciAka aka;
+    guint         more;
+    guint         i;
+
+    for (i = 0; i < G_N_ELEMENTS (t); i++) {
+        g_autofree gchar *response = g_strdup_printf ("%s+CGLA: %u,\"%s\"", i % 2 ? "\r\n" : "", (guint) strlen (t[i].data), t[i].data);
+
+        mm_mtk_eccci_parse_cgla_response (response, &aka, &more);
+        g_assert_cmpint (aka.result, ==, t[i].result);
+        g_assert_cmpuint (more, ==, t[i].more);
+        g_assert_cmpstr (aka.res, ==, t[i].res ? t[i].res : "");
+        g_assert_cmpstr (aka.ck, ==, t[i].res ? KEY_C : "");
+        g_assert_cmpstr (aka.ik, ==, t[i].res ? KEY_I : "");
+        g_assert_cmpstr (aka.auts, ==, t[i].result == MM_MTK_ECCCI_AKA_SYNC ? AUTS : "");
+    }
+    for (i = 0; i < G_N_ELEMENTS (other); i++) {
+        mm_mtk_eccci_parse_cgla_response (other[i], &aka, &more);
+        g_assert_cmpint (aka.result, ==, MM_MTK_ECCCI_AKA_ERROR);
+        g_assert_cmpuint (more, ==, 0);
+    }
+    g_assert (mm_mtk_eccci_is_hex ("09afAF", 6));
+    g_assert (!mm_mtk_eccci_is_hex ("09afAF", 5));
+    g_assert (!mm_mtk_eccci_is_hex ("09afAF", 7));
+    g_assert (!mm_mtk_eccci_is_hex ("09afAg", 6));
+}
+
 int main (int argc, char **argv)
 {
     setlocale (LC_ALL, "");
@@ -227,6 +292,7 @@ int main (int argc, char **argv)
     g_test_add_func ("/MM/mtk-eccci/same-pdn", test_same_pdn);
     g_test_add_func ("/MM/mtk-eccci/eif", test_eif);
     g_test_add_func ("/MM/mtk-eccci/cireg", test_cireg);
+    g_test_add_func ("/MM/mtk-eccci/cgla", test_cgla);
 
     return g_test_run ();
 }

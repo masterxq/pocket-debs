@@ -39,6 +39,11 @@ if grep -q 'modem_objects = g_list_append (modem_objects, self);' "$plugin"; the
 	grep -q '"-nw-"' "$plugin"
 	cat "$recipe/tests/bearers/ims-registration.c" >> "$plugin"
 fi
+# The AT channel of the SIM card (../channel/run.py): a port named ...-card.
+if [ -e "$dir/src/src/plugins/mtk-eccci/mm-ims-mtk-eccci.c" ]; then
+	sed -i 's|if (kernel_device && mm_kernel_device_get_property_as_boolean (kernel_device, "ID_MM_MTK_ECCCI_CARD"))|if (g_str_has_suffix (mm_port_get_device (MM_PORT (l->data)), "-card") \|\| (kernel_device \&\& FALSE))|' "$plugin"
+	grep -q '"-card"' "$plugin"
+fi
 ${MESON:-meson} setup "$dir/build" "$dir/src" --prefix="$dir/inst" --auto-features=disabled \
 	-Dudev=false -Dudevdir="$dir/inst/udev" -Dsystemdsystemunitdir=no -Dsystemd_suspend_resume=false \
 	-Dsystemd_journal=false -Dpolkit=no -Dqmi=false -Dmbim=false -Dqrtr=false -Dintrospection=false -Dman=false \

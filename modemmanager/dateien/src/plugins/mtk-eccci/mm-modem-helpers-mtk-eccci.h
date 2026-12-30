@@ -84,4 +84,38 @@ gboolean mm_mtk_eccci_parse_cireg_response (const gchar    *response,
                                             MMMtkEccciIms  *voice,
                                             GError        **error);
 
+/* What the SIM card made of a challenge of the network (AKA, 3GPP TS 31.102
+ * and TS 33.102). The values are hex digits and secret: never in the log, and
+ * cleared after use. */
+typedef enum {
+    MM_MTK_ECCCI_AKA_ERROR,
+    MM_MTK_ECCCI_AKA_OK,      /* res, ck, ik */
+    MM_MTK_ECCCI_AKA_SYNC,    /* auts */
+    MM_MTK_ECCCI_AKA_MAC,     /* not a challenge for this card */
+    MM_MTK_ECCCI_AKA_REFUSED, /* any other status word */
+    MM_MTK_ECCCI_AKA_NO_APP,
+    MM_MTK_ECCCI_AKA_LOCKED,
+    MM_MTK_ECCCI_AKA_BUSY,
+    MM_MTK_ECCCI_AKA_TIMEOUT
+} MMMtkEccciAkaResult;
+
+typedef struct {
+    MMMtkEccciAkaResult result;
+    gchar               res[2 * 16 + 1];
+    gchar               ck[2 * 16 + 1];
+    gchar               ik[2 * 16 + 1];
+    gchar               auts[2 * 14 + 1];
+} MMMtkEccciAka;
+
+/* Reply to AT+CGLA with AUTHENTICATE: "+CGLA: <digits>,\"<data><sw1><sw2>\"".
+ * more: that many bytes of the answer have still to be fetched from the card,
+ * 0: this is all. */
+void mm_mtk_eccci_parse_cgla_response (const gchar   *response,
+                                       MMMtkEccciAka *aka,
+                                       guint         *more);
+
+/* Exactly len hex digits */
+gboolean mm_mtk_eccci_is_hex (const gchar *str,
+                              gsize        len);
+
 #endif /* MM_MODEM_HELPERS_MTK_ECCCI_H */

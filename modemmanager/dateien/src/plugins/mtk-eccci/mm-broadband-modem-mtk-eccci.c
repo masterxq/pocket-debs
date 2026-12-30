@@ -59,6 +59,7 @@
 #include <libmm-glib.h>
 
 #include "mm-broadband-modem-mtk-eccci.h"
+#include "mm-ims-mtk-eccci.h"
 #include "mm-broadband-bearer-mtk-eccci.h"
 #include "mm-base-call.h"
 #include "mm-base-modem-at.h"
@@ -235,7 +236,8 @@ G_DEFINE_TYPE_EXTENDED (MMBroadbandModemMtkEccci, mm_broadband_modem_mtk_eccci, 
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP_PROFILE_MANAGER, iface_modem_3gpp_profile_manager_init)
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_3GPP_USSD, iface_modem_3gpp_ussd_init)
                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_MESSAGING, iface_modem_messaging_init)
-                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, iface_modem_voice_init))
+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, iface_modem_voice_init)
+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_IMS, mm_ims_mtk_eccci_iface_init))
 
 /*****************************************************************************/
 /* The modem objects of both SIMs
@@ -1328,6 +1330,26 @@ setup_nw_ports (MMBroadbandModemMtkEccci *self)
         mm_port_serial_at_run_init_sequence (self->priv->nw_cmd);
 }
 
+/* AT channel of the SIM card, for voice over LTE only (mm-ims-card-mtk-eccci.c). Like the network channels it is neither
+ * primary nor secondary port, so nothing else uses it. */
+static MMPortSerialAt *
+find_card_port (MMBroadbandModemMtkEccci *self)
+{
+    MMPortSerialAt *found = NULL;
+    GList          *ports;
+    GList          *l;
+
+    ports = mm_base_modem_find_ports (MM_BASE_MODEM (self), MM_PORT_SUBSYS_TTY, MM_PORT_TYPE_AT);
+    for (l = ports; l && !found; l = g_list_next (l)) {
+        MMKernelDevice *kernel_device = mm_port_peek_kernel_device (MM_PORT (l->data));
+
+        if (kernel_device && mm_kernel_device_get_property_as_boolean (kernel_device, "ID_MM_MTK_ECCCI_CARD"))
+            found = MM_PORT_SERIAL_AT (l->data);
+    }
+    g_list_free_full (ports, g_object_unref);
+    return found;
+}
+
 static void
 setup_ports (MMBroadbandModem *_self)
 {
@@ -1344,6 +1366,8 @@ setup_ports (MMBroadbandModem *_self)
     add_urc_handler (self, self->priv->sbp_regex, (MMPortSerialAtUnsolicitedMsgFn) sbp_received);
     add_urc_handler (self, self->priv->ecpi_regex, (MMPortSerialAtUnsolicitedMsgFn) ecpi_received);
     add_urc_handler (self, self->priv->eaic_regex, (MMPortSerialAtUnsolicitedMsgFn) eaic_received);
+    if (self->priv->sim)
+        mm_ims_mtk_eccci_setup (self, self->priv->sim, find_card_port (self));
 }
 
 /*****************************************************************************/
@@ -1431,6 +1455,7 @@ esims_received (MMPortSerialAt           *port,
     if (!event || self->priv->sim_event_sent)
         return;
     self->priv->sim_event_sent = TRUE;
+    mm_ims_mtk_eccci_card_gone (self);
     /* a failed modem (no SIM) has nothing to disable: probed anew right away */
     if (state == MM_MODEM_STATE_FAILED) {
         modem_cleanup_sim_hot_swap (MM_IFACE_MODEM (self));
@@ -4915,6 +4940,55 @@ ussd_cleanup_unsolicited_events (MMIfaceModem3gppUssd *iface,
 }
 
 /*****************************************************************************/
+/* Disabling (flight mode)
+ *
+ * ModemManager disconnects the bearers first and disables the interfaces
+ * after that. The registration at IMS has to end while its bearer is still
+ * there. */
+
+static gboolean
+modem_disable_finish (MMBaseModem   *self,
+                      GAsyncResult  *res,
+                      GError       **error)
+{
+    return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+static void
+parent_disable_ready (MMBaseModem  *self,
+                      GAsyncResult *res,
+                      GTask        *task)
+{
+    GError *error = NULL;
+
+    if (!MM_BASE_MODEM_CLASS (mm_broadband_modem_mtk_eccci_parent_class)->disable_finish (self, res, &error))
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+ims_stop_ready (MMBroadbandModemMtkEccci *self,
+                GAsyncResult             *res,
+                GTask                    *task)
+{
+    mm_ims_mtk_eccci_stop_finish (self, res);
+    MM_BASE_MODEM_CLASS (mm_broadband_modem_mtk_eccci_parent_class)->disable (
+        MM_BASE_MODEM (self), g_task_get_cancellable (task), (GAsyncReadyCallback) parent_disable_ready, task);
+}
+
+static void
+modem_disable (MMBaseModem         *self,
+               GCancellable        *cancellable,
+               GAsyncReadyCallback  callback,
+               gpointer             user_data)
+{
+    mm_ims_mtk_eccci_stop (MM_BROADBAND_MODEM_MTK_ECCCI (self), (GAsyncReadyCallback) ims_stop_ready,
+                           g_task_new (self, cancellable, callback, user_data));
+}
+
+/*****************************************************************************/
 
 MMBroadbandModemMtkEccci *
 mm_broadband_modem_mtk_eccci_new (const gchar  *device,
@@ -4992,6 +5066,7 @@ dispose (GObject *object)
 {
     MMBroadbandModemMtkEccci *self = MM_BROADBAND_MODEM_MTK_ECCCI (object);
 
+    mm_ims_mtk_eccci_dispose (self);
     modem_objects = g_list_remove (modem_objects, self);
     g_clear_weak_pointer (&self->priv->nw_urc);
     g_clear_weak_pointer (&self->priv->nw_cmd);
@@ -5152,6 +5227,8 @@ mm_broadband_modem_mtk_eccci_class_init (MMBroadbandModemMtkEccciClass *klass)
 
     object_class->dispose = dispose;
     object_class->finalize = finalize;
+    MM_BASE_MODEM_CLASS (klass)->disable = modem_disable;
+    MM_BASE_MODEM_CLASS (klass)->disable_finish = modem_disable_finish;
 #if defined WITH_SUSPEND_RESUME
     MM_BASE_MODEM_CLASS (klass)->sync = modem_sync;
     MM_BASE_MODEM_CLASS (klass)->sync_finish = modem_sync_finish;

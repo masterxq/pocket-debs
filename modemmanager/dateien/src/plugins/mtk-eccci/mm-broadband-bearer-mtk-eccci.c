@@ -66,7 +66,9 @@
  *   - AT+EAPNACT=1,"<apn>","ims",0,,"dnn=<apn>",,0,
  *   - the P-CSCF addresses from AT+CGCONTRDP=<aid>, given as additional items
  *     "pcscf1", "pcscf2", ... in the Ip4Config and Ip6Config properties. They
- *     are no DNS servers and no routes; those are up to the IMS service.
+ *     are no DNS servers and no routes; those are up to the IMS service,
+ *   - its net device never gets a default route from the kernel, from before
+ *     the activation until the PDN is gone (mm-ims-netdev-mtk-eccci.c).
  *
  * Once a bearer for IMS was used, two PDNs can be set up at the same time, on
  * two SIMs, with their reports in any order. A PDN id only means something
@@ -136,6 +138,8 @@
 #define ATTACH_WAITS_RETRY  6
 /* the APN table is written by another bearer */
 #define TABLE_WAIT_MS       50
+/* ccmni0 to ccmni<n - 1> */
+#define NET_PORTS           8
 
 struct _MMBroadbandBearerMtkEccciPrivate {
     gint aid;    /* active PDN, -1: none */
@@ -151,6 +155,8 @@ struct _MMBroadbandBearerMtkEccciPrivate {
     GPtrArray *pcscf6;
     gboolean   down_verified;  /* the PDN is known to be gone */
     guint      generation;     /* counts the connections */
+    MMImsNetdevMtkEccci *netdev; /* ims: of the PDN being set up or active */
+    GPtrArray *candidates;     /* ims: net devices, until it is known which one it is */
 };
 
 G_DEFINE_TYPE_WITH_PRIVATE (MMBroadbandBearerMtkEccci, mm_broadband_bearer_mtk_eccci, MM_TYPE_BROADBAND_BEARER)
@@ -502,6 +508,72 @@ eif_down (MMBaseModem    *modem,
                                    FALSE, FALSE, NULL, NULL, NULL);
 }
 
+MMImsNetdevMtkEccci *
+mm_broadband_bearer_mtk_eccci_peek_ims_netdev (MMBroadbandBearerMtkEccci *self)
+{
+    return self->priv->netdev;
+}
+
+static void
+clear_netdev (MMImsNetdevMtkEccci **netdev)
+{
+    g_clear_pointer (netdev, mm_ims_netdev_mtk_eccci_free);
+}
+
+/* Before a PDN for IMS comes up on one of them: all net devices that no bearer uses */
+static gboolean
+secure_net_ports (MMBroadbandBearerMtkEccci  *self,
+                  ConnectContext             *ctx,
+                  GError                    **error)
+{
+    g_autoptr(GPtrArray) candidates = g_ptr_array_new_with_free_func ((GDestroyNotify) mm_ims_netdev_mtk_eccci_free);
+    guint                i;
+
+    for (i = 0; i < NET_PORTS; i++) {
+        g_autofree gchar    *name = g_strdup_printf ("ccmni%u", i);
+        MMPort              *port = mm_broadband_modem_mtk_eccci_peek_net_port (ctx->modem, name);
+        MMImsNetdevMtkEccci *netdev;
+        GError              *inner_error = NULL;
+
+        if (!port || mm_port_get_connected (port) || bearer_with_netif (self, (gint) i))
+            continue;
+        netdev = mm_ims_netdev_mtk_eccci_new (name, &inner_error);
+        if (netdev)
+            g_ptr_array_add (candidates, netdev);
+        else if (g_error_matches (inner_error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND))
+            /* without a device there is nothing that could get a route */
+            g_error_free (inner_error);
+        else {
+            g_propagate_error (error, inner_error);
+            return FALSE;
+        }
+    }
+    /* only now the ones of an attempt before */
+    g_clear_pointer (&self->priv->candidates, g_ptr_array_unref);
+    self->priv->candidates = g_steal_pointer (&candidates);
+    return TRUE;
+}
+
+typedef struct {
+    MMBaseModem         *modem;
+    gint                 eif_id;
+    MMImsNetdevMtkEccci *netdev;
+    GPtrArray           *candidates;
+} FailedPdn;
+
+static void
+failed_pdn_ready (MMBaseModem  *modem,
+                  GAsyncResult *res,
+                  FailedPdn    *pdn)
+{
+    mm_base_modem_at_command_full_finish (modem, res, NULL);
+    clear_netdev (&pdn->netdev);
+    g_clear_pointer (&pdn->candidates, g_ptr_array_unref);
+    eif_down (modem, mm_base_modem_peek_port_primary (modem), pdn->eif_id);
+    g_object_unref (pdn->modem);
+    g_free (pdn);
+}
+
 /* Deactivate a PDN of a failed attempt, without waiting for the answer */
 static void
 connect_deactivate (GTask *task)
@@ -514,6 +586,7 @@ connect_deactivate (GTask *task)
         return;
     if (self->priv->pending_down) {
         /* gone already, another PDN may have the id by now */
+        clear_netdev (&self->priv->netdev);
         eif_down (MM_BASE_MODEM (ctx->modem), ctx->primary, ctx->trans_id);
         return;
     }
@@ -525,6 +598,18 @@ connect_deactivate (GTask *task)
         return;
     }
     cmd = g_strdup_printf ("+EAPNACT=0,%d,1", ctx->aid);
+    if (self->priv->netdev || self->priv->candidates) {
+        FailedPdn *pdn = g_new0 (FailedPdn, 1);
+
+        pdn->modem = g_object_ref (MM_BASE_MODEM (ctx->modem));
+        pdn->eif_id = ctx->trans_id;
+        pdn->netdev = g_steal_pointer (&self->priv->netdev);
+        pdn->candidates = g_steal_pointer (&self->priv->candidates);
+        mm_base_modem_at_command_full (MM_BASE_MODEM (ctx->modem), MM_IFACE_PORT_AT (ctx->primary),
+                                       cmd, DEACT_TIMEOUT, FALSE, FALSE, NULL,
+                                       (GAsyncReadyCallback) failed_pdn_ready, pdn);
+        return;
+    }
     mm_base_modem_at_command_full (MM_BASE_MODEM (ctx->modem), MM_IFACE_PORT_AT (ctx->primary),
                                    cmd, DEACT_TIMEOUT, FALSE, FALSE, NULL, NULL, NULL);
     eif_down (MM_BASE_MODEM (ctx->modem), ctx->primary, ctx->trans_id);
@@ -538,6 +623,10 @@ connect_fail (GTask  *task,
     ConnectContext            *ctx = g_task_get_task_data (task);
 
     connect_deactivate (task);
+    clear_netdev (&self->priv->netdev);
+    /* a PDN that is still there and not identified is on one of them, until the next attempt */
+    if (!ctx->activated || ctx->identified)
+        g_clear_pointer (&self->priv->candidates, g_ptr_array_unref);
     /* a late "ifdown" is about this bearer */
     if (strict (ctx) && ctx->trans_id >= 0)
         self->priv->released_eif_id = ctx->trans_id;
@@ -1708,6 +1797,14 @@ connect_step (GTask *task)
         /* fall through */
 
     case CONNECT_STEP_ACTIVATE:
+        if (ctx->ims) {
+            GError *error = NULL;
+
+            if (!secure_net_ports (self, ctx, &error)) {
+                connect_fail (task, error);
+                return;
+            }
+        }
         ctx->pdn_seq0 = read_eccci_param ("pdn_seq");
         mm_broadband_modem_mtk_eccci_pdn_act_watch (ctx->modem, ctx->primary);
         if (!ctx->short_form)
@@ -1800,6 +1897,20 @@ connect_step (GTask *task)
                     ctx->aid, mm_port_get_device (ctx->data), ctx->trans_id, ctx->mtu);
         if (strict (ctx))
             self->priv->pending_eif_id = ctx->trans_id;
+        if (ctx->ims) {
+            GError *error = NULL;
+
+            clear_netdev (&self->priv->netdev);
+            self->priv->netdev = mm_ims_netdev_mtk_eccci_new (mm_port_get_device (ctx->data), &error);
+            /* without a device there is nothing that could get a route */
+            if (!self->priv->netdev && !g_error_matches (error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND)) {
+                connect_fail (task, error);
+                return;
+            }
+            g_clear_error (&error);
+            g_clear_pointer (&self->priv->candidates, g_ptr_array_unref);
+        } else
+            mm_ims_netdev_mtk_eccci_give_back (mm_port_get_device (ctx->data));
         connect_next (task);
         return;
 
@@ -2077,9 +2188,26 @@ connect_3gpp (MMBroadbandBearer   *_self,
 /* Disconnection */
 
 typedef struct {
-    gint aid;
-    gint eif_id;
+    gint                 aid;
+    gint                 eif_id;
+    MMImsNetdevMtkEccci *netdev;
 } DisconnectContext;
+
+static void
+disconnect_context_free (DisconnectContext *ctx)
+{
+    clear_netdev (&ctx->netdev);
+    g_free (ctx);
+}
+
+/* The PDN is gone. The modem gives the interface to another PDN after the confirmation, so its settings are restored before. */
+static void
+interface_released (MMBaseModem       *modem,
+                    DisconnectContext *ctx)
+{
+    clear_netdev (&ctx->netdev);
+    eif_down (modem, mm_base_modem_peek_port_primary (modem), ctx->eif_id);
+}
 
 static gboolean
 disconnect_3gpp_finish (MMBroadbandBearer  *self,
@@ -2115,8 +2243,7 @@ cgact_deactivate_ready (MMBaseModem  *modem,
         mm_obj_warn (self, "AT+CGACT=0 failed too (%s): treating the PDN as down", error->message);
         g_error_free (error);
     }
-    eif_down (modem, mm_base_modem_peek_port_primary (modem),
-              ((DisconnectContext *) g_task_get_task_data (task))->eif_id);
+    interface_released (modem, g_task_get_task_data (task));
     g_task_return_boolean (task, TRUE);
     g_object_unref (task);
 }
@@ -2134,7 +2261,7 @@ eapnact_deactivate_ready (MMBaseModem  *modem,
 
     if (mm_base_modem_at_command_full_finish (modem, res, &error)) {
         mm_obj_dbg (self, "PDN %d deactivated", ctx->aid);
-        eif_down (modem, mm_base_modem_peek_port_primary (modem), ctx->eif_id);
+        interface_released (modem, ctx);
         g_task_return_boolean (task, TRUE);
         g_object_unref (task);
         return;
@@ -2146,9 +2273,15 @@ eapnact_deactivate_ready (MMBaseModem  *modem,
         if (!error_is_code (error, ": 5842")) {
             mm_obj_warn (self, "PDN %d for IMS not released (%s): released at the next attempt", ctx->aid, error->message);
             mm_broadband_modem_mtk_eccci_set_pdn_inherited (MM_BROADBAND_MODEM_MTK_ECCCI (modem), TRUE, TRUE);
+            /* still there, maybe: its device stays safe until then */
+            if (ctx->netdev) {
+                g_clear_pointer (&self->priv->candidates, g_ptr_array_unref);
+                self->priv->candidates = g_ptr_array_new_with_free_func ((GDestroyNotify) mm_ims_netdev_mtk_eccci_free);
+                g_ptr_array_add (self->priv->candidates, g_steal_pointer (&ctx->netdev));
+            }
         } else
             mm_obj_dbg (self, "PDN %d was gone already", ctx->aid);
-        eif_down (modem, mm_base_modem_peek_port_primary (modem), ctx->eif_id);
+        interface_released (modem, ctx);
         g_task_return_boolean (task, TRUE);
         g_object_unref (task);
         return;
@@ -2185,7 +2318,10 @@ disconnect_3gpp (MMBroadbandBearer   *_self,
     ctx = g_new0 (DisconnectContext, 1);
     ctx->aid = self->priv->aid >= 0 ? self->priv->aid : (gint) cid;
     ctx->eif_id = self->priv->eif_id;
-    g_task_set_task_data (task, ctx, g_free);
+    ctx->netdev = g_steal_pointer (&self->priv->netdev);
+    if (ctx->netdev)
+        mm_ims_netdev_mtk_eccci_stop (ctx->netdev);
+    g_task_set_task_data (task, ctx, (GDestroyNotify) disconnect_context_free);
     self->priv->aid = -1;
     self->priv->released_eif_id = self->priv->eif_id;
     self->priv->eif_id = -1;
@@ -2377,6 +2513,7 @@ report_connection_status (MMBaseBearer             *self,
     }
 
     if (status == MM_BEARER_CONNECTION_STATUS_DISCONNECTED) {
+        clear_netdev (&bearer->priv->netdev);
         /* deactivated by the network: the AP side of the interface goes down too */
         if (bearer->priv->eif_id >= 0) {
             g_autoptr(MMBaseModem) modem = NULL;
@@ -2515,6 +2652,8 @@ finalize (GObject *object)
 {
     MMBroadbandBearerMtkEccci *self = MM_BROADBAND_BEARER_MTK_ECCCI (object);
 
+    clear_netdev (&self->priv->netdev);
+    g_clear_pointer (&self->priv->candidates, g_ptr_array_unref);
     g_free (self->priv->apn);
     g_free (self->priv->pdn_apn);
     g_clear_pointer (&self->priv->pcscf4, g_ptr_array_unref);

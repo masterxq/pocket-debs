@@ -395,3 +395,104 @@ mm_mtk_eccci_parse_cireg_response (const gchar    *response,
         *voice = (strtoul (features, NULL, 16) & CIREG_FEATURE_VOICE) ? MM_MTK_ECCCI_IMS_YES : MM_MTK_ECCCI_IMS_NO;
     return TRUE;
 }
+
+/*****************************************************************************/
+/* Authentication on the SIM card */
+
+gboolean
+mm_mtk_eccci_is_hex (const gchar *str,
+                     gsize        len)
+{
+    gsize i;
+
+    for (i = 0; i < len; i++)
+        if (!g_ascii_isxdigit (str[i]))
+            return FALSE;
+    return !str[len];
+}
+
+/* <length byte><value> at *p, before end; the value has least to most bytes */
+static gboolean
+take_value (const gchar **p,
+            const gchar  *end,
+            gsize         least,
+            gsize         most,
+            gchar        *out)
+{
+    gsize len;
+
+    if (end - *p < 2)
+        return FALSE;
+    len = (gsize) (g_ascii_xdigit_value ((*p)[0]) * 16 + g_ascii_xdigit_value ((*p)[1]));
+    *p += 2;
+    if (len < least || len > most || (gsize) (end - *p) < 2 * len)
+        return FALSE;
+    memcpy (out, *p, 2 * len);
+    out[2 * len] = '\0';
+    *p += 2 * len;
+    return TRUE;
+}
+
+void
+mm_mtk_eccci_parse_cgla_response (const gchar   *response,
+                                  MMMtkEccciAka *aka,
+                                  guint         *more)
+{
+    const gchar *p;
+    gchar       *end;
+    guint64      digits;
+    gsize        len;
+    guint        sw;
+    gchar        tag[3];
+
+    /* no copies of the reply, as g_strsplit() or a regular expression would make: it can have the keys */
+    memset (aka, 0, sizeof (*aka));
+    aka->result = MM_MTK_ECCCI_AKA_ERROR;
+    *more = 0;
+    p = response + strspn (response, " \t\r\n");
+    if (!g_str_has_prefix (p, "+CGLA:"))
+        return;
+    p += strlen ("+CGLA:");
+    p += strspn (p, " \t");
+    if (!g_ascii_isdigit (*p))
+        return;
+    digits = g_ascii_strtoull (p, &end, 10);
+    p = end + strspn (end, " \t");
+    if (*p++ != ',')
+        return;
+    p += strspn (p, " \t");
+    if (*p++ != '"')
+        return;
+    len = strspn (p, "0123456789abcdefABCDEF");
+    if (len != digits || len < 4 || p[len] != '"')
+        return;
+
+    sw = (guint) strtoul (p + len - 4, NULL, 16);
+    if ((sw >> 8) == 0x61 && (sw & 0xff)) {
+        *more = sw & 0xff;
+        return;
+    }
+    /* 91xx: done, and the card has a command for the phone */
+    if (sw != 0x9000 && (sw >> 8) != 0x91) {
+        aka->result = (sw == 0x9862) ? MM_MTK_ECCCI_AKA_MAC : MM_MTK_ECCCI_AKA_REFUSED;
+        return;
+    }
+    if (len < 6)
+        return;
+    memcpy (tag, p, 2);
+    tag[2] = '\0';
+    /* the lengths may not reach into the status word */
+    end = (gchar *) p + len - 4;
+    p += 2;
+    if (g_ascii_strcasecmp (tag, "DB") == 0) {
+        /* what follows is the key for GSM, if the card has one */
+        if (take_value (&p, end, 4, 16, aka->res) && take_value (&p, end, 16, 16, aka->ck) &&
+            take_value (&p, end, 16, 16, aka->ik))
+            aka->result = MM_MTK_ECCCI_AKA_OK;
+    } else if (g_ascii_strcasecmp (tag, "DC") == 0) {
+        if (take_value (&p, end, 14, 14, aka->auts))
+            aka->result = MM_MTK_ECCCI_AKA_SYNC;
+    }
+    if (aka->result == MM_MTK_ECCCI_AKA_ERROR)
+        explicit_bzero (aka, sizeof (*aka)); /* zero is MM_MTK_ECCCI_AKA_ERROR */
+}
