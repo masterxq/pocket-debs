@@ -1,0 +1,365 @@
+Description: Disconnect only the own bearer of a modem
+ When a mobile connection ended, failed or NetworkManager stopped, it asked
+ ModemManager to disconnect without naming a bearer, which disconnects all
+ bearers of the modem. One that another client set up next to the internet
+ connection, for example the data context of an IMS service, went down with
+ it: switching mobile data off ended the registration for calls over LTE.
+ .
+ NetworkManager now names the bearer it got from its request to connect. When
+ nothing of its own is up, it does not ask at all. While a request to connect
+ is still running, its bearer is not known. If the modem has no bearer with
+ another APN, all are disconnected as before, which also aborts the request.
+ Otherwise the bearer is disconnected as soon as it is known, and the next
+ request waits for that. Switching the radio off still ends all of them, that
+ is done by disabling the modem.
+Author: pocket-debs
+Forwarded: no
+License: GPL-2.0-or-later
+---
+diff --git a/src/core/devices/wwan/nm-modem-broadband.c b/src/core/devices/wwan/nm-modem-broadband.c
+--- a/src/core/devices/wwan/nm-modem-broadband.c
++++ b/src/core/devices/wwan/nm-modem-broadband.c
+@@ -65,6 +65,16 @@
+     GError                    *first_error;
+ } ConnectContext;
+ 
++/* A Simple.Connect() request. It outlives the ConnectContext: only its reply names the bearer. */
++typedef struct {
++    NMModemBroadband *self;
++    char             *apn;
++    /* set when the request was given up and its bearer has to be disconnected */
++    struct _DisconnectContext *release;
++    int                        ref_count;
++    bool                       timed_out;
++} ConnectCall;
++
+ /*****************************************************************************/
+ 
+ NM_GOBJECT_PROPERTIES_DEFINE_BASE(PROP_MODEM, );
+@@ -80,8 +90,14 @@
+ 
+     /* Connection setup */
+     ConnectContext *ctx;
++    ConnectCall    *connect_call;
++    char           *timed_out_apn; /* of a request without a reply in time */
++    guint           n_release;
+ 
++    /* The bearer of the connection. Other bearers of the modem belong to other clients of
++     * ModemManager, for example to an IMS service. */
+     MMBearer         *bearer;
++    MMBearer         *old_bearer; /* still to be disconnected */
+     MMBearerIpConfig *ipv4_config;
+     MMBearerIpConfig *ipv6_config;
+ 
+@@ -360,27 +376,77 @@
+ }
+ 
+ static void connect_context_step(NMModemBroadband *self);
++static void connect_call_release(ConnectCall *call, const char *bearer_path);
+ 
+-static void
+-connect_ready(MMModemSimple *simple_iface, GAsyncResult *res, NMModemBroadband *self)
++static ConnectCall *
++connect_call_new(NMModemBroadband *self, const char *apn)
+ {
+-    ConnectContext           *ctx;
+-    GError                   *error      = NULL;
+-    NMModemIPMethod           ip4_method = NM_MODEM_IP_METHOD_UNKNOWN;
+-    NMModemIPMethod           ip6_method = NM_MODEM_IP_METHOD_UNKNOWN;
+-    gs_unref_object MMBearer *bearer     = NULL;
++    ConnectCall *call;
+ 
+-    bearer = mm_modem_simple_connect_finish(simple_iface, res, &error);
++    call            = g_slice_new0(ConnectCall);
++    call->self      = g_object_ref(self);
++    call->apn       = g_strdup(apn);
++    call->ref_count = 1;
++    return call;
++}
+ 
+-    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+-        g_error_free(error);
++static void
++connect_call_unref(ConnectCall *call)
++{
++    if (--call->ref_count > 0)
+         return;
+-    }
++    nm_assert(!call->release);
++    g_free(call->apn);
++    g_object_unref(call->self);
++    g_slice_free(ConnectCall, call);
++}
+ 
+-    ctx = self->_priv.ctx;
++static void
++retire_bearer(NMModemBroadband *self)
++{
++    if (!self->_priv.bearer)
++        return;
++    g_clear_object(&self->_priv.old_bearer);
++    self->_priv.old_bearer = g_steal_pointer(&self->_priv.bearer);
++}
+ 
+-    if (!ctx)
++static void
++connect_ready(GObject *source_object, GAsyncResult *res, gpointer user_data)
++{
++    ConnectCall                      *call       = user_data;
++    gs_unref_object NMModemBroadband *self       = g_object_ref(call->self);
++    ConnectContext                   *ctx        = self->_priv.ctx;
++    GError                           *error      = NULL;
++    NMModemIPMethod                   ip4_method = NM_MODEM_IP_METHOD_UNKNOWN;
++    NMModemIPMethod                   ip6_method = NM_MODEM_IP_METHOD_UNKNOWN;
++    gs_unref_object MMBearer         *bearer     = NULL;
++
++    bearer = mm_modem_simple_connect_finish(MM_MODEM_SIMPLE(source_object), res, &error);
++
++    if (call == self->_priv.connect_call) {
++        self->_priv.connect_call = NULL;
++        if (bearer)
++            nm_clear_g_free(&self->_priv.timed_out_apn);
++        else if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT)) {
++            /* ModemManager is still at it. */
++            nm_strdup_reset(&self->_priv.timed_out_apn, call->apn ?: "");
++        }
++        if (!ctx) {
++            /* given up, but not disconnected yet */
++            g_clear_object(&self->_priv.old_bearer);
++            self->_priv.old_bearer = g_steal_pointer(&bearer);
++        }
++    } else {
++        /* given up */
++        connect_call_release(call, bearer ? mm_bearer_get_path(bearer) : NULL);
++        ctx = NULL;
++    }
++    connect_call_unref(call);
++
++    if (!ctx) {
++        g_clear_error(&error);
+         return;
++    }
+ 
+     self->_priv.bearer = g_steal_pointer(&bearer);
+ 
+@@ -739,8 +805,13 @@
+         if (!ctx->connect_properties)
+             break;
+ 
++        /* The bearer of an attempt that was given up goes first. */
++        if (self->_priv.n_release > 0)
++            break;
++
+         if (ctx->ip_types_i < ctx->ip_types->len) {
+             NMModemIPType current;
++            ConnectCall  *call;
+ 
+             current = nm_g_array_index(ctx->ip_types, NMModemIPType, ctx->ip_types_i);
+ 
+@@ -763,11 +834,14 @@
+                   nm_modem_ip_type_to_string(current),
+                   ctx->ip_type_tries + 1);
+ 
++            /* Not cancellable: that only drops the reply, ModemManager goes on. */
++            call                     = connect_call_new(self, nm_modem_get_apn(NM_MODEM(self)));
++            self->_priv.connect_call = call;
+             mm_modem_simple_connect(self->_priv.simple_iface,
+                                     ctx->connect_properties,
+-                                    ctx->cancellable,
+-                                    (GAsyncReadyCallback) connect_ready,
+-                                    self);
++                                    NULL,
++                                    connect_ready,
++                                    call);
+             break;
+         }
+ 
+@@ -1302,21 +1376,36 @@
+ /*****************************************************************************/
+ /* Disconnect */
+ 
+-typedef struct {
++typedef struct _DisconnectContext {
+     NMModemBroadband          *self;
+     _NMModemDisconnectCallback callback;
+     gpointer                   callback_user_data;
+     GCancellable              *cancellable;
+     gboolean                   warn;
++    gboolean                   release; /* of a request to connect that was given up */
+ } DisconnectContext;
+ 
+ static void
+ disconnect_context_complete(DisconnectContext *ctx, GError *error)
+ {
++    NMModemBroadband     *self      = ctx->self;
++    gs_free_error GError *cancelled = NULL;
++
++    if (ctx->release) {
++        self->_priv.n_release--;
++        if (g_cancellable_set_error_if_cancelled(ctx->cancellable, &cancelled))
++            error = cancelled;
++    }
+     if (ctx->callback)
+-        ctx->callback(NM_MODEM(ctx->self), error, ctx->callback_user_data);
++        ctx->callback(NM_MODEM(self), error, ctx->callback_user_data);
++
++    /* A new attempt may be waiting for the release. */
++    if (ctx->release && self->_priv.n_release == 0 && self->_priv.ctx
++        && self->_priv.ctx->step == CONNECT_STEP_CONNECT)
++        connect_context_step(self);
++
+     nm_g_object_unref(ctx->cancellable);
+-    g_object_unref(ctx->self);
++    g_object_unref(self);
+     g_slice_free(DisconnectContext, ctx);
+ }
+ 
+@@ -1349,6 +1438,71 @@
+ }
+ 
+ static void
++disconnect_bearer(DisconnectContext *ctx, const char *path)
++{
++    NMModemBroadband *self = ctx->self;
++
++    _LOGD("notifying ModemManager about the modem disconnection (%s)", path ?: "all bearers");
++    mm_modem_simple_disconnect(self->_priv.simple_iface,
++                               path, /* if NULL given ALL get disconnected */
++                               ctx->release ? NULL : ctx->cancellable, /* it has to happen */
++                               simple_disconnect_ready,
++                               ctx);
++}
++
++static void
++connect_call_release(ConnectCall *call, const char *bearer_path)
++{
++    DisconnectContext *ctx = g_steal_pointer(&call->release);
++
++    if (!ctx)
++        return;
++    if (bearer_path)
++        disconnect_bearer(ctx, bearer_path);
++    else
++        disconnect_context_complete_on_idle(ctx, ctx->cancellable);
++}
++
++/* To give up a request to connect before its bearer is known, ModemManager only offers to
++ * disconnect all bearers. That is fine as long as there are none of others, otherwise the bearer
++ * is disconnected as soon as it is known. */
++static void
++abandon_list_bearers_ready(GObject *source_object, GAsyncResult *res, gpointer user_data)
++{
++    ConnectCall  *call   = user_data;
++    gs_free char *own    = NULL;
++    gboolean      others = FALSE;
++    GList        *bearers;
++    GList        *iter;
++
++    bearers = mm_modem_list_bearers_finish(MM_MODEM(source_object), res, NULL);
++    for (iter = bearers; iter; iter = iter->next) {
++        gs_unref_object MMBearerProperties *properties = mm_bearer_get_properties(iter->data);
++        const char                         *apn;
++
++        apn = properties ? mm_bearer_properties_get_apn(properties) : NULL;
++        if (properties && nm_streq(apn ?: "", call->apn ?: "")) {
++            g_free(own);
++            own = mm_bearer_dup_path(iter->data);
++        } else
++            others = TRUE;
++    }
++    g_list_free_full(bearers, g_object_unref);
++
++    if (!call->release) {
++        /* answered meanwhile */
++    } else if (!others)
++        disconnect_bearer(g_steal_pointer(&call->release), NULL);
++    else if (call->timed_out)
++        connect_call_release(call, own);
++    else if (own) {
++        /* Ends the attempt if it got that far. The reply to it is awaited all the same. */
++        mm_modem_simple_disconnect(call->self->_priv.simple_iface, own, NULL, NULL, NULL);
++    }
++    connect_call_unref(call);
++}
++
++static void
+ disconnect(NMModem                   *modem,
+            gboolean                   warn,
+            GCancellable              *cancellable,
+@@ -1357,8 +1511,10 @@
+ {
+     NMModemBroadband  *self = NM_MODEM_BROADBAND(modem);
+     DisconnectContext *ctx;
++    ConnectCall       *call;
+ 
+     connect_context_clear(self);
++    retire_bearer(self);
+     _nm_modem_set_apn(NM_MODEM(self), NULL);
+ 
+     ctx                     = g_slice_new0(DisconnectContext);
+@@ -1376,12 +1532,39 @@
+         return;
+     }
+ 
+-    _LOGD("notifying ModemManager about the modem disconnection");
+-    mm_modem_simple_disconnect(self->_priv.simple_iface,
+-                               NULL, /* bearer path; if NULL given ALL get disconnected */
+-                               cancellable,
+-                               simple_disconnect_ready,
+-                               ctx);
++    if (self->_priv.old_bearer) {
++        gs_unref_object MMBearer *bearer = g_steal_pointer(&self->_priv.old_bearer);
++
++        disconnect_bearer(ctx, mm_bearer_get_path(bearer));
++        return;
++    }
++
++    call = g_steal_pointer(&self->_priv.connect_call);
++    if (!call) {
++        if (!self->_priv.timed_out_apn) {
++            /* Nothing of this connection is up. */
++            nm_utils_invoke_on_idle(cancellable, disconnect_context_complete_on_idle, ctx);
++            return;
++        }
++        call            = connect_call_new(self, self->_priv.timed_out_apn);
++        call->timed_out = TRUE;
++    } else
++        call->ref_count++;
++    nm_clear_g_free(&self->_priv.timed_out_apn);
++
++    if (!callback && mm_modem_get_state(self->_priv.modem_iface) != MM_MODEM_STATE_CONNECTED
++        && NM_PTRARRAY_LEN(mm_modem_get_bearer_paths(self->_priv.modem_iface)) <= 1) {
++        /* Nobody waits, NetworkManager may even be quitting, and the only bearer is the one of
++         * the request. */
++        disconnect_bearer(ctx, NULL);
++        connect_call_unref(call);
++        return;
++    }
++
++    ctx->release  = TRUE;
++    call->release = ctx;
++    self->_priv.n_release++;
++    mm_modem_list_bearers(self->_priv.modem_iface, NULL, abandon_list_bearers_ready, call);
+ }
+ 
+ /*****************************************************************************/
+@@ -1396,7 +1579,7 @@
+     /* Cleanup IPv4 addresses and routes */
+     g_clear_object(&self->_priv.ipv4_config);
+     g_clear_object(&self->_priv.ipv6_config);
+-    g_clear_object(&self->_priv.bearer);
++    retire_bearer(self);
+ 
+     self->_priv.pin_tries = 0;
+ 
+@@ -1665,7 +1848,9 @@
+     connect_context_clear(self);
+     g_clear_object(&priv->ipv4_config);
+     g_clear_object(&priv->ipv6_config);
+-    g_clear_object(&priv->bearer);
++    retire_bearer(self);
++    g_clear_object(&priv->old_bearer);
++    nm_clear_g_free(&priv->timed_out_apn);
+ 
+     if (priv->modem_iface) {
+         g_signal_handlers_disconnect_by_data(priv->modem_iface, self);
