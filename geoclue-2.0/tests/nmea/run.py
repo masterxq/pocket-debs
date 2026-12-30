@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Does an application get the position of the GPS receiver when the system clock is wrong? A GeoClue made by build.sh runs on a bus
-of its own with a clock of its own (libfaketime), a position from the network (the static source, which takes the system time as well)
-and a made up receiver with the right time. usage: run.py <directory of build.sh>. Needs python3-dbus, python3-gi, dbus-daemon and
-libfaketime."""
+"""Does an application get the position of the GPS receiver when the system clock is wrong, and again after the service of the receiver
+closed the connection? A GeoClue made by build.sh runs on a bus of its own with a clock of its own (libfaketime), a position from the
+network (the static source, which takes the system time as well) and a made up receiver with the right time.
+usage: run.py <directory of build.sh> [start of a case ...]. Needs python3-dbus, python3-gi, dbus-daemon and libfaketime."""
 import functools, glob, operator, os, pathlib, socket, subprocess, sys, tempfile, threading, time
 
 import dbus
@@ -78,18 +78,16 @@ class Phone:
         (self.base / 'etc/geoclue/conf.d').mkdir(parents=True, exist_ok=True)
         (self.base / 'etc/geoclue/geoclue.conf').write_text(CONFIG % (d + '/nmea'))
         (self.base / 'etc/geolocation').write_text('%f\n%f\n0\n1000\n' % NETWORK)
-        self.server = socket.create_server(d + '/nmea', family=socket.AF_UNIX)
+        self.listen()
         self.peers, self.satellites = [], 0  # s the clock of the satellites is ahead, to pretend another time of day
-        threading.Thread(target=self.accept, daemon=True).start()
         self.clock(clock)
         pathlib.Path(d + '/bus.conf').write_text(BUS % (d + '/bus'))
         self.daemon = subprocess.Popen(['dbus-daemon', '--nofork', '--config-file=' + d + '/bus.conf'])
         while not os.path.exists(d + '/bus'):
             time.sleep(0.05)
         env = {**os.environ, 'DBUS_SYSTEM_BUS_ADDRESS': 'unix:path=' + d + '/bus', 'LD_PRELOAD': glob.glob('/usr/lib/*/faketime/libfaketime.so.1')[0],
-               'FAKETIME_TIMESTAMP_FILE': d + '/clock', 'FAKETIME_NO_CACHE': '1', 'FAKETIME_DONT_FAKE_MONOTONIC': '1', 'G_MESSAGES_DEBUG': 'Geoclue'}
-        self.log = open(d + '/log', 'w+')
-        self.geoclue = subprocess.Popen([str(self.base / 'build/src/geoclue')], env=env, stdout=self.log, stderr=self.log)
+               'FAKETIME_TIMESTAMP_FILE': d + '/clock', 'FAKETIME_NO_CACHE': '1', 'FAKETIME_DONT_FAKE_MONOTONIC': '1'}
+        self.geoclue = subprocess.Popen([str(self.base / 'build/src/geoclue')], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.bus = dbus.bus.BusConnection('unix:path=' + d + '/bus')
         while not self.bus.name_has_owner(NAME):
             time.sleep(0.05)
@@ -103,12 +101,37 @@ class Phone:
         p.Set(NAME + '.Client', 'RequestedAccuracyLevel', dbus.UInt32(8))
         call(path, NAME + '.Client').Start()
 
-    def accept(self):
+    def listen(self):
+        path = self.dir.name + '/nmea'
+        if os.path.exists(path):
+            os.unlink(path)
+        self.server = socket.create_server(path, family=socket.AF_UNIX)
+        self.server.settimeout(0)
+
+    def connected(self, seconds=0):
+        """Whether GeoClue is connected, or is within so many seconds."""
+        end = time.monotonic() + seconds
         while True:
             try:
                 self.peers.append(self.server.accept()[0])
             except OSError:
-                return
+                pass
+            if self.peers or time.monotonic() >= end:
+                return bool(self.peers)
+            time.sleep(0.05)
+
+    def hang_up(self, last=b''):
+        for p in self.peers:
+            p.sendall(last)
+            p.close()
+        self.peers = []
+
+    def busy(self, seconds=1):
+        """Share of the CPU that GeoClue takes."""
+        used = lambda: sum(map(int, open('/proc/%d/stat' % self.geoclue.pid).read().rsplit(')', 1)[1].split()[11:13])) / os.sysconf('SC_CLK_TCK')
+        before = used()
+        time.sleep(seconds)
+        return (used() - before) / seconds
 
     def clock(self, ahead):
         """How many seconds the system clock is ahead of the right time."""
@@ -119,6 +142,7 @@ class Phone:
 
     def fix(self, place, kinds=('GGA', 'RMC'), seconds=3):
         """The receiver knows where it is, once a second."""
+        self.connected(3)
         for _ in range(seconds):
             for p in self.peers:
                 p.sendall(b''.join(sentence(k, time.time() + self.satellites, place) for k in kinds))
@@ -144,7 +168,53 @@ class Phone:
         self.dir.cleanup()
 
 
-def scenario(base, clock, *steps):
+def connection(base, last=b'', away=0):
+    """The service ends, after so many bytes more; nobody listens for some seconds."""
+    phone = Phone(base, 0)
+    try:
+        phone.fix(HERE, seconds=1)
+        if not phone.position(HERE)[0]:
+            return 'the fix does not reach the application'
+        if callable(last):
+            last = last()
+        if away:
+            phone.server.close()
+        phone.hang_up(last)
+        if (share := phone.busy()) > 0.2:
+            return 'GeoClue takes %d %% of the CPU after the end of the connection' % (share * 100)
+        if last.endswith(b'\n') and not phone.position(LAST)[0]:
+            return 'the last position is lost'
+        if away:
+            time.sleep(away)
+            phone.listen()
+        if not phone.connected(8):
+            return 'GeoClue does not connect again'
+        phone.fix(THERE, seconds=1)
+        return None if phone.position(THERE)[0] else 'no position after the new connection'
+    finally:
+        phone.close()
+
+
+def empty_lines(base):
+    phone = Phone(base, 0)
+    try:
+        phone.fix(HERE, seconds=1)
+        peer, = phone.peers
+        phone.peers = []
+        for piece in b'\r\n', b'\n\n\r\n', b'\r', b'\n', b'\r\n' + sentence('GGA', time.time(), THERE)[:20]:
+            peer.sendall(piece)
+            time.sleep(0.2)
+        peer.sendall(b'\r\n' + sentence('GGA', time.time(), LAST) + b'\r\n\r\n')
+        if not phone.position(LAST)[0]:
+            return 'no position after empty lines'
+        if (share := phone.busy()) > 0.2:
+            return 'GeoClue takes %d %% of the CPU after empty lines' % (share * 100)
+        return 'GeoClue gave up the connection' if phone.connected(6) else None
+    finally:
+        phone.close()
+
+
+def scenario(base, clock, steps):
     midnight = clock == 'midnight'
     if midnight:  # the day begins now, with the fix measured on the day before
         clock = 86400 - int(time.time()) % 86400
@@ -170,7 +240,7 @@ def scenario(base, clock, *steps):
         phone.close()
 
 
-HOUR, THERE = 3600, (10.02, 20.02)
+HOUR, THERE, LAST = 3600, (10.02, 20.02), (10.03, 20.03)
 SCENARIOS = {
     'right clock': (0, (HERE,), (THERE,)),
     '30 s ahead': (30, (HERE,)),
@@ -186,14 +256,25 @@ SCENARIOS = {
     'only RMC, 1 h ahead, set right after the fix': (HOUR, (HERE, ('RMC',)), 0, (THERE, ('RMC',))),
 }
 
+CONNECTION = {
+    'connection closed': lambda base: connection(base),
+    'connection closed right after a position': lambda base: connection(base, lambda: sentence('GGA', time.time(), LAST)),
+    'connection closed within a sentence': lambda base: connection(base, b'$GPGGA,12'),
+    'connection closed, service away for a while': lambda base: connection(base, away=6),
+    'empty lines': empty_lines,
+}
+
 if __name__ == '__main__':
     if sys.argv[1:2] == ['agent']:
         agent(sys.argv[2])
-    if len(sys.argv) != 2:
+    if len(sys.argv) < 2:
         sys.exit(__doc__)
     failed = 0
-    for name, (clock, *steps) in SCENARIOS.items():
-        wrong = scenario(sys.argv[1], clock, *steps)
+    cases = {**{name: functools.partial(scenario, clock=c, steps=s) for name, (c, *s) in SCENARIOS.items()}, **CONNECTION}
+    for name, case in cases.items():
+        if sys.argv[2:] and not name.startswith(tuple(sys.argv[2:])):
+            continue
+        wrong = case(sys.argv[1])
         failed += bool(wrong)
         print('%-4s %s%s' % ('FAIL' if wrong else 'ok', name, ': ' + wrong if wrong else ''), flush=True)
     sys.exit(bool(failed))

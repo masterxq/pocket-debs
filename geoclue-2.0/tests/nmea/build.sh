@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Builds GeoClue with the patches of this recipe for the clock test (run.py), into a directory of its own. Nothing is
+# Builds GeoClue with the patches of this recipe for the tests of the NMEA source (run.py), into a directory of its own. Nothing is
 # installed, no package is built. Needs the build dependencies of geoclue-2.0.
 # usage: build.sh <orig.tar.bz2> <new directory> [last patch number, default all]
 set -eu
