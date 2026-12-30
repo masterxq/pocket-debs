@@ -59,6 +59,10 @@
  *     to the entry of the internet bearer,
  *   - no AT+EDALLOW: the modem exempts exactly the type ims from the
  *     permission, and asking for it would take data from the other SIM,
+ *   - AT+EIMSCFG=1,0,0,0,0,0 instead: voice over LTE on, for this SIM. The
+ *     modem refuses the type ims without it (+CME ERROR: 5873) and has it off
+ *     after each start. It cannot be read, so it is sent before every
+ *     activation; without a change it does nothing. Never sent with 0,
  *   - AT+EAPNACT=1,"<apn>","ims",0,,"dnn=<apn>",,0,
  *   - the P-CSCF addresses from AT+CGCONTRDP=<aid>, given as additional items
  *     "pcscf1", "pcscf2", ... in the Ip4Config and Ip6Config properties. They
@@ -126,6 +130,8 @@
 /* waits for the packet service attach, 10 s each */
 #define IN_PROGRESS_WAIT_MS 500
 #define IN_PROGRESS_TRIES   10 /* 5 s for the modem to finish its own PDN procedure */
+/* voice over LTE on; video, both over Wi-Fi, SMS and emergency calls over IMS off */
+#define IMS_SWITCH        "+EIMSCFG=1,0,0,0,0,0"
 #define ATTACH_WAITS_BEFORE 3
 #define ATTACH_WAITS_RETRY  6
 /* the APN table is written by another bearer */
@@ -1168,14 +1174,17 @@ activate_ready (MMBaseModem  *modem,
             return;
         }
         /* the modem is still busy with this PDN (+CME ERROR: 5843, for
-         * about a second after a release right after a call): same command
-         * again shortly */
+         * about a second after a release right after a call), or it has not
+         * applied the switch for IMS yet (5873; also without support of the
+         * network for voice over IMS, then it stays so): same command again
+         * shortly */
         if (g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN) &&
-            g_str_has_suffix (error->message, ": 5843") &&
+            (g_str_has_suffix (error->message, ": 5843") ||
+             (ctx->ims && g_str_has_suffix (error->message, ": 5873"))) &&
             ctx->in_progress_tries < IN_PROGRESS_TRIES &&
             !g_cancellable_is_cancelled (g_task_get_cancellable (task))) {
             ctx->in_progress_tries++;
-            mm_obj_dbg (self, "PDN procedure still in progress (%s): activating again", error->message);
+            mm_obj_dbg (self, "modem not ready for this PDN (%s): activating again", error->message);
             g_error_free (error);
             ctx->step_wait_id = g_timeout_add (IN_PROGRESS_WAIT_MS, (GSourceFunc) retry_step_cb, task);
             return;
@@ -1310,6 +1319,20 @@ attach_wait_ready (MMIfaceModem3gpp *modem,
         ctx->attach_waits--;
     /* connect_step() handles a cancellation and the next wait */
     connect_step (task);
+}
+
+static void
+ims_switch_ready (MMBaseModem  *modem,
+                  GAsyncResult *res,
+                  GTask        *task)
+{
+    MMBroadbandBearerMtkEccci *self = g_task_get_source_object (task);
+    g_autoptr(GError)          error = NULL;
+
+    /* it may be on already; if not, the activation tells */
+    if (!mm_base_modem_at_command_full_finish (modem, res, &error))
+        mm_obj_warn (self, "AT" IMS_SWITCH " failed: %s", error->message);
+    connect_next (task);
 }
 
 static void
@@ -1647,7 +1670,7 @@ connect_step (GTask *task)
     case CONNECT_STEP_EDALLOW:
         /* not for IMS, see the beginning of this file */
         if (ctx->ims) {
-            connect_next (task);
+            connect_at (task, IMS_SWITCH, 5, (GAsyncReadyCallback) ims_switch_ready);
             return;
         }
         /* Keep the same bearer and its requested IP family for up to 30 s. */

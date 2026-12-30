@@ -113,6 +113,7 @@ class Slot(Plain):
         self.details = None         # replaces the reply to AT+CGCONTRDP: function(id)
         self.release_error = None
         self.cireg = "0,0"
+        self.switch, self.switch_delay = False, 0   # AT+EIMSCFG: off after each start of the modem
 
     def pdn(self, apn):
         return next((p for p in self.pdns.values() if p.apn == apn), None)
@@ -152,6 +153,8 @@ class Slot(Plain):
             p = self.pdn(m.group(1))
             if m.group(2) in self.reject:
                 error = self.reject[m.group(2)]
+            elif m.group(2) == "ims" and not self.switch:
+                error = 5873
             elif p and p.cid not in self.foreign:
                 error = 5847
             elif m.group(2) != "ims" and not self.allowed:
@@ -178,6 +181,10 @@ class Slot(Plain):
         m = re.match(r'\+EAPNSET="([^"]*)",2,"([^"]*)"', cmd)
         if m:
             self.table[m.group(1)] = m.group(2)
+        if cmd == "+EIMSCFG=1,0,0,0,0,0":
+            def on():
+                self.switch = True
+            GLib.timeout_add(self.switch_delay, on) if self.switch_delay else on()
         if cmd in ("+EDALLOW=0", "+EDALLOW=1"):
             self.allowed = cmd[-1] == "1"
         m = re.match(r'\+EAPNACT=1,"([^"]*)","([^"]*)"', cmd)
@@ -346,6 +353,7 @@ class Bench(run.Bench):
             raise Failed("internet was %s, is %s" % (self.kept, self.state_of_internet()))
 
 
+SWITCH = "AT+EIMSCFG=1,0,0,0,0,0"
 PCSCF = ["2001:db8:0:1::500%d" % i for i in range(3)]
 
 
@@ -386,6 +394,46 @@ def ims_data_sim(b):
 def ims_other_sim(b):
     basic(b, 2)
     b.none_sent(1, r"AT\+(EAPN|EPDN|EIF|CGACT|CGCONTRDP|EDALLOW)")
+
+
+def ims_switch(b):
+    """Voice over LTE is switched on before each activation, on the SIM of the bearer and never for the internet."""
+    b.internet()
+    b.none_sent(1, r"AT\+EIMS")
+    for slot in 2, 1:
+        ims = b.bearer(slot)
+        for i in 1, 2:
+            b.slots[slot].switch = False    # the modem was started again
+            b.done(b.bring_up(ims))
+            b.check(slot, ims)
+            b.done(b.take_down(ims))
+            order = b.sent(slot, r"AT\+(EIMSCFG|EAPNACT=1)")
+            if order[-2:] != [SWITCH, 'AT+EAPNACT=1,"ims","ims",0,,"dnn=ims",,0'] or len(b.sent(slot, r"AT\+EIMS")) != i:
+                raise Failed("sent on SIM %d: %s" % (slot, order))
+        if slot == 2:
+            b.none_sent(1, r"AT\+EIMS")
+
+
+def ims_switch_takes_time(b):
+    b.internet()
+    b.slots[2].switch_delay = 1200
+    ims = b.bearer(2)
+    b.done(b.bring_up(ims))
+    b.check(2, ims)
+    if len(b.sent(2, r"AT\+EIMS")) != 1:
+        raise Failed("sent: %s" % b.sent(2, r"AT\+EIMS"))
+
+
+def ims_without_voice_support(b):
+    """The network has no voice over IMS: refused for good, in reasonable time."""
+    b.internet()
+    b.slots[2].reject = {"ims": 5873}
+    ims = b.bearer(2)
+    start = time.monotonic()
+    r = b.bring_up(ims)
+    b.wait(lambda: r, "answer", 12)
+    if r[0] == "ok" or time.monotonic() - start > 8 or b.on(ims):
+        raise Failed("%s after %.1f s" % (r, time.monotonic() - start))
 
 
 def ims_both_sims(b):
@@ -904,7 +952,7 @@ def ims_registration(b):
     ims = b.bearer(2)
     b.done(b.bring_up(ims))
     for slot in b.slots:
-        b.none_sent(slot, r"AT\+(CIREG|EIMS)")
+        b.none_sent(slot, r"AT\+(CIREG|EIMS(?!CFG=1,0,0,0,0,0$))")
 
     def ask(one, two, want):
         b.slots[1].cireg, b.slots[2].cireg = one, two
