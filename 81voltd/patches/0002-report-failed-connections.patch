@@ -1,0 +1,137 @@
+From: pocket-debs
+Date: Wed, 30 Dec 2026 19:42:41 +0100
+Subject: [PATCH] Report failed connections to the modem and forget them
+Description:
+ The modem was not told when ModemManager could not connect the bearer, and a
+ connection without a bearer stayed in the table: every later request for it was
+ answered with success, but nothing connected. Send the indication without an
+ address and remove the connection, so that the next request creates a bearer.
+ .
+ Mark the bearers as IMS ones, so that ModemManager can tell them from the
+ connection to the internet. A stop request before the bearer exists no longer
+ ends the service; fix two leaks and a missing reference on the way.
+Forwarded: no
+License: GPL-2.0-or-later
+Last-Update: 2026-12-30
+---
+diff --git a/qvd-connection.c b/qvd-connection.c
+index 1147409..3c62609 100644
+--- a/qvd-connection.c
++++ b/qvd-connection.c
+@@ -70,6 +70,8 @@ static void qvd_connection_dispose(GObject *obj)
+ 	if (conn->addr != NULL)
+ 		g_free(g_steal_pointer(&conn->addr));
+ 
++	if (conn->bearer != NULL)
++		g_signal_handlers_disconnect_by_data(conn->bearer, conn);
+ 	g_clear_object(&conn->bearer);
+ }
+ 
+@@ -83,6 +85,11 @@ QVDConnection *qvd_connection_new(MMBearerIpFamily ip_type)
+ 	return conn;
+ }
+ 
++MMBearerIpFamily qvd_connection_get_ip_type(QVDConnection *conn)
++{
++	return conn->ip_type;
++}
++
+ const gchar *qvd_connection_get_path(QVDConnection *conn)
+ {
+ 	if (conn->bearer == NULL)
+@@ -120,10 +127,12 @@ static void try_notify_address(QVDConnection *conn,
+ 		return;
+ 
+ 	g_variant_lookup(ip_conf, "address", "s", &addr);
++	g_variant_unref(ip_conf);
+ 
+ 	if (g_strcmp0(addr, conn->addr)) {
+-		g_signal_emit(conn, conn_signals[ADDR_CHANGED], 0, ip_type, addr);
++		g_free(conn->addr);
+ 		conn->addr = addr;
++		g_signal_emit(conn, conn_signals[ADDR_CHANGED], 0, ip_type, addr);
+ 	} else {
+ 		g_free(addr);
+ 	}
+@@ -183,7 +192,6 @@ static void on_disconnect(GObject *obj, GAsyncResult *res, gpointer data)
+ void qvd_connection_disconnect(QVDConnection *conn)
+ {
+ 	g_assert(conn != NULL);
+-	g_assert(conn->bearer != NULL);
+ 
+ 	conn->requested = FALSE;
+ 
+@@ -217,5 +225,5 @@ void qvd_connection_set_bearer(QVDConnection *conn, MMBearer *bearer)
+ 			 G_CALLBACK(on_bearer_properties_changed), conn);
+ 
+ 	if (conn->requested)
+-		mm_bearer_connect(conn->bearer, NULL, on_connect, conn);
++		mm_bearer_connect(conn->bearer, NULL, on_connect, g_object_ref(conn));
+ }
+diff --git a/qvd-connection.h b/qvd-connection.h
+index 2cf7f15..1875c5f 100644
+--- a/qvd-connection.h
++++ b/qvd-connection.h
+@@ -17,6 +17,7 @@ G_DECLARE_FINAL_TYPE(QVDConnection, qvd_connection, QVD, CONNECTION, GObject)
+ 
+ QVDConnection *qvd_connection_new(MMBearerIpFamily ip_type);
+ 
++MMBearerIpFamily qvd_connection_get_ip_type(QVDConnection *conn);
+ const gchar *qvd_connection_get_path(QVDConnection *conn);
+ 
+ void qvd_connection_get_handles(const QVDConnection *conn,
+diff --git a/qvd-modem.c b/qvd-modem.c
+index 01d179c..9458514 100644
+--- a/qvd-modem.c
++++ b/qvd-modem.c
+@@ -100,6 +100,17 @@ static void qvd_modem_init(QVDModem *self)
+ {
+ }
+ 
++static gboolean is_connection(gpointer key, gpointer value, gpointer data)
++{
++	return value == data;
++}
++
++/* The next request for the same connection starts from the beginning. */
++static void forget_connection(QVDModem *ctx, QVDConnection *conn)
++{
++	g_hash_table_foreach_remove(ctx->bearers, is_connection, conn);
++}
++
+ static void create_bearer_ready(GObject *obj, GAsyncResult *res, gpointer data)
+ {
+ 	GTask *task = G_TASK(data);
+@@ -110,6 +121,8 @@ static void create_bearer_ready(GObject *obj, GAsyncResult *res, gpointer data)
+ 	bearer = mm_modem_create_bearer_finish(MM_MODEM(obj), res, &err);
+ 	if (err != NULL) {
+ 		g_printerr("Failed to create bearer: %s\n", err->message);
++		forget_connection(QVD_MODEM(g_task_get_source_object(task)),
++				  g_task_get_task_data(task));
+ 		g_task_return_error(task, err);
+ 		goto err;
+ 	}
+@@ -412,6 +425,10 @@ static void on_connect_error(QVDConnection *conn, const GError *err, gpointer da
+ 	QVDModem *ctx = QVD_MODEM(data);
+ 
+ 	g_signal_emit(ctx, modem_signals[CONNECT_ERR], 0, conn, err);
++
++	/* The modem firmware waits for an indication, it tries again after a failure. */
++	g_signal_emit(ctx, modem_signals[ADDR_CHANGED], 0, conn,
++		      qvd_connection_get_ip_type(conn), NULL);
+ }
+ 
+ static void on_disconnect_error(QVDConnection *conn, const GError *err, gpointer data)
+@@ -467,10 +484,11 @@ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
+ 		props = mm_bearer_properties_new();
+ 		mm_bearer_properties_set_apn(props, apn);
+ 		mm_bearer_properties_set_ip_type(props, ip_family);
++		mm_bearer_properties_set_apn_type(props, MM_BEARER_APN_TYPE_IMS);
+ 		if (profile_idx_3gpp != 0xffff)
+ 			mm_bearer_properties_set_profile_id(props, profile_idx_3gpp);
+ 
+-		g_task_set_task_data(task, conn, NULL);
++		g_task_set_task_data(task, g_object_ref(conn), g_object_unref);
+ 
+ 		if (ctx->modems[sub_id - 1] == NULL) {
+ 			g_warning("Deferring connection until ModemManager has the modem of subscription %u\n", sub_id);

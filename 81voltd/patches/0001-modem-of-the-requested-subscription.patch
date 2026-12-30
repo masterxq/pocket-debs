@@ -1,0 +1,409 @@
+From: pocket-debs
+Date: Wed, 30 Dec 2026 19:42:18 +0100
+Subject: [PATCH] modem: use the ModemManager modem of the requested subscription
+Description:
+ With two SIMs ModemManager has a modem object for each of them. All requests
+ went to the first one, and connections of both subscriptions with the same
+ APN and IP family were taken for one. Keep a modem per subscription and make
+ the subscription a part of the key.
+ .
+ Also handle the removal of a modem while none is known, which crashed.
+Forwarded: no
+License: GPL-2.0-or-later
+Last-Update: 2026-12-30
+---
+diff --git a/qvd-modem.c b/qvd-modem.c
+index efee61f..01d179c 100644
+--- a/qvd-modem.c
++++ b/qvd-modem.c
+@@ -19,12 +19,15 @@ enum {
+ 	N_SIGNALS,
+ };
+ 
++/* Subscription IDs of the modem firmware count from one. */
++#define N_SUBSCRIPTIONS 2
++
+ struct _QVDModem {
+ 	GObject parent_instance;
+ 
+ 	GDBusConnection *dbus;
+ 	MMManager *manager;
+-	MMModem *modem;
++	MMModem *modems[N_SUBSCRIPTIONS];
+ 	GHashTable *bearers;
+ 	GPtrArray *pending_bearers;
+ };
+@@ -32,9 +35,11 @@ struct _QVDModem {
+ struct qvd_pending_bearer {
+ 	MMBearerProperties *props;
+ 	GTask *task;
++	guint32 sub_id;
+ };
+ 
+ struct qvd_bearer_config {
++	guint32 sub_id;
+ 	MMBearerIpFamily ip_type;
+ 	gchar apn[256];
+ };
+@@ -49,6 +54,7 @@ static gboolean qvd_modem_initable_init(GInitable *initable,
+ 					GCancellable *cancellable,
+ 					GError **out_err);
+ static void qvd_modem_dispose(GObject *obj);
++static void remove_modem(QVDModem *ctx, guint32 sub_id);
+ 
+ static guint modem_signals[N_SIGNALS];
+ 
+@@ -187,112 +193,132 @@ static void on_modem_props_changed(GDBusProxy *modem,
+ 	g_variant_unref(prop);
+ }
+ 
+-static void on_object_added(QVDConnection *conn,
+-			    GDBusObject *object,
+-			    gpointer data)
++/*
++ * ModemManager has one modem object for each SIM of a dual SIM modem. The QMI
++ * port of the first one is named after the QRTR node, the one of the second
++ * has the suffix "-sim2". Returns the subscription ID, or zero for modems that
++ * are not on QRTR.
++ */
++static guint32 modem_subscription(MMModem *modem)
+ {
+-	MMModem *modem;
+ 	const MMModemPortInfo *ports;
+-	struct qvd_pending_bearer *pending;
+ 	guint n_ports = 0, i;
+-	gboolean is_qrtr = FALSE;
+-	QVDModem *ctx = QVD_MODEM(data);
+ 
+-	modem = mm_object_get_modem(MM_OBJECT(object));
++	if (!mm_modem_peek_ports(modem, &ports, &n_ports))
++		return 0;
++
++	for (i = 0; i < n_ports; i++) {
++		if (ports[i].type != MM_MODEM_PORT_TYPE_QMI)
++			continue;
++		if (!strcmp(ports[i].name, "qrtr0"))
++			return 1;
++		if (!strcmp(ports[i].name, "qrtr0-sim2"))
++			return 2;
++	}
++
++	return 0;
++}
++
++static void start_create_bearer(QVDModem *ctx, MMModem *modem,
++				MMBearerProperties *props, GTask *task)
++{
++	mm_modem_create_bearer(modem, props, NULL, create_bearer_ready, task);
++}
++
++static void add_modem(QVDModem *ctx, MMObject *object)
++{
++	g_autoptr(MMModem) modem = NULL;
++	struct qvd_pending_bearer *pending;
++	guint32 sub_id;
++	guint i;
++
++	modem = mm_object_get_modem(object);
+ 	if (modem == NULL)
+ 		return;
+ 
+-	mm_modem_peek_ports(modem, &ports, &n_ports);
+-
+-	for (i = 0; i < n_ports; i++) {
+-		if (ports[i].type == MM_MODEM_PORT_TYPE_QMI
+-		 && !strcmp(ports[i].name, "qrtr0")) {
+-			is_qrtr = TRUE;
+-			break;
+-		}
++	sub_id = modem_subscription(modem);
++	if (sub_id == 0) {
++		g_info("Ignoring new modem: path %s, not a qrtr modem.\n", mm_modem_get_path(modem));
++		return;
+ 	}
+ 
+-	if (is_qrtr) {
+-		g_info("New ModemManager QRTR modem detected: path: %s\n", mm_modem_get_path(modem));
+-		ctx->modem = g_object_ref(modem);
+-		g_signal_connect(modem, "g-properties-changed",
+-				 G_CALLBACK(on_modem_props_changed), ctx);
++	g_info("ModemManager QRTR modem detected: path: %s, subscription %u\n",
++	       mm_modem_get_path(modem), sub_id);
++
++	if (ctx->modems[sub_id - 1] != NULL)
++		remove_modem(ctx, sub_id);
++
++	ctx->modems[sub_id - 1] = g_object_ref(modem);
++	g_signal_connect(modem, "g-properties-changed",
++			 G_CALLBACK(on_modem_props_changed), ctx);
+ 
+-		for (i = 0; i < ctx->pending_bearers->len; i++) {
+-			pending = ctx->pending_bearers->pdata[i];
+-			mm_modem_create_bearer(ctx->modem, pending->props, NULL, create_bearer_ready, pending->task);
+-			g_object_unref(pending->props);
++	for (i = 0; i < ctx->pending_bearers->len;) {
++		pending = ctx->pending_bearers->pdata[i];
++		if (pending->sub_id != sub_id) {
++			i++;
++			continue;
+ 		}
+ 
+-		g_ptr_array_unref(g_steal_pointer(&ctx->pending_bearers));
+-		ctx->pending_bearers = g_ptr_array_new_full(0, g_free);
+-	} else {
+-		g_info("Ignoring new modem: path %s, not a qrtr modem.\n", mm_modem_get_path(modem));
++		start_create_bearer(ctx, modem, pending->props, pending->task);
++		g_object_unref(pending->props);
++		g_ptr_array_remove_index(ctx->pending_bearers, i);
+ 	}
+ }
+ 
+-static void send_bearer_disconnected(gpointer k, gpointer v, gpointer data)
++static void on_object_added(GDBusObjectManager *manager,
++			    GDBusObject *object,
++			    gpointer data)
+ {
+-	struct qvd_bearer_config *config = k;
+-	QVDModem *ctx = QVD_MODEM(data);
+-	QVDConnection *conn = QVD_CONNECTION(v);
+-
+-	g_signal_emit(ctx, modem_signals[ADDR_CHANGED], 0, conn, config->ip_type, NULL);
++	add_modem(QVD_MODEM(data), MM_OBJECT(object));
+ }
+ 
+-
+-static void on_object_removed(QVDConnection *conn,
+-			      GDBusObject *object,
+-			      gpointer data)
++static void remove_modem(QVDModem *ctx, guint32 sub_id)
+ {
+-	QVDModem *ctx = QVD_MODEM(data);
+-	const gchar *removed_path, *path;
++	const struct qvd_bearer_config *config;
++	GHashTableIter iter;
++	gpointer k, v;
+ 
+-	removed_path = mm_object_get_path(MM_OBJECT(object));
+-	path = mm_modem_get_path(ctx->modem);
++	g_warning("ModemManager QRTR modem removed: path: %s\n",
++		  mm_modem_get_path(ctx->modems[sub_id - 1]));
+ 
+-	g_info("ModemManager removed object: path: %s\n", removed_path);
+-	if (strcmp(path, removed_path))
+-		return;
++	g_hash_table_iter_init(&iter, ctx->bearers);
++	while (g_hash_table_iter_next(&iter, &k, &v)) {
++		config = k;
++		if (config->sub_id != sub_id)
++			continue;
+ 
+-	g_warning("ModemManager QRTR modem removed: path: %s\n", path);
++		g_signal_emit(ctx, modem_signals[ADDR_CHANGED], 0,
++			      QVD_CONNECTION(v), config->ip_type, NULL);
++		g_hash_table_iter_remove(&iter);
++	}
+ 
+-	g_hash_table_foreach(ctx->bearers, send_bearer_disconnected, ctx);
+-	g_hash_table_remove_all(ctx->bearers);
+-	g_clear_object(&ctx->modem);
++	g_signal_handlers_disconnect_by_data(ctx->modems[sub_id - 1], ctx);
++	g_clear_object(&ctx->modems[sub_id - 1]);
+ }
+ 
+-static void find_modem(gpointer memb, gpointer data)
++static void on_object_removed(GDBusObjectManager *manager,
++			      GDBusObject *object,
++			      gpointer data)
+ {
+-	MMModem **out = data;
+-	MMModem *modem;
+-	const MMModemPortInfo *ports;
+-	guint n_ports = 0, i;
+-	gboolean is_qrtr = FALSE;
+-
+-	modem = mm_object_get_modem(memb);
+-	if (modem == NULL)
+-		return;
++	QVDModem *ctx = QVD_MODEM(data);
++	const gchar *removed_path;
++	guint i;
+ 
+-	mm_modem_peek_ports(modem, &ports, &n_ports);
++	removed_path = mm_object_get_path(MM_OBJECT(object));
++	g_info("ModemManager removed object: path: %s\n", removed_path);
+ 
+-	for (i = 0; i < n_ports; i++) {
+-		if (ports[i].type == MM_MODEM_PORT_TYPE_QMI
+-		 && !strcmp(ports[i].name, "qrtr0")) {
+-			is_qrtr = TRUE;
+-			break;
+-		}
++	for (i = 0; i < N_SUBSCRIPTIONS; i++) {
++		if (ctx->modems[i] != NULL
++		 && !strcmp(mm_modem_get_path(ctx->modems[i]), removed_path))
++			remove_modem(ctx, i + 1);
+ 	}
+-
+-	if (is_qrtr)
+-		*out = g_object_ref(modem);
+ }
+ 
+ static guint qvd_bearer_config_hash(gconstpointer key)
+ {
+ 	const struct qvd_bearer_config *conf = key;
+ 
+-	return g_int_hash(&conf->ip_type) ^ g_str_hash(conf->apn);
++	return (conf->sub_id << 8) ^ g_int_hash(&conf->ip_type) ^ g_str_hash(conf->apn);
+ }
+ 
+ static gboolean qvd_bearer_config_equal(gconstpointer va, gconstpointer vb)
+@@ -300,7 +326,9 @@ static gboolean qvd_bearer_config_equal(gconstpointer va, gconstpointer vb)
+ 	const struct qvd_bearer_config *a = va;
+ 	const struct qvd_bearer_config *b = vb;
+ 
+-	return g_int_equal(&a->ip_type, &b->ip_type) && g_str_equal(a->apn, b->apn);
++	return a->sub_id == b->sub_id
++	    && g_int_equal(&a->ip_type, &b->ip_type)
++	    && g_str_equal(a->apn, b->apn);
+ }
+ 
+ static gboolean qvd_modem_initable_init(GInitable *initable,
+@@ -309,7 +337,7 @@ static gboolean qvd_modem_initable_init(GInitable *initable,
+ {
+ 	QVDModem *ctx = QVD_MODEM(initable);
+ 	GError *err = NULL;
+-	GList *objs;
++	GList *objs, *l;
+ 
+ 	ctx->dbus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, cancellable, &err);
+ 	if (err != NULL) {
+@@ -325,21 +353,17 @@ static gboolean qvd_modem_initable_init(GInitable *initable,
+ 		return FALSE;
+ 	}
+ 
+-	objs = g_dbus_object_manager_get_objects(G_DBUS_OBJECT_MANAGER(ctx->manager));
+-	g_list_foreach(objs, find_modem, &ctx->modem);
+-	g_list_free_full(objs, g_object_unref);
+-	if (ctx->modem != NULL)
+-		g_signal_connect(ctx->modem, "g-properties-changed",
+-				 G_CALLBACK(on_modem_props_changed), ctx);
+-	else
+-		g_warning("ModemManager QRTR modem not detected on startup\n");
++	ctx->bearers = g_hash_table_new_full(qvd_bearer_config_hash, qvd_bearer_config_equal,
++					     g_free, g_object_unref);
++	ctx->pending_bearers = g_ptr_array_new_full(0, g_free);
+ 
+ 	g_signal_connect(ctx->manager, "object-added", G_CALLBACK(on_object_added), ctx);
+ 	g_signal_connect(ctx->manager, "object-removed", G_CALLBACK(on_object_removed), ctx);
+ 
+-	ctx->bearers = g_hash_table_new_full(qvd_bearer_config_hash, qvd_bearer_config_equal,
+-					     g_free, g_object_unref);
+-	ctx->pending_bearers = g_ptr_array_new_full(0, g_free);
++	objs = g_dbus_object_manager_get_objects(G_DBUS_OBJECT_MANAGER(ctx->manager));
++	for (l = objs; l != NULL; l = l->next)
++		add_modem(ctx, MM_OBJECT(l->data));
++	g_list_free_full(objs, g_object_unref);
+ 
+ 	return TRUE;
+ }
+@@ -347,6 +371,16 @@ static gboolean qvd_modem_initable_init(GInitable *initable,
+ static void qvd_modem_dispose(GObject *obj)
+ {
+ 	QVDModem *ctx = QVD_MODEM(obj);
++	guint i;
++
++	if (ctx->manager != NULL)
++		g_signal_handlers_disconnect_by_data(ctx->manager, ctx);
++
++	for (i = 0; i < N_SUBSCRIPTIONS; i++) {
++		if (ctx->modems[i] != NULL)
++			g_signal_handlers_disconnect_by_data(ctx->modems[i], ctx);
++		g_clear_object(&ctx->modems[i]);
++	}
+ 
+ 	if (ctx->bearers != NULL)
+ 		g_hash_table_destroy(g_steal_pointer(&ctx->bearers));
+@@ -393,6 +427,7 @@ gboolean qvd_modem_get_connection_finish(QVDModem *ctx, GAsyncResult *res, GErro
+ }
+ 
+ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
++					guint32 sub_id,
+ 					const gchar *apn,
+ 					MMBearerIpFamily ip_family,
+ 					guint16 profile_idx_3gpp,
+@@ -408,9 +443,13 @@ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
+ 
+ 	g_assert(ctx != NULL);
+ 
++	if (sub_id < 1 || sub_id > N_SUBSCRIPTIONS)
++		return NULL;
++
+ 	task = g_task_new(ctx, cancellable, cb, data);
+ 
+ 	conf = g_malloc(sizeof(struct qvd_bearer_config));
++	conf->sub_id = sub_id;
+ 	conf->ip_type = ip_family;
+ 	strncpy(conf->apn, apn, 255);
+ 	conf->apn[255] = '\0';
+@@ -433,21 +472,23 @@ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
+ 
+ 		g_task_set_task_data(task, conn, NULL);
+ 
+-		if (ctx->modem == NULL) {
+-			g_warning("Deferring connection until ModemManager QRTR modem can be detected\n");
++		if (ctx->modems[sub_id - 1] == NULL) {
++			g_warning("Deferring connection until ModemManager has the modem of subscription %u\n", sub_id);
+ 
+ 			pending = g_malloc(sizeof(*pending));
+ 			pending->props = props;
+ 			pending->task = task;
++			pending->sub_id = sub_id;
+ 
+ 			g_ptr_array_add(ctx->pending_bearers, pending);
+ 		} else {
+-			mm_modem_create_bearer(ctx->modem, props, NULL, create_bearer_ready, task);
++			start_create_bearer(ctx, ctx->modems[sub_id - 1], props, task);
+ 			g_object_unref(props);
+ 		}
+ 	} else {
+ 		conn = g_hash_table_lookup(ctx->bearers, conf);
+ 		g_task_return_boolean(task, true);
++		g_object_unref(task);
+ 		g_free(conf);
+ 	}
+ 
+diff --git a/qvd-modem.h b/qvd-modem.h
+index 75b07da..ec15d3a 100644
+--- a/qvd-modem.h
++++ b/qvd-modem.h
+@@ -20,6 +20,7 @@ G_DECLARE_FINAL_TYPE(QVDModem, qvd_modem, QVD, MODEM, GObject)
+ QVDModem *qvd_modem_new(GError **err);
+ 
+ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
++					guint32 sub_id,
+ 					const gchar *apn,
+ 					MMBearerIpFamily ip_family,
+ 					guint16 profile_idx_3gpp,
+diff --git a/qvd-server.c b/qvd-server.c
+index 4144b9b..fc008b1 100644
+--- a/qvd-server.c
++++ b/qvd-server.c
+@@ -327,13 +327,15 @@ static void process_start_connection(QVDServer *server, QVDMessage *msg)
+ 	connect_data->msg = msg;
+ 	connect_data->server = g_object_ref(server);
+ 
+-	conn = qvd_modem_get_connection(server->modem, req.conn_params.apn, ip_family,
++	conn = qvd_modem_get_connection(server->modem, req.subscription,
++					req.conn_params.apn, ip_family,
+ 					req.conn_params.profile_idx_3gpp,
+ 					NULL, on_connection_opened, connect_data);
+ 	if (conn == NULL) {
+-		g_printerr("IMSD Start Connection: modem not present\n");
+-		g_clear_error(&err);
++		g_printerr("IMSD Start Connection: no such subscription\n");
+ 		encode_error(msg, 1);
++		g_object_unref(connect_data->server);
++		g_object_unref(msg);
+ 		g_free(connect_data);
+ 		return;
+ 	}

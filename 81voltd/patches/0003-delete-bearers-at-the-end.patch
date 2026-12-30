@@ -1,0 +1,205 @@
+From: pocket-debs
+Date: Wed, 30 Dec 2026 19:42:56 +0100
+Subject: [PATCH] Delete the bearers at the end and those of an earlier run
+Description:
+ The bearers stayed connected after the end of the service. The modem starts new
+ connections once the service is back, which then failed, until the radio was
+ switched off and on. Delete them on SIGTERM, and look for bearers left by a
+ run that ended without that.
+Forwarded: no
+License: GPL-2.0-or-later
+Last-Update: 2026-12-30
+---
+diff --git a/main.c b/main.c
+index 0bd584e..44951b7 100644
+--- a/main.c
++++ b/main.c
+@@ -4,12 +4,42 @@
+  */
+ 
+ #include <glib.h>
++#include <glib-unix.h>
+ 
+ #include "qvd-modem.h"
+ #include "qvd-server.h"
+ 
++struct exit_context {
++	GMainLoop *loop;
++	QVDModem *modem;
++	gboolean stopping;
++};
++
++static gboolean quit(gpointer data)
++{
++	struct exit_context *ctx = data;
++
++	g_main_loop_quit(ctx->loop);
++
++	return G_SOURCE_REMOVE;
++}
++
++static gboolean on_term(gpointer data)
++{
++	struct exit_context *ctx = data;
++
++	if (!ctx->stopping) {
++		ctx->stopping = TRUE;
++		g_timeout_add_seconds(10, quit, ctx);
++		qvd_modem_shutdown(ctx->modem, quit, ctx);
++	}
++
++	return G_SOURCE_CONTINUE;
++}
++
+ int main(void)
+ {
++	struct exit_context exit_ctx = { 0 };
+ 	GMainLoop *loop;
+ 	GError *err = NULL;
+ 	QVDModem *modem;
+@@ -32,6 +62,10 @@ int main(void)
+ 	}
+ 
+ 	loop = g_main_loop_new(NULL, FALSE);
++	exit_ctx.loop = loop;
++	exit_ctx.modem = modem;
++	g_unix_signal_add(SIGTERM, on_term, &exit_ctx);
++	g_unix_signal_add(SIGINT, on_term, &exit_ctx);
+ 	g_main_loop_run(loop);
+ 
+ 	g_object_unref(server);
+diff --git a/qvd-modem.c b/qvd-modem.c
+index 9458514..7411c6f 100644
+--- a/qvd-modem.c
++++ b/qvd-modem.c
+@@ -238,6 +238,51 @@ static void start_create_bearer(QVDModem *ctx, MMModem *modem,
+ 	mm_modem_create_bearer(modem, props, NULL, create_bearer_ready, task);
+ }
+ 
++static void delete_stale_bearer_ready(GObject *obj, GAsyncResult *res, gpointer data)
++{
++	g_autoptr(GError) err = NULL;
++
++	if (!mm_modem_delete_bearer_finish(MM_MODEM(obj), res, &err))
++		g_printerr("Failed to delete old bearer: %s\n", err->message);
++}
++
++static void list_stale_bearers_ready(GObject *obj, GAsyncResult *res, gpointer data)
++{
++	g_autoptr(QVDModem) ctx = QVD_MODEM(data);
++	g_autoptr(GError) err = NULL;
++	GHashTableIter iter;
++	GList *bearers, *l;
++	gpointer v;
++
++	bearers = mm_modem_list_bearers_finish(MM_MODEM(obj), res, &err);
++	if (err != NULL)
++		g_printerr("Failed to list bearers: %s\n", err->message);
++
++	for (l = bearers; l != NULL; l = l->next) {
++		g_autoptr(MMBearerProperties) props = mm_bearer_get_properties(l->data);
++		const gchar *path = mm_bearer_get_path(l->data);
++		gboolean known = FALSE;
++
++		if (props == NULL
++		 || mm_bearer_properties_get_apn_type(props) != MM_BEARER_APN_TYPE_IMS)
++			continue;
++
++		g_hash_table_iter_init(&iter, ctx->bearers);
++		while (g_hash_table_iter_next(&iter, NULL, &v)) {
++			if (!g_strcmp0(qvd_connection_get_path(v), path))
++				known = TRUE;
++		}
++
++		if (!known) {
++			g_info("Deleting bearer of an earlier run: %s\n", path);
++			mm_modem_delete_bearer(MM_MODEM(obj), path, NULL,
++					       delete_stale_bearer_ready, NULL);
++		}
++	}
++
++	g_list_free_full(bearers, g_object_unref);
++}
++
+ static void add_modem(QVDModem *ctx, MMObject *object)
+ {
+ 	g_autoptr(MMModem) modem = NULL;
+@@ -264,6 +309,7 @@ static void add_modem(QVDModem *ctx, MMObject *object)
+ 	ctx->modems[sub_id - 1] = g_object_ref(modem);
+ 	g_signal_connect(modem, "g-properties-changed",
+ 			 G_CALLBACK(on_modem_props_changed), ctx);
++	mm_modem_list_bearers(modem, NULL, list_stale_bearers_ready, g_object_ref(ctx));
+ 
+ 	for (i = 0; i < ctx->pending_bearers->len;) {
+ 		pending = ctx->pending_bearers->pdata[i];
+@@ -512,3 +558,57 @@ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
+ 
+ 	return g_object_ref(conn);
+ }
++
++struct qvd_shutdown {
++	guint n_running;
++	GSourceFunc done;
++	gpointer data;
++};
++
++static void shutdown_step(struct qvd_shutdown *shutdown)
++{
++	if (--shutdown->n_running > 0)
++		return;
++
++	shutdown->done(shutdown->data);
++	g_free(shutdown);
++}
++
++static void shutdown_delete_ready(GObject *obj, GAsyncResult *res, gpointer data)
++{
++	g_autoptr(GError) err = NULL;
++
++	if (!mm_modem_delete_bearer_finish(MM_MODEM(obj), res, &err))
++		g_printerr("Failed to delete bearer: %s\n", err->message);
++
++	shutdown_step(data);
++}
++
++/* Disconnects and deletes all bearers, then calls done once. */
++void qvd_modem_shutdown(QVDModem *ctx, GSourceFunc done, gpointer data)
++{
++	const struct qvd_bearer_config *config;
++	struct qvd_shutdown *shutdown;
++	GHashTableIter iter;
++	const gchar *path;
++	gpointer k, v;
++
++	shutdown = g_new0(struct qvd_shutdown, 1);
++	shutdown->n_running = 1;
++	shutdown->done = done;
++	shutdown->data = data;
++
++	g_hash_table_iter_init(&iter, ctx->bearers);
++	while (g_hash_table_iter_next(&iter, &k, &v)) {
++		config = k;
++		path = qvd_connection_get_path(v);
++		if (path == NULL || ctx->modems[config->sub_id - 1] == NULL)
++			continue;
++
++		shutdown->n_running++;
++		mm_modem_delete_bearer(ctx->modems[config->sub_id - 1], path, NULL,
++				       shutdown_delete_ready, shutdown);
++	}
++
++	shutdown_step(shutdown);
++}
+diff --git a/qvd-modem.h b/qvd-modem.h
+index ec15d3a..8253275 100644
+--- a/qvd-modem.h
++++ b/qvd-modem.h
+@@ -29,6 +29,8 @@ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
+ 					gpointer data);
+ gboolean qvd_modem_get_connection_finish(QVDModem *ctx, GAsyncResult *res, GError **err);
+ 
++void qvd_modem_shutdown(QVDModem *ctx, GSourceFunc done, gpointer data);
++
+ G_END_DECLS
+ 
+ #endif /* QVD_MODEM_H */
