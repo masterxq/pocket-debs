@@ -166,6 +166,10 @@ void       mm_broadband_modem_mtk_eccci_end_table_write   (MMBroadbandModemMtkEc
 void     mm_broadband_modem_mtk_eccci_set_ims_used (void);
 gboolean mm_broadband_modem_mtk_eccci_get_ims_used (void);
 
+/* A call has another way now: a call list that was asked for before is not valid. compare: ask for a new one */
+void     mm_broadband_modem_mtk_eccci_calls_changed (MMBroadbandModemMtkEccci *self,
+                                                     gboolean                  compare);
+
 /* The bearers of this modem object, NULL: of all */
 void mm_broadband_modem_mtk_eccci_foreach_bearer (MMBroadbandModemMtkEccci *only,
                                                   MMBearerListForeachFunc   func,

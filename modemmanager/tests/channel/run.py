@@ -11,6 +11,7 @@ The modem with two SIMs is the one of ../bearers/ims.py. New here: an AT channel
 ccmni<n> are tun devices of the type the driver of the phone has (raw IP); the other end answers router solicitations and
 carries packets to the P-CSCFs in a namespace of their own. The scenarios real_* use the real imsd and the network of its own
 test bench, with the IPsec of the kernel. In the others Service stands in for imsd, for what it never does by itself.
+The calls over IMS are in over_ims.py.
 All identities, keys and addresses are invented.
 """
 
@@ -271,7 +272,7 @@ class Slot(two.Slot):
         if cmd == "+CRSM=176,28589,0,0,4":
             return '+CRSM: 144,0,"00000002"'
         if cmd.startswith("+CRSM=176,28599"):
-            return '+CRSM: 144,0,"11F5FF21F3FFFFFFFFFFFFFFFFFFFF"'
+            return '+CRSM: 144,0,"%s"' % self.bench.emergency.ljust(30, "F")
         m = re.match(r"\+EAPNACT=0,(\d+),1", cmd)
         if m and int(m.group(1)) in self.pdns and self.pdns[int(m.group(1))].kind == "ims":     # and not refused
             self.releases.append(device("ccmni%d" % (self.pdns[int(m.group(1))].id % 100)))
@@ -388,6 +389,7 @@ class Service:
 
 class Bench(two.Bench):
     model, service_installed, card_channels, wish = True, True, (1, 2), (1,)
+    emergency = "11F5FF21F3FF"      # EF_ECC: 115, 123
 
     def __init__(self, build, name, verbose, keep):
         super().__init__(build, name, verbose, keep)
@@ -541,7 +543,7 @@ class Bench(two.Bench):
         """A registration at the network, up to the state on D-Bus."""
         out = self.thread(self.peer.register, kw.get("expires", 600), 15)
         self.is_true(out[1], "no protected REGISTER")
-        self.shows("yes", "none", slot, supported="yes")
+        self.shows("yes", "none", slot, supported="yes", voice=kw.get("voice", "no"))
         return out
 
     def provider(self):
@@ -1536,8 +1538,11 @@ def real_silent_card(b):
     b.is_true(b.daemons[1].poll() is None, "imsd ended")
 
 
+SCENARIOS = load("over_ims", os.path.join(HERE, "over_ims.py")).SCENARIOS
+
+
 def inside(build, name, verbose, keep):
-    f = globals()[name]
+    f = SCENARIOS.get(name) or globals()[name]
     for k, v in getattr(f, "setup", {}).items():
         setattr(Bench, k, v)
     b, error = Bench(build, name, verbose, keep), None
@@ -1572,7 +1577,8 @@ def main():
         return inside(os.path.abspath(a.build), a.scenario[0], a.v, a.keep)
     first = list(globals()).index("session_values")
     names = a.scenario or [n for n, f in list(globals().items())[first:]
-                           if n not in ("nothing", "inside", "main", "Flood") and callable(f) and (a.imsd or not n.startswith("real_"))]
+                           if n not in ("nothing", "inside", "main", "Flood") and callable(f)]
+    names = [n for n in names + (list(SCENARIOS) if not a.scenario else []) if a.imsd or not n.startswith("real_")]
     os.makedirs("/run/netns", exist_ok=True)
     options = [os.path.abspath(a.build), *(["--imsd", os.path.abspath(a.imsd), "--bench", os.path.abspath(a.bench)] if a.imsd else []),
                *(["-v"] if a.v else []), *(["--keep", a.keep] if a.keep else [])]

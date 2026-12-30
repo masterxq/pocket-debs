@@ -36,8 +36,11 @@
  * up to RETRY_MAX; the timer does not wake the phone. If the service goes
  * away the bearer stays, and it gets the same session when it is back.
  *
- * Voice stays "no" however the service registered: there is no way for the
- * sound of a call yet, and nobody may take IMS for ready.
+ * Voice is "yes" only when the service says that it can make calls, which
+ * needs a way for their sound. Until then calls are circuit switched and the
+ * service refuses the ones that come over IMS. The calls themselves are in
+ * mm-ims-calls-mtk-eccci.c. The wish for IMS does not end one: ModemManager
+ * passes on a change only when this SIM has no call.
  */
 
 #include <config.h>
@@ -57,6 +60,7 @@
 #include "mm-iface-modem.h"
 #include "mm-iface-modem-3gpp.h"
 #include "mm-iface-modem-voice.h"
+#include "mm-ims-calls-mtk-eccci.h"
 #include "mm-ims-card-mtk-eccci.h"
 #include "mm-ims-channel-mtk-eccci.h"
 #include "mm-ims-mtk-eccci.h"
@@ -93,6 +97,7 @@ typedef struct {
     /* both or none: without them there is no IMS, only the calls of this SIM count for the other one */
     MMImsCardMtkEccci        *card;
     MMImsChannelMtkEccci     *channel;
+    MMImsCallsMtkEccci       *calls;
 
     gboolean                  enabled;
     gboolean                  desired;
@@ -122,6 +127,8 @@ typedef struct {
     gboolean                  wish_waits;
 
     MMImsStatus               status;
+    MMImsAnswer               voice;       /* as the service said */
+    gboolean                  calls_ready;
 } Ims;
 
 static GList *all; /* Ims of all modem objects */
@@ -157,8 +164,7 @@ publish (Ims               *ims,
 {
     MMImsStatus now = *status;
 
-    /* no path for the sound of a call yet */
-    if (now.voice == MM_IMS_YES)
+    if (now.voice == MM_IMS_YES && !ims->calls_ready)
         now.voice = MM_IMS_NO;
     now.supported = (now.registration == MM_IMS_YES) ? MM_IMS_YES : ims->status.supported;
     ims->status = now;
@@ -238,6 +244,14 @@ others_have_calls (Ims *ims)
         if (l->data != ims && has_calls (l->data))
             return TRUE;
     return FALSE;
+}
+
+static void
+calls_lost (Ims *ims)
+{
+    ims->calls_ready = FALSE;
+    if (ims->calls)
+        mm_ims_calls_mtk_eccci_lost (ims->calls);
 }
 
 static void
@@ -405,6 +419,7 @@ release (Ims *ims)
 {
     ims->attempt++;
     mm_ims_channel_mtk_eccci_end_generation (ims->channel);
+    calls_lost (ims);
     clear_netdev (ims);
     set_state (ims, STATE_RELEASING);
     if (ims->bearer && mm_base_bearer_get_status (ims->bearer) != MM_BEARER_STATUS_DISCONNECTED)
@@ -541,6 +556,7 @@ begin_session (Ims *ims)
     set_state (ims, STATE_RUNNING);
     ims->attempt++;
     mm_ims_channel_mtk_eccci_begin_generation (ims->channel);
+    calls_lost (ims);
     if (!send_session (ims)) {
         mm_obj_warn (ims->modem, "IMS: no usable identity on the SIM card");
         give_up (ims, MM_IMS_REASON_ERROR, "bearer-lost", FALSE);
@@ -594,6 +610,7 @@ netdev_changed (MMImsNetdevMtkEccci *netdev,
         mm_obj_info (ims->modem, "IMS: the address on %s is gone", ims->dev);
         mm_ims_channel_mtk_eccci_send_stop (ims->channel, "bearer-lost", FALSE, 0);
         mm_ims_channel_mtk_eccci_end_generation (ims->channel);
+        calls_lost (ims);
         g_clear_pointer (&ims->address, g_free);
         wait_for_address (ims);
         publish_waiting (ims);
@@ -928,6 +945,7 @@ channel_disconnected (gpointer user_data)
 {
     Ims *ims = user_data;
 
+    calls_lost (ims);
     if (ims->state == STATE_STOPPING)
         release (ims);
     else if (ims->desired)
@@ -963,8 +981,65 @@ channel_status (const MMImsStatus *status,
         return;
     if (status->registration == MM_IMS_YES)
         forget_failures (ims);
+    ims->voice = status->voice;
     publish (ims, status);
 }
+
+static void
+channel_calls (gboolean ready,
+               gpointer user_data)
+{
+    Ims         *ims = user_data;
+    MMImsStatus  status = ims->status;
+
+    if (ims->state != STATE_RUNNING || ready == ims->calls_ready)
+        return;
+    ims->calls_ready = ready;
+    mm_obj_info (ims->modem, "IMS: %s", ready ? "calls can be made" : "no calls");
+    if (status.registration == MM_IMS_YES) {
+        status.voice = ims->voice;
+        publish (ims, &status);
+    }
+}
+
+static void
+channel_call (const MMImsChannelMtkEccciCall *call,
+              gpointer                        user_data)
+{
+    Ims *ims = user_data;
+
+    if (ims->calls)
+        mm_ims_calls_mtk_eccci_word (ims->calls, call);
+}
+
+static gboolean
+calls_can_dial (gpointer user_data)
+{
+    Ims *ims = user_data;
+
+    return ims->desired && !ims->stopped && ims->state == STATE_RUNNING && ims->service && ims->calls_ready &&
+           ims->status.registration == MM_IMS_YES && ims->status.voice == MM_IMS_YES;
+}
+
+static gboolean
+calls_wanted (gpointer user_data)
+{
+    Ims *ims = user_data;
+
+    return ims->desired && !ims->stopped && ims->state == STATE_RUNNING;
+}
+
+static gboolean
+calls_others_busy (gpointer user_data)
+{
+    return others_have_calls (user_data);
+}
+
+static const MMImsCallsMtkEccciEvents calls_events = {
+    .can_dial    = calls_can_dial,
+    .wanted      = calls_wanted,
+    .others_busy = calls_others_busy,
+};
 
 static void
 channel_stopped (gpointer user_data)
@@ -1049,6 +1124,8 @@ static const MMImsChannelMtkEccciEvents channel_events = {
     .net             = channel_net,
     .status          = channel_status,
     .stopped         = channel_stopped,
+    .calls           = channel_calls,
+    .call            = channel_call,
 };
 
 /*****************************************************************************/
@@ -1297,6 +1374,7 @@ mm_ims_mtk_eccci_setup (MMBroadbandModemMtkEccci *modem,
     }
     mm_obj_msg (modem, "AT channel for the SIM card: %s", mm_port_get_device (MM_PORT (card)));
     ims->channel = mm_ims_channel_mtk_eccci_new (slot, modem, &channel_events, ims);
+    ims->calls = mm_ims_calls_mtk_eccci_new (modem, ims->channel, &calls_events, ims);
     g_signal_connect_swapped (modem, "notify::" MM_BASE_MODEM_VALID, G_CALLBACK (valid_changed), ims);
 }
 
@@ -1317,6 +1395,8 @@ mm_ims_mtk_eccci_dispose (MMBroadbandModemMtkEccci *modem)
         /* no events from here on */
         ims->state = STATE_IDLE;
         ims->desired = FALSE;
+        mm_ims_channel_mtk_eccci_end_generation (ims->channel);
+        g_clear_pointer (&ims->calls, mm_ims_calls_mtk_eccci_free);
         mm_ims_channel_mtk_eccci_free (ims->channel);
     }
     clear_netdev (ims);

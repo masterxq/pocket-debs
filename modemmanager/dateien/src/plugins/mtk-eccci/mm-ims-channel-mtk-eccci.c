@@ -23,6 +23,30 @@
  *                     aka-result  id result [res ck ik | auts]
  *                     stop        reason network limit
  *
+ * Calls are an extension: a side that has it says calls=1 in its hello, and
+ * these messages go out only when both did. One that does not know the key
+ * passes over it, and everything is as without calls.
+ *
+ *   from the service  calls       ready=yes|no
+ *                     call        call state [leg] [number] [reason retry]
+ *   to the service    dial        call number
+ *                     accept      call
+ *                     hangup      call [reason=busy|other-way]
+ *
+ *   state  leg       ATD is to be given to the modem now
+ *          dialing   the INVITE goes out next
+ *          ringing
+ *          incoming  leg=yes: the modem reports this call, too
+ *          active    for an incoming call before its 200 OK goes out
+ *          moved     goes on circuit switched
+ *          ended     retry=cs: the network has no such call, it can be made
+ *                    circuit switched
+ *
+ * What cannot be taken back is announced before it is done. So these words
+ * count until the last one, also after the end of the generation, and are
+ * read before a connection is closed from here: after shutdown() the service
+ * cannot say any more, and does no more either.
+ *
  * A generation stands for one card and one bearer, its number is the time of
  * its begin (CLOCK_BOOTTIME in ms); hello and refuse have 0. A message of
  * another generation is dropped, an unknown key passed over. Anything else
@@ -59,6 +83,7 @@
 #define ACCOUNT       "imsd"
 #define MAX_MESSAGE   4096
 #define MAX_FIELDS    32
+#define CALLS_LEVEL   "1"
 #define HELLO_TIMEOUT 5 /* seconds */
 
 struct _MMImsChannelMtkEccci {
@@ -75,6 +100,8 @@ struct _MMImsChannelMtkEccci {
     guint                              fd_id;
     guint                              hello_id;
     gboolean                           greeted;
+    gboolean                           has_calls;
+    gboolean                           closing;    /* the last words are read, nothing can be sent */
     gint64                             generation; /* 0: none */
 };
 
@@ -129,17 +156,21 @@ mm_ims_channel_mtk_eccci_available (void)
 gboolean
 mm_ims_channel_mtk_eccci_is_connected (MMImsChannelMtkEccci *self)
 {
-    return self->fd >= 0 && self->greeted;
+    return self->fd >= 0 && self->greeted && !self->closing;
 }
 
 /*****************************************************************************/
 /* Connection */
+
+static void read_last_words (MMImsChannelMtkEccci *self);
 
 static void
 disconnect (MMImsChannelMtkEccci *self)
 {
     gboolean greeted = self->greeted;
 
+    if (self->closing)
+        return;
     if (self->hello_id) {
         g_source_remove (self->hello_id);
         self->hello_id = 0;
@@ -150,6 +181,13 @@ disconnect (MMImsChannelMtkEccci *self)
     }
     if (self->fd < 0)
         return;
+    if (self->has_calls) {
+        self->closing = TRUE;
+        shutdown (self->fd, SHUT_RDWR);
+        read_last_words (self);
+        self->closing = FALSE;
+        self->has_calls = FALSE;
+    }
     close (self->fd);
     self->fd = -1;
     self->greeted = FALSE;
@@ -366,6 +404,57 @@ parse_status (const Message *m,
     return FALSE;
 }
 
+static gboolean
+is_call_name (const gchar *str)
+{
+    gsize len = str ? strspn (str, "0123456789abcdefghijklmnopqrstuvwxyz") : 0;
+
+    return len >= 1 && len <= MM_IMS_CHANNEL_MTK_ECCCI_NAME_LEN && !str[len];
+}
+
+static gboolean
+is_number (const gchar *str)
+{
+    gsize len;
+
+    if (*str == '+')
+        str++;
+    len = strspn (str, "0123456789");
+    return len >= 1 && len <= 40 && !str[len];
+}
+
+static const gchar *
+take_call (MMImsChannelMtkEccci *self,
+           const Message        *m)
+{
+    static const gchar *states[] = { "leg", "dialing", "ringing", "incoming", "active", "moved", "ended", NULL };
+    const gchar              *leg = field (m, "leg");
+    const gchar              *retry = field (m, "retry");
+    MMImsChannelMtkEccciCall  call = {
+        .call   = field (m, "call"),
+        .state  = field (m, "state"),
+        .number = field (m, "number"),
+        .reason = field (m, "reason"),
+    };
+
+    if (!is_call_name (call.call) || !call.state || !g_strv_contains (states, call.state) ||
+        (call.number && !is_number (call.number)))
+        return "a wrong value in call";
+    if (g_str_equal (call.state, "incoming")) {
+        if (!leg || (!g_str_equal (leg, "yes") && !g_str_equal (leg, "no")))
+            return "a wrong value in call";
+        call.leg = g_str_equal (leg, "yes");
+        if (!m->generation || m->generation != self->generation || self->closing)
+            return NULL;
+    } else if (g_str_equal (call.state, "ended")) {
+        if (!call.reason || !retry || (!g_str_equal (retry, "cs") && !g_str_equal (retry, "no")))
+            return "a wrong value in call";
+        call.retry = g_str_equal (retry, "cs");
+    }
+    self->events->call (&call, self->user_data);
+    return NULL;
+}
+
 /* NULL: fine, else what is wrong. Nothing here may be used after an event: it can close the channel. */
 static const gchar *
 take_message (MMImsChannelMtkEccci *self,
@@ -383,7 +472,9 @@ take_message (MMImsChannelMtkEccci *self,
         g_source_remove (self->hello_id);
         self->hello_id = 0;
         self->greeted = TRUE;
+        self->has_calls = (g_strcmp0 (field (m, "calls"), CALLS_LEVEL) == 0);
         text = message_new (self, "hello", 0);
+        g_string_append (text, "calls=" CALLS_LEVEL "\n");
         send_text (self, self->fd, text);
         if (self->fd >= 0) {
             mm_obj_info (self->log_object, "the IMS service is connected");
@@ -417,9 +508,32 @@ take_message (MMImsChannelMtkEccci *self,
     } else if (g_str_equal (m->type, "stopped")) {
         if (current)
             self->events->stopped (self->user_data);
+    } else if (self->has_calls && g_str_equal (m->type, "calls")) {
+        const gchar *ready = field (m, "ready");
+
+        if (!ready || (!g_str_equal (ready, "yes") && !g_str_equal (ready, "no")))
+            return "a wrong value in calls";
+        if (current)
+            self->events->calls (g_str_equal (ready, "yes"), self->user_data);
+    } else if (self->has_calls && g_str_equal (m->type, "call")) {
+        return take_call (self, m);
     } else
         return "a message of an unknown type";
     return NULL;
+}
+
+static void
+read_last_words (MMImsChannelMtkEccci *self)
+{
+    gchar   text[MAX_MESSAGE + 1];
+    gssize  len;
+    Message m;
+
+    while ((len = recv (self->fd, text, sizeof (text), MSG_DONTWAIT)) > 0) {
+        if (len <= MAX_MESSAGE && parse (self, text, (gsize) len, &m) == PARSED && g_str_equal (m.type, "call"))
+            take_call (self, &m);
+        explicit_bzero (text, sizeof (text));
+    }
 }
 
 static gboolean
@@ -693,4 +807,51 @@ mm_ims_channel_mtk_eccci_send_stop (MMImsChannelMtkEccci *self,
     text = message_new (self, "stop", self->generation);
     g_string_append_printf (text, "reason=%s\nnetwork=%s\nlimit=%u\n", reason, network ? "yes" : "no", limit);
     send_text (self, self->fd, text);
+}
+
+static void
+send_call (MMImsChannelMtkEccci *self,
+           const gchar          *type,
+           const gchar          *name,
+           const gchar          *key,
+           const gchar          *value)
+{
+    GString *text;
+
+    if (!mm_ims_channel_mtk_eccci_is_connected (self) || !self->has_calls || !self->generation)
+        return;
+    text = message_new (self, type, self->generation);
+    g_string_append_printf (text, "call=%s\n", name);
+    if (value)
+        g_string_append_printf (text, "%s=%s\n", key, value);
+    send_text (self, self->fd, text);
+}
+
+void
+mm_ims_channel_mtk_eccci_dial (MMImsChannelMtkEccci *self,
+                               const gchar          *name,
+                               const gchar          *number)
+{
+    send_call (self, "dial", name, "number", number);
+}
+
+void
+mm_ims_channel_mtk_eccci_accept (MMImsChannelMtkEccci *self,
+                                 const gchar          *name)
+{
+    send_call (self, "accept", name, NULL, NULL);
+}
+
+void
+mm_ims_channel_mtk_eccci_hangup (MMImsChannelMtkEccci *self,
+                                 const gchar          *name,
+                                 const gchar          *reason)
+{
+    send_call (self, "hangup", name, "reason", reason);
+}
+
+void
+mm_ims_channel_mtk_eccci_drop (MMImsChannelMtkEccci *self)
+{
+    disconnect (self);
 }

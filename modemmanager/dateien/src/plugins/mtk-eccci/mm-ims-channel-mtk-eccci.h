@@ -28,6 +28,18 @@ typedef struct {
     const gchar *emergency; /* separated by commas, NULL: none */
 } MMImsChannelMtkEccciSession;
 
+#define MM_IMS_CHANNEL_MTK_ECCCI_NAME_LEN 16
+
+/* A word about a call, see mm-ims-channel-mtk-eccci.c */
+typedef struct {
+    const gchar *call;   /* its name */
+    const gchar *state;
+    const gchar *number; /* incoming; NULL: withheld */
+    const gchar *reason; /* ended */
+    gboolean     leg;    /* incoming: the modem reports it, too */
+    gboolean     retry;  /* ended: can be made circuit switched */
+} MMImsChannelMtkEccciCall;
+
 /* What the service says. The channel may be closed in each of them, but not freed. */
 typedef struct {
     void (* connected)       (gpointer           user_data); /* the versions fit */
@@ -44,6 +56,11 @@ typedef struct {
     void (* status)          (const MMImsStatus *status,
                               gpointer           user_data);
     void (* stopped)         (gpointer           user_data);
+    void (* calls)           (gboolean           ready,
+                              gpointer           user_data);
+    /* the last ones can come right before disconnected() */
+    void (* call)            (const MMImsChannelMtkEccciCall *call,
+                              gpointer                        user_data);
 } MMImsChannelMtkEccciEvents;
 
 /* Whether the service is installed: its account and the directory for the sockets */
@@ -81,5 +98,19 @@ void mm_ims_channel_mtk_eccci_send_stop        (MMImsChannelMtkEccci            
                                                 const gchar                       *reason,
                                                 gboolean                           network,
                                                 guint                              limit);
+
+/* Calls, with a service that has them (it said so with calls()). name: letters and digits. When the message cannot be
+ * sent the channel closes, before the function returns. */
+void mm_ims_channel_mtk_eccci_dial             (MMImsChannelMtkEccci              *self,
+                                                const gchar                       *name,
+                                                const gchar                       *number);
+void mm_ims_channel_mtk_eccci_accept           (MMImsChannelMtkEccci              *self,
+                                                const gchar                       *name);
+/* reason: NULL, "busy" or "other-way" */
+void mm_ims_channel_mtk_eccci_hangup           (MMImsChannelMtkEccci              *self,
+                                                const gchar                       *name,
+                                                const gchar                       *reason);
+/* Closes the connection: the service does nothing any more for what it has not announced, and ends its calls */
+void mm_ims_channel_mtk_eccci_drop             (MMImsChannelMtkEccci              *self);
 
 #endif /* MM_IMS_CHANNEL_MTK_ECCCI_H */

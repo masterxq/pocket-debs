@@ -59,6 +59,7 @@
 #include <libmm-glib.h>
 
 #include "mm-broadband-modem-mtk-eccci.h"
+#include "mm-ims-calls-mtk-eccci.h"
 #include "mm-ims-mtk-eccci.h"
 #include "mm-broadband-bearer-mtk-eccci.h"
 #include "mm-base-call.h"
@@ -108,14 +109,16 @@
 
 #define PDN_ACT_REGEX "\\r\\n\\+CGEV:\\s*ME PDN ACT\\s*(\\d+)([^\\r\\n]*)\\r\\n"
 /* +EIF: <id>, ifup, <type>, ... / +EIF: <id>, mtu, <mtu> / +EIF: <id>, ifdown, <cause> */
-/* Emergency number list updates (+CEN1/+CEN2, after each return to LTE), speech codec (+EVOCD), speech
- * on/off (+ESPEECH) and ciphering (+ECIPH) reports of the call set-up below. Not used here. Without a
- * handler the serial port treats these lines as the reply to the command in flight. */
+/* Speech codec (+EVOCD), speech on/off (+ESPEECH) and ciphering (+ECIPH) reports of the call set-up below. Not used
+ * here. Without a handler the serial port treats these lines as the reply to the command in flight. */
 /* The call indicator can also be at the start of the response buffer, where the
  * generic +CIEV handler requires a leading CRLF. Keep the preceding delimiter
  * for the AT reply, and leave other (e.g. signal quality) indicators alone. */
-#define IGNORED_URC_REGEX "\\r\\n\\+(?:CEN1|CEN2|EVOCD|ESPEECH|ECIPH):[^\\r\\n]*\\r\\n" \
+#define IGNORED_URC_REGEX "\\r\\n\\+(?:EVOCD|ESPEECH|ECIPH):[^\\r\\n]*\\r\\n" \
                           "|(?:^|(?<=\\r\\n))\\+CIEV:[ \\t]*5[ \\t]*,[ \\t]*[01][ \\t]*\\r\\n"
+/* Emergency numbers of the network: +CEN1: begins a list, +CEN2: <category>,<number> for each. Only reported when the
+ * modem was told to (AT+CEN=1), which this plugin does not. */
+#define CEN_REGEX "\\r\\n\\+CEN([12]):([^\\r\\n]*)\\r\\n"
 /* Call progress: +ECPI: <id>,<type>,<rest> (see "Call progress" below) */
 #define ECPI_REGEX "\\r\\n\\+ECPI:\\s*(\\d+)\\s*,\\s*(\\d+)\\s*(?:,([^\\r\\n]*))?\\r\\n"
 /* Incoming call waiting for approval: +EAIC: <id>,<rest> (see "Incoming call approval" below) */
@@ -174,6 +177,7 @@ struct _MMBroadbandModemMtkEccciPrivate {
      * by a bearer or brought down again; -1: none */
     GRegex *eif_regex;
     GRegex *ignored_urc_regex;
+    GRegex *cen_regex;
     GRegex *ecpi_regex;
     GRegex *eaic_regex;
     GRegex *ccwa_regex;
@@ -1122,6 +1126,9 @@ ecpi_received (MMPortSerialAt           *port,
         (type >= ECPI_ID_ASSIGNED && type <= ECPI_DISCONNECTED))
         self->priv->call_changes++;
 
+    if (mm_ims_calls_mtk_eccci_progress (self, id, type, has_dir && dir == 1, number))
+        return;
+
     g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
     if (!list)
         return;
@@ -1187,6 +1194,23 @@ ecpi_received (MMPortSerialAt           *port,
         return;
     }
     mm_iface_modem_voice_report_call (MM_IFACE_MODEM_VOICE (self), &info);
+    mm_ims_calls_mtk_eccci_reported (self);
+}
+
+static void
+cen_received (MMPortSerialAt           *port,
+              GMatchInfo               *match_info,
+              MMBroadbandModemMtkEccci *self)
+{
+    g_autoptr(GPtrArray)  fields = NULL;
+    g_autofree gchar     *kind = g_match_info_fetch (match_info, 1);
+    g_autofree gchar     *rest = g_match_info_fetch (match_info, 2);
+
+    fields = ecpi_split (rest);
+    if (*kind == '1')
+        mm_ims_calls_mtk_eccci_network_emergency (self, NULL);
+    else if (fields->len > 1)
+        mm_ims_calls_mtk_eccci_network_emergency (self, g_ptr_array_index (fields, 1));
 }
 
 /*****************************************************************************/
@@ -1198,7 +1222,8 @@ ecpi_received (MMPortSerialAt           *port,
  * and goes on with it (+ECPI, RING/+CRING, +CLIP) once the host answers
  * AT+EAIC=0,<id>,<seq no>. This plugin approves every call here:
  * ModemManager learns about the call from the reports
- * that follow. (AT+EAIC=1,<id>,<seq no> would refuse it.) */
+ * that follow. AT+EAIC=1,<id>,<seq no> refuses it: a caller who was refused
+ * over IMS already, and is put through once more. */
 
 static void
 eaic_approve_ready (MMBaseModem  *self,
@@ -1208,7 +1233,7 @@ eaic_approve_ready (MMBaseModem  *self,
     g_autoptr(GError) error = NULL;
 
     if (!mm_base_modem_at_command_finish (self, res, &error))
-        mm_obj_warn (self, "couldn't approve the incoming call: %s", error->message);
+        mm_obj_warn (self, "couldn't answer for the incoming call: %s", error->message);
 }
 
 static void
@@ -1223,6 +1248,7 @@ eaic_received (MMPortSerialAt           *port,
     guint                 type = 0;
     guint                 mode = 0;
     guint                 seq = 0;
+    gboolean              refuse;
 
     if (!mm_get_uint_from_match_info (match_info, 1, &id))
         return;
@@ -1235,8 +1261,10 @@ eaic_received (MMPortSerialAt           *port,
         mm_obj_warn (self, "incoming call %u announced without sequence number: not approved", id);
         return;
     }
-    mm_obj_info (self, "incoming call %u announced (type %u, mode %u, seq %u): approving", id, type, mode, seq);
-    cmd = g_strdup_printf ("+EAIC=0,%u,%u", id, seq);
+    refuse = mm_ims_calls_mtk_eccci_announced (self, id, g_ptr_array_index (fields, 0));
+    mm_obj_info (self, "incoming call %u announced (type %u, mode %u, seq %u): %s", id, type, mode, seq,
+                 refuse ? "refusing" : "approving");
+    cmd = g_strdup_printf ("+EAIC=%u,%u,%u", refuse ? 1 : 0, id, seq);
     mm_base_modem_at_command (MM_BASE_MODEM (self), cmd, 5, FALSE,
                               (GAsyncReadyCallback) eaic_approve_ready, NULL);
 }
@@ -1399,16 +1427,63 @@ call_hangup (MMBaseCall          *self,
     g_autoptr(MMBaseModem)  modem = NULL;
     GTask                  *task;
 
+    g_object_get (self, MM_BASE_CALL_MODEM, &modem, NULL);
+    if (mm_ims_calls_mtk_eccci_hangup (MM_BROADBAND_MODEM_MTK_ECCCI (modem), self, callback, user_data))
+        return;
     task = g_task_new (self, NULL, callback, user_data);
     if (mm_base_call_get_index (self)) {
         call_hangup_chld (task);
         return;
     }
-    g_object_get (self, MM_BASE_CALL_MODEM, &modem, NULL);
     if (call_count (MM_BROADBAND_MODEM_MTK_ECCCI (modem)) > 1)
         mm_iface_modem_voice_reload_all_calls (MM_IFACE_MODEM_VOICE (modem), (GAsyncReadyCallback) call_index_ready, task);
     else
         call_chup (task);
+}
+
+/* The other commands go over IMS or as in ModemManager. Every task of a call, from here or from there, has a boolean:
+ * call_hangup_finish() is the end of all of them. */
+
+static void
+call_start (MMBaseCall          *self,
+            GCancellable        *cancellable,
+            GAsyncReadyCallback  callback,
+            gpointer             user_data)
+{
+    g_autoptr(MMBaseModem) modem = NULL;
+
+    g_object_get (self, MM_BASE_CALL_MODEM, &modem, NULL);
+    if (!mm_ims_calls_mtk_eccci_start (MM_BROADBAND_MODEM_MTK_ECCCI (modem), self, callback, user_data))
+        MM_BASE_CALL_CLASS (mm_call_mtk_eccci_parent_class)->start (self, cancellable, callback, user_data);
+}
+
+static void
+call_accept (MMBaseCall          *self,
+             GAsyncReadyCallback  callback,
+             gpointer             user_data)
+{
+    g_autoptr(MMBaseModem) modem = NULL;
+
+    g_object_get (self, MM_BASE_CALL_MODEM, &modem, NULL);
+    if (!mm_ims_calls_mtk_eccci_accept (MM_BROADBAND_MODEM_MTK_ECCCI (modem), self, callback, user_data))
+        MM_BASE_CALL_CLASS (mm_call_mtk_eccci_parent_class)->accept (self, callback, user_data);
+}
+
+static void
+call_send_dtmf (MMBaseCall          *self,
+                const gchar         *dtmf,
+                GAsyncReadyCallback  callback,
+                gpointer             user_data)
+{
+    g_autoptr(MMBaseModem) modem = NULL;
+
+    g_object_get (self, MM_BASE_CALL_MODEM, &modem, NULL);
+    if (mm_ims_calls_mtk_eccci_only_ims (MM_BROADBAND_MODEM_MTK_ECCCI (modem), self)) {
+        g_task_report_new_error (self, callback, user_data, call_send_dtmf, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
+                                 "no tones in a call over IMS yet");
+        return;
+    }
+    MM_BASE_CALL_CLASS (mm_call_mtk_eccci_parent_class)->send_dtmf (self, dtmf, callback, user_data);
 }
 
 static void
@@ -1421,8 +1496,14 @@ mm_call_mtk_eccci_class_init (MMCallMtkEccciClass *klass)
 {
     MMBaseCallClass *base_call_class = MM_BASE_CALL_CLASS (klass);
 
+    base_call_class->start = call_start;
+    base_call_class->start_finish = call_hangup_finish;
+    base_call_class->accept = call_accept;
+    base_call_class->accept_finish = call_hangup_finish;
     base_call_class->hangup = call_hangup;
     base_call_class->hangup_finish = call_hangup_finish;
+    base_call_class->send_dtmf = call_send_dtmf;
+    base_call_class->send_dtmf_finish = call_hangup_finish;
 }
 
 static MMBaseCall *
@@ -1575,6 +1656,7 @@ setup_ports (MMBroadbandModem *_self)
     add_urc_handler (self, self->priv->ignored_urc_regex, NULL);
     add_urc_handler (self, self->priv->sim_urc_regex, NULL);
     add_urc_handler (self, self->priv->sbp_regex, (MMPortSerialAtUnsolicitedMsgFn) sbp_received);
+    add_urc_handler (self, self->priv->cen_regex, (MMPortSerialAtUnsolicitedMsgFn) cen_received);
     add_urc_handler (self, self->priv->ecpi_regex, (MMPortSerialAtUnsolicitedMsgFn) ecpi_received);
     add_urc_handler (self, self->priv->eaic_regex, (MMPortSerialAtUnsolicitedMsgFn) eaic_received);
     if (self->priv->sim)
@@ -2895,7 +2977,7 @@ modem_power_up (MMIfaceModem        *_self,
     g_ptr_array_add (ctx->cmds, g_strdup ("+EVOCD=1"));
     g_ptr_array_add (ctx->cmds, g_strdup ("+ECCP=1"));
     g_ptr_array_add (ctx->cmds, g_strdup ("+EECCFC=1"));
-    /* Emergency number list (+CEN1/+CEN2) and emergency bearer support (+CNEMS1) reports are not used here;
+    /* Emergency number list (+CEN1/+CEN2) and emergency bearer support (+CNEMS1) reports are not asked for;
      * the modem sends them after each return to LTE, e.g. right after a call, and wakes the system with them */
     g_ptr_array_add (ctx->cmds, g_strdup ("+CEN=0"));
     g_ptr_array_add (ctx->cmds, g_strdup ("+CNEM=0"));
@@ -4151,7 +4233,8 @@ voice_load_call_list_finish (MMIfaceModemVoice  *self,
         g_propagate_error (error, inner_error);
         return FALSE;
     }
-    *call_info_list = list;
+    /* now, not when the reply came: this is compared with the calls at once */
+    *call_info_list = mm_ims_calls_mtk_eccci_complete_list (MM_BROADBAND_MODEM_MTK_ECCCI (self), list);
     return TRUE;
 }
 
@@ -4327,6 +4410,20 @@ call_sync_schedule (MMBroadbandModemMtkEccci *self)
         self->priv->call_sync_id = g_timeout_add (CALL_SYNC_DELAY, (GSourceFunc) call_sync_cb, self);
 }
 
+void
+mm_broadband_modem_mtk_eccci_calls_changed (MMBroadbandModemMtkEccci *self,
+                                            gboolean                  compare)
+{
+    self->priv->call_changes++;
+    if (compare)
+        call_sync_schedule (self);
+}
+
+typedef struct {
+    MMBroadbandModemMtkEccci *self;
+    MMBaseCall               *call;
+} FindDialingContext;
+
 static void
 call_message_received (MMPortSerialAt           *port,
                        GMatchInfo               *match_info,
@@ -4337,11 +4434,11 @@ call_message_received (MMPortSerialAt           *port,
 }
 
 static void
-call_find_dialing (MMBaseCall  *call,
-                   MMBaseCall **dialing)
+call_find_dialing (MMBaseCall         *call,
+                   FindDialingContext *ctx)
 {
-    if (mm_base_call_get_state (call) == MM_CALL_STATE_DIALING)
-        *dialing = call;
+    if (mm_base_call_get_state (call) == MM_CALL_STATE_DIALING && !mm_ims_calls_mtk_eccci_only_ims (ctx->self, call))
+        ctx->call = call;
 }
 
 static void
@@ -4351,7 +4448,7 @@ call_end_received (MMPortSerialAt           *port,
 {
     g_autoptr(MMCallList)  list = NULL;
     g_autofree gchar      *code = NULL;
-    MMBaseCall            *dialing = NULL;
+    FindDialingContext     dialing = { self, NULL };
 
     code = g_match_info_fetch (match_info, 1);
     /* on the command channel it is the result of ATD: that call failed, and ModemManager has to stop waiting for the
@@ -4360,9 +4457,9 @@ call_end_received (MMPortSerialAt           *port,
         g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
         if (list)
             mm_call_list_foreach (list, (MMCallListForeachFunc) call_find_dialing, &dialing);
-        if (dialing) {
+        if (dialing.call) {
             mm_obj_info (self, "dialing failed: %s", code);
-            mm_base_call_change_state (dialing, MM_CALL_STATE_TERMINATED,
+            mm_base_call_change_state (dialing.call, MM_CALL_STATE_TERMINATED,
                                        g_str_equal (code, "BUSY") ? MM_CALL_STATE_REASON_REFUSED_OR_BUSY :
                                                                     MM_CALL_STATE_REASON_UNKNOWN);
         }
@@ -4609,6 +4706,12 @@ call_command (MMIfaceModemVoice   *_self,
     GTask                    *task;
 
     task = g_task_new (self, NULL, callback, user_data);
+    if (mm_ims_calls_mtk_eccci_only_ims (self, NULL)) {
+        /* the modem would do it without the call it does not know */
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED, "not with a call over IMS yet");
+        g_object_unref (task);
+        return;
+    }
     if (self->priv->call_command_busy) {
         g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_IN_PROGRESS,
                                  "another command for the calls is under way");
@@ -4660,6 +4763,18 @@ voice_hangup_all (MMIfaceModemVoice   *self,
                   GAsyncReadyCallback  callback,
                   gpointer             user_data)
 {
+    gboolean over_ims = mm_ims_calls_mtk_eccci_only_ims (MM_BROADBAND_MODEM_MTK_ECCCI (self), NULL);
+
+    if (over_ims) {
+        mm_ims_calls_mtk_eccci_hangup_all (MM_BROADBAND_MODEM_MTK_ECCCI (self));
+        if (!call_count (MM_BROADBAND_MODEM_MTK_ECCCI (self))) {
+            GTask *task = g_task_new (self, NULL, callback, user_data);
+
+            g_task_return_boolean (task, TRUE);
+            g_object_unref (task);
+            return;
+        }
+    }
     /* AT+CHUP for a single call, as before; with several calls it is not known which ones it ends */
     mm_base_modem_at_command (MM_BASE_MODEM (self),
                               call_count (MM_BROADBAND_MODEM_MTK_ECCCI (self)) > 1 ? "+CHLD=6" : "+CHUP",
@@ -5248,6 +5363,8 @@ mm_broadband_modem_mtk_eccci_init (MMBroadbandModemMtkEccci *self)
     g_assert (self->priv->eif_regex);
     self->priv->ignored_urc_regex = g_regex_new (IGNORED_URC_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     g_assert (self->priv->ignored_urc_regex);
+    self->priv->cen_regex = g_regex_new (CEN_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
+    g_assert (self->priv->cen_regex);
     self->priv->ecpi_regex = g_regex_new (ECPI_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
     g_assert (self->priv->ecpi_regex);
     self->priv->eaic_regex = g_regex_new (EAIC_REGEX, G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
@@ -5298,6 +5415,7 @@ finalize (GObject *object)
     g_regex_unref (self->priv->pdn_act_regex);
     g_regex_unref (self->priv->eif_regex);
     g_regex_unref (self->priv->ignored_urc_regex);
+    g_regex_unref (self->priv->cen_regex);
     g_regex_unref (self->priv->ecpi_regex);
     g_regex_unref (self->priv->eaic_regex);
     g_regex_unref (self->priv->ccwa_regex);
