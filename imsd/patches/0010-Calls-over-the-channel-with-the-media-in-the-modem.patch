@@ -1,0 +1,1130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:06:42 +0100
+Subject: [PATCH] Calls over the channel, with the media in the modem
+
+As a service imsd makes and takes calls for the owner of the modem. The channel to it gets an extension that both sides name
+in their hello; with an owner that does not know it everything is as before. A second channel goes to the owner of the
+modem's media path. Without that one, or while it is not ready, incoming calls are refused with 480 and none are made.
+
+Every step that cannot be taken back is announced to the owner before it is done, so that a call whose channel breaks is
+either known not to be dialled yet or not dialled a second time. Emergency numbers go back to the owner.
+---
+ AGENTS.md                  |   5 +-
+ README.md                  |   9 +-
+ implementations/main.cpp   | 230 ++++++++++++++++++++++++++++++++++++-
+ interfaces/Imsd-Link.cppm  |  68 ++++++++++-
+ interfaces/Imsd-Media.cppm | 123 ++++++++++++++++++++
+ interfaces/Imsd.cppm       |   1 +
+ interfaces/ImsdHost.cppm   | 230 +++++++++++++++++++++++++++++++++++--
+ project.cpp                |   2 +
+ tests/Link/main.cpp        |   9 ++
+ tests/Media/main.cpp       |  75 ++++++++++++
+ 10 files changed, 732 insertions(+), 20 deletions(-)
+ create mode 100644 interfaces/Imsd-Media.cppm
+ create mode 100644 tests/Media/main.cpp
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 9978e2c..434bdba 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -46,7 +46,8 @@ in files of its own, so that a new upstream version merges:
+ | Path | What it is |
+ |---|---|
+ | `interfaces/Imsd-Link.cppm` | `imsd::link`, the channel's messages and their checks. Pure. |
+-| `interfaces/ImsdHost.cppm` | `imsd::host`, the connection: who may offer it, waiting, the end of a generation. |
++| `interfaces/Imsd-Media.cppm` | `imsd::media`, the messages of the channel to the owner of a modem's media path. Pure. |
++| `interfaces/ImsdHost.cppm` | `imsd::host`, both connections: who may offer them, waiting, the end of a generation. |
+ | `interfaces/ImsdXfrm.cppm` | `imsd::kernel`, SPIs, SAs, policies and routes. The guard: what does not go through the pair does not leave by the protected ports. |
+ | `interfaces/Imsd-Guard.cppm` | `imsd::guard`, what may not reach the journal, and which numbers are never dialled. Pure. |
+ | `packaging/tuxling/` | the unit, the account, the channel's directory, the polkit rule. |
+@@ -2751,7 +2752,7 @@ do that answers without state.
+   with `qmicli --uim-read-record` at bring-up (`LoadSmsParameters`): its
+   TS-Service-Centre-Address is the RP-DATA's destination byte for byte
+   and, as a SIP URI with `user=phone` built from its international number
+-  (`ScPsi` — never a dialled-number guess: `RuriFor`'s trunk 0 is Dutch),
++  (`ScPsi` — never a dialled-number guess),
+   the MESSAGE's Request-URI and To (5.3.1.2 NOTE 1); its TP-Validity-Period
+   goes into every SMS-SUBMIT. A service centre whose number is not `+` and
+   digits — a national `SMSC=`, a `*` or `#` in it, an EF_SMSP record whose
+diff --git a/README.md b/README.md
+index 893ff63..2410711 100644
+--- a/README.md
++++ b/README.md
+@@ -25,7 +25,14 @@ Calls verified by community members to be fully working:
+ The daemon here does not look for a modem. The owner of the modem (ModemManager) offers it a private channel with one SIM and
+ one IMS bearer, answers the card's AKA, and says when both end; `interfaces/Imsd-Link.cppm` has the messages. The daemon runs as a
+ user of its own with `CAP_NET_ADMIN` and `CAP_WAKE_ALARM` (`packaging/tuxling/`), sets up IPsec over netlink, and offers calls
+-on the session bus only with `--session`. What follows about `qmicli`, `mmcli`, `ip`, `ims-pdn-up.sh`, `imsd-pcscf` and the
++on the session bus only with `--session`.
++
++As a service it makes and takes calls for the modem's owner, over the same channel, where the modem itself carries the voice:
++the owner of that media path offers a second channel in `/run/imsd-media` (`IMSD_MEDIA_DIR`), whose messages are in
++`interfaces/Imsd-Media.cppm`. Without it, or with a modem's owner that has no calls in its channel, incoming calls are refused
++with 480 and none are made. Emergency numbers always go back to the modem's owner.
++
++What follows about `qmicli`, `mmcli`, `ip`, `ims-pdn-up.sh`, `imsd-pcscf` and the
+ variables `PCSCF*`, `DEV`, `LOCAL`, `IMSI`, `MCC` and `MNC` is about upstream.
+ 
+ ## What it needs
+diff --git a/implementations/main.cpp b/implementations/main.cpp
+index f24feb8..421d3a8 100644
+--- a/implementations/main.cpp
++++ b/implementations/main.cpp
+@@ -1539,7 +1539,9 @@ public:
+     // One generation of the modem's channel: this card on this bearer. The
+     // next one gets an Engine of its own, so no step, no key and no timer of
+     // the old one can be left in it.
+-    Engine(imsd::link::Session session, imsd::host::ModemLink& link) : session_(std::move(session)), link_(link), kernel_(session_.slot) {
++    // `media`: the owner of the media path of the modem, whose calls come from
++    // the modem's channel; none with --session, where imsd-media has the RTP.
++    Engine(imsd::link::Session session, imsd::host::ModemLink& link, imsd::host::MediaLink* media) : session_(std::move(session)), link_(link), media_(media), kernel_(session_.slot) {
+         // the network's list in its order: a fresh registration takes the
+         // next where one does not answer (FreshRegister)
+         pcscfCandidates_ = session_.pcscf;
+@@ -1673,6 +1675,7 @@ public:
+     // daemon stops, the owner of the modem ends it, or the channel is lost.
+     void Run() {
+         ChannelFd = link_.Fd();
++        if (media_) media_->Begin(session_.generation, session_.dev, session_.address);
+         imsd::host::Over over{"imsd stops", true, StopLimit};
+         try {
+             try { Serve(); }
+@@ -1728,6 +1731,7 @@ private:
+         for (;;) {
+             CheckLink();
+             if (auto cmd = PopCmd()) { HandleCmd(*cmd); continue; }
++            ServeMedia();
+             for (Inbound& in : server_.Poll()) {
+                 reply_ = in.reply;
+                 DispatchRequest(in.msg);
+@@ -1761,11 +1765,15 @@ private:
+             MaybeResendInvite();
+             if (crlfKeepalive_ > 0 && !call_ && sip_.Alive() && Mono() - lastKa_ > crlfKeepalive_) { sip_.SendKeepalive(); lastKa_ = Mono(); }
+             ReapMedia();
+-            if (call_ && call_->State() != imsd::engine::CallState::Active && Mono() > deadline_) {
++            if (call_ && binding_ && Mono() > deadline_) {
++                Log("the modem did not take the call in time");
++                NotBound(true);
++            } else if (call_ && call_->State() != imsd::engine::CallState::Active && Mono() > deadline_) {
+                 Execute(call_->OnDeadline());
+                 MaybeDropCall();
+             }
+             ArmWake(WakeDue());
++            link_.ReportCalls(CallsReady());
+             WaitTurn(NextDue(), true);
+             while (sip_.Alive()) {
+                 auto msg = sip_.RecvReady();
+@@ -1789,6 +1797,7 @@ private:
+             return;
+         }
+         link_.Poll();
++        if (media_) media_->Poll();
+         ChannelFd = link_.Fd();
+         if (Quit.load()) throw Stopping{};
+         if (waitService_ && link_.LastNetwork().service) {
+@@ -1807,6 +1816,7 @@ private:
+         }
+         // a timer on the boot clock, which poll's own timeout is not: what
+         // came due while the phone slept is due when it wakes
++        if (media_) media_->Descriptors(p);
+         if (loopFd_ < 0) loopFd_ = timerfd_create(CLOCK_BOOTTIME, TFD_CLOEXEC | TFD_NONBLOCK);
+         itimerspec its{};
+         if (due > 0) {
+@@ -1842,6 +1852,7 @@ private:
+         if (crlfKeepalive_ > 0 && !call_ && sip_.Alive()) steady(lastKa_ + static_cast<double>(crlfKeepalive_) + 0.1);
+         if (const double close = IdleCloseAt(); close > 0) boot(close);
+         if (smsOverIp_) boot(now + 60);   // a concatenated text's age
++        if (media_ && media_->RetryIn() >= 0) boot(now + media_->RetryIn() + 0.1);
+         return at;
+     }
+ 
+@@ -1947,8 +1958,15 @@ private:
+         ChannelFd = -1;
+         Log(std::format("the generation ends: {}", over.reason));
+         finishBy_ = Mono() + std::clamp(over.limit / 1000.0 - 0.5, 0.5, 5.0);
++        why_ = "network-lost";
++        if (call_ && binding_) NotBound(false);
++        else if (call_ && media_ && call_->State() == imsd::engine::CallState::Incoming) { Execute(call_->Unavailable("the generation ends")); MaybeDropCall(); }
+         if (call_) { Execute(call_->OnHangup()); MaybeDropCall(); }
+         if (call_) { Execute(call_->Abandon("the generation ends")); MaybeDropCall(); }
++        // what came and is not served any more
++        while (auto m = link_.NextCommand())
++            if (m->type == "dial") link_.SayCall(session_.generation, {m->Get("call"), "ended", "", "network-lost", false, true});
++        if (media_) media_->End();
+         if (smsOut_) EndSms();
+         if (over.network) Deregister();
+         registered_ = false;
+@@ -1991,6 +2009,8 @@ private:
+         if (!registered_ && !reason_.empty()) st.reason = reason_;
+         if (registered_ && reg_.expiry > 0) st.until = static_cast<std::int64_t>((lastRefresh_ + static_cast<double>(reg_.expiry)) * 1000);
+         link_.Report(st);
++        if (media_) media_->Registered(registered_);
++        link_.ReportCalls(CallsReady());
+     }
+     void Down(std::string_view reason) {
+         parked_ = false;
+@@ -2007,6 +2027,171 @@ private:
+     };
+     struct Stopping {};   // the daemon was told to stop
+ 
++    // ---- calls of the modem's channel ---------------------------------------
++    // The owner of the modem dials, accepts and hangs up; the owner of the
++    // media path has the modem's side of the call. Nothing goes out over SIP
++    // for a call before that side is there (binding_), and the owner hears
++    // of what cannot be taken back before it is done.
++    static constexpr double BindLimit = 4, LegLimit = 15;   // seconds; the owner of the modem waits 5 for the first word
++
++    bool CallsReady() const { return media_ && link_.Calls() && registered_ && voice_ == "yes" && media_->Ready(); }
++
++    // Whether the owner has the word.
++    bool Say(std::string_view state) {
++        imsd::link::CallState c{call_->Uni(), std::string(state), "", "", false, false};
++        if (state == "incoming") { c.number = call_->Number(); c.leg = leg_; }
++        return link_.SayCall(session_.generation, c);
++    }
++    // The last word. An outgoing call the modem has begun goes the other way
++    // by the modem's own doing: then it only moves.
++    void SayEnded(std::string_view machine) {
++        const int code = call_->FinalCode();
++        const bool incoming = call_->Dir() == imsd::engine::Direction::Incoming;
++        bool elsewhere = false;
++        std::string reason(machine);
++        if (incoming) elsewhere = machine == "error";   // refused with 480
++        else elsewhere = machine == "error" && !call_->UserCancelled() && !call_->Alerted() && (!inviteSent_ || imsd::engine::OtherWay(code));
++        if (!why_.empty()) reason = why_;
++        else if (machine == "refused-or-busy") reason = code == 480 ? "unreachable" : "refused";
++        else if (code == 404 || code == 408 || code == 410 || code == 484 || code == 604) reason = "unreachable";
++        media_->Tell(media_->Message("end").Add("call", call_->Uni()).Add("cause", elsewhere ? "other-way" : reason == "refused" ? "busy" : machine == "error" ? "failed" : "normal"));
++        if (!announced_ || moved_) return;
++        if (elsewhere && leg_ && !incoming) Say("moved");
++        else link_.SayCall(session_.generation, {call_->Uni(), "ended", "", reason, false, elsewhere});
++    }
++
++    void BeginCall(std::string_view direction, bool announced) {
++        call_->MediaInModem();
++        binding_ = true;
++        leg_ = inviteSent_ = moved_ = false;
++        announced_ = announced;
++        why_.clear();
++        deadline_ = Mono() + BindLimit;
++        auto m = media_->Message("prepare").Add("call", call_->Uni()).Add("direction", direction);
++        if (const std::string n = imsd::link::PlainNumber(call_->Number()); !n.empty()) m.Add("number", n);
++        if (!media_->Tell(m)) NotBound(false);
++    }
++
++    // The modem has no side of the call: nothing of it has gone out, or the
++    // caller is told to try the phone another way.
++    void NotBound(bool failed) {
++        if (failed && why_.empty()) why_ = "media-failed";
++        binding_ = false;
++        if (call_->Dir() == imsd::engine::Direction::Incoming) Execute(call_->Unavailable("the modem has no side of this call"));
++        else Execute(call_->Fail("error"));
++        MaybeDropCall();
++    }
++
++    void Bound() {
++        binding_ = false;
++        if (call_->Dir() == imsd::engine::Direction::Incoming) {
++            auto actions = call_->OnInvite(/*trying=*/false);
++            if (!call_->Terminated()) {
++                announced_ = true;
++                PostAdded(CallInfo{call_->Uni(), call_->Number(), "incoming", "incoming", NowEpoch(), 0, "incoming"});
++                if (!Say("incoming")) actions = call_->Unavailable("the owner of the modem is gone");
++            }
++            Execute(actions);
++        } else if (!Say("dialing")) {
++            Execute(call_->Abandon("the owner of the modem is gone"));
++        } else {
++            const bool ok = Execute(call_->Start());
++            if (!ok && call_ && !call_->Terminated()) Execute(call_->Fail("error"));
++        }
++        MaybeDropCall();
++    }
++
++    void AcceptCall() {
++        if (binding_ || call_->Dir() != imsd::engine::Direction::Incoming || call_->State() != imsd::engine::CallState::Incoming) return;
++        if (!media_->Ready()) { why_ = "media-failed"; Execute(call_->Unavailable("no media path")); }
++        else if (Say("active")) Execute(call_->OnAccept());
++        else Execute(call_->Unavailable("the owner of the modem is gone"));
++        MaybeDropCall();
++    }
++
++    void HangUpCall(std::string_view reason) {
++        const bool incoming = call_->Dir() == imsd::engine::Direction::Incoming;
++        if (binding_) {
++            binding_ = false;
++            if (incoming) Execute(call_->OnHangup());
++            else Execute(call_->Abandon("hung up before the INVITE"));
++        } else if (incoming && reason == "other-way" && call_->State() == imsd::engine::CallState::Incoming) Execute(call_->Unavailable("it comes another way"));
++        else Execute(call_->OnHangup());
++        MaybeDropCall();
++    }
++
++    void HandleCallCommand(const imsd::link::Message& m) {
++        const std::string id = m.Get("call");
++        const auto refuse = [&](std::string_view why, bool elsewhere) {
++            Log(std::format("call {} not dialled: {}", id, why));
++            link_.SayCall(session_.generation, {id, "ended", "", "error", false, elsewhere});
++        };
++        const bool present = call_ && call_->Uni() == id;
++        if (m.type == "accept") { if (present) AcceptCall(); return; }
++        if (m.type == "hangup") {
++            if (present) HangUpCall(m.Get("reason"));
++            else link_.SayCall(session_.generation, {id, "ended", "", "local-hangup", false, false});
++            return;
++        }
++        const std::string number = m.Get("number");
++        if (imsd::guard::IsEmergency(number, emergencyExtra_)) return refuse("an emergency number does not go over IMS", true);
++        if (call_) return refuse("there is a call", false);
++        if (!CallsReady()) return refuse("no calls over IMS now", true);
++        NoteFlowEnd();
++        OpenFlow();
++        if (!sip_.Alive()) {
++            // one immediate shot, as for a dial on the bus; what arrived
++            // under its wait counts
++            recovery_.OnDial();
++            MaybeReconnect();
++            if (call_) return refuse("there is a call", false);
++            if (!sip_.Alive() || !CallsReady()) return refuse("no flow to the network", true);
++        }
++        RefreshPani();
++        call_.emplace(ctx_, rng_, id, number, rtpPort_, precond_, false, media_->Codecs());
++        PostAdded(CallInfo{id, number, "dialing", "outgoing", NowEpoch(), 0});
++        BeginCall("out", true);
++    }
++
++    void ServeMedia() {
++        if (!media_) return;
++        using K = imsd::media::Event::Kind;
++        while (auto e = media_->NextEvent()) {
++            if (!call_ || (!e->call.empty() && e->call != call_->Uni())) continue;
++            const bool incoming = call_->Dir() == imsd::engine::Direction::Incoming;
++            switch (e->kind) {
++                case K::Leg:
++                    if (!binding_ || leg_) break;
++                    leg_ = true;
++                    if (incoming) break;
++                    deadline_ = Mono() + LegLimit;
++                    if (!Say("leg")) NotBound(false);
++                    break;
++                case K::Bound: if (binding_) Bound(); break;
++                case K::Refused: if (binding_) NotBound(true); break;
++                case K::Answered: AcceptCall(); break;
++                case K::Hangup: HangUpCall(""); break;
++                case K::Flows: Log(std::format("call {}: voice arrives at the modem", call_->Uni())); break;
++                case K::Moved:
++                    // the network releases the dialog of a handover itself
++                    if (announced_) Say("moved");
++                    moved_ = true;
++                    binding_ = false;
++                    Execute(call_->Abandon("goes on circuit switched"));
++                    MaybeDropCall();
++                    break;
++                case K::Lost:
++                    if (binding_) { NotBound(true); break; }
++                    why_ = "media-failed";
++                    if (incoming && call_->State() == imsd::engine::CallState::Incoming) Execute(call_->Unavailable("the media are gone"));
++                    else if (call_->State() == imsd::engine::CallState::Active) Execute(call_->OnMediaExit(0));
++                    else Execute(call_->OnHangup());
++                    MaybeDropCall();
++                    break;
++            }
++        }
++    }
++
+     // Whether the wait of the message in flight — its MESSAGE's final, its
+     // submit report — has run out by the clock.
+     bool SmsWaitOver() const { return smsOut_ && smsOut_->Deadline() > 0 && Mono() > smsOut_->Deadline(); }
+@@ -2085,6 +2270,7 @@ private:
+     // config
+     const imsd::link::Session session_;
+     imsd::host::ModemLink& link_;
++    imsd::host::MediaLink* const media_;
+     imsd::kernel::Ipsec kernel_;
+     std::string pcscf_, dev_, outDir_, local_, mediaBin_;
+     long flowLinger_ = 2;                  // FLOW_LINGER=: seconds after the last word on an idle TCP flow until the daemon closes it (CloseIdle); 0: never
+@@ -2147,6 +2333,13 @@ private:
+     imsd::util::Rng rng_;
+     std::optional<imsd::engine::CallMachine> call_;
+     bool dropCall_ = false;
++    // the present call of the modem's channel (media_)
++    bool binding_ = false;      // waits for the modem's side
++    bool leg_ = false;          // the modem reports it, too
++    bool announced_ = false;    // the owner of the modem knows it
++    bool inviteSent_ = false;
++    bool moved_ = false;        // circuit switched now: the owner hears no more of it from here
++    std::string why_;           // the reason of its end, where SIP does not have it
+     bool closeFlowWhenIdle_ = false;   // a binding was terminated under a call: its flow closes with the call
+     pid_t mediaPid_ = -1;
+     int mediaCtl_ = -1;       // our end of the leg's control pipe (its stdin)
+@@ -2327,6 +2520,7 @@ private:
+     }
+ 
+     std::optional<Cmd> PopCmd() {
++        while (auto m = link_.NextCommand()) HandleCallCommand(*m);
+         std::scoped_lock g(cmdLock_);
+         if (cmds_.empty()) return std::nullopt;
+         Cmd c = cmds_.front(); cmds_.pop_front();
+@@ -3923,7 +4117,7 @@ private:
+ 
+     // An out-of-dialog INVITE: a terminating (incoming) call.
+     void OnIncomingInvite(const std::string& msg) {
+-        if (!callControl_) {
++        if (media_ ? !CallsReady() : !callControl_) {
+             // nobody could answer it: the network is told at once and can
+             // try the phone elsewhere
+             Log("incoming INVITE without call control: 480");
+@@ -3935,6 +4129,14 @@ private:
+             if (reply_) reply_(imsd::msg::BuildInviteResponse(ctx_, msg, 486, "Busy Here", rng_.Token(10)));
+             return;
+         }
++        if (media_) {
++            call_.emplace(ctx_, rng_, std::format("n{}", ++CallSeq), imsd::engine::IncomingInvite{msg}, rtpPort_, media_->Codecs());
++            callReply_ = reply_;
++            Log(std::format("incoming call {}", call_->Uni()));
++            Execute({call_->Trying()});
++            BeginCall("in", false);
++            return;
++        }
+         std::string uni = std::format("ims-call-{}", ++CallSeq);
+         DumpRaw("imsd-invite-in.raw", msg);
+         call_.emplace(ctx_, rng_, uni, imsd::engine::IncomingInvite{msg}, rtpPort_, codecs_);
+@@ -3969,6 +4171,7 @@ private:
+         using T = imsd::engine::Action::Type;
+         bool sendOk = true;
+         bool emergency = false;
++        if (media_ && !announced_) announce = false;
+         for (const auto& a : actions) {
+             switch (a.type) {
+                 case T::SendClient:
+@@ -3978,15 +4181,21 @@ private:
+                     // never show (DUMP_SIP dumped inbound messages only)
+                     if (a.text.starts_with("INVITE ")) DumpRaw("imsd-invite-out.raw", a.text);
+                     if (!SendFlow(a.text)) { sendOk = false; Log("client send failed"); }
++                    else if (a.text.starts_with("INVITE ")) inviteSent_ = true;
+                     break;
+                 case T::SendResponse:
+                     if (callReply_) callReply_(a.text);
+                     else if (reply_) reply_(a.text);
+                     break;
+-                case T::StartMedia: StartMedia(a.media); break;
++                case T::StartMedia:
++                    if (media_) TellMedia(a.media);
++                    else StartMedia(a.media);
++                    break;
+                 case T::StopMedia: StopMedia(); break;
+                 case T::SendDtmf: SendDtmfToMedia(a.text); break;
+                 case T::State:
++                    if (media_ && a.state == "terminated") SayEnded(a.reason);
++                    else if (media_ && announced_ && (a.state == "ringing" || (a.state == "active" && call_->Dir() == imsd::engine::Direction::Outgoing))) Say(a.state);
+                     if (announce) PostState(call_->Uni(), a.state, a.reason);
+                     break;
+                 case T::Deleted:
+@@ -4011,6 +4220,12 @@ private:
+         }
+     }
+ 
++    void TellMedia(const imsd::engine::MediaLeg& leg) {
++        const imsd::media::Leg l{leg.remoteIp, leg.codec, leg.remotePort, leg.payloadType, leg.octetAlign, leg.dtmfPt, leg.details};
++        Log(std::format("media in the modem: {} pt={} ptime={} {}", l.codec, l.payload, l.details.ptime, imsd::sdp::AnswerDirection(l.details.direction)));
++        media_->Tell(imsd::media::MediaMessage(session_.slot, session_.generation, call_->Uni(), local_, rtpPort_, l));   // a lost one is told as an event
++    }
++
+     void StartMedia(const imsd::engine::MediaLeg& leg) {
+         if (!leg.Valid()) { Log("SDP answer missing media endpoint; no media leg"); return; }
+         Log(std::format("media {} pt={} octet={} -> [{}]:{}, telephone-event pt {}{}", leg.codec, leg.payloadType, leg.octetAlign, leg.remoteIp, leg.remotePort,
+@@ -4396,10 +4611,15 @@ void* EngineThread(void* p) {
+     const auto& a = *static_cast<EngineArgs*>(p);
+     {
+         imsd::host::ModemLink link(a.slot, a.directory, a.session ? getuid() : 0, Wake, Log);
++        std::optional<imsd::host::MediaLink> media;
++        if (!a.session) {
++            media.emplace(a.slot, EnvOr("IMSD_MEDIA_DIR", "/run/imsd-media"), Log);
++            link.OfferCalls();
++        }
+         bool served = false;
+         while (auto session = link.Await(Quit)) {
+             served = true;
+-            auto engine = std::make_shared<Engine>(std::move(*session), link);
++            auto engine = std::make_shared<Engine>(std::move(*session), link, media ? &*media : nullptr);
+             engine->SetCallControl(a.session);
+             SetEngine(engine);
+             engine->Run();
+diff --git a/interfaces/Imsd-Link.cppm b/interfaces/Imsd-Link.cppm
+index 78a522f..1b8bca7 100644
+--- a/interfaces/Imsd-Link.cppm
++++ b/interfaces/Imsd-Link.cppm
+@@ -33,6 +33,36 @@ number (milliseconds of CLOCK_BOOTTIME at its begin). Before the first it is 0.
+                   aka-result  id result [res ck ik | auts]
+                   stop        reason network limit
+ 
++Calls are an extension, so that both sides can be replaced one after the
++other. A side that has it says calls=1 in its hello; its messages go out only
++after both hellos named it, and a side that does not know the key passes over
++it. Without the extension everything is as above: imsd refuses incoming calls
++with 480 and nobody dials over IMS.
++
++  imsd -> owner   calls       ready=yes|no
++                  call        call state [leg] [number] [reason retry]
++  owner -> imsd   dial        call number
++                  accept      call
++                  hangup      call [reason=busy|other-way]
++
++`ready` says whether a call can be made now: registered with telephony, and
++the media path stands. It is `no` until said otherwise, also at the begin of a
++generation. The side that begins a call names it (Imsd:Media's ValidCall), no
++name comes twice while the connection lasts.
++
++States of `call`:
++  leg       the modem wants to begin the outgoing call: dial it on the AT
++            channel. From here on the modem has the call too
++  dialing   the INVITE goes out next. Said before it: an outgoing call that has
++            not come so far when the channel ends was not dialled
++  ringing   a provisional response came. Early media are no answer
++  incoming  leg=yes: the modem reports this call as well
++  active    answered; for an incoming call said before the 200 OK goes out
++  moved     goes on circuit switched, with the modem
++  ended     reason; retry=cs: the network has no such call any more or never
++            had it, and it can go the circuit switched way
++`call` is the one message that may come after the end of its generation.
++
+ An unknown key is passed over. An unknown type, a key twice, a missing or
+ malformed value and the wrong slot are errors: the reader closes the channel.
+ Another version is told apart from those, since no retry helps there. Pure std
+@@ -117,20 +147,20 @@ export namespace imsd::link {
+         }
+     }
+ 
+-    std::string Format(const Message& m) {
+-        std::string s = std::format("{} {} {} {} {}\n", Magic, Version, m.type, m.slot, m.generation);
++    std::string Format(const Message& m, std::string_view magic = Magic) {
++        std::string s = std::format("{} {} {} {} {}\n", magic, Version, m.type, m.slot, m.generation);
+         for (const auto& [k, v] : m.fields) s += std::format("{}={}\n", k, v);
+         return s;
+     }
+ 
+-    std::optional<Message> Parse(std::string_view text, ParseError& error) {
++    std::optional<Message> Parse(std::string_view text, ParseError& error, std::string_view magic = Magic) {
+         error = ParseError::Malformed;
+         if (text.empty() || text.size() > MaxMessage || text.back() != '\n') return std::nullopt;
+         for (char c : text) if (c != '\n' && (c < 0x20 || c > 0x7e)) return std::nullopt;
+         std::size_t eol = text.find('\n');
+         std::vector<std::string_view> head;
+         for (auto part : std::views::split(text.substr(0, eol), ' ')) head.emplace_back(part);
+-        if (head.size() < 2 || head[0] != Magic) return std::nullopt;
++        if (head.size() < 2 || head[0] != magic) return std::nullopt;
+         auto version = detail::Whole<int>(head[1]);
+         if (!version) return std::nullopt;
+         // the rest of another version's message is not looked at
+@@ -329,6 +359,36 @@ export namespace imsd::link {
+         return m;
+     }
+ 
++    // ---- calls --------------------------------------------------------------
++
++    // The value of `calls` in a hello of a side that has the extension.
++    constexpr std::string_view CallsLevel = "1";
++
++    struct CallState {
++        std::string call, state;
++        std::string number;      // incoming; empty: withheld
++        std::string reason;      // ended
++        bool leg = false;        // incoming
++        bool retry = false;      // ended
++    };
++    // A number the other side may see: digits, and what a dialler puts
++    // between them; everything else a caller's identity may hold is withheld.
++    std::string PlainNumber(std::string_view s) {
++        std::string n;
++        for (char c : s) if ((c >= '0' && c <= '9') || (c == '+' && n.empty())) n += c; else if (c != '-' && c != '.' && c != '(' && c != ')' && c != ' ') return "";
++        return n.size() > 40 || n == "+" ? "" : n;
++    }
++    Message CallMessage(int slot, std::int64_t generation, const CallState& c) {
++        Message m{"call", slot, generation, {}};
++        m.Add("call", c.call).Add("state", c.state);
++        if (c.state == "incoming") {
++            m.Add("leg", c.leg ? "yes" : "no");
++            if (const std::string n = PlainNumber(c.number); !n.empty()) m.Add("number", n);
++        }
++        if (c.state == "ended") m.Add("reason", c.reason).Add("retry", c.retry ? "cs" : "no");
++        return m;
++    }
++
+     // ---- AKA synchronisation failure ------------------------------------------
+ 
+     std::string ToBase64(std::span<const std::uint8_t> bytes) {
+diff --git a/interfaces/Imsd-Media.cppm b/interfaces/Imsd-Media.cppm
+new file mode 100644
+index 0000000..35b01c5
+--- /dev/null
++++ b/interfaces/Imsd-Media.cppm
+@@ -0,0 +1,123 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++/*
++Imsd:Media — the messages of the channel to the owner of the media path, for a
++phone whose modem has RTP and the speech codecs. ImsdHost has the socket. The
++frame is that of Imsd:Link with a magic of its own.
++
++imsd has SIP and SDP and nothing of the sound; the owner of the media path has
++the call contexts of the modem and nothing of SIP. It listens on
++<directory>/sim<slot> and outlives imsd. Without it, or while it does not say
++that it is ready, there are no calls over IMS: incoming ones are refused with
++480 and nobody dials.
++
++  imsd -> owner   hello
++                  session     dev address
++                  registered  state=yes|no
++                  prepare     call direction=in|out [number]
++                  media       call local port remote rport rrtcp codec pt rate
++                              octet-align ptime maxptime direction [dtmf]
++                              [mode-set] period [as] [rs] [rr]
++                  progress    call state=ringing|active
++                  end         call cause
++                  close
++  owner -> imsd   hello
++                  refuse      reason
++                  ready       state=yes|no [codecs]
++                  leg         call
++                  bound       call
++                  refused     call
++                  answered    call
++                  hangup      call
++                  flows       call
++                  moved       call
++                  lost        call
++
++The generation is that of the modem's channel; `session` begins one and
++everything of the one before is over. `ready` belongs to a generation: the
++modem's side of it stands, and calls of these codecs can be carried.
++
++`prepare` comes before anything of a call goes out over SIP. The answer is
++`bound`: the modem has a context for the call, or none is needed; or `refused`.
++A modem that begins outgoing calls itself says `leg` first: the owner of the
++AT channel has to dial. If it then takes the circuit switched way, `moved`
++follows in place of `bound`.
++
++`media` starts the media, and once more with every change; it can come before
++the call is answered. `answered` and `hangup` are the user's, on a phone where
++the modem reports them. `flows` is the modem's word that voice arrives.
++`moved`: the call goes on circuit switched, SIP has nothing more to do with it.
++`lost`: the media of a call are gone. `end` is the last message about a call,
++whoever ended it; its cause `other-way` asks for the circuit switched way.
++*/
++
++export module Imsd:Media;
++import std;
++import :Util;
++import :Sdp;
++import :Link;
++
++export namespace imsd::media {
++
++    constexpr std::string_view Magic = "imsd-media";
++    using imsd::link::Message;
++
++    struct Event {
++        enum class Kind { Leg, Bound, Refused, Answered, Hangup, Flows, Moved, Lost } kind;
++        std::string call;
++        bool operator==(const Event&) const = default;
++    };
++
++    // Names of calls on both channels.
++    bool ValidCall(std::string_view s) {
++        return !s.empty() && s.size() <= 16 && std::ranges::all_of(s, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z'); });
++    }
++
++    // nullopt: another type, or a call that is missing or no name.
++    std::optional<Event> ParseEvent(const Message& m) {
++        using K = Event::Kind;
++        for (auto [type, kind] : {std::pair<std::string_view, K>{"leg", K::Leg}, {"bound", K::Bound}, {"refused", K::Refused}, {"answered", K::Answered}, {"hangup", K::Hangup},
++                                  {"flows", K::Flows}, {"moved", K::Moved}, {"lost", K::Lost}})
++            if (m.type == type) return ValidCall(m.Get("call")) ? std::optional(Event{kind, m.Get("call")}) : std::nullopt;
++        return std::nullopt;
++    }
++
++    // The codecs of a `ready`, those imsd can negotiate for a modem; empty
++    // for "no" and where none is left.
++    std::optional<std::vector<std::string>> ParseReady(const Message& m) {
++        const std::string state = m.Get("state");
++        if (state != "yes" && state != "no") return std::nullopt;
++        std::vector<std::string> codecs;
++        if (state == "yes")
++            for (const std::string& c : imsd::sdp::ParseCodecList(m.Get("codecs")))
++                if (c == "AMR-WB" || c == "AMR") codecs.push_back(c);
++        return codecs;
++    }
++
++    // One end of an audio stream as it was negotiated.
++    struct Leg {
++        std::string remote, codec;
++        int port = 0, payload = -1;
++        bool octetAlign = false;
++        std::optional<int> dtmf;
++        imsd::sdp::Details details;
++        bool operator==(const Leg&) const = default;
++    };
++
++    // `direction` is ours: what the phone does.
++    Message MediaMessage(int slot, std::int64_t generation, std::string_view call, std::string_view local, int port, const Leg& l) {
++        Message m{"media", slot, generation, {}};
++        m.Add("call", call).Add("local", local).Add("port", std::to_string(port)).Add("remote", l.remote).Add("rport", std::to_string(l.port)).Add("rrtcp", std::to_string(l.details.rtcpPort));
++        m.Add("codec", l.codec).Add("pt", std::to_string(l.payload)).Add("rate", std::to_string(imsd::sdp::CodecRate(l.codec))).Add("octet-align", l.octetAlign ? "1" : "0");
++        m.Add("ptime", std::to_string(l.details.ptime)).Add("maxptime", std::to_string(std::min(l.details.maxptime, 240))).Add("direction", imsd::sdp::AnswerDirection(l.details.direction));
++        if (l.dtmf) m.Add("dtmf", std::to_string(*l.dtmf));
++        if (!l.details.modeSet.empty()) {
++            std::string modes;
++            for (int v : l.details.modeSet) modes += std::format("{}{}", modes.empty() ? "" : ",", v);
++            m.Add("mode-set", modes);
++        }
++        m.Add("period", std::to_string(l.details.modeChangePeriod));
++        for (auto [key, v] : {std::pair<std::string_view, int>{"as", l.details.as}, {"rs", l.details.rs}, {"rr", l.details.rr}}) if (v >= 0) m.Add(key, std::to_string(v));
++        return m;
++    }
++}
+diff --git a/interfaces/Imsd.cppm b/interfaces/Imsd.cppm
+index 6db32df..6d7531d 100644
+--- a/interfaces/Imsd.cppm
++++ b/interfaces/Imsd.cppm
+@@ -17,3 +17,4 @@ export import :Messages;
+ export import :Engine;
+ export import :Guard;
+ export import :Link;
++export import :Media;
+diff --git a/interfaces/ImsdHost.cppm b/interfaces/ImsdHost.cppm
+index 6d86e1f..3fb32cf 100644
+--- a/interfaces/ImsdHost.cppm
++++ b/interfaces/ImsdHost.cppm
+@@ -1,8 +1,11 @@
+ // SPDX-License-Identifier: GPL-3.0-only
+ 
+ /*
+-ImsdHost — imsd's end of the private channel to the owner of the modem
+-(Imsd:Link has the messages). The owner listens on <directory>/sim<slot>; this
++ImsdHost — imsd's end of the private channels: to the owner of the modem
++(ModemLink; Imsd:Link has the messages), and to the owner of the media path of
++a modem that has one (MediaLink, at the end; Imsd:Media).
++
++ModemLink: The owner listens on <directory>/sim<slot>; this
+ connects, checks who is there, and waits without asking: where nobody listens
+ yet, for the socket to appear (inotify).
+ 
+@@ -21,6 +24,7 @@ module;
+ #include <sys/eventfd.h>
+ #include <sys/inotify.h>
+ #include <sys/socket.h>
++#include <sys/stat.h>
+ #include <sys/un.h>
+ #include <unistd.h>
+ export module ImsdHost;
+@@ -53,6 +57,28 @@ public:
+     ModemLink(int slot, std::string directory, uid_t owner, Wakeup& wake, void (*log)(std::string_view))
+         : slot_(slot), directory_(std::move(directory)), path_(std::format("{}/sim{}", directory_, slot)), owner_(owner), wake_(wake), log_(log) {}
+     ~ModemLink() { Close(); if (watch_ >= 0) close(watch_); }
++
++    // The extension for calls is offered. Before the first Await.
++    void OfferCalls() { offerCalls_ = true; }
++    // Both sides have it, for the present connection.
++    bool Calls() const { return calls_; }
++    // The next dial, accept or hangup.
++    std::optional<imsd::link::Message> NextCommand() {
++        if (commands_.empty()) return std::nullopt;
++        auto m = std::move(commands_.front());
++        commands_.pop_front();
++        return m;
++    }
++    void ReportCalls(bool ready) {
++        if (!calls_ || !generation_ || ready_ == ready) return;
++        ready_ = ready;
++        Send(imsd::link::Message{"calls", slot_, generation_, {}}.Add("ready", ready ? "yes" : "no"));
++    }
++    // Whether the word is with the owner: what may only be done after it was
++    // said is not done otherwise. Also after the end of the generation.
++    bool SayCall(std::int64_t generation, const imsd::link::CallState& c) {
++        return calls_ && Send(imsd::link::CallMessage(slot_, generation, c));
++    }
+     ModemLink(const ModemLink&) = delete;
+     ModemLink& operator=(const ModemLink&) = delete;
+ 
+@@ -65,6 +91,8 @@ public:
+                 generation_ = s.generation;
+                 net_ = s.net;
+                 sent_.reset();
++                ready_ = false;
++                commands_.clear();
+                 return s;
+             }
+             if (fd_ < 0) {
+@@ -197,7 +225,9 @@ private:
+         fd_ = fd;
+         greeted_ = false;
+         greetBy_ = Now() + HelloWait;
+-        Send(imsd::link::Message{"hello", slot_, 0, {}});
++        imsd::link::Message hello{"hello", slot_, 0, {}};
++        if (offerCalls_) hello.Add("calls", imsd::link::CallsLevel);
++        Send(hello);
+         return fd_ >= 0;
+     }
+ 
+@@ -205,6 +235,7 @@ private:
+     void Close() {
+         if (fd_ >= 0) close(fd_);
+         fd_ = -1;
++        calls_ = false;
+         if (generation_ && !over_) over_ = Over{"the modem's channel is gone", true, 2000};
+     }
+     void Fail(std::string_view why) {
+@@ -213,12 +244,13 @@ private:
+         Later();
+     }
+ 
+-    void Send(const imsd::link::Message& m) {
+-        if (fd_ < 0) return;
++    bool Send(const imsd::link::Message& m) {
++        if (fd_ < 0) return false;
+         std::string text = imsd::link::Format(m);
+         const ssize_t n = send(fd_, text.data(), text.size(), MSG_NOSIGNAL);
+         imsd::link::Wipe(text);
+         if (n < 0) Fail(strerror(errno));
++        return n >= 0;
+     }
+ 
+     // One message, if there is one. False when there is none, or no channel.
+@@ -260,7 +292,12 @@ private:
+             Later();
+             return false;
+         }
+-        if (m.type == "hello") { greeted_ = true; retry_ = RetryMin; return true; }
++        if (m.type == "hello") {
++            greeted_ = true;
++            retry_ = RetryMin;
++            calls_ = offerCalls_ && m.Get("calls") == imsd::link::CallsLevel;
++            return true;
++        }
+         if (!greeted_) { Fail("a message before the hello"); return false; }
+         if (m.type == "session") {
+             std::string why;
+@@ -273,7 +310,8 @@ private:
+             if (generation_ && !over_) over_ = Over{"another generation began", false, 0};
+             return true;
+         }
+-        const bool known = m.type == "net" || m.type == "aka-result" || m.type == "stop";
++        const bool command = calls_ && (m.type == "dial" || m.type == "accept" || m.type == "hangup");
++        const bool known = command || m.type == "net" || m.type == "aka-result" || m.type == "stop";
+         if (!known) { Fail("a message of an unknown type"); return false; }
+         // a stop can overtake the start of the generation it ends
+         if (next_ && m.generation == next_->generation) {
+@@ -282,7 +320,10 @@ private:
+             return true;
+         }
+         if (!generation_ || m.generation != generation_) return true;   // another generation's: dropped
+-        if (m.type == "net") {
++        if (command) {
++            if (!imsd::media::ValidCall(m.Get("call")) || (m.type == "dial" && m.Get("number").empty())) { Fail("a command for a call with a wrong value"); return false; }
++            commands_.push_back(m);
++        } else if (m.type == "net") {
+             auto net = imsd::link::ParseNet(m);
+             if (!net) { Fail("a net message with a wrong value"); return false; }
+             net_ = *net;
+@@ -315,6 +356,179 @@ private:
+     std::optional<Over> over_;
+     std::optional<imsd::link::AkaReply> aka_;
+     std::optional<imsd::link::Status> sent_;
++    bool offerCalls_ = false, calls_ = false, ready_ = false;
++    std::deque<imsd::link::Message> commands_;
++};
++
++// The owner of the media path listens on <directory>/sim<slot>. The directory
++// says who that is: its owner, and nobody else may write there. Where there is
++// no such directory nothing is tried and nothing is watched; Look asks again.
++class MediaLink {
++public:
++    MediaLink(int slot, std::string directory, void (*log)(std::string_view))
++        : slot_(slot), directory_(std::move(directory)), path_(std::format("{}/sim{}", directory_, slot)), log_(log) {}
++    ~MediaLink() { Close(false); if (watch_ >= 0) close(watch_); }
++    MediaLink(const MediaLink&) = delete;
++    MediaLink& operator=(const MediaLink&) = delete;
++
++    // A generation of the modem's channel; what the owner had of the one
++    // before is over with it.
++    void Begin(std::int64_t generation, std::string dev, std::string address) {
++        generation_ = generation;
++        dev_ = std::move(dev);
++        address_ = std::move(address);
++        registered_ = false;
++        codecs_.clear();
++        events_.clear();
++        SendSession();
++        Look();
++    }
++    void End() {
++        if (generation_) Send(Message("close"));
++        generation_ = 0;
++        codecs_.clear();
++        events_.clear();
++    }
++    void Registered(bool on) {
++        if (registered_ == on) return;
++        registered_ = on;
++        Send(Message("registered").Add("state", on ? "yes" : "no"));
++        if (on) Look();
++    }
++
++    // Calls can be carried, with these codecs in the owner's order.
++    bool Ready() const { return fd_ >= 0 && generation_ && !codecs_.empty(); }
++    const std::vector<std::string>& Codecs() const { return codecs_; }
++
++    // False: the owner is gone.
++    bool Tell(imsd::link::Message m) { return Send(m); }
++    imsd::link::Message Message(std::string_view type) const { return {std::string(type), slot_, generation_, {}}; }
++
++    // Reads what has come, and takes a connection that is due.
++    void Poll() {
++        if (watch_ >= 0) {
++            alignas(inotify_event) char buf[4096];
++            while (read(watch_, buf, sizeof buf) > 0) retryAt_ = 0;
++        }
++        if (fd_ < 0 && generation_ && watch_ >= 0 && retryAt_ >= 0 && Now() >= retryAt_) Connect();
++        while (Read()) {}
++    }
++    // An event without a call: the owner is gone, and every call's media.
++    std::optional<imsd::media::Event> NextEvent() {
++        if (events_.empty()) return std::nullopt;
++        auto e = std::move(events_.front());
++        events_.pop_front();
++        return e;
++    }
++    void Descriptors(std::vector<pollfd>& to) const {
++        if (fd_ >= 0) to.push_back({fd_, POLLIN, 0});
++        if (watch_ >= 0) to.push_back({watch_, POLLIN, 0});
++    }
++    // Seconds until another attempt is due; negative: none is planned.
++    double RetryIn() const { return fd_ >= 0 || !generation_ || watch_ < 0 || retryAt_ <= 0 ? -1 : std::max(0.0, retryAt_ - Now()); }
++
++    void Look() {
++        if (fd_ >= 0) return;
++        if (watch_ < 0) {
++            watch_ = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
++            if (inotify_add_watch(watch_, directory_.c_str(), IN_CREATE | IN_MOVED_TO | IN_ONLYDIR) < 0) { close(watch_); watch_ = -1; return; }
++        }
++        Connect();
++    }
++
++private:
++    static constexpr double RetryMin = 5, RetryMax = 300;
++    static double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
++
++    void Connect() {
++        retryAt_ = -1;   // until a new socket appears
++        struct stat st{};
++        if (stat(directory_.c_str(), &st) != 0 || (st.st_mode & 022)) { log_("the media path's directory is not there or open to others: not used"); return; }
++        sockaddr_un a{};
++        a.sun_family = AF_UNIX;
++        if (path_.size() >= sizeof a.sun_path) return;
++        memcpy(a.sun_path, path_.c_str(), path_.size());
++        const int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++        if (fd < 0) { Later(); return; }
++        if (connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
++            if (errno == EAGAIN) Later();
++            close(fd);
++            return;
++        }
++        ucred who{};
++        socklen_t n = sizeof who;
++        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &n) != 0 || who.uid != st.st_uid) {
++            log_("the media path is offered by another account than its directory's: not used");
++            close(fd);
++            return;
++        }
++        fd_ = fd;
++        greeted_ = false;
++        Send(imsd::link::Message{"hello", slot_, 0, {}});
++        SendSession();
++    }
++    void Later() { retryAt_ = Now() + retry_; retry_ = std::min(retry_ * 2, RetryMax); }
++    void SendSession() {
++        if (!generation_ || fd_ < 0) return;
++        Send(Message("session").Add("dev", dev_).Add("address", address_));
++        if (registered_) Send(Message("registered").Add("state", "yes"));
++    }
++    void Close(bool again) {
++        if (fd_ < 0) return;
++        close(fd_);
++        fd_ = -1;
++        codecs_.clear();
++        events_.push_back({imsd::media::Event::Kind::Lost, ""});
++        if (again) Later();
++    }
++    void Fail(std::string_view why) { log_(std::format("the media path: {}; closed", why)); Close(true); }
++    bool Send(const imsd::link::Message& m) {
++        if (fd_ < 0) return false;
++        const std::string text = imsd::link::Format(m, imsd::media::Magic);
++        if (send(fd_, text.data(), text.size(), MSG_NOSIGNAL) >= 0) return true;
++        Fail(strerror(errno));
++        return false;
++    }
++    bool Read() {
++        if (fd_ < 0) return false;
++        std::string text(imsd::link::MaxMessage + 1, '\0');
++        const ssize_t n = recv(fd_, text.data(), text.size(), 0);
++        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return false;
++        if (n <= 0) { log_("the media path is gone"); Close(true); return false; }
++        text.resize(static_cast<std::size_t>(n));
++        imsd::link::ParseError error;
++        const auto m = imsd::link::Parse(text, error, imsd::media::Magic);
++        if (!m || m->slot != slot_) {
++            // another version stays another version until a new socket appears
++            log_(error == imsd::link::ParseError::OtherVersion ? "the media path speaks another version: no calls over IMS" : "the media path: a message that cannot be read; closed");
++            Close(error != imsd::link::ParseError::OtherVersion);
++            return false;
++        }
++        if (m->type == "refuse") { log_("the media path refuses the channel"); Close(true); return false; }
++        if (m->type == "hello") { greeted_ = true; retry_ = RetryMin; return true; }
++        if (!greeted_) { Fail("a message before the hello"); return false; }
++        if (m->type == "ready") {
++            const auto codecs = imsd::media::ParseReady(*m);
++            if (!codecs) { Fail("a ready with a wrong value"); return false; }
++            if (m->generation == generation_ && generation_) codecs_ = *codecs;
++            return true;
++        }
++        const auto e = imsd::media::ParseEvent(*m);
++        if (!e) { Fail("a message of an unknown type or without a call"); return false; }
++        if (m->generation == generation_ && generation_) events_.push_back(*e);
++        return true;
++    }
++
++    const int slot_;
++    const std::string directory_, path_;
++    void (*log_)(std::string_view);
++    int fd_ = -1, watch_ = -1;
++    bool greeted_ = false, registered_ = false;
++    double retryAt_ = 0, retry_ = RetryMin;   // retryAt_ negative: only a new socket brings another attempt
++    std::int64_t generation_ = 0;
++    std::string dev_, address_;
++    std::vector<std::string> codecs_;
++    std::deque<imsd::media::Event> events_;
+ };
+ 
+ }  // namespace imsd::host
+diff --git a/project.cpp b/project.cpp
+index 9e55a1d..0631c74 100644
+--- a/project.cpp
++++ b/project.cpp
+@@ -174,6 +174,7 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
+             "interfaces/Imsd-Engine",
+             "interfaces/Imsd-Guard",
+             "interfaces/Imsd-Link",
++            "interfaces/Imsd-Media",
+         };
+         std::array<fs::path, 0> impls = {};
+         Core->GetInterfacesAndImplementations(ifaces, impls);
+@@ -225,6 +226,7 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
+     cfg.AddTest("Sms").Dependencies({ Core.get() });
+     cfg.AddTest("Guard").Dependencies({ Core.get() });
+     cfg.AddTest("Link").Dependencies({ Core.get() });
++    cfg.AddTest("Media").Dependencies({ Core.get() });
+ 
+     return cfg;
+ }
+diff --git a/tests/Link/main.cpp b/tests/Link/main.cpp
+index 60ec070..d30b94f 100644
+--- a/tests/Link/main.cpp
++++ b/tests/Link/main.cpp
+@@ -93,6 +93,15 @@ int main() {
+     Check(stop("reason=disabled\nnetwork=yes\nlimit=3000\n").value_or(Stop{}).network, "stop");
+     Check(!stop("reason=disabled\nnetwork=yes\n") && !stop("reason=x\nnetwork=yes\nlimit=99999\n") && !stop("network=no\nlimit=0\n") && !stop("reason=x\nnetwork=1\nlimit=0\n"), "no stop");
+ 
++    // calls
++    {
++        Check(Format(CallMessage(1, 5, {"n1", "incoming", "+49 30 (555) 0-100"})) == "imsd-modem 1 call 1 5\ncall=n1\nstate=incoming\nleg=no\nnumber=+49305550100\n", "an incoming call");
++        Check(Format(CallMessage(1, 5, {"n1", "incoming", "anonymous", "", true})) == "imsd-modem 1 call 1 5\ncall=n1\nstate=incoming\nleg=yes\n", "a withheld number");
++        Check(Format(CallMessage(1, 5, {"m2", "ended", "", "refused", false, true})) == "imsd-modem 1 call 1 5\ncall=m2\nstate=ended\nreason=refused\nretry=cs\n", "an end with another way");
++        Check(CallMessage(1, 5, {"m2", "ended", "", "local-hangup"}).Get("retry") == "no" && !CallMessage(1, 5, {"m2", "active"}).Find("reason"), "no other way");
++        Check(PlainNumber("+") == "" && PlainNumber("1+2") == "" && PlainNumber(std::string(41, '1')) == "" && PlainNumber("030555") == "030555", "plain numbers");
++    }
++
+     // synchronisation failure: RFC 3310 3.4, the digest of an empty password
+     {
+         const auto id = imsd::aka::MakeIdentity("001010000000001", "001", "01");
+diff --git a/tests/Media/main.cpp b/tests/Media/main.cpp
+new file mode 100644
+index 0000000..167f9c1
+--- /dev/null
++++ b/tests/Media/main.cpp
+@@ -0,0 +1,75 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++/*
++The messages of the channel to the owner of the media path, and what of a
++description a modem's codec takes. All data are made up.
++*/
++
++import std;
++import Imsd;
++
++namespace {
++int Failures = 0;
++void Check(bool ok, std::string_view what) {
++    if (ok) return;
++    Failures++;
++    std::println("FAIL {}", what);
++}
++using namespace imsd::media;
++using imsd::link::Message;
++
++std::string Offer(std::string_view media) {
++    return std::format("v=0\r\no=- 1 1 IN IP6 2001:db8::9\r\ns=-\r\nc=IN IP6 2001:db8::9\r\nb=AS:99\r\nt=0 0\r\n{}", media);
++}
++}
++
++int main() {
++    using K = Event::Kind;
++    using V = std::vector<std::string>;
++    auto message = [](std::string_view type, std::string_view key = "", std::string_view value = "") {
++        Message m{std::string(type), 1, 7, {}};
++        if (!key.empty()) m.Add(key, value);
++        return m;
++    };
++    Check(ParseEvent(message("bound", "call", "n1")) == Event{K::Bound, "n1"} && ParseEvent(message("lost", "call", "m12")) == Event{K::Lost, "m12"}, "events");
++    Check(!ParseEvent(message("bound")) && !ParseEvent(message("bound", "call", "")) && !ParseEvent(message("bound", "call", "A1")) && !ParseEvent(message("bound", "call", std::string(17, 'a'))) &&
++          !ParseEvent(message("other", "call", "n1")), "no events");
++    auto ready = [&](std::string_view codecs) { auto m = message("ready", "state", "yes"); m.Add("codecs", codecs); return ParseReady(m); };
++    Check(ready("AMR-WB,AMR") == V{"AMR-WB", "AMR"} && ready("AMR") == V{"AMR"}, "ready");
++    Check(ready("EVS,PCMA") == V{} && ParseReady(message("ready", "state", "yes")) == V{} && ParseReady(message("ready", "state", "no")) == V{}, "ready without a codec for calls is not ready");
++    Check(!ParseReady(message("ready")) && !ParseReady(message("ready", "state", "maybe")), "no ready");
++
++    // what the modem is told of a description
++    {
++        const std::string sdp = Offer("m=audio 6004 RTP/AVP 104 105\r\nb=AS:41\r\nb=RS:0\r\nb=RR:2000\r\na=rtcp:7005 IN IP6 2001:db8::9\r\na=rtpmap:104 AMR-WB/16000\r\n"
++                                      "a=fmtp:104 octet-align=1; mode-set=2,0,1; mode-change-period=2\r\na=rtpmap:105 telephone-event/16000\r\na=ptime:40\r\na=maxptime:400\r\na=sendonly\r\n"
++                                      "m=video 9 RTP/AVP 96\r\na=ptime:7\r\n");
++        const auto a = imsd::sdp::ParseAnswer(sdp, V{"AMR-WB", "AMR"}, true);
++        Leg leg{a.ip, a.codec, a.port, a.payloadType, a.octetAlign, a.dtmfPt, imsd::sdp::ParseDetails(sdp, a.payloadType)};
++        Check(imsd::sdp::FitsModem(leg.codec, leg.details), "fits");
++        Check(imsd::link::Format(MediaMessage(1, 7, "n1", "2001:db8::1", 50004, leg), Magic) ==
++              "imsd-media 1 media 1 7\ncall=n1\nlocal=2001:db8::1\nport=50004\nremote=2001:db8::9\nrport=6004\nrrtcp=7005\ncodec=AMR-WB\npt=104\nrate=16000\noctet-align=1\n"
++              "ptime=40\nmaxptime=240\ndirection=recvonly\ndtmf=105\nmode-set=0,1,2\nperiod=2\nas=41\nrs=0\nrr=2000\n", "a media message");
++    }
++    {
++        const std::string sdp = Offer("a=inactive\r\nm=audio 6004 RTP/AVP 97\r\na=rtpmap:97 AMR/8000/1\r\n");
++        const auto d = imsd::sdp::ParseDetails(sdp, 97);
++        Check(d.rtcpPort == 6005 && d.direction == "inactive" && d.ptime == 20 && d.maxptime == 240 && d.as == 99 && d.rs == -1 && d.modeSet.empty() && d.modeChangePeriod == 1, "defaults, and what stands for the session");
++    }
++    for (auto [fmtp, plain] : std::initializer_list<std::pair<std::string_view, bool>>{{"octet-align=1", true}, {"octet-align=1;crc=0", true}, {"octet-align=1;crc=1", false}, {"octet-align=1; robust-sorting=1", false},
++                                                                                       {"octet-align=1;interleaving=30", false}, {"max-red=0", true}})
++        Check(imsd::sdp::PlainAmr(Offer(std::format("m=audio 6004 RTP/AVP 97\r\na=rtpmap:97 AMR-WB/16000\r\na=fmtp:97 {}\r\n", fmtp)), 97) == plain, std::format("plain: {}", fmtp));
++    Check(!imsd::sdp::PlainAmr(Offer("m=audio 6004 RTP/AVP 97\r\na=rtpmap:97 AMR-WB/16000/2\r\n"), 97) && !imsd::sdp::PlainAmr(Offer("m=audio 6004 RTP/AVP 8\r\na=rtpmap:8 PCMA/8000\r\n"), 8), "two channels, another codec");
++    {
++        // the second format is the one the modem takes
++        const std::string sdp = Offer("m=audio 6004 RTP/AVP 97 98\r\na=rtpmap:97 AMR-WB/16000\r\na=fmtp:97 octet-align=1;crc=1\r\na=rtpmap:98 AMR-WB/16000\r\na=fmtp:98 octet-align=0\r\n");
++        Check(imsd::sdp::ParseAnswer(sdp, {}, true).payloadType == 98 && imsd::sdp::ParseAnswer(sdp).payloadType == 97, "the plain format");
++    }
++    using D = imsd::sdp::Details;
++    Check(!imsd::sdp::FitsModem("PCMA", D{.rtcpPort = 5}) && !imsd::sdp::FitsModem("AMR", D{.rtcpPort = 5, .ptime = 30}) && !imsd::sdp::FitsModem("AMR", D{.rtcpPort = 5, .modeSet = {8}}) &&
++          imsd::sdp::FitsModem("AMR-WB", D{.rtcpPort = 5, .modeSet = {8}}) && !imsd::sdp::FitsModem("AMR", D{}), "what does not fit");
++    Check(imsd::sdp::WithDirection("a=x\r\na=sendrecv\r\n", "recvonly") == "a=x\r\na=recvonly\r\n" && imsd::sdp::AnswerDirection("recvonly") == "sendonly", "directions");
++
++    std::println("{}", Failures ? std::format("{} failed", Failures) : "Media: passed");
++    return Failures ? 1 : 0;
++}

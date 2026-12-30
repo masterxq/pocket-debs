@@ -14,7 +14,7 @@ LINK = $(COMPILE) $(MODULES) $(LDFLAGS) -fuse-ld=lld -static-libstdc++
 GIO_CFLAGS := $(filter -I% -D%,$(shell pkg-config --cflags gio-2.0))
 GIO_LIBS := $(shell pkg-config --libs gio-2.0)
 
-PARTS := Util Aka Ipsec Qmi Sip Sdp Sms Messages Engine Guard Link
+PARTS := Util Aka Ipsec Qmi Sip Sdp Sms Messages Engine Guard Link Media
 TESTS := $(PARTS)
 CORE := $(PARTS:%=Imsd-%.o) Imsd.o
 
@@ -29,6 +29,7 @@ I%.pcm: $(SRC)/interfaces/I%.cppm std.pcm
 # The units a module imports have to be there before it.
 Imsd-Aka.pcm Imsd-Ipsec.pcm Imsd-Qmi.pcm: Imsd-Util.pcm
 Imsd-Link.pcm: Imsd-Util.pcm Imsd-Aka.pcm
+Imsd-Media.pcm: Imsd-Util.pcm Imsd-Sdp.pcm Imsd-Link.pcm
 Imsd-Messages.pcm: Imsd-Util.pcm Imsd-Aka.pcm Imsd-Ipsec.pcm Imsd-Sip.pcm
 Imsd-Engine.pcm: Imsd-Util.pcm Imsd-Sip.pcm Imsd-Sdp.pcm Imsd-Sms.pcm Imsd-Messages.pcm
 Imsd.pcm: $(PARTS:%=Imsd-%.pcm)
