@@ -1,0 +1,711 @@
+From: pocket-debs
+Date: Wed, 30 Dec 2026 06:58:11 +0100
+Subject: [PATCH] ipa: vfe170: Compress a frame by what its own exposure lacks
+Description:
+ The parameters of the ISP take effect two frames after the statistics, the
+ exposure of the sensor four or five. The compression was only held back by one
+ frame, so while the exposure changed an image was raised by the value for another
+ one and got up to 23 % too bright or too dark. The regulation also had to guess
+ from the exposure and the compression which set of exposures a frame had, which
+ is not always clear.
+ .
+ Number the sets of exposures and let DelayedControls keep the numbers. The
+ pipeline handler tells the one of the frame with the statistics and the one of
+ the frame the next parameters are for.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-30
+---
+diff --git a/include/libcamera/internal/delayed_controls.h b/include/libcamera/internal/delayed_controls.h
+index 692b8ed..cdc9996 100644
+--- a/include/libcamera/internal/delayed_controls.h
++++ b/include/libcamera/internal/delayed_controls.h
+@@ -8,6 +8,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <optional>
+ #include <stdint.h>
+ #include <unordered_map>
+ 
+@@ -30,10 +31,11 @@ public:
+ 	DelayedControls(V4L2Device *device,
+ 			const std::unordered_map<uint32_t, ControlParams> &controlParams);
+ 
+-	void reset();
++	void reset(uint32_t cookie = 0);
+ 
+-	bool push(const ControlList &controls);
++	bool push(const ControlList &controls, std::optional<uint32_t> cookie = std::nullopt);
+ 	ControlList get(uint32_t sequence);
++	uint32_t cookie(uint32_t sequence) const;
+ 
+ 	void applyControls(uint32_t sequence);
+ 
+@@ -70,6 +72,8 @@ private:
+ 		}
+ 	};
+ 
++	unsigned int index(uint32_t sequence) const;
++
+ 	V4L2Device *device_;
+ 	/* \todo Evaluate if we should index on ControlId * or unsigned int */
+ 	std::unordered_map<const ControlId *, ControlParams> controlParams_;
+@@ -79,6 +83,7 @@ private:
+ 	uint32_t writeCount_;
+ 	/* \todo Evaluate if we should index on ControlId * or unsigned int */
+ 	std::unordered_map<const ControlId *, ControlRingBuffer> values_;
++	std::array<uint32_t, listSize> cookies_{};
+ };
+ 
+ } /* namespace libcamera */
+diff --git a/include/libcamera/ipa/vfe170.mojom b/include/libcamera/ipa/vfe170.mojom
+index ca40bf4..f524f25 100644
+--- a/include/libcamera/ipa/vfe170.mojom
++++ b/include/libcamera/ipa/vfe170.mojom
+@@ -76,6 +76,7 @@ struct IPAConfigInfo {
+ struct StartResult {
+ 	int32 ret;
+ 	libcamera.ControlList sensorControls;
++	uint32 sensorSettings;
+ 	libcamera.ControlList lensControls;
+ 	/* Size of the parameters for the first frame */
+ 	uint32 paramsBytes;
+@@ -122,9 +123,14 @@ interface IPAVfe170Interface {
+ 	[async] queueRequest(libcamera.ControlList controls);
+ 	[async] computeParams(uint32 bufferId);
+ 	[async] paramsApplied(uint32 bufferId, uint32 sequence);
+-	/* phaseBufferId: phase differences of the sensor or the raw image, 0 for none */
++	/*
++	 * phaseBufferId: phase differences of the sensor or the raw image, 0 for none
++	 * sensorSettings, nextSettings: what setSensorControls() gave for this frame
++	 * and for the one the next parameters are for
++	 */
+ 	[async] processStats(uint32 sequence, uint32 bufferId, uint32 phaseBufferId,
+-			     libcamera.ControlList sensorControls, FlashLight light);
++			     libcamera.ControlList sensorControls, uint32 sensorSettings,
++			     uint32 nextSettings, FlashLight light);
+ 	/*
+ 	 * The parameters of the IPE for a frame of the ISP. motionBufferId: vectors
+ 	 * from the image before to this one, 0 when they are not known
+@@ -157,7 +163,8 @@ interface IPAVfe170Interface {
+ };
+ 
+ interface IPAVfe170EventInterface {
+-	setSensorControls(libcamera.ControlList sensorControls);
++	/* sensorSettings: identifies the exposure for processStats() */
++	setSensorControls(libcamera.ControlList sensorControls, uint32 sensorSettings);
+ 	setLensControls(libcamera.ControlList lensControls);
+ 	/*
+ 	 * milliamps: for each LED. frameMilliamps: with the light for metering, what
+diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
+index 7a833d4..597f66e 100644
+--- a/src/ipa/vfe170/algorithms/agc.cpp
++++ b/src/ipa/vfe170/algorithms/agc.cpp
+@@ -304,6 +304,9 @@ void Agc::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t fram
+ 
+ 	if (update)
+ 		apply(context);
++	/* The first frame of a session has got the exposure set now */
++	if (first_)
++		selectCompression(context, context.activeState.agc.settings);
+ 
+ 	if (!flash_)
+ 		return;
+@@ -564,7 +567,8 @@ void Agc::apply(IPAContext &context)
+ 	state.exposureTime = time;
+ 	state.analogueGain = analogue;
+ 	state.digitalGain = digitalCode / 256.0;
+-	settings_.push_back({ regulator_.current(), model_.index(analogue * state.digitalGain, time) });
++	settings_.push_back({ ++state.settings, regulator_.current(),
++			      model_.index(analogue * state.digitalGain, time) });
+ 	if (settings_.size() > kSettings)
+ 		settings_.pop_front();
+ 
+@@ -576,9 +580,36 @@ void Agc::apply(IPAContext &context)
+ 	};
+ }
+ 
++const Agc::Setting *Agc::setting(uint32_t id) const
++{
++	const auto it = std::find_if(settings_.begin(), settings_.end(),
++				     [&](const Setting &s) { return s.id == id; });
++	return it != settings_.end() ? &*it : nullptr;
++}
++
++/*
++ * The sensor takes more frames to follow than the ISP. The image is raised by
++ * what the exposure of the same frame lacks.
++ */
++void Agc::selectCompression(IPAContext &context, uint32_t settings) const
++{
++	auto &state = context.activeState.agc;
++	const Setting *set = setting(settings);
++	if (!set)
++		return;
++
++	state.compression = ExposureModel::ratio(set->exposures.normal - set->exposures.sensor);
++	state.darkGain = ExposureModel::ratio(set->exposures.shadows - set->exposures.normal);
++}
++
+ /* The exposures the frame measured was taken with */
+-ExposureModel::Exposures Agc::taken(double measured, double compression) const
++ExposureModel::Exposures Agc::taken(uint32_t settings, double measured, double compression) const
+ {
++	const Setting *set = setting(settings);
++	if (set && std::abs(set->applied - measured) < kSame)
++		return set->exposures;
++
++	/* The sensor has got values of another session, look for the most similar ones */
+ 	const double raise = ExposureModel::steps(compression);
+ 
+ 	const Setting *found = nullptr;
+@@ -595,8 +626,9 @@ ExposureModel::Exposures Agc::taken(double measured, double compression) const
+ 		     : ExposureModel::Exposures{ measured, measured + raise, measured + raise };
+ }
+ 
+-void Agc::regulate(IPAContext &context, const ExposureModel::Exposures &target, double measured,
+-		   double compression, const ExposureModel::Measurement &measurement)
++void Agc::regulate(IPAContext &context, const ExposureModel::Exposures &target,
++		   const ExposureModel::Exposures &measured,
++		   const ExposureModel::Measurement &measurement)
+ {
+ 	auto &state = context.activeState.agc;
+ 	const ExposureModel::Exposures last = regulator_.current();
+@@ -607,7 +639,7 @@ void Agc::regulate(IPAContext &context, const ExposureModel::Exposures &target,
+ 
+ 	const ExposureRegulator::Input input{
+ 		.target = target,
+-		.measured = taken(measured, compression),
++		.measured = measured,
+ 		.dark = measurement.dark,
+ 		.bright = measurement.bright,
+ 		.limits = range,
+@@ -634,16 +666,12 @@ void Agc::regulate(IPAContext &context, const ExposureModel::Exposures &target,
+ /* Set exposures the regulation did not find, they may be of another session */
+ void Agc::setExposures(IPAContext &context, ExposureModel::Exposures exposures)
+ {
+-	auto &state = context.activeState.agc;
+-
+ 	if (!compress_)
+ 		exposures.sensor = exposures.shadows = exposures.normal;
+ 	regulator_.reset(exposures, ExposureRegulator::Start::Running);
+ 	if (autoTime_ && autoGain_)
+ 		compression_ = { ExposureModel::ratio(exposures.normal - exposures.sensor),
+ 				 ExposureModel::ratio(exposures.shadows - exposures.normal) };
+-	state.compression = compression_[0];
+-	state.darkGain = compression_[1];
+ 	apply(context);
+ }
+ 
+@@ -755,6 +783,7 @@ void Agc::record(const IPAContext &context, Decisions *decisions) const
+ 	   .add("ratios", std::array{ target_.ratios.sensor, target_.ratios.shadows, target_.ratios.normal })
+ 	   .add("colourFactor", target_.factor).add("histogramLimits", limits_)
+ 	   .add("exposures", std::array{ set.sensor, set.shadows, set.normal })
++	   .add("settings", agc.settings)
+ 	   .add("exposureTime", agc.exposureTime).add("analogueGain", agc.analogueGain)
+ 	   .add("digitalGain", agc.digitalGain).add("compression", agc.compression)
+ 	   .add("darkGain", agc.darkGain).add("converged", agc.converged);
+@@ -777,6 +806,9 @@ void Agc::stop(IPAContext &context)
+ 		endFlash(context);
+ 	else
+ 		context.activeState.flash.active = false;
++
++	/* The next session starts with the exposure set last */
++	selectCompression(context, context.activeState.agc.settings);
+ }
+ 
+ /*
+@@ -825,7 +857,8 @@ bool Agc::measureFlash(IPAContext &context, const IPAFrameContext &frameContext,
+ 					     frameContext.compression),
+ 				.dark = measurement.dark,
+ 				.bright = measurement.bright,
+-				.exposures = taken(measured, frameContext.compression),
++				.exposures = taken(frameContext.sensor.settings, measured,
++						   frameContext.compression),
+ 				.focusing = af.waiting || af.scanning,
+ 				.share = flash.share,
+ 			},
+@@ -920,12 +953,10 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 		if (!automatic || !compress_)
+ 			wanted.sensor = wanted.shadows = wanted.normal;
+ 
+-		/* The new exposure shows up a frame later than new parameters */
+-		state.compression = compression_[0];
+-		state.darkGain = compression_[1];
+-
++		const ExposureModel::Exposures shown =
++			taken(sensor.settings, measured, frameContext.compression);
+ 		if (autoTime_ || autoGain_)
+-			regulate(context, wanted, measured, frameContext.compression, *measurement);
++			regulate(context, wanted, shown, *measurement);
+ 
+ 		const ExposureModel::Exposures &set = regulator_.current();
+ 		if (automatic)
+@@ -942,7 +973,6 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 			<< (state.converged ? ", converged" : "");
+ 
+ 		if (flash_) {
+-			const ExposureModel::Exposures shown = taken(measured, frameContext.compression);
+ 			flashRequired_ = flash_->required(state.index, flashRequired_);
+ 			regulated_ = {
+ 				.reference = {
+@@ -965,6 +995,8 @@ void Agc::process(IPAContext &context, const uint32_t frame, IPAFrameContext &fr
+ 		}
+ 	}
+ 
++	selectCompression(context, sensor.nextSettings);
++
+ 	if (flash_) {
+ 		const bool sequence = startMetering_ || flashSequence_.lightOn();
+ 		metadata.set(controls::draft::FlashMode, flashFrame ? controls::draft::FlashModeFlash
+diff --git a/src/ipa/vfe170/algorithms/agc.h b/src/ipa/vfe170/algorithms/agc.h
+index d5439e8..b9f507a 100644
+--- a/src/ipa/vfe170/algorithms/agc.h
++++ b/src/ipa/vfe170/algorithms/agc.h
+@@ -46,9 +46,10 @@ private:
+ 	double luma(const ExposureModel::Measurement &measurement, double sceneIndex,
+ 		    double compression) const;
+ 	void regulate(IPAContext &context, const ExposureModel::Exposures &target,
+-		      double measured, double compression,
++		      const ExposureModel::Exposures &measured,
+ 		      const ExposureModel::Measurement &measurement);
+-	ExposureModel::Exposures taken(double measured, double compression) const;
++	void selectCompression(IPAContext &context, uint32_t settings) const;
++	ExposureModel::Exposures taken(uint32_t settings, double measured, double compression) const;
+ 	bool measureFlash(IPAContext &context, const IPAFrameContext &frameContext,
+ 			  const ExposureModel::Measurement &measurement, double measured);
+ 	void concludeMetering(IPAContext &context);
+@@ -92,10 +93,12 @@ private:
+ 
+ 	/* The exposures set last and the index the sensor made of them */
+ 	struct Setting {
++		uint32_t id;
+ 		ExposureModel::Exposures exposures;
+ 		double applied;
+ 	};
+ 	std::deque<Setting> settings_;
++	const Setting *setting(uint32_t id) const;
+ 	bool first_ = true;
+ 
+ 	/* The level and the target of the last frame */
+@@ -105,7 +108,7 @@ private:
+ 	/* The last ratios of the histogram, and the exposure value they belong to */
+ 	std::optional<std::pair<ExposureModel::Ratios, double>> ratios_;
+ 	double lastExposureValue_ = 0.0;
+-	/* Compression and gain for the dark pixels for the next frame */
++	/* Compression and gain for the dark pixels of the exposure set last */
+ 	std::array<double, 2> compression_{ 1.0, 1.0 };
+ 	/* The one of the last session with a compression */
+ 	std::array<double, 2> lastCompression_{ 1.0, 1.0 };
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index 7f62f1c..637604e 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -108,7 +108,12 @@ struct IPAActiveState {
+ 		 * needs, which grows as the scene gets darker
+ 		 */
+ 		double index;
+-		/* Gain of the dynamic range compression, 1 without any */
++		/* Identifies the exposure set last */
++		uint32_t settings = 0;
++		/*
++		 * Gain of the dynamic range compression for the exposure of the
++		 * frame the next parameters are for, 1 without any
++		 */
+ 		double compression = 1.0;
+ 		/* Further gain for the dark pixels */
+ 		double darkGain = 1.0;
+@@ -171,6 +176,9 @@ struct SensorState {
+ 	utils::Duration frameDuration;
+ 	/* Where the sensor compares the phase, null when it does not tell */
+ 	Rectangle phaseArea;
++	/* The exposure this is, see agc.settings, and the one of the next parameters */
++	uint32_t settings = 0;
++	uint32_t nextSettings = 0;
+ };
+ 
+ /* The parameters a frame was processed with */
+diff --git a/src/ipa/vfe170/vfe170.cpp b/src/ipa/vfe170/vfe170.cpp
+index 0b8c795..95951fd 100644
+--- a/src/ipa/vfe170/vfe170.cpp
++++ b/src/ipa/vfe170/vfe170.cpp
+@@ -70,7 +70,8 @@ public:
+ 	void computeParams(uint32_t bufferId) override;
+ 	void paramsApplied(uint32_t bufferId, uint32_t sequence) override;
+ 	void processStats(uint32_t sequence, uint32_t bufferId, uint32_t phaseBufferId,
+-			  const ControlList &sensorControls, FlashLight light) override;
++			  const ControlList &sensorControls, uint32_t sensorSettings,
++			  uint32_t nextSettings, FlashLight light) override;
+ 	void computeIpeParams(uint32_t sequence, uint32_t bufferId, uint32_t motionBufferId,
+ 			      const ControlList &sensorControls) override;
+ 	void planStill(uint32_t still) override;
+@@ -388,7 +389,7 @@ ControlList IPAVfe170::takeLensControls()
+ void IPAVfe170::sendOutputs()
+ {
+ 	if (context_.outputs.sensor || context_.outputs.phaseArea)
+-		setSensorControls.emit(takeSensorControls());
++		setSensorControls.emit(takeSensorControls(), context_.activeState.agc.settings);
+ 	if (context_.outputs.lens)
+ 		setLensControls.emit(takeLensControls());
+ 	if (context_.outputs.flash) {
+@@ -425,6 +426,7 @@ void IPAVfe170::start(const ControlList &controls, uint32_t paramsBufferId,
+ 	/* It works out the area for the phase, too */
+ 	result->paramsBytes = fillParams(paramsBufferId);
+ 	result->sensorControls = takeSensorControls();
++	result->sensorSettings = context_.activeState.agc.settings;
+ 	result->lensControls = takeLensControls();
+ }
+ 
+@@ -549,7 +551,8 @@ IPAFrameContext IPAVfe170::frameContext(uint32_t sequence, const ControlList &se
+ }
+ 
+ void IPAVfe170::processStats(uint32_t sequence, uint32_t bufferId, uint32_t phaseBufferId,
+-			     const ControlList &sensorControls, FlashLight light)
++			     const ControlList &sensorControls, uint32_t sensorSettings,
++			     uint32_t nextSettings, FlashLight light)
+ {
+ 	sequence_ = sequence;
+ 
+@@ -560,6 +563,8 @@ void IPAVfe170::processStats(uint32_t sequence, uint32_t bufferId, uint32_t phas
+ 	if (next != applied_.begin())
+ 		applied_.erase(applied_.begin(), std::prev(next));
+ 	frameContext.light = light;
++	frameContext.sensor.settings = sensorSettings;
++	frameContext.sensor.nextSettings = nextSettings;
+ 
+ 	const auto phase = buffers_.find(phaseBufferId);
+ 	context_.phase.reset();
+@@ -640,7 +645,8 @@ Decisions IPAVfe170::applied(const IPAFrameContext &frameContext)
+ 		.add("gainSceneBeforeLocal", scene(frameContext.gainScene(true)))
+ 		.add("exposureTime", sensor.exposureTime).add("analogueGain", sensor.analogueGain)
+ 		.add("digitalGain", sensor.digitalGain).add("frameDuration", sensor.frameDuration)
+-		.add("phaseArea", sensor.phaseArea).add("light", frameContext.light)
++		.add("phaseArea", sensor.phaseArea).add("settings", sensor.settings)
++		.add("nextSettings", sensor.nextSettings).add("light", frameContext.light)
+ 		.add("gains", frameContext.gains).add("kelvin", frameContext.kelvin)
+ 		.add("compression", frameContext.compression).add("darkGain", frameContext.darkGain)
+ 		.add("ccm", frameContext.ccm)
+diff --git a/src/libcamera/delayed_controls.cpp b/src/libcamera/delayed_controls.cpp
+index efd7f72..f9ce694 100644
+--- a/src/libcamera/delayed_controls.cpp
++++ b/src/libcamera/delayed_controls.cpp
+@@ -109,14 +109,16 @@ DelayedControls::DelayedControls(V4L2Device *device,
+ 
+ /**
+  * \brief Reset state machine
++ * \param[in] cookie Identifier of the values the device has got
+  *
+  * Resets the state machine to a starting position based on control values
+  * retrieved from the device.
+  */
+-void DelayedControls::reset()
++void DelayedControls::reset(uint32_t cookie)
+ {
+ 	queueCount_ = 1;
+ 	writeCount_ = 0;
++	cookies_[0] = cookie;
+ 
+ 	/* Retrieve control as reported by the device. */
+ 	std::vector<uint32_t> ids;
+@@ -140,13 +142,14 @@ void DelayedControls::reset()
+ /**
+  * \brief Push a set of controls on the queue
+  * \param[in] controls List of controls to add to the device queue
++ * \param[in] cookie Identifier for cookie(), the one of the previous set by default
+  *
+  * Push a set of controls to the control queue. This increases the control queue
+  * depth by one.
+  *
+  * \returns true if \a controls are accepted, or false otherwise
+  */
+-bool DelayedControls::push(const ControlList &controls)
++bool DelayedControls::push(const ControlList &controls, std::optional<uint32_t> cookie)
+ {
+ 	/* Copy state from previous frame. */
+ 	for (auto &ctrl : values_) {
+@@ -180,11 +183,45 @@ bool DelayedControls::push(const ControlList &controls)
+ 			<< " at index " << queueCount_;
+ 	}
+ 
++	cookies_[queueCount_ % listSize] =
++		cookie.value_or(cookies_[(queueCount_ - 1) % listSize]);
+ 	queueCount_++;
+ 
+ 	return true;
+ }
+ 
++/*
++ * The place in the queue of the controls for a frame. Nothing has been queued
++ * for it yet when the consumer runs ahead of the controls pushed, e.g. while the
++ * first statistics are being processed: the latest queued values are the best
++ * guess, the slots further ahead hold no values.
++ */
++unsigned int DelayedControls::index(uint32_t sequence) const
++{
++	const unsigned int index = std::max<int>(0, sequence - maxDelay_);
++	if (index < queueCount_)
++		return index;
++
++	LOG(DelayedControls, Debug)
++		<< "No controls queued for frame " << sequence
++		<< ", using the latest of " << queueCount_;
++	return queueCount_ - 1;
++}
++
++/**
++ * \brief Tell which set of controls is in effect at a sequence number
++ * \param[in] sequence The sequence number to get the cookie for
++ *
++ * The limits of get() apply. The sequence number may be the one of a frame to
++ * come, up to the longest delay ahead of the last frame started.
++ *
++ * \return The cookie given to push() with the controls get() returns
++ */
++uint32_t DelayedControls::cookie(uint32_t sequence) const
++{
++	return cookies_[index(sequence) % listSize];
++}
++
+ /**
+  * \brief Read back controls in effect at a sequence number
+  * \param[in] sequence The sequence number to get controls for
+@@ -202,20 +239,7 @@ bool DelayedControls::push(const ControlList &controls)
+  */
+ ControlList DelayedControls::get(uint32_t sequence)
+ {
+-	unsigned int index = std::max<int>(0, sequence - maxDelay_);
+-
+-	/*
+-	 * Nothing has been queued for that frame yet (the consumer runs ahead
+-	 * of the controls pushed, e.g. while the first statistics are being
+-	 * processed): the latest queued values are the best guess, the slots
+-	 * further ahead hold no values.
+-	 */
+-	if (index >= queueCount_) {
+-		LOG(DelayedControls, Debug)
+-			<< "No controls queued for frame " << sequence
+-			<< ", using the latest of " << queueCount_;
+-		index = queueCount_ - 1;
+-	}
++	const unsigned int index = this->index(sequence);
+ 
+ 	ControlList out(device_->controls());
+ 	for (const auto &ctrl : values_) {
+diff --git a/src/libcamera/pipeline/camss/camss.cpp b/src/libcamera/pipeline/camss/camss.cpp
+index 9680b06..8d96720 100644
+--- a/src/libcamera/pipeline/camss/camss.cpp
++++ b/src/libcamera/pipeline/camss/camss.cpp
+@@ -213,7 +213,7 @@ public:
+ 	Size maxProcessedSize() const;
+ 
+ 	std::string startRecording();
+-	void start();
++	void start(uint32_t sensorSettings);
+ 	void imageReady(FrameBuffer *buffer);
+ 	void statsReady(FrameBuffer *buffer);
+ 	void paramsReady(FrameBuffer *buffer);
+@@ -316,7 +316,7 @@ private:
+ 	ipa::vfe170::FlashLight flashLight(const ControlList &sensorControls) const;
+ 
+ 	ControlList appliedControls(uint32_t sequence);
+-	void setSensorControls(const ControlList &controls);
++	void setSensorControls(const ControlList &controls, uint32_t settings);
+ 	void paramsComputed(uint32_t bufferId, uint32_t bytesused);
+ 	void statsProcessed(uint32_t sequence, uint32_t bufferId, const ControlList &metadata);
+ 	void ipeParamsComputed(uint32_t bufferId, uint32_t bytesused);
+@@ -858,7 +858,7 @@ void CamssCameraData::recordImage(std::string_view stage, uint32_t sequence, V4L
+ 			     buffer, timestamp);
+ }
+ 
+-void CamssCameraData::start()
++void CamssCameraData::start(uint32_t sensorSettings)
+ {
+ 	results_.clear();
+ 	statsTimestamps_.clear();
+@@ -877,7 +877,7 @@ void CamssCameraData::start()
+ 	imageUses_.clear();
+ 	motionLost_ = false;
+ 	ipeStopped_ = false;
+-	delayedControls_->reset();
++	delayedControls_->reset(sensorSettings);
+ 	sensorWrites_.reset(readoutTime());
+ 	/* The parameters for the first frame */
+ 	paramsInFlight_ = true;
+@@ -906,10 +906,10 @@ ControlList CamssCameraData::appliedControls(uint32_t sequence)
+ 	return delayedControls_->get(applied);
+ }
+ 
+-void CamssCameraData::setSensorControls(const ControlList &controls)
++void CamssCameraData::setSensorControls(const ControlList &controls, uint32_t settings)
+ {
+ 	if (running_)
+-		delayedControls_->push(controls);
++		delayedControls_->push(controls, settings);
+ }
+ 
+ void CamssCameraData::setLensControls(const ControlList &controls)
+@@ -1135,7 +1135,10 @@ void CamssCameraData::processStats(FrameBuffer *buffer, FrameBuffer *phase)
+ 
+ 	const ControlList sensorControls = appliedControls(metadata.sequence);
+ 	ipa_->processStats(metadata.sequence, buffer->cookie(), phase ? phase->cookie() : 0,
+-			   sensorControls, flashLight(sensorControls));
++			   sensorControls,
++			   delayedControls_->cookie(sensorWrites_.applied(metadata.sequence)),
++			   delayedControls_->cookie(metadata.sequence + kParamsDelay),
++			   flashLight(sensorControls));
+ }
+ 
+ void CamssCameraData::statsProcessed(uint32_t sequence, uint32_t bufferId,
+@@ -2516,7 +2519,7 @@ int PipelineHandlerCamss::startStreams(Camera *camera, const ControlList *contro
+ 	if (!sensorControls.empty() && data->sensor_->setControls(&sensorControls))
+ 		LOG(Camss, Warning) << "Failed to set the exposure of the first frame";
+ 
+-	data->start();
++	data->start(result.sensorSettings);
+ 	activeCamera_ = camera;
+ 	cleanup += [&]() {
+ 		data->running_ = false;
+diff --git a/test/vfe170/compression.cpp b/test/vfe170/compression.cpp
+index b0e0329..a0d78f0 100644
+--- a/test/vfe170/compression.cpp
++++ b/test/vfe170/compression.cpp
+@@ -167,6 +167,64 @@ protected:
+ 		return TestPass;
+ 	}
+ 
++	/* Each frame is raised by what its own exposure lacks, however late that comes */
++	int delays(Isp &isp)
++	{
++		for (unsigned int delay : { 2, 3, 5 }) {
++			isp.sensorDelay = delay;
++			isp.recordFile = FrameRecorder::createFile("test");
++			CHECK(!isp.configure(StreamUsePreview, { 1296, 970 }) && !isp.start());
++			for (unsigned int i = 0; i < 90; i++) {
++				/* The bright part comes and goes */
++				const double bright = i / 30 % 2 ? 1.0 : 10.0;
++				isp.scene.pattern = [bright](double x, double y) {
++					return x < 0.25 && y < 0.25 ? bright : 1.0;
++				};
++				isp.run();
++			}
++			isp.stop();
++
++			std::ifstream input(isp.recordFile, std::ios::binary);
++			std::array<uint32_t, 3> header;
++			std::map<uint32_t, double> set;
++			unsigned int frames = 0, changes = 0;
++			double last = 0.0;
++			while (input.read(reinterpret_cast<char *>(header.data()), sizeof(header))) {
++				std::string data(header[2], '\0');
++				CHECK(input.read(data.data(), data.size()));
++				if (header[0] != 'E')
++					continue;
++
++				std::ofstream(file()) << data;
++				File text(file());
++				CHECK(text.open(File::OpenModeFlag::ReadOnly));
++				const std::unique_ptr<ValueNode> decisions = YamlParser::parse(text);
++				CHECK(decisions);
++				const ValueNode &applied = (*decisions)["applied"];
++				const ValueNode &agc = (*decisions)["agc"];
++				const auto of = set.find(applied["settings"].get<uint32_t>(0));
++				const double compression = applied["compression"].get<double>(0.0);
++				if (of != set.end()) {
++					CHECK(std::abs(compression / of->second - 1) < 1e-3);
++					frames++;
++					changes += std::abs(compression / last - 1) > 1e-3;
++				}
++				last = compression;
++				set[agc["settings"].get<uint32_t>(0)] =
++					std::pow(1.03, agc["exposures"][2].get<double>(0.0) -
++							       agc["exposures"][0].get<double>(0.0));
++			}
++			unlink(isp.recordFile.c_str());
++			isp.recordFile.clear();
++			std::cout << "delay " << delay << ": " << frames << " frames, "
++				  << changes << " changes" << std::endl;
++			CHECK(frames > 60 && changes > 10);
++		}
++		isp.sensorDelay = 2;
++		isp.scene.pattern = [](double x, double y) { return x < 0.25 && y < 0.25 ? 10.0 : 1.0; };
++		return TestPass;
++	}
++
+ 	int run() override
+ 	{
+ 		/* What the scene takes without any compression */
+@@ -227,6 +285,7 @@ protected:
+ 		both->stop();
+ 
+ 		CHECK(!record(*both));
++		CHECK(!delays(*both));
+ 
+ 		/* A curve for all of it needs no IPE */
+ 		const auto whole = open(tuning(true, "1"), false);
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index db068d6..83b16e7 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -48,6 +48,7 @@ public:
+ 	static constexpr uint32_t kAlignId = 5;
+ 	/* What the LRME gives */
+ 	static constexpr uint32_t kMotionId = 7;
++	/* Frames until the light of the flash */
+ 	static constexpr unsigned int kDelay = 2;
+ 	/* 14 bit */
+ 	static constexpr double kBlack = 1024.0;
+@@ -155,6 +156,7 @@ public:
+ 
+ 		current_ = {};
+ 		merge(&current_, result.sensorControls);
++		current_.id = result.sensorSettings;
+ 		setLens(result.lensControls);
+ 		applyParams(result.paramsBytes);
+ 		ipa_->paramsApplied(kParamsId, 0);
+@@ -235,7 +237,12 @@ public:
+ 			sensor.set(V4L2_CID_IMX519_PHASE_AREA, current_.phaseArea);
+ 		exposure = current_.total();
+ 		sensor_ = sensor;
+-		ipa_->processStats(frame, kStatsId, scene.phase != 0.0 ? kPhaseId : 0, sensor, light);
++		/* The parameters computed next are for the next frame here */
++		const auto next = settings_.upper_bound(frame + 1);
++		const uint32_t nextId = next == settings_.begin() ? current_.id
++								  : std::prev(next)->second.id;
++		ipa_->processStats(frame, kStatsId, scene.phase != 0.0 ? kPhaseId : 0, sensor,
++				   current_.id, nextId, light);
+ 		frame++;
+ 		ipa_->computeParams(kParamsId);
+ 		return metadata;
+@@ -301,6 +308,8 @@ public:
+ 	bool flashFails = false;
+ 	/* The most milliamperes the LEDs get */
+ 	uint32_t available = 400;
++	/* Frames from the statistics to the exposure made of them, 1 for the parameters */
++	unsigned int sensorDelay = 2;
+ 	/* The light for metering is on */
+ 	bool flashOn() const { return steady_; }
+ 	/* Pulses fired */
+@@ -462,6 +471,7 @@ private:
+ 		int32_t digitalGain = 256;
+ 		int32_t vblank = 100;
+ 		libcamera::Rectangle phaseArea;
++		uint32_t id = 0;
+ 
+ 		double total() const
+ 		{
+@@ -576,11 +586,12 @@ private:
+ 		}
+ 	}
+ 
+-	void setSensor(const libcamera::ControlList &list)
++	void setSensor(const libcamera::ControlList &list, uint32_t id)
+ 	{
+ 		Settings next = settings_.empty() ? current_ : settings_.rbegin()->second;
+ 		merge(&next, list);
+-		settings_[frame + kDelay] = next;
++		next.id = id;
++		settings_[frame + sensorDelay] = next;
+ 	}
+ 
+ 	void setLens(const libcamera::ControlList &list)
