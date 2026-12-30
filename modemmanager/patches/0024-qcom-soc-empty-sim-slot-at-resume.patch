@@ -1,0 +1,143 @@
+Description: qcom-soc: the modem object of an empty SIM slot stays at a resume
+ The synchronization after a resume takes a failed modem without a SIM for one
+ with a new SIM and probes it again. Without a SIM this happened at every
+ resume: the modem got a new object, its initialization took about 25 seconds,
+ and the next suspend had to wait for the sleep inhibitor to time out. The
+ synchronization now asks for the card first, a modem with a card is probed
+ again as before.
+Author: pocket-debs
+Forwarded: no
+Last-Update: 2026-12-30
+License: GPL-2.0-or-later
+---
+--- a/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
++++ b/src/plugins/qcom-soc/mm-broadband-modem-qmi-qcom-soc.c
+@@ -759,6 +759,117 @@
+ }
+ 
+ /*****************************************************************************/
++/* Synchronization after a resume
++ *
++ * ModemManager takes a failed modem without a SIM for one with a new SIM and
++ * probes it again at every resume. That takes longer than the phone stays
++ * awake and holds up the next suspend. The modem object of an empty slot stays
++ * as it is as long as there is no card. */
++
++#if defined WITH_SUSPEND_RESUME
++
++static gboolean
++modem_sync_finish (MMBaseModem   *self,
++                   GAsyncResult  *res,
++                   GError       **error)
++{
++    return g_task_propagate_boolean (G_TASK (res), error);
++}
++
++static void
++parent_sync_ready (MMBaseModem  *self,
++                   GAsyncResult *res,
++                   GTask        *task)
++{
++    GError *error = NULL;
++
++    if (!MM_BASE_MODEM_CLASS (mm_broadband_modem_qmi_qcom_soc_parent_class)->sync_finish (self, res, &error))
++        g_task_return_error (task, error);
++    else
++        g_task_return_boolean (task, TRUE);
++    g_object_unref (task);
++}
++
++static gboolean
++slot_is_empty (MMBroadbandModemQmiQcomSoc      *self,
++               QmiMessageUimGetCardStatusOutput *output)
++{
++    GArray *cards = NULL;
++    guint   subscription;
++    guint   i;
++
++    if (!output ||
++        !qmi_message_uim_get_card_status_output_get_result (output, NULL) ||
++        !qmi_message_uim_get_card_status_output_get_card_status (output, NULL, NULL, NULL, NULL, &cards, NULL))
++        return FALSE;
++
++    subscription = get_subscription (self);
++    for (i = 0; i < cards->len; i++) {
++        QmiMessageUimGetCardStatusOutputCardStatusCardsElement *card;
++
++        if (subscription && i != subscription - 1)
++            continue;
++        card = &g_array_index (cards, QmiMessageUimGetCardStatusOutputCardStatusCardsElement, i);
++        if (card->card_state == QMI_UIM_CARD_STATE_PRESENT)
++            return FALSE;
++        /* Some modems report an empty slot as an error; a card that is off is there */
++        if (card->card_state == QMI_UIM_CARD_STATE_ERROR && card->error_code == QMI_UIM_CARD_ERROR_POWER_DOWN)
++            return FALSE;
++    }
++    return TRUE;
++}
++
++static void
++sync_card_status_ready (QmiClientUim *client,
++                        GAsyncResult *res,
++                        GTask        *task)
++{
++    MMBaseModem                                *self;
++    g_autoptr(QmiMessageUimGetCardStatusOutput) output = NULL;
++
++    self = g_task_get_source_object (task);
++
++    output = qmi_client_uim_get_card_status_finish (client, res, NULL);
++    if (slot_is_empty (MM_BROADBAND_MODEM_QMI_QCOM_SOC (self), output)) {
++        mm_obj_dbg (self, "still no SIM, nothing to synchronize");
++        g_task_return_boolean (task, TRUE);
++        g_object_unref (task);
++        return;
++    }
++    MM_BASE_MODEM_CLASS (mm_broadband_modem_qmi_qcom_soc_parent_class)->sync (
++        self, g_task_get_cancellable (task), (GAsyncReadyCallback) parent_sync_ready, task);
++}
++
++static void
++modem_sync (MMBaseModem         *self,
++            GCancellable        *cancellable,
++            GAsyncReadyCallback  callback,
++            gpointer             user_data)
++{
++    g_autoptr(MMBaseSim)  sim = NULL;
++    MMModemState          state = MM_MODEM_STATE_UNKNOWN;
++    QmiClient            *client;
++    GTask                *task;
++
++    task = g_task_new (self, cancellable, callback, user_data);
++
++    g_object_get (self,
++                  MM_IFACE_MODEM_SIM,   &sim,
++                  MM_IFACE_MODEM_STATE, &state,
++                  NULL);
++    client = mm_shared_qmi_peek_client (MM_SHARED_QMI (self), QMI_SERVICE_UIM, MM_PORT_QMI_FLAG_DEFAULT, NULL);
++    if (!sim && state == MM_MODEM_STATE_FAILED && client) {
++        qmi_client_uim_get_card_status (QMI_CLIENT_UIM (client), NULL, 5, cancellable,
++                                        (GAsyncReadyCallback) sync_card_status_ready, task);
++        return;
++    }
++    MM_BASE_MODEM_CLASS (mm_broadband_modem_qmi_qcom_soc_parent_class)->sync (
++        self, cancellable, (GAsyncReadyCallback) parent_sync_ready, task);
++}
++
++#endif
++
++/*****************************************************************************/
+ 
+ static const QmiSioPort sio_port_per_port_number[] = {
+     QMI_SIO_PORT_A2_MUX_RMNET0,
+@@ -934,6 +1045,10 @@
+     MMBroadbandModemQmiClass *broadband_modem_qmi_class = MM_BROADBAND_MODEM_QMI_CLASS (klass);
+ 
+     G_OBJECT_CLASS (klass)->dispose = dispose;
++#if defined WITH_SUSPEND_RESUME
++    MM_BASE_MODEM_CLASS (klass)->sync = modem_sync;
++    MM_BASE_MODEM_CLASS (klass)->sync_finish = modem_sync_finish;
++#endif
+ 
+     broadband_modem_qmi_class->peek_port_qmi_for_data = peek_port_qmi_for_data;
+     broadband_modem_qmi_class->prepare_data_subscription = prepare_data_subscription;
