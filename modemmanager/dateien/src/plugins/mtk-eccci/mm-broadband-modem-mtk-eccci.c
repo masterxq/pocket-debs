@@ -514,9 +514,9 @@ mm_broadband_modem_mtk_eccci_set_pdn_inherited (MMBroadbandModemMtkEccci *self,
  *
  * The reports name neither the SIM nor the PDN, and both SIMs share one
  * channel and one pool of interfaces. With an IMS bearer around the last
- * report can be the one of another PDN, so then the reports are told apart by
- * the addresses in them (see eif_take_matching()), and an "ifdown" is looked
- * up in the bearers of both SIMs. */
+ * report can be the one of another PDN, so then the reports are told apart
+ * (see "Which report belongs to a PDN"), and an "ifdown" is looked up in the
+ * bearers of both SIMs. */
 
 typedef struct {
     gint   id;
@@ -524,7 +524,12 @@ typedef struct {
     guint  mtu;
     gchar *v4;
     gchar *v6;
+    guint  during[3]; /* for each SIM: number of the activation that ran, else of the last one */
 } EifReport;
+
+/* AT+EAPNACT=1 of each SIM (0: single SIM), given to the queue and answered; goes on with a new modem object */
+static guint activations_queued[3];
+static guint activations_answered[3];
 
 static void
 eif_report_free (EifReport *report)
@@ -565,6 +570,21 @@ eif_report_find (MMBroadbandModemMtkEccci *self,
     return NULL;
 }
 
+/* A bearer has it now */
+static void
+eif_report_taken (gint id)
+{
+    GList *l;
+
+    for (l = modem_objects; l; l = g_list_next (l)) {
+        MMBroadbandModemMtkEccci *modem = l->data;
+
+        if (modem->priv->eif_id == id)
+            modem->priv->eif_id = -1;
+        eif_report_drop (modem, id, FALSE);
+    }
+}
+
 typedef struct {
     gint     id;
     gboolean owned;
@@ -601,11 +621,14 @@ eif_received (MMPortSerialAt           *port,
     if (g_str_equal (what, "ifup")) {
         g_autofree gchar *rest = g_match_info_fetch (match_info, 4);
         EifReport        *report = g_new0 (EifReport, 1);
+        guint             sim;
 
         report->id = (gint) id;
         report->type = has_val ? val : 0;
         if (rest)
             mm_mtk_eccci_parse_eif_addresses (rest, &report->v4, &report->v6);
+        for (sim = 0; sim < G_N_ELEMENTS (report->during); sim++)
+            report->during[sim] = MIN (activations_answered[sim] + 1, activations_queued[sim]);
         eif_report_drop (self, (gint) id, TRUE);
         self->priv->eif_reports = g_list_append (self->priv->eif_reports, report);
 
@@ -662,43 +685,231 @@ mm_broadband_modem_mtk_eccci_eif_take (MMBroadbandModemMtkEccci *self,
     return TRUE;
 }
 
-gboolean
-mm_broadband_modem_mtk_eccci_eif_take_matching (MMBroadbandModemMtkEccci *self,
-                                                const gchar              *v4,
-                                                const gchar              *v6,
-                                                gint                     *id,
-                                                guint                    *type,
-                                                guint                    *mtu)
+/* Which report belongs to a PDN
+ *
+ * The addresses alone do not tell: networks give all PDNs of a SIM the same
+ * IPv6 interface identifier (seen with internet and IMS), and before the
+ * first router advertisement nothing else of an IPv6 address is known. So,
+ * among the reports with the addresses of the PDN:
+ *
+ *   - the report has exactly the IP families of the PDN,
+ *   - it came during the activation of the PDN: activations of a SIM run one
+ *     after the other, in the order they are given to the queue, and the
+ *     modem reports the interface before it answers,
+ *   - an older one is for a PDN that was active before (reused attach PDN),
+ *     not for IMS.
+ *
+ * A late report can still fit two PDNs that are being set up. It is not
+ * guessed whose it is: the bearer for IMS gives way and releases its PDN, the
+ * modem takes that interface down, and what is left is for the other one. */
+
+struct _MMMtkEccciActivation {
+    guint     sim;
+    guint     number;
+    gboolean  ims;
+    gboolean  known;    /* the addresses */
+    gchar    *v4;
+    gchar    *v6;
+};
+
+static GList *activations; /* without an interface so far, of both SIMs */
+
+MMMtkEccciActivation *
+mm_broadband_modem_mtk_eccci_activation_new (MMBroadbandModemMtkEccci *self,
+                                             gboolean                  ims)
 {
-    MMBroadbandModemMtkEccci *owner = NULL;
-    EifReport                *found = NULL;
-    GList                    *l, *r;
+    MMMtkEccciActivation *activation = g_new0 (MMMtkEccciActivation, 1);
+
+    activation->sim = self->priv->sim;
+    activation->number = ++activations_queued[self->priv->sim];
+    activation->ims = ims;
+    activations = g_list_append (activations, activation);
+    return activation;
+}
+
+static gboolean
+activation_answered_cb (gpointer sim)
+{
+    activations_answered[GPOINTER_TO_UINT (sim)]++;
+    return G_SOURCE_REMOVE;
+}
+
+/* A report that came before the answer, but on the other channel, may still be waiting to be read: it is first */
+void
+mm_broadband_modem_mtk_eccci_activation_answered (MMMtkEccciActivation *activation)
+{
+    g_idle_add (activation_answered_cb, GUINT_TO_POINTER (activation->sim));
+}
+
+void
+mm_broadband_modem_mtk_eccci_activation_free (MMMtkEccciActivation *activation)
+{
+    activations = g_list_remove (activations, activation);
+    g_free (activation->v4);
+    g_free (activation->v6);
+    g_free (activation);
+}
+
+static gboolean
+eif_report_fits (EifReport   *report,
+                 const gchar *v4,
+                 const gchar *v6)
+{
+    return !report->v4 == !v4 && !report->v6 == !v6 &&
+           mm_mtk_eccci_compare_addresses (report->v4, report->v6, v4, v6) == MM_MTK_ECCCI_ADDRESSES_SAME;
+}
+
+/* The activation can still be waiting for this report */
+static gboolean
+activation_may_want (MMMtkEccciActivation *activation,
+                     EifReport            *report)
+{
+    return !activation->known || eif_report_fits (report, activation->v4, activation->v6);
+}
+
+static gboolean
+activation_has_report (MMMtkEccciActivation *activation)
+{
+    GList *l, *r;
+
+    for (l = modem_objects; l; l = g_list_next (l))
+        for (r = MM_BROADBAND_MODEM_MTK_ECCCI (l->data)->priv->eif_reports; r; r = g_list_next (r))
+            if (((EifReport *) r->data)->during[activation->sim] == activation->number &&
+                activation_may_want (activation, r->data))
+                return TRUE;
+    return FALSE;
+}
+
+/* The activation of the same SIM a report came in, if that one still waits */
+static MMMtkEccciActivation *
+eif_report_holder (EifReport            *report,
+                   MMMtkEccciActivation *activation)
+{
+    GList *l;
+
+    for (l = activations; l; l = g_list_next (l)) {
+        MMMtkEccciActivation *other = l->data;
+
+        if (other != activation && other->sim == activation->sim &&
+            other->number == report->during[activation->sim] && activation_may_want (other, report))
+            return other;
+    }
+    return NULL;
+}
+
+MMMtkEccciEif
+mm_broadband_modem_mtk_eccci_eif_take_matching (MMMtkEccciActivation *activation,
+                                                const gchar          *v4,
+                                                const gchar          *v6,
+                                                gboolean              complete,
+                                                gboolean              last,
+                                                gint                 *id,
+                                                guint                *type,
+                                                guint                *mtu)
+{
+    EifReport            *own = NULL, *late = NULL, *older = NULL, *partly = NULL, *found;
+    MMMtkEccciActivation *later = NULL; /* has a report that fits here, too */
+    guint                 n_own = 0, n_late = 0, n_older = 0, n_partly = 0;
+    GList                *l, *r;
+
+    g_free (activation->v4);
+    g_free (activation->v6);
+    activation->v4 = g_strdup (v4);
+    activation->v6 = g_strdup (v6);
+    activation->known = complete;
 
     for (l = modem_objects; l; l = g_list_next (l)) {
-        MMBroadbandModemMtkEccci *modem = l->data;
-
-        for (r = modem->priv->eif_reports; r; r = g_list_next (r)) {
-            EifReport *report = r->data;
+        for (r = MM_BROADBAND_MODEM_MTK_ECCCI (l->data)->priv->eif_reports; r; r = g_list_next (r)) {
+            EifReport            *report = r->data;
+            MMMtkEccciActivation *holder;
+            guint                 during = report->during[activation->sim];
 
             if (mm_mtk_eccci_compare_addresses (report->v4, report->v6, v4, v6) != MM_MTK_ECCCI_ADDRESSES_SAME)
                 continue;
-            if (found) {
-                mm_obj_dbg (self, "+EIF: interfaces %d and %d have the addresses of the PDN", found->id, report->id);
-                return FALSE;
+            if (!eif_report_fits (report, v4, v6)) {
+                partly = report;
+                n_partly++;
+            } else if (during == activation->number) {
+                own = report;
+                n_own++;
+            } else if ((holder = eif_report_holder (report, activation))) {
+                if (during > activation->number)
+                    later = holder;
+            } else if (during > activation->number) {
+                late = report;
+                n_late++;
+            } else {
+                older = report;
+                n_older++;
             }
-            found = report;
-            owner = modem;
         }
     }
-    if (!found)
-        return FALSE;
+
+    /* the reply to AT+CGCONTRDP can lack a family */
+    if (!complete && (n_partly || later || n_own + n_late + n_older > 1))
+        return MM_MTK_ECCCI_EIF_INCOMPLETE;
+
+    if (own) {
+        if (n_own > 1)
+            return MM_MTK_ECCCI_EIF_SHARED;
+        for (l = activations; l; l = g_list_next (l)) {
+            MMMtkEccciActivation *other = l->data;
+
+            if (other == activation || !activation_may_want (other, own))
+                continue;
+            if (other->sim != activation->sim) {
+                if (other->known && own->during[other->sim] == other->number)
+                    return MM_MTK_ECCCI_EIF_SHARED;
+            } else if (other->number < activation->number && !activation_has_report (other))
+                /* the one before got none so far, this one can be its */
+                return other->known ? MM_MTK_ECCCI_EIF_SHARED : MM_MTK_ECCCI_EIF_NONE;
+        }
+        found = own;
+    } else if (n_late > 1 || (late && later))
+        return MM_MTK_ECCCI_EIF_SHARED;
+    else if (late)
+        found = late;
+    else if (later)
+        return later->known ? MM_MTK_ECCCI_EIF_SHARED : MM_MTK_ECCCI_EIF_NONE;
+    else if (n_older > 1)
+        return MM_MTK_ECCCI_EIF_SHARED;
+    else if (older && (!activation->ims || last))
+        found = older;
+    else if (n_partly == 1 && !older && !activations->next)
+        /* nobody else is waiting */
+        found = partly;
+    else
+        return MM_MTK_ECCCI_EIF_NONE;
+
     *id = found->id;
     *type = found->type;
     *mtu = found->mtu;
-    if (owner->priv->eif_id == found->id)
-        owner->priv->eif_id = -1;
-    eif_report_drop (owner, found->id, FALSE);
-    return TRUE;
+    eif_report_taken (found->id);
+    return MM_MTK_ECCCI_EIF_TAKEN;
+}
+
+/* The report for a net device the driver has named */
+void
+mm_broadband_modem_mtk_eccci_eif_take_netif (gint   netif,
+                                             gint  *id,
+                                             guint *type,
+                                             guint *mtu)
+{
+    GList *l, *r;
+
+    for (l = modem_objects; l; l = g_list_next (l)) {
+        for (r = MM_BROADBAND_MODEM_MTK_ECCCI (l->data)->priv->eif_reports; r; r = g_list_next (r)) {
+            EifReport *report = r->data;
+
+            if (report->id % 100 != netif)
+                continue;
+            *id = report->id;
+            *type = report->type;
+            *mtu = report->mtu;
+            eif_report_taken (report->id);
+            return;
+        }
+    }
 }
 
 /*****************************************************************************/

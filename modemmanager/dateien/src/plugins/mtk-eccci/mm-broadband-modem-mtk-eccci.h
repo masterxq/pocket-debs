@@ -88,14 +88,39 @@ gboolean mm_broadband_modem_mtk_eccci_get_attach_apn (MMBroadbandModemMtkEccci  
                                                       const gchar              **apn,
                                                       const gchar              **protocol);
 
-/* The interface report of a PDN with these addresses (NULL: not known), from
- * all reports of both SIMs nobody has taken. FALSE: none or not only one. */
-gboolean mm_broadband_modem_mtk_eccci_eif_take_matching (MMBroadbandModemMtkEccci *self,
-                                                         const gchar              *v4,
-                                                         const gchar              *v6,
-                                                         gint                     *id,
-                                                         guint                    *type,
-                                                         guint                    *mtu);
+/* A PDN that is being set up: from right before each AT+EAPNACT=1, which is
+ * given to the queue next, until its interface is known, or it is released. */
+typedef struct _MMMtkEccciActivation MMMtkEccciActivation;
+
+MMMtkEccciActivation *mm_broadband_modem_mtk_eccci_activation_new  (MMBroadbandModemMtkEccci *self,
+                                                                    gboolean                  ims);
+/* the reply to AT+EAPNACT=1 is there, or there will be none */
+void                  mm_broadband_modem_mtk_eccci_activation_answered (MMMtkEccciActivation *activation);
+void                  mm_broadband_modem_mtk_eccci_activation_free (MMMtkEccciActivation     *activation);
+
+typedef enum {
+    MM_MTK_ECCCI_EIF_TAKEN,
+    MM_MTK_ECCCI_EIF_NONE,       /* not yet */
+    MM_MTK_ECCCI_EIF_SHARED,     /* cannot be told from the one of another PDN */
+    MM_MTK_ECCCI_EIF_INCOMPLETE, /* only with all addresses of the PDN */
+} MMMtkEccciEif;
+
+/* The interface report of a PDN with these addresses, from all reports of both
+ * SIMs nobody has taken. complete: a family without address has none; last:
+ * there will be no other try. */
+MMMtkEccciEif mm_broadband_modem_mtk_eccci_eif_take_matching (MMMtkEccciActivation *activation,
+                                                              const gchar          *v4,
+                                                              const gchar          *v6,
+                                                              gboolean              complete,
+                                                              gboolean              last,
+                                                              gint                 *id,
+                                                              guint                *type,
+                                                              guint                *mtu);
+/* ... and the one for ccmni<netif>, if there is one */
+void          mm_broadband_modem_mtk_eccci_eif_take_netif    (gint                  netif,
+                                                              gint                 *id,
+                                                              guint                *type,
+                                                              guint                *mtu);
 
 /* Entries of the modem's APN table (AT+EAPNSET) besides the attach APN: one
  * for the internet bearer and one for the IMS bearer. */

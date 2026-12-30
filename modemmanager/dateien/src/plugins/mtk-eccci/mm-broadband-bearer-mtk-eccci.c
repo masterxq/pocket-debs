@@ -79,9 +79,10 @@
  *
  *   - the PDN id is the one whose APN is the requested one, asked on the
  *     channel of the SIM; the modem has an APN active only once per SIM,
- *   - the interface is the one reported with the addresses of that PDN, else
- *     the one the modem names for the PDN id (AT+EPDN); an IMS bearer does
- *     not take the driver's word,
+ *   - the interface is the one reported with the addresses of that PDN, IP
+ *     families included, during its activation; a bearer for IMS gives way if
+ *     that does not tell it from another one, and does not take the driver's
+ *     word,
  *   - what could not be proven is neither used nor released. The PDN is then
  *     released by the next attempt, see "Identify a PDN by its APN",
  *   - a report that a PDN id is gone is checked: it can be about the PDN that
@@ -369,6 +370,9 @@ typedef struct {
     gboolean                  lookup_retried;
     guint                     in_progress_tries;
     guint                     eif_wait_tries;
+    MMMtkEccciActivation     *activation;  /* NULL: not sent, or its interface is known */
+    gboolean                  ask_addresses;
+    gboolean                  all_addresses; /* strict: AT+CGPADDR asked, a family without address has none */
     gint                      trans_id;
     gint                      pdn_seq0;
     guint                     eif_type;
@@ -396,6 +400,7 @@ connect_context_free (ConnectContext *ctx)
         g_source_remove (ctx->step_wait_id);
     /* never left in the hands of a bearer that is gone */
     mm_broadband_modem_mtk_eccci_end_table_write (ctx->modem, ctx, ctx->ims, NULL, FALSE);
+    g_clear_pointer (&ctx->activation, mm_broadband_modem_mtk_eccci_activation_free);
     g_clear_object (&ctx->modem);
     g_clear_object (&ctx->primary);
     g_clear_object (&ctx->data);
@@ -555,10 +560,11 @@ secure_net_ports (MMBroadbandBearerMtkEccci  *self,
 }
 
 typedef struct {
-    MMBaseModem         *modem;
-    gint                 eif_id;
-    MMImsNetdevMtkEccci *netdev;
-    GPtrArray           *candidates;
+    MMBaseModem          *modem;
+    gint                  eif_id;
+    MMImsNetdevMtkEccci  *netdev;
+    GPtrArray            *candidates;
+    MMMtkEccciActivation *activation;
 } FailedPdn;
 
 static void
@@ -569,6 +575,7 @@ failed_pdn_ready (MMBaseModem  *modem,
     mm_base_modem_at_command_full_finish (modem, res, NULL);
     clear_netdev (&pdn->netdev);
     g_clear_pointer (&pdn->candidates, g_ptr_array_unref);
+    g_clear_pointer (&pdn->activation, mm_broadband_modem_mtk_eccci_activation_free);
     eif_down (modem, mm_base_modem_peek_port_primary (modem), pdn->eif_id);
     g_object_unref (pdn->modem);
     g_free (pdn);
@@ -605,6 +612,8 @@ connect_deactivate (GTask *task)
         pdn->eif_id = ctx->trans_id;
         pdn->netdev = g_steal_pointer (&self->priv->netdev);
         pdn->candidates = g_steal_pointer (&self->priv->candidates);
+        /* until then another bearer cannot be sure about its interface */
+        pdn->activation = g_steal_pointer (&ctx->activation);
         mm_base_modem_at_command_full (MM_BASE_MODEM (ctx->modem), MM_IFACE_PORT_AT (ctx->primary),
                                        cmd, DEACT_TIMEOUT, FALSE, FALSE, NULL,
                                        (GAsyncReadyCallback) failed_pdn_ready, pdn);
@@ -1062,6 +1071,9 @@ select_data_port (MMBroadbandBearerMtkEccci *self,
         if (netif < 0 || read_eccci_param ("pdn_seq") != seq)
             return FALSE;
         mm_obj_dbg (self, "driver reports the new PDN on ccmni%d", netif);
+        /* the report is not left over for the next PDN */
+        if (strict (ctx) && !bearer_with_netif (self, netif))
+            mm_broadband_modem_mtk_eccci_eif_take_netif (netif, &ctx->trans_id, &ctx->eif_type, &ctx->mtu);
     }
     name = g_strdup_printf ("ccmni%d", netif);
     if (strict (ctx) && bearer_with_netif (self, netif)) {
@@ -1252,6 +1264,7 @@ activate_ready (MMBaseModem  *modem,
     GError                    *error = NULL;
     const gchar               *response;
 
+    mm_broadband_modem_mtk_eccci_activation_answered (ctx->activation);
     response = mm_base_modem_at_command_full_finish (modem, res, &error);
     if (!response) {
         if (!ctx->short_form && error_is_syntax (error)) {
@@ -1806,6 +1819,8 @@ connect_step (GTask *task)
             }
         }
         ctx->pdn_seq0 = read_eccci_param ("pdn_seq");
+        g_clear_pointer (&ctx->activation, mm_broadband_modem_mtk_eccci_activation_free);
+        ctx->activation = mm_broadband_modem_mtk_eccci_activation_new (ctx->modem, ctx->ims);
         mm_broadband_modem_mtk_eccci_pdn_act_watch (ctx->modem, ctx->primary);
         if (!ctx->short_form)
             cmd = g_strdup_printf ("+EAPNACT=1,\"%s\",\"%s\",0,,\"dnn=%s\",,0", ctx->apn,
@@ -1842,7 +1857,9 @@ connect_step (GTask *task)
         /* fall through */
 
     case CONNECT_STEP_STRICT_CGPADDR:
-        if (ctx->identified && !ctx->ipv4 && !ctx->ipv6) {
+        if (ctx->identified && ((!ctx->ipv4 && !ctx->ipv6) || ctx->ask_addresses)) {
+            ctx->ask_addresses = FALSE;
+            ctx->all_addresses = TRUE;
             cmd = g_strdup_printf ("+CGPADDR=%d", ctx->aid);
             connect_at (task, cmd, 5, (GAsyncReadyCallback) cgpaddr_ready);
             return;
@@ -1858,10 +1875,33 @@ connect_step (GTask *task)
                 connect_step (task);
                 return;
             }
-            if (ctx->trans_id < 0 &&
-                mm_broadband_modem_mtk_eccci_eif_take_matching (ctx->modem, ctx->ipv4, ctx->ipv6, &ctx->trans_id,
-                                                                &ctx->eif_type, &ctx->mtu))
-                mm_obj_msg (self, "+EIF: interface id %d has the addresses of PDN %d", ctx->trans_id, ctx->aid);
+            if (ctx->trans_id < 0) {
+                switch (mm_broadband_modem_mtk_eccci_eif_take_matching (
+                            ctx->activation, ctx->ipv4, ctx->ipv6,
+                            ctx->all_addresses || (ctx->ipv4 && ctx->ipv6), ctx->eif_wait_tries >= EIF_WAIT_TRIES,
+                            &ctx->trans_id, &ctx->eif_type, &ctx->mtu)) {
+                case MM_MTK_ECCCI_EIF_TAKEN:
+                    mm_obj_msg (self, "+EIF: interface id %d is the one of PDN %d", ctx->trans_id, ctx->aid);
+                    break;
+                case MM_MTK_ECCCI_EIF_INCOMPLETE:
+                    ctx->ask_addresses = TRUE;
+                    ctx->step = CONNECT_STEP_STRICT_CGPADDR;
+                    connect_step (task);
+                    return;
+                case MM_MTK_ECCCI_EIF_SHARED:
+                    mm_obj_dbg (self, "+EIF: the interface of PDN %d cannot be told from another one", ctx->aid);
+                    if (ctx->ims) {
+                        connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
+                                                         "PDN %d gives way: its interface cannot be told from another one",
+                                                         ctx->aid));
+                        return;
+                    }
+                    break;
+                case MM_MTK_ECCCI_EIF_NONE:
+                default:
+                    break;
+                }
+            }
         } else if (ctx->trans_id < 0 &&
             mm_broadband_modem_mtk_eccci_eif_take (ctx->modem, &ctx->trans_id, &ctx->eif_type, &ctx->mtu))
             mm_obj_msg (self, "+EIF: interface id %d from the network channel", ctx->trans_id);
@@ -1878,6 +1918,13 @@ connect_step (GTask *task)
         }
         if (mm_broadband_modem_mtk_eccci_has_nw_urc_port (ctx->modem))
             mm_obj_msg (self, "no +EIF on the network channel within %u ms", EIF_WAIT_TRIES * EIF_WAIT_MS);
+        /* The modem answers AT+EPDN=<aid>,"ifst" only once the interface is
+         * confirmed as up, which needs its id: with the reports on a channel
+         * of their own it only holds up the command channel. */
+        if (strict (ctx) && mm_broadband_modem_mtk_eccci_has_nw_urc_port (ctx->modem)) {
+            connect_next (task);
+            return;
+        }
         cmd = g_strdup_printf ("+EPDN=%d,\"ifst\",%u", ctx->aid, ctx->pdn_class + 16);
         connect_at (task, cmd, 3, (GAsyncReadyCallback) ifst_ready);
         return;
@@ -1897,6 +1944,7 @@ connect_step (GTask *task)
                     ctx->aid, mm_port_get_device (ctx->data), ctx->trans_id, ctx->mtu);
         if (strict (ctx))
             self->priv->pending_eif_id = ctx->trans_id;
+        g_clear_pointer (&ctx->activation, mm_broadband_modem_mtk_eccci_activation_free);
         if (ctx->ims) {
             GError *error = NULL;
 

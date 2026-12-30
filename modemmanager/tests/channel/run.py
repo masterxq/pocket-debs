@@ -938,6 +938,37 @@ def internet_at_the_same_time(b):
     b.clean()
 
 
+def internet_with_the_same_identifier(b):
+    """Flight mode off: internet and IMS connect at the same moment, and the network gives both the same identifier."""
+    def shape(p):
+        p.identifier(0x4711)
+        if p.kind == "ims":
+            Slot.shape(b.slots[1], p)
+    b.slots[1].change = shape
+    m = b.slots[1]
+    net = b.bearer(1, two.INTERNET, None, two.IPV4V6)
+    b.done(b.bring_up(net))
+    b.done(b.take_down(net))
+    for _ in range(3):
+        m.hold.add("+EIMSCFG")
+        b.desire(True)
+        s = b.serve()
+        b.wait(lambda: m.held, "first step of IMS")
+        r = b.bring_up(net)
+        pause(0.3)
+        m.release()     # now both AT+EAPNACT=1 are in the queue, the one for IMS first
+        b.done(r)
+        s.session(2)
+        b.is_true(s.now["dev"] == "ccmni%d" % (m.pdn("ims").id % 100), "IMS is on " + s.now["dev"])
+        b.is_true(b.get(net, "Interface") == "ccmni%d" % (m.pdn(two.INTERNET).id % 100), "internet is on another device")
+        b.none_sent(1, r'AT\+EPDN=\d+,"ifst"')
+        b.done(b.take_down(net))
+        b.desire(False)
+        b.wait(lambda: s.all("stop"), "stop")
+        s.send("stopped", s.now["generation"])
+        b.gone()
+
+
 def used_in_turns(b):
     """The same net device for the internet and for IMS, in both orders: nothing of the one is left for the other."""
     # as NetworkManager leaves a device: its own settings, addresses and routes
