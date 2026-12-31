@@ -49,6 +49,15 @@ void                  mm_mtk_eccci_pdn_details_free (MMMtkEccciPdnDetails *detai
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (MMMtkEccciPdnDetails, mm_mtk_eccci_pdn_details_free)
 
+/* Operators the modem registers at for IMS besides the few it knows: the value of its setting
+ *   AT+ECFGSET="mncmcc_whitelist","<number of digits of n><n>{<length><MNC><length><MCC>}"
+ * for one operator, MCC and MNC as in the operator identifier of the SIM card (5 or 6 digits). NULL: it is none. */
+gchar *mm_mtk_eccci_ims_operators (const gchar *operator_identifier);
+
+/* Whether the setting has this value already, from the reply to AT+ECFGGET="mncmcc_whitelist" */
+gboolean mm_mtk_eccci_ims_operators_are_set (const gchar *response,
+                                             const gchar *operators);
+
 /* A dedicated bearer of the PDN p_cid from a +CGSCONTRDP reply:
  *   +CGSCONTRDP: <cid>,<p_cid>,<bearer_id>[,<signalling>]
  * cid: which one, 0: the first. FALSE: none. */

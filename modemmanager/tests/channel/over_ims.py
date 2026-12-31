@@ -32,6 +32,9 @@ class Caller(Service):
         self.send("calls", self.now["generation"], ready="yes" if on else "no")
 
     def word(self, call, state, **fields):
+        if state == "moved":
+            for slot in self.b.slots.values():
+                slot.legs.clear()
         self.send("call", self.now["generation"], call=call, state=state, **fields)
 
     def ended(self, call, reason, retry="no"):
@@ -1330,6 +1333,7 @@ def rings(b, c):
 def leg_rings(b, s, number=A, n="call1"):
     c = offer(b, number)
     b.is_true(c, "the call was refused")
+    b.modem.legs.add(c.idx)
     w = s.ring(number, leg="yes")
     rings(b, c)
     b.expect(**{n: "ringing-in"})
@@ -1341,6 +1345,7 @@ def leg_dials(b, s, *words, count=1, number=A):
     w = s.dialled(count)
     s.word(w, "leg")
     b.done(r)
+    b.modem.legs.add(b.modem.calls[0].idx)
     for x in words:
         s.word(w, x)
     return w, b.modem.calls[0]
@@ -1433,6 +1438,7 @@ def leg_out_silent(b):
     s = line(b)
     n, c = leg_dials(b, s)
     b.modem.connect(c)
+    b.modem.legs.clear()        # the service has no part in it
     b.steady(7, call1="dialing")
     b.expect(5, call1="active")
     b.is_true(s.open and dialled(b) == [A], "open %s, dialled %s" % (s.open, dialled(b)))
@@ -1973,19 +1979,75 @@ def leg_sound(b):
 
 
 @scenario
+def leg_sound_next_call(b):
+    """The modem does not say that the bearer is gone after a call. The next one has the same id, and another identity."""
+    s = line(b)
+    m, cid = b.modem, b.ims_pdn().cid
+
+    def net(*want):
+        b.wait(lambda: len(s.all("net")) >= len(want), "net %d" % len(want), 3)
+        pause(0.3)
+        got = [x.get("voice-ebi") for x in s.all("net")]
+        b.is_true(got == list(want), "net: %s" % got)
+
+    def act(ebi):
+        m.dedicated = {10: (cid, ebi)}
+        m.urc("+CGEV: NW ACT %d, 10, 0" % cid)
+    n, c = leg_dials(b, s, "dialing", "ringing")
+    act(7)
+    net("7")
+    s.word(n, "active")
+    act(7)                                          # again during the call
+    net("7", None, "7")
+    m.dedicated = {}
+    s.ended(n, "remote-hangup")
+    m.end(c, 16)
+    net("7", None, "7", None)
+    c, n = leg_rings(b, s, n="call2")
+    act(8)
+    net("7", None, "7", None, "8")
+
+
+@scenario
+def leg_call_list(b):
+    """There is no list of the calls at the modem: it is not asked for, and nothing is lost."""
+    s, n, c = leg_talks(b)
+    b.modem.commands.clear()
+    b.modem.urc("NO CARRIER")                       # has the calls compared
+    b.steady(3, call1="active")
+    s.ended(n, "remote-hangup")
+    b.modem.end(c, 16)
+    b.expect()
+    b.modem.commands.clear()
+    c, n = leg_rings(b, s, n="call2")
+    b.steady(4.5, call2="ringing-in")               # and every 2 s
+    b.is_true("AT+CLCC" not in b.modem.commands, "asked: %s" % b.modem.commands)
+    b.modem.end(c, 16)
+    s.ended(n, "remote-hangup")
+    b.expect()
+    rings(b, b.modem.add(True, B.lstrip("+"), 4))   # and with the next call as ever
+    b.steady(2.5, call3="ringing-in")
+    b.is_true("AT+CLCC" in b.modem.commands, "not asked: %s" % b.modem.commands)
+
+
+@scenario
 def leg_sound_unreported(b):
-    """The messages are off for some seconds after the phone has slept: looked for when the call is there."""
+    """The messages are off for some seconds after the phone has slept: looked for when the call is there. With the
+    service the call is the modem's, and the next service asks for its own calls only."""
     s = line(b)
     b.modem.dedicated = {10: (b.ims_pdn().cid, 7)}
-    leg_rings(b, s)
+    c, _ = leg_rings(b, s)
     b.wait(lambda: s.all("net"), "net")
     b.is_true(s.all("net")[0]["voice-ebi"] == "7" and b.modem.commands.count("AT+CGSCONTRDP") == 1, "net: %s" % s.all("net"))
     s.close()
-    s = Caller(b)
-    b.services.append(s)
-    s.session()
+    b.modem.end(c, 16)
+    b.expect()
+    s = line(b)
+    pause(0.5)
+    b.is_true(s.now["ebi"] == "5" and not s.all("net"), "again: %s" % s.got)
+    leg_rings(b, s, n="call2")
     b.wait(lambda: s.all("net"), "net")
-    b.is_true(s.now["ebi"] == "5" and s.all("net")[0]["voice-ebi"] == "7", "again: %s" % s.got)
+    b.is_true(s.all("net")[0]["voice-ebi"] == "7", "net: %s" % s.all("net"))
 
 
 @scenario

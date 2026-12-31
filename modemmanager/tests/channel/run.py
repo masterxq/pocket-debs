@@ -262,7 +262,16 @@ class Slot(two.Slot):
     def __init__(self, tag, number, network, log):
         super().__init__(tag, number, network, log)
         self.releases = []          # state of the net device when its PDN was released
+        self.legs = set()           # ids of calls over IMS that the modem has a part in
         self.change = self.shape
+
+    def command(self, ch, line):
+        if line == "AT+CLCC" and any(c.idx in self.legs for c in self.calls):   # as on the device
+            self.log("%s -> %s" % (ch, line))
+            self.commands.append(line)
+            self.send(ch, "\r\nERROR\r\n")
+            return
+        super().command(ch, line)
 
     def run(self, cmd):
         if cmd in ("+CREG?", "+CGREG?", "+CEREG?"):

@@ -20,6 +20,7 @@ typedef struct {
     gboolean (* wanted)       (gpointer user_data);
     gboolean (* others_busy)  (gpointer user_data); /* the other SIM has a call */
     void     (* needs_sound)  (gpointer user_data); /* a call the modem has a part in goes on to its sound */
+    void     (* sound_over)   (gpointer user_data); /* there is no such call any more */
 } MMImsCallsMtkEccciEvents;
 
 /* One per modem object with IMS, found by the functions below that take the modem object; without one those do nothing
@@ -96,6 +97,8 @@ gboolean mm_ims_calls_mtk_eccci_progress      (MMBroadbandModemMtkEccci *modem,
                                                MMCallStateReason         reason);
 /* The call was put into the call list */
 void     mm_ims_calls_mtk_eccci_reported      (MMBroadbandModemMtkEccci *modem);
+/* The modem has a part in a call, and refuses +CLCC for as long */
+gboolean mm_ims_calls_mtk_eccci_has_leg       (MMBroadbandModemMtkEccci *modem);
 /* A call waits to be dialed once more: +CLCC says nothing about it now */
 gboolean mm_ims_calls_mtk_eccci_redials       (MMBroadbandModemMtkEccci *modem);
 /* +CLCC, before the calls are compared with it: a list of MMCallInfo */

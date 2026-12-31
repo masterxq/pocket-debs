@@ -65,6 +65,11 @@
  *     modem refuses the type ims without it (+CME ERROR: 5873) and has it off
  *     after each start. It cannot be read, so it is sent before every
  *     activation; without a change it does nothing. Never sent with 0,
+ *   - before that AT+ECFGSET="mncmcc_whitelist","...": the modem registers
+ *     only at a few operators and at those in this setting. It is kept for the
+ *     SIM slot, not for the card, so it is compared with the operator of the
+ *     card (AT+ECFGGET), once for each modem object, and written when it is
+ *     another one,
  *   - AT+EAPNACT=1,"<apn>","ims",0,,"dnn=<apn>",,0,
  *   - the P-CSCF addresses from AT+CGCONTRDP=<aid>, given as additional items
  *     "pcscf1", "pcscf2", ... in the Ip4Config and Ip6Config properties. They
@@ -115,6 +120,8 @@
 #include "mm-broadband-bearer-mtk-eccci.h"
 #include "mm-broadband-modem-mtk-eccci.h"
 #include "mm-base-modem-at.h"
+#include "mm-base-sim.h"
+#include "mm-iface-modem.h"
 #include "mm-iface-modem-3gpp.h"
 #include "mm-log-object.h"
 #include "mm-log.h"
@@ -135,6 +142,8 @@
 /* waits for the packet service attach, 10 s each */
 #define IN_PROGRESS_WAIT_MS 500
 #define IN_PROGRESS_TRIES   10 /* 5 s for the modem to finish its own PDN procedure */
+/* data of the modem object: the operators for IMS its setting is known to have */
+#define IMS_OPERATORS_TAG "mtk-eccci-ims-operators"
 /* voice over LTE and IMS in the modem on; video, both over Wi-Fi and SMS over IMS off */
 #define IMS_SWITCH        "+EIMSCFG=1,0,0,0,0,1"
 #define ATTACH_WAITS_BEFORE 3
@@ -352,6 +361,7 @@ typedef struct {
     GPtrArray                *table_cmds;  /* NULL: not started */
 
     /* progress */
+    gchar                    *ims_operators; /* for the setting of the modem, NULL: not looked at yet */
     gint64                    edallow_deadline;
     GList                    *contexts;
     GList                    *pending;
@@ -412,6 +422,7 @@ connect_context_free (ConnectContext *ctx)
     g_free (ctx->apn);
     g_free (ctx->user);
     g_free (ctx->password);
+    g_free (ctx->ims_operators);
     if (ctx->entry)
         mm_broadband_modem_mtk_eccci_apn_entry_free (ctx->entry);
     if (ctx->table_cmds)
@@ -1439,6 +1450,72 @@ attach_wait_ready (MMIfaceModem3gpp *modem,
 }
 
 static void
+ims_operators_known (ConnectContext *ctx)
+{
+    g_object_set_data_full (G_OBJECT (ctx->modem), IMS_OPERATORS_TAG, g_strdup (ctx->ims_operators), g_free);
+}
+
+static void
+ims_operators_set_ready (MMBaseModem  *modem,
+                         GAsyncResult *res,
+                         GTask        *task)
+{
+    MMBroadbandBearerMtkEccci *self = g_task_get_source_object (task);
+    g_autoptr(GError)          error = NULL;
+
+    /* the bearer is of use without it: imsd registers by itself, and calls go circuit switched */
+    if (!mm_base_modem_at_command_full_finish (modem, res, &error))
+        mm_obj_warn (self, "couldn't add the operator of the SIM card for IMS: %s", error->message);
+    else {
+        mm_obj_msg (self, "operator of the SIM card added for IMS");
+        ims_operators_known (g_task_get_task_data (task));
+    }
+    connect_step (task);
+}
+
+static void
+ims_operators_ready (MMBaseModem  *modem,
+                     GAsyncResult *res,
+                     GTask        *task)
+{
+    ConnectContext   *ctx = g_task_get_task_data (task);
+    g_autofree gchar *cmd = NULL;
+    const gchar      *response;
+
+    /* an error: written all the same, that has a reply of its own */
+    response = mm_base_modem_at_command_full_finish (modem, res, NULL);
+    if (mm_mtk_eccci_ims_operators_are_set (response, ctx->ims_operators)) {
+        ims_operators_known (ctx);
+        connect_step (task);
+        return;
+    }
+    cmd = g_strdup_printf ("+ECFGSET=\"mncmcc_whitelist\",\"%s\"", ctx->ims_operators);
+    connect_at (task, cmd, 5, (GAsyncReadyCallback) ims_operators_set_ready);
+}
+
+/* FALSE: nothing to ask */
+static gboolean
+ims_operators_check (GTask *task)
+{
+    ConnectContext       *ctx = g_task_get_task_data (task);
+    g_autoptr(MMBaseSim)  sim = NULL;
+
+    if (ctx->ims_operators)
+        return FALSE;
+    g_object_get (ctx->modem, MM_IFACE_MODEM_SIM, &sim, NULL);
+    if (sim)
+        ctx->ims_operators = mm_mtk_eccci_ims_operators (mm_gdbus_sim_get_operator_identifier (MM_GDBUS_SIM (sim)));
+    if (!ctx->ims_operators) {
+        mm_obj_warn (g_task_get_source_object (task), "the operator of the SIM card is not known: IMS may stay off in the modem");
+        return FALSE;
+    }
+    if (g_strcmp0 (g_object_get_data (G_OBJECT (ctx->modem), IMS_OPERATORS_TAG), ctx->ims_operators) == 0)
+        return FALSE;
+    connect_at (task, "+ECFGGET=\"mncmcc_whitelist\"", 5, (GAsyncReadyCallback) ims_operators_ready);
+    return TRUE;
+}
+
+static void
 ims_switch_ready (MMBaseModem  *modem,
                   GAsyncResult *res,
                   GTask        *task)
@@ -1717,13 +1794,17 @@ inherited_calls_ready (MMBaseModem  *modem,
     ConnectContext *ctx = g_task_get_task_data (task);
     const gchar    *response;
     GError         *error = NULL;
+    gboolean        refused;
 
     response = mm_base_modem_at_command_full_finish (modem, res, &error);
-    if (!response) {
+    /* refused during a call over IMS that the modem has a part in; the IMS service ends it, for its channel is gone */
+    refused = g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN);
+    if (!response && !refused) {
         connect_fail (task, error);
         return;
     }
-    if (response[strspn (response, " \t\r\n")]) {
+    g_clear_error (&error);
+    if (refused || response[strspn (response, " \t\r\n")]) {
         if (g_get_monotonic_time () >= ctx->recovery_deadline) {
             connect_fail (task, g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
                                              "call still in progress during PDN recovery"));
@@ -1787,6 +1868,8 @@ connect_step (GTask *task)
     case CONNECT_STEP_EDALLOW:
         /* not for IMS, see the beginning of this file */
         if (ctx->ims) {
+            if (ims_operators_check (task))
+                return;
             connect_at (task, IMS_SWITCH, 5, (GAsyncReadyCallback) ims_switch_ready);
             return;
         }

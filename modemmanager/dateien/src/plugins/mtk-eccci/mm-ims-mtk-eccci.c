@@ -739,7 +739,8 @@ dedicated_received (MMPortSerialAt *port,
             voice_bearer (ims, 0, 0);
         return;
     }
-    if (cid == ims->voice_cid)
+    /* a new one can have the id of the last one and another identity */
+    if (cid == ims->voice_cid && !ims->voice_ebi)
         return;
     voice_bearer (ims, cid, 0);
     ask_dedicated (ims, cid);
@@ -1259,11 +1260,22 @@ calls_needs_sound (gpointer user_data)
         ask_dedicated (ims, 0);
 }
 
+/* The network takes the bearer down after the call, but the modem does not always say so */
+static void
+calls_sound_over (gpointer user_data)
+{
+    Ims *ims = user_data;
+
+    if (ims->state == STATE_RUNNING && ims->voice_cid)
+        voice_bearer (ims, 0, 0);
+}
+
 static const MMImsCallsMtkEccciEvents calls_events = {
     .can_dial    = calls_can_dial,
     .wanted      = calls_wanted,
     .others_busy = calls_others_busy,
     .needs_sound = calls_needs_sound,
+    .sound_over  = calls_sound_over,
 };
 
 static void

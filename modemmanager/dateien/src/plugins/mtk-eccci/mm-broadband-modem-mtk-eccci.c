@@ -4367,6 +4367,46 @@ parent_voice_load_call_list_ready (MMIfaceModemVoice *_self,
 }
 
 static void
+known_call_cb (MMBaseCall  *call,
+               GList      **list)
+{
+    MMCallState  state = mm_base_call_get_state (call);
+    MMCallInfo  *info;
+
+    if (state == MM_CALL_STATE_TERMINATED || state == MM_CALL_STATE_UNKNOWN)
+        return;
+    info = g_slice_new0 (MMCallInfo);
+    info->index = mm_base_call_get_index (call);
+    info->direction = mm_base_call_get_direction (call);
+    info->state = state;
+    info->number = g_strdup (mm_base_call_get_number (call));
+    *list = g_list_prepend (*list, info);
+}
+
+/* +CLCC is an error during a call over IMS that the modem has a part in, and there is no other call beside it. What is
+ * known of the calls stays as it is. */
+static void
+call_list_as_known (GTask *task)
+{
+    MMBroadbandModemMtkEccci *self = g_task_get_source_object (task);
+    g_autoptr(MMCallList)     calls = NULL;
+    GList                    *list = NULL;
+    GList                    *l;
+
+    g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &calls, NULL);
+    if (calls)
+        mm_call_list_foreach (calls, (MMCallListForeachFunc) known_call_cb, &list);
+    for (l = list; l && ((MMCallInfo *) l->data)->index; l = g_list_next (l));
+    if (l) {
+        mm_3gpp_call_info_list_free (list);
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_RETRY,
+                                 "the modem has not told the id of a call yet");
+    } else
+        g_task_return_pointer (task, list, (GDestroyNotify) mm_3gpp_call_info_list_free);
+    g_object_unref (task);
+}
+
+static void
 call_list_read (GTask *task)
 {
     MMBroadbandModemMtkEccci *self = g_task_get_source_object (task);
@@ -4387,6 +4427,10 @@ voice_load_call_list (MMIfaceModemVoice   *self,
     GTask *task;
 
     task = g_task_new (self, NULL, callback, user_data);
+    if (mm_ims_calls_mtk_eccci_has_leg (MM_BROADBAND_MODEM_MTK_ECCCI (self))) {
+        call_list_as_known (task);
+        return;
+    }
     g_task_set_task_data (task, g_new0 (CallListContext, 1), g_free);
     call_list_read (task);
 }

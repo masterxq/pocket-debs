@@ -43,7 +43,8 @@
  * an id as to a circuit switched one. Its states come from the service, but
  * +ECPI 133 ends it, too: whichever is first. The commands go to the modem,
  * which asks the service (ATA, AT+CHLD=1<id>, AT+VTS), only holding does not:
- * AT+CHLD=2 is refused for it. "moved", or when the service goes: the modem
+ * AT+CHLD=2 is refused for it. The modem has no list of the calls meanwhile:
+ * +CLCC is an error, so nothing is compared with it. "moved", or when the service goes: the modem
  * has it alone, an ordinary call with the same id.
  *
  *   Out  "dial", "leg", ATD with exactly that number, +ECPI 130 with the id,
@@ -556,12 +557,15 @@ static void
 entry_free (Entry *entry)
 {
     MMImsCallsMtkEccci *self = entry->owner;
+    gboolean            leg = entry->leg;
 
     self->entries = g_list_remove (self->entries, entry);
     set_timer (entry, 0, NULL);
     detach (entry);
     g_free (entry->number);
     g_free (entry);
+    if (leg && !find_with_leg (self))
+        self->events->sound_over (self->user_data);
 }
 
 /* A call that waits beside none any more just rings */
@@ -1585,6 +1589,14 @@ mm_ims_calls_mtk_eccci_reported (MMBroadbandModemMtkEccci *modem)
             attach (entry, call);
         }
     }
+}
+
+gboolean
+mm_ims_calls_mtk_eccci_has_leg (MMBroadbandModemMtkEccci *modem)
+{
+    MMImsCallsMtkEccci *self = peek (modem);
+
+    return self && find_with_leg (self);
 }
 
 GList *

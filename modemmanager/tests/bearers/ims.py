@@ -123,7 +123,9 @@ class Slot(Plain):
         self.details = None         # replaces the reply to AT+CGCONTRDP: function(id)
         self.release_error = None
         self.cireg = "0,0"
+        self.mnc = 2                # digits
         self.switch, self.switch_delay = False, 0   # AT+EIMSCFG: off after each start of the modem
+        self.operators = ""         # AT+ECFGSET="mncmcc_whitelist", kept for good
 
     def pdn(self, apn):
         return next((p for p in self.pdns.values() if p.apn == apn), None)
@@ -198,6 +200,11 @@ class Slot(Plain):
             def on():
                 self.switch = True
             GLib.timeout_add(self.switch_delay, on) if self.switch_delay else on()
+        if cmd == '+ECFGGET="mncmcc_whitelist"':
+            return '+ECFGGET:"mncmcc_whitelist","%s"' % self.operators
+        m = re.fullmatch(r'\+ECFGSET="mncmcc_whitelist","(\d*)"', cmd)
+        if m:
+            self.operators = m.group(1)
         if cmd in ("+EDALLOW=0", "+EDALLOW=1"):
             self.allowed = cmd[-1] == "1"
         m = re.match(r'\+EAPNACT=1,"([^"]*)","([^"]*)"', cmd)
@@ -220,6 +227,8 @@ class Slot(Plain):
                 self.gone(p.apn, cgev=False)
         if cmd == "+CRSM=176,12258,0,0,10":
             return '+CRSM: 144,0,"9810010000000000000%d"' % self.number
+        if cmd == "+CRSM=176,28589,0,0,4":
+            return '+CRSM: 144,0,"0000000%d"' % self.mnc
         if cmd == "+CGDCONT=?":
             return "\r\n".join('+CGDCONT: (0-15),"%s",,,(0),(0)' % t for t in ("IP", "IPV6", "IPV4V6"))
         if cmd == "+CGACT?":
@@ -428,6 +437,53 @@ def ims_switch(b):
                 raise Failed("sent on SIM %d: %s" % (slot, order))
         if slot == 2:
             b.none_sent(1, r"AT\+EIMS")
+
+
+OPERATORS = {2: "112013001", 3: "1130103001"}
+
+
+def ims_operators(b):
+    """The operator of the card is put into the setting of its slot before IMS is switched on, only if it is not there,
+    and it is looked at once."""
+    b.internet()
+    b.none_sent(1, r"AT\+ECFG")
+    ims, m = b.bearer(2), b.slots[2]
+
+    def up(*want):
+        m.commands.clear()
+        b.done(b.bring_up(ims))
+        b.check(2, ims)
+        b.done(b.take_down(ims))
+        got = [re.sub('"mncmcc_whitelist",?', "", x) for x in b.sent(2, r"AT\+(ECFG|EIMSCFG)")]
+        if got != [*want, SWITCH]:
+            raise Failed("sent: %s" % got)
+    get, set_ = "AT+ECFGGET=", 'AT+ECFGSET="%s"' % OPERATORS[2]
+    m.operators = "112233262"       # another card was in the slot
+    m.fail['+ECFGSET="mncmcc_whitelist","%s"' % OPERATORS[2]] = "+CME ERROR: 100"
+    up(get, set_)                   # the bearer comes up all the same
+    m.fail = {'+ECFGGET="mncmcc_whitelist"': "+CME ERROR: 100"}
+    up(get, set_)
+    if m.operators != OPERATORS[2]:
+        raise Failed("setting: %s" % m.operators)
+    up()
+    b.none_sent(1, r"AT\+ECFG")
+
+
+def ims_operators_set_already(b):
+    b.internet()
+    b.slots[2].operators = OPERATORS[2]
+    b.done(b.bring_up(b.bearer(2)))
+    if len(b.sent(2, r"AT\+ECFGGET")) != 1:
+        raise Failed("not looked at")
+    b.none_sent(2, r"AT\+ECFGSET")
+
+
+def ims_operators_three_digits(b):
+    b.internet()
+    ims = b.bearer(2)
+    b.done(b.bring_up(ims))
+    if b.slots[2].operators != OPERATORS[3]:
+        raise Failed("setting: %s" % b.slots[2].operators)
 
 
 def ims_switch_takes_time(b):
@@ -1179,7 +1235,7 @@ def ims_registration(b):
     ims = b.bearer(2)
     b.done(b.bring_up(ims))
     for slot in b.slots:
-        b.none_sent(slot, r"AT\+(CIREG|EIMS(?!CFG=1,0,0,0,0,0$))")
+        b.none_sent(slot, r"AT\+(CIREG|EIMS(?!CFG=1,0,0,0,0,1$))")
 
     def ask(one, two, want):
         b.slots[1].cireg, b.slots[2].cireg = one, two
@@ -1262,6 +1318,7 @@ def resume(b):
 def run_one(build, name, verbose, keep):
     b, error = Bench(build, name, verbose, keep), None
     b.options = ["--test-quick-suspend-resume"] if name == "resume" else []
+    b.slots[2].mnc = 3 if name == "ims_operators_three_digits" else 2
     try:
         b.begin()
         globals()[name](b)

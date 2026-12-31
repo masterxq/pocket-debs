@@ -395,6 +395,35 @@ mm_mtk_eccci_apn_matches (const gchar *apn,
 }
 
 /*****************************************************************************/
+/* Operators for IMS */
+
+gchar *
+mm_mtk_eccci_ims_operators (const gchar *operator_identifier)
+{
+    gsize len = operator_identifier ? strlen (operator_identifier) : 0;
+
+    if ((len != 5 && len != 6) || strspn (operator_identifier, "0123456789") != len)
+        return NULL;
+    return g_strdup_printf ("11%u%s3%.3s", (guint) len - 3, operator_identifier + 3, operator_identifier);
+}
+
+gboolean
+mm_mtk_eccci_ims_operators_are_set (const gchar *response,
+                                    const gchar *operators)
+{
+    g_autoptr(GRegex)     r = NULL;
+    g_autoptr(GMatchInfo) match_info = NULL;
+    g_autofree gchar     *value = NULL;
+
+    r = g_regex_new ("^\\s*\\+ECFGGET:\\s*\"mncmcc_whitelist\"\\s*,\\s*\"([^\"]*)\"\\s*$", G_REGEX_RAW, 0, NULL);
+    g_assert (r);
+    if (!response || !g_regex_match (r, response, 0, &match_info))
+        return FALSE;
+    value = g_match_info_fetch (match_info, 1);
+    return g_strcmp0 (value, operators) == 0;
+}
+
+/*****************************************************************************/
 /* IMS registration */
 
 /* Bit of <features> in 3GPP TS 27.007: voice (MMTEL) over the packet domain */

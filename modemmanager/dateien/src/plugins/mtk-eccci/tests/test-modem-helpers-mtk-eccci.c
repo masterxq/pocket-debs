@@ -333,6 +333,44 @@ test_bearer_identity (void)
     }
 }
 
+static void
+test_ims_operators (void)
+{
+    static const struct {
+        const gchar *operator;
+        const gchar *value;
+    } t[] = {
+        { "26223", "112233262" },
+        { "26203", "112033262" },
+        { "00101", "112013001" },
+        { "310260", "1132603310" },
+        { "310004", "1130043310" },
+        { "2622", NULL }, { "2622345", NULL }, { "26x23", NULL }, { "", NULL }, { NULL, NULL }
+    };
+    static const struct {
+        const gchar *response;
+        const gchar *value;
+        gboolean     set;
+    } r[] = {
+        { "+ECFGGET:\"mncmcc_whitelist\",\"112233262\"\r\n",      "112233262",  TRUE },
+        { "\r\n+ECFGGET: \"mncmcc_whitelist\", \"1132603310\"", "1132603310", TRUE },
+        { "+ECFGGET:\"mncmcc_whitelist\",\"\"",                  "112233262",  FALSE },
+        { "+ECFGGET:\"mncmcc_whitelist\",\"1122332620\"",        "112233262",  FALSE },
+        { "+ECFGGET:\"operator_code\",\"112233262\"",            "112233262",  FALSE },
+        { "",                                                    "112233262",  FALSE },
+        { NULL,                                                  "112233262",  FALSE }
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (t); i++) {
+        g_autofree gchar *value = mm_mtk_eccci_ims_operators (t[i].operator);
+
+        g_assert_cmpstr (value, ==, t[i].value);
+    }
+    for (i = 0; i < G_N_ELEMENTS (r); i++)
+        g_assert_cmpint (mm_mtk_eccci_ims_operators_are_set (r[i].response, r[i].value), ==, r[i].set);
+}
+
 int main (int argc, char **argv)
 {
     setlocale (LC_ALL, "");
@@ -344,6 +382,7 @@ int main (int argc, char **argv)
     g_test_add_func ("/MM/mtk-eccci/apn", test_apn);
     g_test_add_func ("/MM/mtk-eccci/same-pdn", test_same_pdn);
     g_test_add_func ("/MM/mtk-eccci/eif", test_eif);
+    g_test_add_func ("/MM/mtk-eccci/ims-operators", test_ims_operators);
     g_test_add_func ("/MM/mtk-eccci/cireg", test_cireg);
     g_test_add_func ("/MM/mtk-eccci/cgla", test_cgla);
 
