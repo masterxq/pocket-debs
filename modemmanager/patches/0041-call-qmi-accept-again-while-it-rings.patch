@@ -1,0 +1,166 @@
+Description: call-qmi: accept a call as soon as the modem takes it
+ Without voice over LTE a modem reports an incoming call while it still moves to
+ the network for circuit switched calls, and refuses to accept it for about a
+ second. The call was taken as terminated then: a new call object appeared for
+ the same call, and the first one counted as missed. The answer is sent again
+ now while the call rings, for up to ten seconds.
+Author: pocket-debs
+Forwarded: no
+Last-Update: 2026-12-31
+License: GPL-2.0-or-later
+---
+--- a/src/mm-call-qmi.c
++++ b/src/mm-call-qmi.c
+@@ -180,51 +180,104 @@
+     return g_task_propagate_boolean (G_TASK (res), error);
+ }
+ 
++/* While the modem moves to the network for circuit switched calls it reports a call but does not take the answer yet */
++#define ACCEPT_RETRY_MSECS   500
++#define ACCEPT_TIMEOUT_USECS (10 * G_USEC_PER_SEC)
++
++static QmiClient *
++peek_voice_client (MMCallQmi  *self,
++                   GError    **error)
++{
++    g_autoptr(MMBaseModem)  modem = NULL;
++    MMPortQmi              *port;
++    QmiClient              *client;
++
++    g_object_get (self, MM_BASE_CALL_MODEM, &modem, NULL);
++    port = modem ? mm_broadband_modem_qmi_peek_port_qmi (MM_BROADBAND_MODEM_QMI (modem)) : NULL;
++    client = port ? mm_port_qmi_peek_client (port, QMI_SERVICE_VOICE, MM_PORT_QMI_FLAG_DEFAULT) : NULL;
++    if (!client)
++        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "Couldn't peek the client for calls");
++    return client;
++}
++
++static void accept_send (GTask *task);
++
++static gboolean
++accept_retry (GTask *task)
++{
++    MMBaseCall *self;
++
++    self = g_task_get_source_object (task);
++    if (mm_base_call_get_state (self) == MM_CALL_STATE_RINGING_IN)
++        accept_send (task);
++    else {
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_CANCELLED,
++                                 "Couldn't accept call: it no longer rings");
++        g_object_unref (task);
++    }
++    return G_SOURCE_REMOVE;
++}
++
+ static void
+ voice_answer_call_ready (QmiClientVoice *client,
+                          GAsyncResult   *res,
+                          GTask          *task)
+ {
+-    QmiMessageVoiceAnswerCallOutput *output;
+-    GError *error = NULL;
++    g_autoptr(QmiMessageVoiceAnswerCallOutput)  output = NULL;
++    MMBaseCall                                 *self;
++    GError                                     *error = NULL;
+ 
++    self = g_task_get_source_object (task);
+     output = qmi_client_voice_answer_call_finish (client, res, &error);
+     if (!output) {
+         g_prefix_error (&error, "QMI operation failed: ");
+         g_task_return_error (task, error);
+     } else if (!qmi_message_voice_answer_call_output_get_result (output, &error)) {
++        if (mm_base_call_get_state (self) == MM_CALL_STATE_RINGING_IN &&
++            g_get_monotonic_time () < *(gint64 *) g_task_get_task_data (task)) {
++            mm_obj_dbg (self, "call not accepted yet: %s", error->message);
++            g_error_free (error);
++            g_timeout_add (ACCEPT_RETRY_MSECS, (GSourceFunc) accept_retry, task);
++            return;
++        }
+         g_prefix_error (&error, "Couldn't accept call: ");
+         g_task_return_error (task, error);
+-    } else {
++    } else
+         g_task_return_boolean (task, TRUE);
+-    }
+-
+-    if (output)
+-        qmi_message_voice_answer_call_output_unref (output);
+-
+     g_object_unref (task);
+ }
+ 
+ static void
++accept_send (GTask *task)
++{
++    g_autoptr(QmiMessageVoiceAnswerCallInput)  input = NULL;
++    MMBaseCall                                *self;
++    QmiClient                                 *client = NULL;
++    GError                                    *error = NULL;
++
++    self = g_task_get_source_object (task);
++    client = peek_voice_client (MM_CALL_QMI (self), &error);
++    if (!client) {
++        g_task_return_error (task, error);
++        g_object_unref (task);
++        return;
++    }
++    input = qmi_message_voice_answer_call_input_new ();
++    qmi_message_voice_answer_call_input_set_call_id (input, mm_base_call_get_index (self), NULL);
++    qmi_client_voice_answer_call (QMI_CLIENT_VOICE (client), input, 5, NULL,
++                                  (GAsyncReadyCallback) voice_answer_call_ready, task);
++}
++
++static void
+ call_accept (MMBaseCall          *self,
+              GAsyncReadyCallback  callback,
+              gpointer             user_data)
+ {
+-    QmiClient                       *client = NULL;
+-    GTask                           *task;
+-    guint8                           call_id;
+-    QmiMessageVoiceAnswerCallInput  *input;
+-
+-    /* Ensure Voice client */
+-    if (!ensure_qmi_client (MM_CALL_QMI (self),
+-                            QMI_SERVICE_VOICE, &client,
+-                            callback, user_data))
+-        return;
++    GTask  *task;
++    gint64 *deadline;
+ 
+     task = g_task_new (self, NULL, callback, user_data);
+-
+-    call_id = mm_base_call_get_index (self);
+-    if (call_id == 0) {
++    if (mm_base_call_get_index (self) == 0) {
+         g_task_return_new_error (task,
+                                  MM_CORE_ERROR,
+                                  MM_CORE_ERROR_INVALID_ARGS,
+@@ -232,21 +285,12 @@
+         g_object_unref (task);
+         return;
+     }
++    deadline = g_new (gint64, 1);
++    *deadline = g_get_monotonic_time () + ACCEPT_TIMEOUT_USECS;
++    g_task_set_task_data (task, deadline, g_free);
+ 
+-    input = qmi_message_voice_answer_call_input_new ();
+-    qmi_message_voice_answer_call_input_set_call_id (
+-        input,
+-        call_id,
+-        NULL);
+-
+-    mm_obj_dbg (self, "Accepting call with id: %u", call_id);
+-    qmi_client_voice_answer_call (QMI_CLIENT_VOICE (client),
+-                                  input,
+-                                  5,
+-                                  NULL,
+-                                  (GAsyncReadyCallback) voice_answer_call_ready,
+-                                  task);
+-    qmi_message_voice_answer_call_input_unref (input);
++    mm_obj_dbg (self, "Accepting call with id: %u", mm_base_call_get_index (self));
++    accept_send (task);
+ }
+ 
+ /*****************************************************************************/
