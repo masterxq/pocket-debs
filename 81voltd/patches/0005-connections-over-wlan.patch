@@ -1,0 +1,220 @@
+From: pocket-debs
+Date: Thu, 31 Dec 2026 16:00:00 +0100
+Subject: [PATCH] Connections over WLAN
+Description:
+ A request names the radio access the modem firmware wants for the connection.
+ For Wi-Fi calling that is a tunnel over the WLAN, which the firmware makes
+ itself. It asks for this also without a mobile network, so do not wait for the
+ registration then. IMS over a WLAN without a tunnel is not possible here, say so.
+ .
+ The firmware can ask again for a connection that stands, for the other radio
+ access. It never got the address then, as that does not change any more.
+Forwarded: no
+License: GPL-2.0-or-later
+Last-Update: 2026-12-31
+---
+diff --git a/imsd.qmi b/imsd.qmi
+index 889e722..dcf5eff 100644
+--- a/imsd.qmi
++++ b/imsd.qmi
+@@ -8,7 +8,7 @@ package imsd;
+ struct wds_spec {
+ 	string apn;
+ 	u32 unkfield_0_5;
+-	u32 profiles_select;
++	u32 rat;
+ 	u32 ip_family;
+ 	u16 profile_idx_3gpp;
+ 	u16 profile_idx_3gpp2;
+diff --git a/qmi_imsd.c b/qmi_imsd.c
+index 7fb0ac0..423afec 100644
+--- a/qmi_imsd.c
++++ b/qmi_imsd.c
+@@ -19,7 +19,7 @@ struct qmi_elem_info imsd_wds_spec_ei[] = {
+ 		.data_type = QMI_UNSIGNED_4_BYTE,
+ 		.elem_len = 1,
+ 		.elem_size = sizeof(uint32_t),
+-		.offset = offsetof(struct imsd_wds_spec, profiles_select),
++		.offset = offsetof(struct imsd_wds_spec, rat),
+ 	},
+ 	{
+ 		.data_type = QMI_UNSIGNED_4_BYTE,
+diff --git a/qmi_imsd.h b/qmi_imsd.h
+index d059c09..f86dcd0 100644
+--- a/qmi_imsd.h
++++ b/qmi_imsd.h
+@@ -10,7 +10,7 @@ struct imsd_wds_spec {
+ 	uint32_t apn_len;
+ 	char apn[256];
+ 	uint32_t unkfield_0_5;
+-	uint32_t profiles_select;
++	uint32_t rat;
+ 	uint32_t ip_family;
+ 	uint16_t profile_idx_3gpp;
+ 	uint16_t profile_idx_3gpp2;
+diff --git a/qvd-connection.c b/qvd-connection.c
+index 3c62609..a674d98 100644
+--- a/qvd-connection.c
++++ b/qvd-connection.c
+@@ -174,6 +174,14 @@ void qvd_connection_connect(QVDConnection *conn)
+ 		mm_bearer_connect(conn->bearer, NULL, on_connect, g_object_ref(conn));
+ }
+ 
++void qvd_connection_report_address(QVDConnection *conn)
++{
++	g_assert(conn != NULL);
++
++	if (conn->addr != NULL)
++		g_signal_emit(conn, conn_signals[ADDR_CHANGED], 0, conn->ip_type, conn->addr);
++}
++
+ static void on_disconnect(GObject *obj, GAsyncResult *res, gpointer data)
+ {
+ 	QVDConnection *conn = QVD_CONNECTION(data);
+diff --git a/qvd-connection.h b/qvd-connection.h
+index 1875c5f..35e6c5d 100644
+--- a/qvd-connection.h
++++ b/qvd-connection.h
+@@ -28,6 +28,7 @@ void qvd_connection_set_handles(QVDConnection *conn,
+ 				guint8 local_id);
+ 
+ void qvd_connection_connect(QVDConnection *conn);
++void qvd_connection_report_address(QVDConnection *conn);
+ void qvd_connection_disconnect(QVDConnection *conn);
+ void qvd_connection_set_bearer(QVDConnection *conn, MMBearer *bearer);
+ 
+diff --git a/qvd-modem.c b/qvd-modem.c
+index a21a396..cc40d25 100644
+--- a/qvd-modem.c
++++ b/qvd-modem.c
+@@ -36,6 +36,7 @@ struct qvd_pending_bearer {
+ 	MMBearerProperties *props;
+ 	GTask *task;
+ 	guint32 sub_id;
++	gboolean over_wlan;
+ };
+ 
+ struct qvd_bearer_config {
+@@ -167,13 +168,15 @@ static gboolean is_bearer_listed(QVDConnection *conn, GVariant *bearers)
+  * After a restart of ModemManager the firmware may still be registered and ask
+  * for connections while ModemManager has not enabled the modem yet. A bearer
+  * connected then leaves the modem object in a connected state without being
+- * enabled, so wait for the registration.
++ * enabled, so wait for the registration. A connection over WLAN needs no mobile
++ * network, there it is enough that the modem is enabled.
+  */
+-static gboolean modem_is_ready(QVDModem *ctx, guint32 sub_id)
++static gboolean modem_is_ready(QVDModem *ctx, guint32 sub_id, gboolean over_wlan)
+ {
+ 	MMModem *modem = ctx->modems[sub_id - 1];
+ 
+-	return modem != NULL && mm_modem_get_state(modem) >= MM_MODEM_STATE_REGISTERED;
++	return modem != NULL && mm_modem_get_state(modem) >= (over_wlan ? MM_MODEM_STATE_ENABLED
++								       : MM_MODEM_STATE_REGISTERED);
+ }
+ 
+ static void start_pending_bearers(QVDModem *ctx, guint32 sub_id)
+@@ -181,12 +184,9 @@ static void start_pending_bearers(QVDModem *ctx, guint32 sub_id)
+ 	struct qvd_pending_bearer *pending;
+ 	guint i;
+ 
+-	if (!modem_is_ready(ctx, sub_id))
+-		return;
+-
+ 	for (i = 0; i < ctx->pending_bearers->len;) {
+ 		pending = ctx->pending_bearers->pdata[i];
+-		if (pending->sub_id != sub_id) {
++		if (pending->sub_id != sub_id || !modem_is_ready(ctx, sub_id, pending->over_wlan)) {
+ 			i++;
+ 			continue;
+ 		}
+@@ -526,6 +526,7 @@ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
+ 					const gchar *apn,
+ 					MMBearerIpFamily ip_family,
+ 					guint16 profile_idx_3gpp,
++					gboolean over_wlan,
+ 					GCancellable *cancellable,
+ 					GAsyncReadyCallback cb,
+ 					gpointer data)
+@@ -568,13 +569,15 @@ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
+ 
+ 		g_task_set_task_data(task, g_object_ref(conn), g_object_unref);
+ 
+-		if (!modem_is_ready(ctx, sub_id)) {
+-			g_info("Deferring connection until the modem of subscription %u is registered\n", sub_id);
++		if (!modem_is_ready(ctx, sub_id, over_wlan)) {
++			g_info("Deferring connection until the modem of subscription %u is %s\n", sub_id,
++			       over_wlan ? "enabled" : "registered");
+ 
+ 			pending = g_malloc(sizeof(*pending));
+ 			pending->props = props;
+ 			pending->task = task;
+ 			pending->sub_id = sub_id;
++			pending->over_wlan = over_wlan;
+ 
+ 			g_ptr_array_add(ctx->pending_bearers, pending);
+ 		} else {
+diff --git a/qvd-modem.h b/qvd-modem.h
+index 8253275..3ae17ba 100644
+--- a/qvd-modem.h
++++ b/qvd-modem.h
+@@ -24,6 +24,7 @@ QVDConnection *qvd_modem_get_connection(QVDModem *ctx,
+ 					const gchar *apn,
+ 					MMBearerIpFamily ip_family,
+ 					guint16 profile_idx_3gpp,
++					gboolean over_wlan,
+ 					GCancellable *cancellable,
+ 					GAsyncReadyCallback cb,
+ 					gpointer data);
+diff --git a/qvd-server.c b/qvd-server.c
+index fc008b1..b02df1d 100644
+--- a/qvd-server.c
++++ b/qvd-server.c
+@@ -26,10 +26,10 @@ enum imsd_address_family {
+ 	IMSD_AF_IPV6 = 1,
+ };
+ 
+-enum imsd_profiles {
+-	IMSD_PROFILES_3GPP2 = 0,
+-	IMSD_PROFILES_3GPP = 1,
+-	IMSD_PROFILES_3GPP_3GPP2 = 2,
++/* How the modem firmware wants to reach the IMS network */
++enum imsd_rat {
++	IMSD_RAT_WLAN_DIRECT = 4,	/* without a tunnel to the operator */
++	IMSD_RAT_WLAN_TUNNEL = 12,
+ };
+ 
+ struct qvd_connect_data {
+@@ -274,6 +274,9 @@ static void on_connection_opened(GObject *obj, GAsyncResult *res, gpointer data)
+ 		g_clear_error(&err);
+ 	}
+ 
++	// Nothing changes any more if the bearer is connected already.
++	qvd_connection_report_address(connect_data->conn);
++
+ err:
+ 	g_object_unref(connect_data->server);
+ 	g_object_unref(connect_data->msg);
+@@ -317,6 +320,14 @@ static void process_start_connection(QVDServer *server, QVDMessage *msg)
+ 		return;
+ 	}
+ 
++	g_info("Req: Start connection, radio access %u\n", req.conn_params.rat);
++	if (req.conn_params.rat == IMSD_RAT_WLAN_DIRECT) {
++		g_printerr("IMSD Start Connection: no IMS over a WLAN without a tunnel\n");
++		encode_error(msg, 1);
++		g_object_unref(msg);
++		return;
++	}
++
+ 	// Register the client for indications.
+ 	g_object_get(msg, "peer-node", &node, "peer-port", &port, NULL);
+ 	client = g_malloc(sizeof(gint));
+@@ -330,6 +341,7 @@ static void process_start_connection(QVDServer *server, QVDMessage *msg)
+ 	conn = qvd_modem_get_connection(server->modem, req.subscription,
+ 					req.conn_params.apn, ip_family,
+ 					req.conn_params.profile_idx_3gpp,
++					req.conn_params.rat == IMSD_RAT_WLAN_TUNNEL,
+ 					NULL, on_connection_opened, connect_data);
+ 	if (conn == NULL) {
+ 		g_printerr("IMSD Start Connection: no such subscription\n");
