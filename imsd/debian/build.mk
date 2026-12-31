@@ -18,7 +18,7 @@ PARTS := Util Aka Ipsec Qmi Sip Sdp Sms Messages Engine Guard Link Media
 TESTS := $(PARTS)
 CORE := $(PARTS:%=Imsd-%.o) Imsd.o
 
-all: imsd imsd-epdg $(TESTS:%=test-%)
+all: imsd imsd-epdg $(TESTS:%=test-%) test-Ike
 
 std.pcm:
 	$(COMPILE) -Wno-reserved-module-identifier --precompile $(LLVM)/share/libc++/v1/std.cppm -o $@
@@ -53,7 +53,10 @@ test-%: $(SRC)/tests/%/main.cpp libimsd-core.a
 imsd-epdg: $(SRC)/implementations/epdg.cpp ImsdIke.o ImsdXfrm.o libimsd-core.a
 	$(LINK) $^ -lcrypto -o $@
 
-check: $(TESTS:%=test-%)
+test-Ike: $(SRC)/tests/Ike/main.cpp ImsdIke.o libimsd-core.a
+	$(LINK) $^ -lcrypto -o $@
+
+check: $(TESTS:%=test-%) test-Ike
 	@for t in $^; do ./$$t || exit 1; done
 
 .SECONDARY:
