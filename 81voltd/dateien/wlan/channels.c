@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <errno.h>
+#include <fcntl.h>
 #include <linux/if_link.h>
 #include <linux/udp.h>
 #include <bpf/bpf.h>
@@ -230,7 +231,22 @@ static void take_down_tunnel(struct channel *channel)
 	channel->tunnel_ifindex = 0;
 }
 
-/* The kernel takes ESP in UDP only through a socket on its port. */
+/* The kernel takes ESP in UDP only through a socket on its port. The modem uses the same port for the tunnels of both SIMs,
+ * so these share a socket; which tunnel a packet is for shows its SPI. */
+static int share_encapsulation(const Channels *channels, const EspState *in)
+{
+	guint i;
+
+	for (i = 0; i < N_CHANNELS; i++) {
+		const struct channel *channel = &channels->channels[i];
+
+		if (channel->encapsulation_fd >= 0 && channel->in.destination_port == in->destination_port &&
+		    address_equal(&channel->in.destination, &in->destination))
+			return fcntl(channel->encapsulation_fd, F_DUPFD_CLOEXEC, 0);
+	}
+	return -1;
+}
+
 static int open_encapsulation(const EspState *in, const char *device)
 {
 	union {
@@ -289,7 +305,9 @@ static gboolean set_up_tunnel_device(struct channel *channel, const EspState *in
 		return FALSE;
 	tunnel = channel->tunnel_ifindex = if_nametoindex(channel->tunnel_device);
 	if (in->destination_port != 0) {
-		channel->encapsulation_fd = open_encapsulation(in, channels->wlan.name);
+		channel->encapsulation_fd = share_encapsulation(channels, in);
+		if (channel->encapsulation_fd < 0)
+			channel->encapsulation_fd = open_encapsulation(in, channels->wlan.name);
 		if (channel->encapsulation_fd < 0)
 			return FALSE;
 	}

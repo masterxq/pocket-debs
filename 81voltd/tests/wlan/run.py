@@ -30,6 +30,7 @@ MM, IMS = "org.freedesktop.ModemManager1", "io.github.masterxq.ModemManager1.Mod
 PHONE4, GATEWAY4, PHONE6, GATEWAY6 = "10.9.0.2", "10.9.0.1", "2001:db8:9::2", "2001:db8:9::1"
 EPDG4, EPDG6 = "198.51.100.1", "2001:db8:e::1"
 INNER6, SERVER6, INNER4, SERVER4 = "2001:db8:5::2", "2001:db8:6::1", "10.77.0.2", "10.78.0.1"
+OTHER_EPDG4, OTHER_INNER6, OTHER_INNER4 = "198.51.100.2", "2001:db8:5::3", "10.77.0.3"        # of the other SIM
 RESERVED = "/proc/sys/net/ipv4/ip_local_reserved_ports"
 MUX = 12
 DIRECT, TUNNEL = 0x8020, 0x8021
@@ -126,7 +127,7 @@ class Bench:
         for address in (GATEWAY4 + "/24", GATEWAY6 + "/64"):
             ap("ip addr add %s dev %s nodad" % (address, names[1]))
         ap("ip link add op type dummy; ip netns exec ap ip link set op up")
-        for address in (EPDG4, EPDG6, SERVER4, SERVER6):
+        for address in (EPDG4, OTHER_EPDG4, EPDG6, SERVER4, SERVER6):
             ap("ip addr add %s dev op nodad" % address)
         ap("sysctl -qw net.ipv4.ip_forward=1 net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.default.rp_filter=0")
         with open(self.dir + "/hostapd.conf", "w") as f:
@@ -153,7 +154,7 @@ class Bench:
         self.background("NetworkManager", "--no-daemon", "--config=/run/nm-test/nm.conf", "--config-dir=/run/nm-test/none",
                         "--state-file=/run/nm-test/state", "--intern-config=/run/nm-test/intern")
         self.background("ip", "netns", "exec", "ap", sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "remote.py"), GATEWAY4, GATEWAY6, EPDG4, EPDG6, SERVER4, SERVER6)
+                        "remote.py"), GATEWAY4, GATEWAY6, EPDG4, OTHER_EPDG4, EPDG6, SERVER4, SERVER6)
         wait(lambda: "100 (connected)" in sh("nmcli -g GENERAL.STATE dev show %s" % self.wlan, False), "no WLAN", 60)
         self.modem = Modem()
         self.manager = Manager()
@@ -211,7 +212,7 @@ class Tunnel:
     """Keys as the modem hands them out, and the other end of the tunnel"""
 
     def __init__(self, b, spi, local=PHONE4, remote=EPDG4, port=32012, encryption=0x0C, authentication=0x06, bits=128, long=True,
-                 reverse=False):
+                 reverse=False, inner=(INNER4, INNER6)):
         self.b, self.local, self.remote, self.port = b, local, remote, port
         self.spi_in, self.spi_out = spi, spi + 1
         size = {0x05: 20, 0x06: 32}[authentication]
@@ -236,11 +237,11 @@ class Tunnel:
                 (local, remote, self.spi_out, self.enc_out, self.auth_out, encap(port, 4500))):
             ap("ip xfrm state add src %s dst %s proto esp spi %d mode tunnel enc 'cbc(aes)' 0x%s auth-trunc '%s' 0x%s %d "
                "flag af-unspec %s" % (source, destination, spi, enc.hex(), self.name, auth.hex(), bits, e))
-        for inner in ("%s/32" % INNER4, "%s/128" % INNER6):
+        for prefix in ("%s/32" % inner[0], "%s/128" % inner[1]):
             for direction, a, c in (("out dst", remote, local), ("in src", local, remote)):
-                ap("ip xfrm policy update dir %s %s tmpl src %s dst %s proto esp mode tunnel" % (direction, inner, a, c))
-        ap("ip route replace %s via %s" % (INNER4, PHONE4))
-        ap("ip -6 route replace %s via %s" % (INNER6, PHONE6))
+                ap("ip xfrm policy update dir %s %s tmpl src %s dst %s proto esp mode tunnel" % (direction, prefix, a, c))
+        ap("ip route replace %s via %s" % (inner[0], PHONE4))
+        ap("ip -6 route replace %s via %s" % (inner[1], PHONE6))
 
     def close(self):
         ap("ip xfrm state deleteall")
@@ -337,10 +338,10 @@ def test_large_answer(b):
         expect(len(parts) == 3 and got == size + 8, "%d fragments, %d bytes" % (len(parts), got))
 
 
-def check_inside(b, mux=MUX + 1, size=1000):
+def check_inside(b, mux=MUX + 1, size=1000, inner=(INNER4, INNER6)):
     text = b"INVITE" + b"x" * size
-    return (echo(b, mux, INNER6, 40000, SERVER6, 5060, text) == text and
-            echo(b, mux, INNER4, 40000, SERVER4, 5060, text) == text)
+    return (echo(b, mux, inner[1], 40000, SERVER6, 5060, text) == text and
+            echo(b, mux, inner[0], 40000, SERVER4, 5060, text) == text)
 
 
 def tunnel_up(b, tunnel, transaction, mux=MUX + 1, families=(6, 4)):
@@ -457,6 +458,26 @@ def test_two_channels(b):
     for i in range(3):
         for mux, port in ((MUX, 32200), (MUX + 4, 32300)):
             expect(echo(b, mux, PHONE4, port, GATEWAY4, 53, b"two") == b"two", "answer on the wrong channel")
+
+
+def test_two_tunnels(b):
+    """Of two SIMs, from the same port to two gateways"""
+    other = (OTHER_INNER4, OTHER_INNER6)
+    first, second = Tunnel(b, 0x4800), Tunnel(b, 0x4900, remote=OTHER_EPDG4, inner=other)
+    tunnel_up(b, first, 72)
+    tunnel_up(b, second, 74, mux=MUX + 2)
+    for i in range(2):
+        expect(check_inside(b) and check_inside(b, MUX + 2, inner=other), "nothing through one of two tunnels")
+    for family in 4, 6:
+        b.modem.connection(MUX + 1, family, False, 0)
+    wait(lambda: sh("ip xfrm state").count("proto esp") == 2, "wrong number of states")
+    expect(check_inside(b, MUX + 2, inner=other), "the second tunnel ends with the first")
+    tunnel_up(b, first, 76)
+    expect(check_inside(b) and check_inside(b, MUX + 2, inner=other), "nothing after the first one is back")
+    for mux in MUX + 1, MUX + 2:
+        for family in 4, 6:
+            b.modem.connection(mux, family, False, 0)
+    first.close()
 
 
 def test_manager_restart(b):
