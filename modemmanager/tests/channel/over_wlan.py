@@ -468,6 +468,8 @@ class Flapping:
 
     def __init__(self, b, volte, minutes):
         self.b, self.tunnels, self.away, self.longest, self.off = b, 0, 0, 0, None
+        router = b.wires.router
+        b.wires.router = lambda n: router(n, lifetime=7200)     # it advertises only once
         self.s, self.t = begin(b, None, volte=volte)
         self.state, self.there = "down", False
         self.t.now = self.t.all("connect")[-1]
@@ -502,7 +504,7 @@ class Flapping:
     def session(self, m):
         if m["type"] == "session":
             self.s.now = m
-            self.later(1, lambda: self.s.now is m and self.s.status("yes", until=int(time.clock_gettime(time.CLOCK_BOOTTIME) * 1000) + 600000))
+            self.later(1, lambda: self.s.now is m and self.s.status("yes", until=int(time.clock_gettime(time.CLOCK_BOOTTIME) * 1000) + 7200000))
         elif m["type"] == "stop":
             self.s.now = {"generation": 0}
             self.s.send("stopped", m["generation"])
