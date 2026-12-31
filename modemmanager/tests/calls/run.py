@@ -34,7 +34,7 @@ REASONS = ["unknown", "outgoing-started", "incoming-new", "accepted", "terminate
            "audio-setup-failed", "transferred", "deflected"]
 
 REPLIES = [
-    (r"\+CPIN\?", "+CPIN: READY"),
+    (r"\+CPIN\?", lambda m: "+CPIN: " + ("SIM PIN" if m.pin else "READY")),
     (r"\+CFUN\?", lambda m: "+CFUN: %d" % m.cfun),
     (r"\+CGMI", "Simulated"), (r"\+CGMM", "Simulated"), (r"\+CGMR", "1"),
     (r"\+CGSN", "001100110011002"),
@@ -67,6 +67,7 @@ class Modem:
         self.hold = set()       # command prefixes whose reply is held back until release()
         self.held = []
         self.fail = {}          # command -> error instead of the reply
+        self.pin = None         # the SIM is locked with it
         self.conns = {}
         self.primary = None     # ModemManager picks the command channel itself: the one that gets AT+CLCC
         self.service = Gio.SocketService()
@@ -122,6 +123,8 @@ class Modem:
         if cmd == "+CLCC":
             self.primary = ch
         self.commands.append(line)
+        if self.pin and cmd == '+CPIN="%s"' % self.pin:
+            self.pin = None
         if cmd in self.fail:
             self.send(ch, "\r\n%s\r\n" % self.fail[cmd])
             return
@@ -283,6 +286,9 @@ class Bench:
         self.request("/org/freedesktop/ModemManager1", MM + ".Test", "SetProfile",
                      GLib.Variant("(ssas)", (self.device_id, "mtk-eccci", self.modem.names)))
         self.wait(self.object, "modem object", 60)
+        if self.modem.pin:
+            self.wait(lambda: self.prop(self.path, MM + ".Modem", "State") == 2, "modem locked", 60)
+            return
         self.wait(lambda: self.prop(self.path, MM + ".Modem", "State") == 3, "modem initialized", 60)
         self.request(self.path, MM + ".Modem", "Enable", GLib.Variant("(b)", (True,)))
         self.wait(lambda: self.prop(self.path, MM + ".Modem", "State") >= 6, "modem enabled", 90)
