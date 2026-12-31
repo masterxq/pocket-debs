@@ -255,6 +255,44 @@ add_server (GPtrArray   *v4_list,
         g_ptr_array_add (v6_list, g_steal_pointer (&v6));
 }
 
+/* 3GPP TS 24.301 9.3.2: 5 to 15 */
+static gboolean
+parse_ebi (const gchar *field,
+           guint       *ebi)
+{
+    guint value;
+
+    if (!mm_get_uint_from_str (field, &value) || value < 5 || value > 15)
+        return FALSE;
+    *ebi = value;
+    return TRUE;
+}
+
+gboolean
+mm_mtk_eccci_parse_dedicated_bearer (const gchar *response,
+                                     guint        p_cid,
+                                     guint       *cid,
+                                     guint       *ebi)
+{
+    g_auto(GStrv) lines = g_strsplit_set (response, "\r\n", -1);
+    guint         i;
+
+    for (i = 0; lines[i]; i++) {
+        g_auto(GStrv) fields = NULL;
+        guint         id, parent;
+
+        if (!g_str_has_prefix (lines[i], "+CGSCONTRDP:"))
+            continue;
+        fields = mm_mtk_eccci_split_fields (lines[i], "+CGSCONTRDP:");
+        if (g_strv_length (fields) < 3 || !mm_get_uint_from_str (fields[0], &id) || (*cid && id != *cid) ||
+            !mm_get_uint_from_str (fields[1], &parent) || parent != p_cid || !parse_ebi (fields[2], ebi))
+            continue;
+        *cid = id;
+        return TRUE;
+    }
+    return FALSE;
+}
+
 MMMtkEccciPdnDetails *
 mm_mtk_eccci_pdn_details_new (const gchar *response,
                               guint        cid)
@@ -290,6 +328,8 @@ mm_mtk_eccci_pdn_details_new (const gchar *response,
         if (!n || !mm_get_uint_from_str (fields[0], &id) || id != cid)
             continue;
         details->lines++;
+        if (n > 1 && !details->ebi)
+            parse_ebi (fields[1], &details->ebi);
 
         if (n > 2 && fields[2][0]) {
             if (!details->apn)
@@ -355,6 +395,35 @@ mm_mtk_eccci_apn_matches (const gchar *apn,
 }
 
 /*****************************************************************************/
+/* Operators for IMS */
+
+gchar *
+mm_mtk_eccci_ims_operators (const gchar *operator_identifier)
+{
+    gsize len = operator_identifier ? strlen (operator_identifier) : 0;
+
+    if ((len != 5 && len != 6) || strspn (operator_identifier, "0123456789") != len)
+        return NULL;
+    return g_strdup_printf ("11%u%s3%.3s", (guint) len - 3, operator_identifier + 3, operator_identifier);
+}
+
+gboolean
+mm_mtk_eccci_ims_operators_are_set (const gchar *response,
+                                    const gchar *operators)
+{
+    g_autoptr(GRegex)     r = NULL;
+    g_autoptr(GMatchInfo) match_info = NULL;
+    g_autofree gchar     *value = NULL;
+
+    r = g_regex_new ("^\\s*\\+ECFGGET:\\s*\"mncmcc_whitelist\"\\s*,\\s*\"([^\"]*)\"\\s*$", G_REGEX_RAW, 0, NULL);
+    g_assert (r);
+    if (!response || !g_regex_match (r, response, 0, &match_info))
+        return FALSE;
+    value = g_match_info_fetch (match_info, 1);
+    return g_strcmp0 (value, operators) == 0;
+}
+
+/*****************************************************************************/
 /* IMS registration */
 
 /* Bit of <features> in 3GPP TS 27.007: voice (MMTEL) over the packet domain */
@@ -394,4 +463,105 @@ mm_mtk_eccci_parse_cireg_response (const gchar    *response,
     if (features && features[0])
         *voice = (strtoul (features, NULL, 16) & CIREG_FEATURE_VOICE) ? MM_MTK_ECCCI_IMS_YES : MM_MTK_ECCCI_IMS_NO;
     return TRUE;
+}
+
+/*****************************************************************************/
+/* Authentication on the SIM card */
+
+gboolean
+mm_mtk_eccci_is_hex (const gchar *str,
+                     gsize        len)
+{
+    gsize i;
+
+    for (i = 0; i < len; i++)
+        if (!g_ascii_isxdigit (str[i]))
+            return FALSE;
+    return !str[len];
+}
+
+/* <length byte><value> at *p, before end; the value has least to most bytes */
+static gboolean
+take_value (const gchar **p,
+            const gchar  *end,
+            gsize         least,
+            gsize         most,
+            gchar        *out)
+{
+    gsize len;
+
+    if (end - *p < 2)
+        return FALSE;
+    len = (gsize) (g_ascii_xdigit_value ((*p)[0]) * 16 + g_ascii_xdigit_value ((*p)[1]));
+    *p += 2;
+    if (len < least || len > most || (gsize) (end - *p) < 2 * len)
+        return FALSE;
+    memcpy (out, *p, 2 * len);
+    out[2 * len] = '\0';
+    *p += 2 * len;
+    return TRUE;
+}
+
+void
+mm_mtk_eccci_parse_cgla_response (const gchar   *response,
+                                  MMMtkEccciAka *aka,
+                                  guint         *more)
+{
+    const gchar *p;
+    gchar       *end;
+    guint64      digits;
+    gsize        len;
+    guint        sw;
+    gchar        tag[3];
+
+    /* no copies of the reply, as g_strsplit() or a regular expression would make: it can have the keys */
+    memset (aka, 0, sizeof (*aka));
+    aka->result = MM_MTK_ECCCI_AKA_ERROR;
+    *more = 0;
+    p = response + strspn (response, " \t\r\n");
+    if (!g_str_has_prefix (p, "+CGLA:"))
+        return;
+    p += strlen ("+CGLA:");
+    p += strspn (p, " \t");
+    if (!g_ascii_isdigit (*p))
+        return;
+    digits = g_ascii_strtoull (p, &end, 10);
+    p = end + strspn (end, " \t");
+    if (*p++ != ',')
+        return;
+    p += strspn (p, " \t");
+    if (*p++ != '"')
+        return;
+    len = strspn (p, "0123456789abcdefABCDEF");
+    if (len != digits || len < 4 || p[len] != '"')
+        return;
+
+    sw = (guint) strtoul (p + len - 4, NULL, 16);
+    if ((sw >> 8) == 0x61 && (sw & 0xff)) {
+        *more = sw & 0xff;
+        return;
+    }
+    /* 91xx: done, and the card has a command for the phone */
+    if (sw != 0x9000 && (sw >> 8) != 0x91) {
+        aka->result = (sw == 0x9862) ? MM_MTK_ECCCI_AKA_MAC : MM_MTK_ECCCI_AKA_REFUSED;
+        return;
+    }
+    if (len < 6)
+        return;
+    memcpy (tag, p, 2);
+    tag[2] = '\0';
+    /* the lengths may not reach into the status word */
+    end = (gchar *) p + len - 4;
+    p += 2;
+    if (g_ascii_strcasecmp (tag, "DB") == 0) {
+        /* what follows is the key for GSM, if the card has one */
+        if (take_value (&p, end, 4, 16, aka->res) && take_value (&p, end, 16, 16, aka->ck) &&
+            take_value (&p, end, 16, 16, aka->ik))
+            aka->result = MM_MTK_ECCCI_AKA_OK;
+    } else if (g_ascii_strcasecmp (tag, "DC") == 0) {
+        if (take_value (&p, end, 14, 14, aka->auts))
+            aka->result = MM_MTK_ECCCI_AKA_SYNC;
+    }
+    if (aka->result == MM_MTK_ECCCI_AKA_ERROR)
+        explicit_bzero (aka, sizeof (*aka)); /* zero is MM_MTK_ECCCI_AKA_ERROR */
 }

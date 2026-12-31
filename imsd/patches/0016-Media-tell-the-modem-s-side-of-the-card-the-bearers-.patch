@@ -1,0 +1,358 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 08:20:21 +0100
+Subject: [PATCH] Media: tell the modem's side of the card, the bearers and the
+ ringing
+
+The owner of the media path in a modem that knows calls over IMS needs the
+IMSI, the P-CSCF, the EPS bearers and the emergency numbers of the generation.
+The bearers come from the owner of the modem (`ebi`, `voice-ebi` in session
+and net) and go on as `bearer` whenever they change.
+
+`progress ringing` now means that the call cannot go another way any more:
+outgoing after a 180 or early media and not after any provisional response,
+incoming once our 180 is out.
+---
+ implementations/main.cpp   | 18 +++++++++++++----
+ interfaces/Imsd-Link.cppm  | 19 +++++++++++++++++-
+ interfaces/Imsd-Media.cppm | 31 ++++++++++++++++++++++++----
+ interfaces/ImsdHost.cppm   | 41 ++++++++++++++++++++++++++++----------
+ tests/Link/main.cpp        |  7 +++++++
+ tests/Media/main.cpp       |  8 ++++++++
+ 6 files changed, 104 insertions(+), 20 deletions(-)
+
+diff --git a/implementations/main.cpp b/implementations/main.cpp
+index 1688a50..bade672 100644
+--- a/implementations/main.cpp
++++ b/implementations/main.cpp
+@@ -1683,7 +1683,7 @@ public:
+     // daemon stops, the owner of the modem ends it, or the channel is lost.
+     void Run() {
+         ChannelFd = link_.Fd();
+-        if (media_) media_->Begin(session_.generation, session_.dev, session_.address);
++        if (media_) media_->Begin(session_, emergencyExtra_);
+         imsd::host::Over over{"imsd stops", true, StopLimit};
+         try {
+             try { Serve(); }
+@@ -1824,7 +1824,7 @@ private:
+             return;
+         }
+         link_.Poll();
+-        if (media_) media_->Poll();
++        if (media_) { media_->Bearers(link_.LastNetwork()); media_->Poll(); }
+         ChannelFd = link_.Fd();
+         if (Quit.load()) throw Stopping{};
+         if (waitService_ && link_.LastNetwork().service) {
+@@ -2042,7 +2042,7 @@ private:
+         if (!registered_ && !reason_.empty()) st.reason = reason_;
+         if (registered_ && reg_.expiry > 0) st.until = static_cast<std::int64_t>((lastRefresh_ + static_cast<double>(reg_.expiry)) * 1000);
+         link_.Report(st);
+-        if (media_) media_->Registered(registered_);
++        if (media_) media_->Registered(registered_, pcscf_);
+         link_.ReportCalls(CallsReady());
+     }
+     void Down(std::string_view reason) {
+@@ -2074,6 +2074,7 @@ private:
+         bool leg = false;          // the modem reports it, too
+         bool announced = false;    // the owner of the modem knows it
+         bool inviteSent = false;
++        bool alerted = false;      // the owner of the media path knows that it rings
+         bool silent = false;       // no response at all to the INVITE
+         bool moved = false;        // circuit switched now: the owner hears no more of it from here
+         std::string why;           // the reason of its end, where SIP does not have it
+@@ -2098,9 +2099,12 @@ private:
+     bool Say(std::string_view state) {
+         imsd::link::CallState c{call_->Uni(), std::string(state), "", "", false, false};
+         if (state == "incoming") { c.number = call_->Number(); c.leg = t_->leg; }
+-        if (media_ && (state == "ringing" || state == "active")) media_->Tell(media_->Message("progress").Add("call", call_->Uni()).Add("state", state));
++        if (state == "active") Progress(state);
+         return link_.SayCall(session_.generation, c);
+     }
++    void Progress(std::string_view state) {
++        if (media_) media_->Tell(media_->Message("progress").Add("call", call_->Uni()).Add("state", state));
++    }
+     // The last word. An outgoing call the modem has begun goes the other way
+     // by the modem's own doing: then it only moves.
+     void SayEnded(std::string_view machine) {
+@@ -2152,6 +2156,7 @@ private:
+                 if (!Say("incoming")) actions = call_->Unavailable("the owner of the modem is gone");
+             }
+             Execute(actions);
++            if (!call_->Terminated()) Progress("ringing");
+         } else if (!Say("dialing")) {
+             Execute(call_->Abandon("the owner of the modem is gone"));
+         } else {
+@@ -4529,6 +4534,11 @@ private:
+             }
+         }
+         if (emergency && call_ && !call_->Terminated()) Execute(call_->Fail("error"));
++        // for the modem it rings only when it does: a 183 alone can still end in another way
++        if (media_ && t_ && !t_->alerted && call_ && call_->Alerted() && call_->Dir() == imsd::engine::Direction::Outgoing && !call_->Terminated()) {
++            t_->alerted = true;
++            Progress("ringing");
++        }
+         return sendOk;
+     }
+ 
+diff --git a/interfaces/Imsd-Link.cppm b/interfaces/Imsd-Link.cppm
+index f61ecf0..ddfaefe 100644
+--- a/interfaces/Imsd-Link.cppm
++++ b/interfaces/Imsd-Link.cppm
+@@ -30,9 +30,16 @@ number (milliseconds of CLOCK_BOOTTIME at its begin). Before the first it is 0.
+                   session     imsi mcc mnc [imei] app [impi domain impu] dev
+                               address pcscf [emergency] + the keys of net
+                   net         id service [access plmn tac cell]
++                              [ebi voice-ebi]
+                   aka-result  id result [res ck ik | auts]
+                   stop        reason network limit
+ 
++`net` answers one of imsd's, or comes with id=0 when something of it has
++changed. `ebi` is the EPS bearer identity of the bearer for IMS (5 to 15), and
++stays what it was where a later `net` has none; `voice-ebi` that of the
++dedicated bearer the network has set up for voice, absent while there is none.
++Only a media path in the modem needs them.
++
+ Calls are an extension, so that both sides can be replaced one after the
+ other. A side that has it says calls=1 in its hello; its messages go out only
+ after both hellos named it, and a side that does not know the key passes over
+@@ -206,6 +213,7 @@ export namespace imsd::link {
+         std::int64_t id = 0;
+         bool service = false;
+         std::string pani;
++        int ebi = 0, voiceEbi = 0;   // 0: not said, there is none
+     };
+ 
+     std::optional<Net> ParseNet(const Message& m) {
+@@ -218,6 +226,13 @@ export namespace imsd::link {
+         std::string service = m.Get("service");
+         if (service != "yes" && service != "no") return std::nullopt;
+         n.service = service == "yes";
++        for (auto [key, to] : {std::pair<std::string_view, int*>{"ebi", &n.ebi}, {"voice-ebi", &n.voiceEbi}}) {
++            const std::string* v = m.Find(key);
++            if (!v) continue;
++            const auto n = detail::Whole<int>(*v);
++            if (!n || (*n && (*n < 5 || *n > 15))) return std::nullopt;
++            *to = *n;
++        }
+         if (!m.Find("cell")) return n;
+         std::string access = m.Get("access"), plmn = m.Get("plmn"), tac = m.Get("tac"), cell = m.Get("cell");
+         auto hex = [](std::string_view s) { return s.find_first_not_of("0123456789abcdefABCDEF") == std::string_view::npos; };
+@@ -232,6 +247,7 @@ export namespace imsd::link {
+         std::int64_t generation = 0;
+         imsd::aka::Identity derived;   // what the IMSI gives (TS 23.003)
+         imsd::aka::Identity id;        // the one to register: the ISIM's, else the derived one
++        int mncLength = 2;             // in the IMSI; the identities have three digits always
+         std::string imei;
+         std::string app;               // where the challenge goes: usim or isim
+         std::string dev, address;
+@@ -253,6 +269,7 @@ export namespace imsd::link {
+         if (!detail::Digits(imsi, 6, 15) || !imsi.starts_with(mcc + mnc)) return bad("imsi");
+         s.derived = imsd::aka::MakeIdentity(imsi, mcc, mnc);
+         s.id = s.derived;
++        s.mncLength = static_cast<int>(mnc.size());
+         s.imei = m.Get("imei");
+         if (!s.imei.empty() && !detail::Digits(s.imei, 15, 15)) return bad("imei");
+         s.app = m.Get("app");
+@@ -283,7 +300,7 @@ export namespace imsd::link {
+         s.emergency = detail::List(m.Get("emergency"));
+         for (const std::string& e : s.emergency) if (!detail::Digits(e, 2, 15)) return bad("emergency");
+         auto net = ParseNet(m);
+-        if (!net) return bad("service or the cell");
++        if (!net) return bad("service, cell or bearer");
+         s.net = *net;
+         return s;
+     }
+diff --git a/interfaces/Imsd-Media.cppm b/interfaces/Imsd-Media.cppm
+index 488184f..d5dc76c 100644
+--- a/interfaces/Imsd-Media.cppm
++++ b/interfaces/Imsd-Media.cppm
+@@ -12,8 +12,10 @@ that it is ready, there are no calls over IMS: incoming ones are refused with
+ 480 and nobody dials.
+ 
+   imsd -> owner   hello
+-                  session     dev address
+-                  registered  state=yes|no
++                  session     dev address pcscf imsi mnc-length [ebi]
++                              [emergency]
++                  registered  state=yes|no [pcscf]
++                  bearer      ebi voice-ebi
+                   prepare     call direction=in|out [number]
+                   media       call local port remote rport rrtcp codec pt rate
+                               octet-align ptime maxptime direction [dtmf]
+@@ -39,6 +41,13 @@ everything of the one before is over. `ready` belongs to a generation: the
+ modem's side of it stands, and calls of these codecs can be carried; `calls`
+ of them at a time, held ones included (1 where it does not say).
+ 
++A modem that knows calls over IMS wants to know more than the call: `imsi`
++with the length of its MNC, the P-CSCF (that of `registered` is the one in
++use), the EPS bearer identities of the bearer for IMS and of the one for voice
++(5 to 15; `bearer` comes whenever one of them changes, 0: there is none), and
++the emergency numbers of card and network, comma separated, which it must never
++make over IMS. Nothing of this is to be logged.
++
+ `prepare` comes before anything of a call goes out over SIP. The answer is
+ `bound`: the modem has a context for the call, or none is needed; or `refused`.
+ A modem that begins outgoing calls itself says `leg` first: the owner of the
+@@ -52,8 +61,10 @@ another call; the next `media` without it takes it back. `dtmf`: these keys,
+ one after the other, as telephone events of the payload type `dtmf` of the
+ media (RFC 4733); not to be logged. `answered` and `hangup` are the user's, on a phone where
+ the modem reports them. `flows` is the modem's word that voice arrives.
+-`progress`: an outgoing call rings at the far side, a call is answered (also
+-when it is off hold again).
++`progress`: with `ringing` an outgoing call rings at the far side (180, or early
++media; not any provisional response), so that it cannot go another way any
++more, and an incoming one has got our 180: the phone may ring. With `active` a
++call is answered, or off hold again.
+ `moved`: the call goes on circuit switched, SIP has nothing more to do with it.
+ `lost`: the media of a call are gone. `end` is the last message about a call,
+ whoever ended it; its cause `other-way` asks for the circuit switched way.
+@@ -102,6 +113,18 @@ export namespace imsd::media {
+         return codecs;
+     }
+ 
++    // What the owner has to know of a generation; the numbers of the modem's
++    // channel in the form this one has.
++    Message SessionMessage(const imsd::link::Session& s, std::int64_t generation, const imsd::link::Net& net, std::span<const std::string> emergency) {
++        Message m{"session", s.slot, generation, {}};
++        m.Add("dev", s.dev).Add("address", s.address).Add("pcscf", s.pcscf.empty() ? "" : s.pcscf.front()).Add("imsi", s.derived.imsi).Add("mnc-length", std::to_string(s.mncLength));
++        if (net.ebi) m.Add("ebi", std::to_string(net.ebi));
++        std::string all;
++        for (const std::string& n : emergency) all += std::format("{}{}", all.empty() ? "" : ",", n);
++        if (!all.empty()) m.Add("emergency", all);
++        return m;
++    }
++
+     // How many calls at a time.
+     int ParseCalls(const Message& m) {
+         const std::string v = m.Get("calls");
+diff --git a/interfaces/ImsdHost.cppm b/interfaces/ImsdHost.cppm
+index 70c4125..644f45d 100644
+--- a/interfaces/ImsdHost.cppm
++++ b/interfaces/ImsdHost.cppm
+@@ -321,7 +321,7 @@ private:
+         // a stop can overtake the start of the generation it ends
+         if (next_ && m.generation == next_->generation) {
+             if (m.type == "stop") { next_.reset(); Stopped(m.generation); }
+-            else if (m.type == "net") { if (auto net = imsd::link::ParseNet(m)) next_->net = *net; }
++            else if (m.type == "net") { if (auto net = imsd::link::ParseNet(m)) { if (!net->ebi) net->ebi = next_->net.ebi; next_->net = *net; } }
+             return true;
+         }
+         if (!generation_ || m.generation != generation_) return true;   // another generation's: dropped
+@@ -335,6 +335,7 @@ private:
+         } else if (m.type == "net") {
+             auto net = imsd::link::ParseNet(m);
+             if (!net) { Fail("a net message with a wrong value"); return false; }
++            if (!net->ebi) net->ebi = net_.ebi;
+             net_ = *net;
+             if (net->id) netId_ = net->id;
+         } else if (m.type == "aka-result") {
+@@ -382,10 +383,11 @@ public:
+ 
+     // A generation of the modem's channel; what the owner had of the one
+     // before is over with it.
+-    void Begin(std::int64_t generation, std::string dev, std::string address) {
+-        generation_ = generation;
+-        dev_ = std::move(dev);
+-        address_ = std::move(address);
++    void Begin(const imsd::link::Session& session, std::vector<std::string> emergency) {
++        generation_ = session.generation;
++        session_ = session;
++        emergency_ = std::move(emergency);
++        net_ = session.net;
+         registered_ = false;
+         codecs_.clear();
+         events_.clear();
+@@ -398,12 +400,19 @@ public:
+         codecs_.clear();
+         events_.clear();
+     }
+-    void Registered(bool on) {
+-        if (registered_ == on) return;
++    void Registered(bool on, const std::string& pcscf) {
++        if (registered_ == on && (!on || pcscf == pcscf_)) return;
+         registered_ = on;
+-        Send(Message("registered").Add("state", on ? "yes" : "no"));
++        pcscf_ = pcscf;
++        SendRegistered();
+         if (on) Look();
+     }
++    // The bearers as they are now.
++    void Bearers(const imsd::link::Net& net) {
++        if (!generation_ || (net.ebi == net_.ebi && net.voiceEbi == net_.voiceEbi)) return;
++        net_ = net;
++        SendBearers();
++    }
+ 
+     // Calls can be carried, with these codecs in the owner's order.
+     bool Ready() const { return fd_ >= 0 && generation_ && !codecs_.empty(); }
+@@ -481,9 +490,16 @@ private:
+     void Later() { retryAt_ = Now() + retry_; retry_ = std::min(retry_ * 2, RetryMax); }
+     void SendSession() {
+         if (!generation_ || fd_ < 0) return;
+-        Send(Message("session").Add("dev", dev_).Add("address", address_));
+-        if (registered_) Send(Message("registered").Add("state", "yes"));
++        Send(imsd::media::SessionMessage(session_, generation_, net_, emergency_));
++        if (net_.voiceEbi) SendBearers();
++        if (registered_) SendRegistered();
++    }
++    void SendRegistered() {
++        auto m = Message("registered").Add("state", registered_ ? "yes" : "no");
++        if (registered_) m.Add("pcscf", pcscf_);
++        Send(m);
+     }
++    void SendBearers() { Send(Message("bearer").Add("ebi", std::to_string(net_.ebi)).Add("voice-ebi", std::to_string(net_.voiceEbi))); }
+     void Close(bool again) {
+         if (fd_ < 0) return;
+         close(fd_);
+@@ -537,7 +553,10 @@ private:
+     bool greeted_ = false, registered_ = false;
+     double retryAt_ = 0, retry_ = RetryMin;   // retryAt_ negative: only a new socket brings another attempt
+     std::int64_t generation_ = 0;
+-    std::string dev_, address_;
++    imsd::link::Session session_;
++    imsd::link::Net net_;
++    std::vector<std::string> emergency_;
++    std::string pcscf_;
+     std::vector<std::string> codecs_;
+     int calls_ = 1;
+     std::deque<imsd::media::Event> events_;
+diff --git a/tests/Link/main.cpp b/tests/Link/main.cpp
+index 9672e8d..78bb2df 100644
+--- a/tests/Link/main.cpp
++++ b/tests/Link/main.cpp
+@@ -74,6 +74,13 @@ int main() {
+              {"pcscf", ""}, {"pcscf", "pcscf="}, {"pcscf", "pcscf=192.0.2.1"}, {"pcscf", "pcscf=pcscf.example"}, {"pcscf", "pcscf=::1,::2,::3,::4,::5,::6,::7,::8,::9"}, {"service", ""},
+              {"service", "service=maybe"}, {"cell", "cell=1"}, {"tac", ""}, {"emergency", "emergency=sos"}})
+         Check(!With(key, line), std::format("no session with '{}' for {}", line, key));
++    {
++        const auto s = With("service", "service=yes\nebi=6\nvoice-ebi=7");
++        Check(s && s->net.ebi == 6 && s->net.voiceEbi == 7 && s->mncLength == 2 && With("mnc", "mnc=010").value_or(Session{}).mncLength == 3, "bearers, and the length of the MNC");
++        const auto none = With("service", "service=yes\nebi=5\nvoice-ebi=0");
++        Check(none && none->net.ebi == 5 && !none->net.voiceEbi && With("emergency", "").value_or(Session{}).net.ebi == 0, "no bearer for voice, none said");
++        for (std::string_view v : {"4", "16", "", "x", "-1", "06x"}) Check(!With("service", std::format("service=yes\nebi={}", v)) && !With("service", std::format("service=yes\nvoice-ebi={}", v)), std::format("no bearer {}", v));
++    }
+     {
+         auto s = With("app", "app=isim\nimpi=me@private.example\ndomain=home.example\nimpu=sip:me@home.example");
+         Check(s && s->id.impi == "me@private.example" && s->id.regUri == "sip:home.example" && s->derived.domain != "home.example", "the ISIM's identity");
+diff --git a/tests/Media/main.cpp b/tests/Media/main.cpp
+index 4842cd2..c898124 100644
+--- a/tests/Media/main.cpp
++++ b/tests/Media/main.cpp
+@@ -42,6 +42,14 @@ int main() {
+     auto calls = [&](std::string_view n) { auto m = message("ready", "state", "yes"); m.Add("calls", n); return ParseCalls(m); };
+     Check(ParseCalls(message("ready", "state", "yes")) == 1 && calls("3") == 3 && calls("1") == 1, "how many calls at a time: one unless said");
+ 
++    {
++        imsd::link::Session s{.slot = 2, .derived = imsd::aka::MakeIdentity("001010000000001", "001", "01"), .mncLength = 2, .dev = "ims0", .address = "2001:db8::1", .pcscf = {"2001:db8::2", "2001:db8::3"}};
++        Check(imsd::link::Format(SessionMessage(s, 7, {.ebi = 6}, V{"112", "144"}), Magic) ==
++              "imsd-media 1 session 2 7\ndev=ims0\naddress=2001:db8::1\npcscf=2001:db8::2\nimsi=001010000000001\nmnc-length=2\nebi=6\nemergency=112,144\n", "a generation");
++        const Message m = SessionMessage(s, 7, {}, {});
++        Check(!m.Find("ebi") && !m.Find("emergency"), "what is not known is not said");
++    }
++
+     // what the modem is told of a description
+     {
+         const std::string sdp = Offer("m=audio 6004 RTP/AVP 104 105\r\nb=AS:41\r\nb=RS:0\r\nb=RR:2000\r\na=rtcp:7005 IN IP6 2001:db8::9\r\na=rtpmap:104 AMR-WB/16000\r\n"
+-- 
+2.53.0
+

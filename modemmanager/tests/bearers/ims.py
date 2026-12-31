@@ -52,10 +52,19 @@ class Pdn:
         self.v4 = "192.0.2.%d" % self.host if kind != "ims" else ""
         self.v6 = dotted(self.host) if kind == "ims" else ""
         self.pcscf = [dotted(0x5000 + i) for i in range(3)] if kind == "ims" else []
+        self.bare = False       # no addresses in the reply to AT+CGCONTRDP
+
+    def identifier(self, host, v4=True):
+        """An IPv6 address of the given identifier, as on the device: link-local, and only in AT+CGPADDR and "+EIF"."""
+        self.host, self.bare = host, True
+        self.v6 = dotted(host, (0xfe, 0x80, 0, 0, 0, 0, 0, 0))
+        if not v4:
+            self.v4 = ""
 
     def ifup(self):
         ll = "FE:80:0:0:0:0:0:0:0:0:0:0:0:0:%X:%X" % (self.host >> 8, self.host & 255)
-        return "+EIF: %d, ifup, %d, %s, 0" % (self.id, 1 if self.v4 else 2, self.v4 or ll)
+        return "+EIF: %d, ifup, %d, %s, 0" % (
+            self.id, (self.v4 > "") + 2 * (self.v6 > ""), ", ".join(a for a in (self.v4, self.v6 and ll) if a))
 
     def details(self):
         """AT+CGCONTRDP: two P-CSCF in a line."""
@@ -63,7 +72,7 @@ class Pdn:
         for i in range(0, max(len(self.pcscf), 1), 2):
             p = (self.pcscf[i:i + 2] + ["", ""])[:2]
             lines.append('+CGCONTRDP: %d,5,"%s","%s","","%s","","%s","%s",%d' % (
-                self.cid, self.reported, self.v4 or self.v6 + MASK, "192.0.2.53" if self.v4 else "", *p, self.kind == "ims"))
+                self.cid, self.reported, "" if self.bare else self.v4 or self.v6 + MASK, "192.0.2.53" if self.v4 else "", *p, self.kind == "ims"))
         return "\r\n".join(lines)
 
 
@@ -110,10 +119,13 @@ class Slot(Plain):
         self.change = None          # called with each new PDN before it is reported
         self.cgev = "reply"         # where "+CGEV: ME PDN ACT" comes: reply, urc, or a list that keeps it back
         self.reject = {}            # APN type -> error
+        self.dedicated = {}         # dedicated bearers: id -> (id of the PDN, EPS bearer identity)
         self.details = None         # replaces the reply to AT+CGCONTRDP: function(id)
         self.release_error = None
         self.cireg = "0,0"
+        self.mnc = 2                # digits
         self.switch, self.switch_delay = False, 0   # AT+EIMSCFG: off after each start of the modem
+        self.operators = ""         # AT+ECFGSET="mncmcc_whitelist", kept for good
 
     def pdn(self, apn):
         return next((p for p in self.pdns.values() if p.apn == apn), None)
@@ -148,6 +160,9 @@ class Slot(Plain):
 
     def command(self, ch, line):
         cmd, error = line[2:], None
+        if re.match(r'\+EPDN=\d+,"ifst"', cmd):    # no reply before the interface is confirmed as up
+            self.commands.append(line)
+            return
         m = re.match(r'\+EAPNACT=1,"([^"]*)","([^"]*)"', cmd)
         if m:
             p = self.pdn(m.group(1))
@@ -181,10 +196,15 @@ class Slot(Plain):
         m = re.match(r'\+EAPNSET="([^"]*)",2,"([^"]*)"', cmd)
         if m:
             self.table[m.group(1)] = m.group(2)
-        if cmd == "+EIMSCFG=1,0,0,0,0,0":
+        if re.match(r"\+EIMSCFG=1,0,[01],0,0,1$", cmd):
             def on():
                 self.switch = True
             GLib.timeout_add(self.switch_delay, on) if self.switch_delay else on()
+        if cmd == '+ECFGGET="mncmcc_whitelist"':
+            return '+ECFGGET:"mncmcc_whitelist","%s"' % self.operators
+        m = re.fullmatch(r'\+ECFGSET="mncmcc_whitelist","(\d*)"', cmd)
+        if m:
+            self.operators = m.group(1)
         if cmd in ("+EDALLOW=0", "+EDALLOW=1"):
             self.allowed = cmd[-1] == "1"
         m = re.match(r'\+EAPNACT=1,"([^"]*)","([^"]*)"', cmd)
@@ -207,6 +227,8 @@ class Slot(Plain):
                 self.gone(p.apn, cgev=False)
         if cmd == "+CRSM=176,12258,0,0,10":
             return '+CRSM: 144,0,"9810010000000000000%d"' % self.number
+        if cmd == "+CRSM=176,28589,0,0,4":
+            return '+CRSM: 144,0,"0000000%d"' % self.mnc
         if cmd == "+CGDCONT=?":
             return "\r\n".join('+CGDCONT: (0-15),"%s",,,(0),(0)' % t for t in ("IP", "IPV6", "IPV4V6"))
         if cmd == "+CGACT?":
@@ -217,8 +239,11 @@ class Slot(Plain):
         if m:
             p = self.pdns[int(m.group(1))]
             if cmd.startswith("+CGPADDR"):
-                return '+CGPADDR: %d,"%s"' % (p.cid, p.v4 or p.v6)
+                return "+CGPADDR: %d," % p.cid + ",".join('"%s"' % a for a in (p.v4, p.v6) if a)
             return cmd.endswith('"addr"') and '+EPDN: %d,"addr",%d,"%s"' % (p.cid, 1 if p.v4 else 2, p.v4 or p.v6) or None
+        m = re.fullmatch(r"\+CGSCONTRDP(?:=(\d+))?", cmd)
+        if m:
+            return "\r\n".join("+CGSCONTRDP: %d,%d,%d,0" % (c, *d) for c, d in self.dedicated.items() if m.group(1) in (None, str(c)))
         m = re.match(r"\+CGCONTRDP=(\d+)", cmd)
         if m:
             p = self.pdns[int(m.group(1))]
@@ -353,7 +378,7 @@ class Bench(run.Bench):
             raise Failed("internet was %s, is %s" % (self.kept, self.state_of_internet()))
 
 
-SWITCH = "AT+EIMSCFG=1,0,0,0,0,0"
+SWITCH = "AT+EIMSCFG=1,0,0,0,0,1"
 PCSCF = ["2001:db8:0:1::500%d" % i for i in range(3)]
 
 
@@ -412,6 +437,53 @@ def ims_switch(b):
                 raise Failed("sent on SIM %d: %s" % (slot, order))
         if slot == 2:
             b.none_sent(1, r"AT\+EIMS")
+
+
+OPERATORS = {2: "112013001", 3: "1130103001"}
+
+
+def ims_operators(b):
+    """The operator of the card is put into the setting of its slot before IMS is switched on, only if it is not there,
+    and it is looked at once."""
+    b.internet()
+    b.none_sent(1, r"AT\+ECFG")
+    ims, m = b.bearer(2), b.slots[2]
+
+    def up(*want):
+        m.commands.clear()
+        b.done(b.bring_up(ims))
+        b.check(2, ims)
+        b.done(b.take_down(ims))
+        got = [re.sub('"mncmcc_whitelist",?', "", x) for x in b.sent(2, r"AT\+(ECFG|EIMSCFG)")]
+        if got != [*want, SWITCH]:
+            raise Failed("sent: %s" % got)
+    get, set_ = "AT+ECFGGET=", 'AT+ECFGSET="%s"' % OPERATORS[2]
+    m.operators = "112233262"       # another card was in the slot
+    m.fail['+ECFGSET="mncmcc_whitelist","%s"' % OPERATORS[2]] = "+CME ERROR: 100"
+    up(get, set_)                   # the bearer comes up all the same
+    m.fail = {'+ECFGGET="mncmcc_whitelist"': "+CME ERROR: 100"}
+    up(get, set_)
+    if m.operators != OPERATORS[2]:
+        raise Failed("setting: %s" % m.operators)
+    up()
+    b.none_sent(1, r"AT\+ECFG")
+
+
+def ims_operators_set_already(b):
+    b.internet()
+    b.slots[2].operators = OPERATORS[2]
+    b.done(b.bring_up(b.bearer(2)))
+    if len(b.sent(2, r"AT\+ECFGGET")) != 1:
+        raise Failed("not looked at")
+    b.none_sent(2, r"AT\+ECFGSET")
+
+
+def ims_operators_three_digits(b):
+    b.internet()
+    ims = b.bearer(2)
+    b.done(b.bring_up(ims))
+    if b.slots[2].operators != OPERATORS[3]:
+        raise Failed("setting: %s" % b.slots[2].operators)
 
 
 def ims_switch_takes_time(b):
@@ -743,6 +815,217 @@ def ims_overlap_same_sim(b):
         raise Failed("internet is on " + b.kept[1])
 
 
+def same_identifier(b, v4, first, when):
+    """Internet and IMS of one SIM at the same time, the network gives both the same IPv6 interface identifier.
+
+    v4: the internet has an IPv4 address besides; first: the bearer that starts; when: the interface reports come during
+    the activation, or late in the given order; "busy": during it, but read together with the reply. Returns the bearer for IMS, its request and the time both had their reports.
+    """
+    m = b.slots[1]
+    m.change = lambda p: p.identifier(0x4711, v4)
+    b.net, ims = b.bearer(1, INTERNET, None, IPV4V6 if v4 else IPV6), b.bearer(1)
+    for path in b.net, ims:         # the APN table is there
+        b.done(b.bring_up(path))
+        b.done(b.take_down(path))
+    pause(0.3)
+    b.network.commands.clear()
+    m.commands.clear()
+    b.network.later = None if when == "during" else []
+    # as on the device: the second AT+EAPNACT=1 is in the queue before the first PDN is looked at
+    m.hold.add("+EIMSCFG" if first == IMS else "+EDALLOW=1")
+    requests = {}
+    for path in (ims, b.net) if first == IMS else (b.net, ims):
+        requests[path] = b.bring_up(path)
+        b.wait(lambda: m.held, "first step")
+    pause(0.2)
+    m.release()
+    if when == "busy":
+        m.hold.add("+EAPNACT=1")
+        b.wait(lambda: m.held, "activation")
+        pause(0.2)
+        b.procs[-1].send_signal(signal.SIGSTOP)
+        b.network.flush()
+        m.release()
+        pause(0.1)
+        b.procs[-1].send_signal(signal.SIGCONT)
+    b.wait(lambda: len(m.pdns) == 2, "both PDNs")
+    order = [c for c in m.commands if re.match(r"AT\+(EAPNACT|CGCONTRDP)", c)][:2]
+    if [c[12:].split('"')[1:2] for c in order] != ([[IMS], [INTERNET]] if first == IMS else [[INTERNET], [IMS]]):
+        raise Failed("not one right after the other: %s" % m.commands)
+    if when not in ("during", "busy"):
+        pause(0.3)
+        b.network.flush(when)
+    since = time.monotonic()
+    b.done(requests[b.net])
+    if b.get(b.net, "Interface") != "ccmni%d" % (m.pdn(INTERNET).id % 100):
+        raise Failed("internet is on " + b.get(b.net, "Interface"))
+    if 'AT+EIF=%d,"ifst","up",%d' % (m.pdn(INTERNET).id, 3 if v4 else 2) not in b.network.commands:
+        raise Failed("interface not confirmed: %s" % b.network.commands)
+    b.none_sent(1, r'AT\+EPDN=\d+,"ifst"')
+    b.keep_internet()
+    return ims, requests[ims], since
+
+
+def both(b, *how):
+    ims, request, since = same_identifier(b, *how)
+    b.done(request)
+    if time.monotonic() - since > 0.8:
+        raise Failed("both after %.1f s" % (time.monotonic() - since))
+    b.check(1, ims)
+    if len(b.sent(1, r"AT\+EAPNACT")) != 2:
+        raise Failed("sent: %s" % b.sent(1, r"AT\+EAPNACT"))
+    # and again with the internet up
+    b.done(b.take_down(ims))
+    b.done(b.bring_up(ims))
+    b.check(1, ims)
+
+
+def ims_same_identifier_ims_first(b):
+    both(b, True, IMS, "during")
+
+
+def ims_same_identifier_internet_first(b):
+    both(b, True, INTERNET, "during")
+
+
+def ims_same_identifier_late(b):
+    both(b, True, IMS, 1)
+
+
+def ims_same_identifier_late_reversed(b):
+    both(b, True, IMS, -1)
+
+
+def ims_same_identifier_late_internet_first(b):
+    both(b, True, INTERNET, 1)
+
+
+def ims_same_identifier_late_internet_first_reversed(b):
+    both(b, True, INTERNET, -1)
+
+
+def ims_same_address_ims_first(b):
+    """Nothing but the time of the report tells two PDNs with one and the same IPv6 address from each other."""
+    both(b, False, IMS, "during")
+
+
+def ims_same_address_internet_first(b):
+    both(b, False, INTERNET, "during")
+
+
+def ims_same_address_busy(b):
+    """The report and the reply to the activation are on two channels; ModemManager finds both at once."""
+    both(b, False, IMS, "busy")
+
+
+def ims_same_address_busy_internet_first(b):
+    both(b, False, INTERNET, "busy")
+
+
+def gives_way(b, *how):
+    """Late, not even that: the internet gets its interface, without the one of IMS in between; IMS tries again later."""
+    ims, request, since = same_identifier(b, *how)
+    b.done(request, error="gives way")
+    if time.monotonic() - since > 1.5:
+        raise Failed("after %.1f s" % (time.monotonic() - since))
+    pause(0.3)
+    if b.slots[1].pdn(IMS):
+        raise Failed("the PDN for IMS is still there")
+    b.end()
+    b.done(b.bring_up(ims))
+    b.check(1, ims)
+
+
+def ims_same_address_late(b):
+    gives_way(b, False, IMS, 1)
+
+
+def ims_same_address_late_reversed(b):
+    gives_way(b, False, IMS, -1)
+
+
+def ims_same_address_late_internet_first(b):
+    gives_way(b, False, INTERNET, 1)
+
+
+def ims_same_address_late_internet_first_reversed(b):
+    gives_way(b, False, INTERNET, -1)
+
+
+def ims_same_address_late_one_missing(b):
+    """Only the report of IMS, the first of the two, is there, and late: the internet does not take it for its own."""
+    m = b.slots[1]
+    report = b.network.report
+
+    def only_ims(*lines):
+        if b.network.later is not None and "ifup, 2" in lines[0] and len(b.network.later) == 1:
+            kept.append(lines)
+        else:
+            report(*lines)
+    kept = []
+    b.network.report = only_ims
+
+    def flush(order):
+        lines, b.network.later = b.network.later[0], None
+        report(*lines)
+        GLib.timeout_add(600, lambda: report(*kept[0]))
+    b.network.flush = flush
+    gives_way(b, False, IMS, 1)
+
+
+def ims_same_address_late_slow_release(b):
+    """The interface of IMS, which gives way, is the only one reported until its PDN is released: not for the internet."""
+    m = b.slots[1]
+    report = b.network.report
+
+    def flush(order):
+        first, second = b.network.later
+        b.network.later = None
+        m.hold.add("+EAPNACT=0")
+        downs = []
+        b.network.report = lambda *lines: downs.append(lines)
+        report(*first)
+
+        def released():
+            b.network.report = report
+            for lines in downs:
+                report(*lines)
+            m.release()
+            report(*second)
+        GLib.timeout_add(900, released)
+    b.network.flush = flush
+    gives_way(b, False, IMS, 1)
+
+
+def ims_no_report(b):
+    """Without any report there is nothing to go by. The command channel stays free, and the PDN is released."""
+    m = b.slots[1]
+    b.internet()
+    b.network.later = []
+    ims = b.bearer(1)
+    b.done(b.bring_up(ims), 5, error="no matching ccmni")
+    b.none_sent(1, r'AT\+EPDN=\d+,"ifst"')
+    b.wait(lambda: not m.pdn(IMS), "release")
+    b.network.flush()
+    b.done(b.bring_up(ims))
+    b.check(1, ims)
+
+
+def ims_same_identifier_left_over(b):
+    """A report nobody has taken, of a PDN that is up, does not stop IMS, each time again."""
+    b.slots[1].change = lambda p: p.identifier(0x4711)
+    b.internet()
+    b.network.report("+EIF: 1405, ifup, 3, 192.0.2.77, FE:80:0:0:0:0:0:0:0:0:0:0:0:0:47:11, 0")
+    ims = b.bearer(1)
+    for _ in range(3):
+        since = time.monotonic()
+        b.done(b.bring_up(ims))
+        if time.monotonic() - since > 0.8:
+            raise Failed("after %.1f s" % (time.monotonic() - since))
+        b.check(1, ims)
+        b.done(b.take_down(ims))
+
+
 def ims_table_overlap(b):
     """Two bearers of a SIM need the APN table at the same time: one after the other, and it has both at the end."""
     m = b.slots[1]
@@ -952,7 +1235,7 @@ def ims_registration(b):
     ims = b.bearer(2)
     b.done(b.bring_up(ims))
     for slot in b.slots:
-        b.none_sent(slot, r"AT\+(CIREG|EIMS(?!CFG=1,0,0,0,0,0$))")
+        b.none_sent(slot, r"AT\+(CIREG|EIMS(?!CFG=1,0,0,0,0,1$))")
 
     def ask(one, two, want):
         b.slots[1].cireg, b.slots[2].cireg = one, two
@@ -1035,6 +1318,7 @@ def resume(b):
 def run_one(build, name, verbose, keep):
     b, error = Bench(build, name, verbose, keep), None
     b.options = ["--test-quick-suspend-resume"] if name == "resume" else []
+    b.slots[2].mnc = 3 if name == "ims_operators_three_digits" else 2
     try:
         b.begin()
         globals()[name](b)

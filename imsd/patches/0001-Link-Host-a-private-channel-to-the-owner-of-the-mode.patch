@@ -1,0 +1,1004 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:47:38 +0100
+Subject: [PATCH] Link, Host: a private channel to the owner of the modem
+
+ModemManager offers a socket for each SIM slot. Everything on it belongs to one generation: this card
+on this bearer. The daemon waits for it without polling, checks who offers it, asks it for the card's
+AKA and the serving cell, and hears from it when the generation ends. Another version of the channel
+means no IMS. Guard has what may not reach the journal and which numbers are never dialled.
+---
+ interfaces/Imsd-Guard.cppm |  90 ++++++++++
+ interfaces/Imsd-Link.cppm  | 353 +++++++++++++++++++++++++++++++++++++
+ interfaces/Imsd.cppm       |   2 +
+ interfaces/ImsdHost.cppm   | 320 +++++++++++++++++++++++++++++++++
+ tests/Guard/main.cpp       |  62 +++++++
+ tests/Link/main.cpp        | 116 ++++++++++++
+ 6 files changed, 943 insertions(+)
+ create mode 100644 interfaces/Imsd-Guard.cppm
+ create mode 100644 interfaces/Imsd-Link.cppm
+ create mode 100644 interfaces/ImsdHost.cppm
+ create mode 100644 tests/Guard/main.cpp
+ create mode 100644 tests/Link/main.cpp
+
+diff --git a/interfaces/Imsd-Guard.cppm b/interfaces/Imsd-Guard.cppm
+new file mode 100644
+index 0000000..b547f5b
+--- /dev/null
++++ b/interfaces/Imsd-Guard.cppm
+@@ -0,0 +1,90 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++/*
++Imsd:Guard — two checks that stand in front of everything else in the daemon:
++what may be written to the journal (Scrub), and which numbers never leave as a
++call over IMS (IsEmergency). Pure std C++, pinned by tests/Guard.
++*/
++
++export module Imsd:Guard;
++import std;
++
++export namespace imsd::guard {
++
++    // `text` without what names the subscriber, the far end or the place:
++    // SIP and tel URIs, anything with an '@' (the private identity, a
++    // Call-ID), IP addresses, runs of six or more digits (IMSI, IMEI, phone
++    // numbers) and of sixteen or more hex digits (keys, challenges), and what
++    // is dialled, in a call too. Log puts
++    // every line through it, so a line that names one of them by mistake, or
++    // a new one from upstream, does not reach the journal.
++    std::string Scrub(std::string_view text) {
++        auto digit = [](char c) { return c >= '0' && c <= '9'; };
++        auto hex = [&](char c) { return digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); };
++        // the characters of one word: a URI, an address, a number
++        auto word = [](char c) { return std::string_view(" \t\r\n\"'<>()[]{},;=/").find(c) == std::string_view::npos; };
++        std::string out;
++        for (std::size_t i = 0; i < text.size();) {
++            // a number of any length, and tones, which can be a PIN
++            bool said = false;
++            for (auto [before, after] : {std::pair<std::string_view, char>{"dial(", ')'}, {"DTMF '", '\''}, {"SendDtmf(", ')'}}) {
++                if (!text.substr(i).starts_with(before)) continue;
++                const std::size_t close = text.find(after, i + before.size());
++                out += std::format("{}<number>", before);
++                i = close == std::string_view::npos ? text.size() : close;
++                said = true;
++                break;
++            }
++            if (said) continue;
++            if (!word(text[i])) { out += text[i++]; continue; }
++            std::size_t end = i;
++            while (end < text.size() && word(text[end])) end++;
++            std::string_view w = text.substr(i, end - i);
++            i = end;
++            std::string lower(w);
++            for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++            if (lower.starts_with("sip:") || lower.starts_with("sips:") || lower.starts_with("tel:") || w.contains('@')) { out += "<id>"; continue; }
++            std::string_view bare = w;
++            while (!bare.empty() && (bare.back() == '.' || bare.back() == ':')) bare.remove_suffix(1);   // the sentence's
++            const auto colons = std::ranges::count(bare, ':');
++            const auto dots = std::ranges::count(bare, '.');
++            if ((colons >= 2 || w.contains("::")) && std::ranges::all_of(bare, [&](char c) { return hex(c) || c == ':' || c == '.' || c == '%'; })) { out += "<address>"; continue; }
++            if (dots == 3 && std::ranges::all_of(bare, [&](char c) { return digit(c) || c == '.' || c == ':'; })) { out += "<address>"; continue; }
++            // runs inside a word
++            for (std::size_t k = 0; k < w.size();) {
++                std::size_t d = k, h = k;
++                while (d < w.size() && digit(w[d])) d++;
++                while (h < w.size() && hex(w[h])) h++;
++                if (h - k >= 16) { out += "<hex>"; k = h; }
++                else if (d - k >= 6) { out += "<number>"; k = d; }
++                else if (h > k) { out += w.substr(k, std::max(d, k + 1) - k); k = std::max(d, k + 1); }
++                else out += w[k++];
++            }
++        }
++        return out;
++    }
++
++    // Whether a dialled string is an emergency call, which imsd never places:
++    // it has no emergency registration, so such a call belongs to the
++    // circuit switched network. Too many numbers here cost nothing (the
++    // caller dials them there), one too few can cost a life: the list has
++    // every number TS 22.101 10.1.1 makes one with or without a card, and
++    // `extra` those of the card and the network. Compared without
++    // separators, a leading tel: or sip:, what follows the number in a URI,
++    // and the prefixes that show or hide the own number (*31#, #31#).
++    bool IsEmergency(std::string_view dialled, std::span<const std::string> extra = {}) {
++        std::string lower;
++        for (char c : dialled) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
++        std::string_view s = lower;
++        while (!s.empty() && s.front() == ' ') s.remove_prefix(1);
++        if (s.starts_with("urn:")) return true;   // urn:service:sos and its like: no number at all
++        for (std::string_view scheme : {"tel:", "sips:", "sip:"}) if (s.starts_with(scheme)) s.remove_prefix(scheme.size());
++        s = s.substr(0, s.find_first_of("@;"));
++        std::string n;
++        for (char c : s) if ((c >= '0' && c <= '9') || c == '*' || c == '#' || c == '+') n += c;
++        for (std::string_view prefix : {"*31#", "#31#"}) if (n.starts_with(prefix)) n.erase(0, prefix.size());
++        if (n.starts_with('+')) n.erase(0, 1);
++        for (std::string_view e : {"112", "911", "000", "08", "110", "118", "119", "999"}) if (n == e) return true;
++        return std::ranges::any_of(extra, [&](const std::string& e) { return !e.empty() && n == e; });
++    }
++}
+diff --git a/interfaces/Imsd-Link.cppm b/interfaces/Imsd-Link.cppm
+new file mode 100644
+index 0000000..78a522f
+--- /dev/null
++++ b/interfaces/Imsd-Link.cppm
+@@ -0,0 +1,353 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++/*
++Imsd:Link — the messages of the private channel between imsd and the owner of
++the modem (the plugin of ModemManager), as pure text in and out. ImsdHost has
++the socket, the peer check and the waiting.
++
++The owner of the modem has the card, the IMS bearer, its network device, the
++address on it and the list of P-CSCFs; imsd has the IPsec entries, the route to
++the P-CSCF and every SIP timer. The channel carries what one needs of the other
++and nothing else: no APDU and no AT command.
++
++One message is one packet (SOCK_SEQPACKET, at most MaxMessage bytes) of
++printable ASCII in lines:
++
++    imsd-modem <version> <type> <slot> <generation>
++    key=value
++
++A generation stands for one card and one IMS bearer: another card, another
++address, another device or a restart of the owner begins a new one, a larger
++number (milliseconds of CLOCK_BOOTTIME at its begin). Before the first it is 0.
++
++  imsd -> owner   hello
++                  aka         id app=usim|isim rand autn
++                  net         id
++                  status      registration voice reason until
++                  stopped
++  owner -> imsd   hello
++                  refuse      reason
++                  session     imsi mcc mnc [imei] app [impi domain impu] dev
++                              address pcscf [emergency] + the keys of net
++                  net         id service [access plmn tac cell]
++                  aka-result  id result [res ck ik | auts]
++                  stop        reason network limit
++
++An unknown key is passed over. An unknown type, a key twice, a missing or
++malformed value and the wrong slot are errors: the reader closes the channel.
++Another version is told apart from those, since no retry helps there. Pure std
++C++, pinned by tests/Link.
++*/
++
++export module Imsd:Link;
++import std;
++import :Util;
++import :Aka;
++
++export namespace imsd::link {
++
++    constexpr int Version = 1;
++    constexpr std::string_view Magic = "imsd-modem";
++    constexpr std::size_t MaxMessage = 4096;
++    constexpr std::size_t MaxPcscf = 8;
++    constexpr int MaxStopLimit = 10000;   // milliseconds
++
++    // Overwrites a string or a vector that held a key.
++    template <class T>
++    void Wipe(T& v) {
++        for (auto& c : v) const_cast<volatile std::remove_reference_t<decltype(c)>&>(c) = {};
++        v.clear();
++    }
++
++    struct Message {
++        std::string type;
++        int slot = 0;
++        std::int64_t generation = 0;
++        std::vector<std::pair<std::string, std::string>> fields;
++
++        Message& Add(std::string_view key, std::string_view value) {
++            fields.emplace_back(key, value);
++            return *this;
++        }
++        // The value of `key`; nullptr when the message has none.
++        const std::string* Find(std::string_view key) const {
++            for (const auto& [k, v] : fields) if (k == key) return &v;
++            return nullptr;
++        }
++        std::string Get(std::string_view key) const {
++            const std::string* v = Find(key);
++            return v ? *v : std::string();
++        }
++        void WipeFields() { for (auto& f : fields) Wipe(f.second); }
++    };
++
++    enum class ParseError { None, Malformed, OtherVersion };
++
++    namespace detail {
++        template <class T>
++        std::optional<T> Whole(std::string_view s) {
++            T v{};
++            auto [end, err] = std::from_chars(s.data(), s.data() + s.size(), v);
++            if (s.empty() || err != std::errc{} || end != s.data() + s.size() || v < 0) return std::nullopt;
++            return v;
++        }
++        inline bool Digits(std::string_view s, std::size_t least, std::size_t most) {
++            return s.size() >= least && s.size() <= most && std::ranges::all_of(s, [](char c) { return c >= '0' && c <= '9'; });
++        }
++        inline bool Hex(std::string_view s, std::size_t least, std::size_t most) {
++            return s.size() >= least && s.size() <= most && s.size() % 2 == 0 &&
++                   std::ranges::all_of(s, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); });
++        }
++        inline std::vector<std::string> List(std::string_view s) {
++            std::vector<std::string> out;
++            for (auto part : std::views::split(s, ','))
++                if (std::string_view v(part); !v.empty()) out.emplace_back(v);
++            return out;
++        }
++        // An IPv4 address in the one form inet_ntop writes.
++        inline bool Ip4(std::string_view s) {
++            int parts = 0;
++            for (auto part : std::views::split(s, '.')) {
++                std::string_view p(part);
++                auto v = Whole<int>(p);
++                if (!Digits(p, 1, 3) || !v || *v > 255 || (p.size() > 1 && p[0] == '0')) return false;
++                parts++;
++            }
++            return parts == 4;
++        }
++    }
++
++    std::string Format(const Message& m) {
++        std::string s = std::format("{} {} {} {} {}\n", Magic, Version, m.type, m.slot, m.generation);
++        for (const auto& [k, v] : m.fields) s += std::format("{}={}\n", k, v);
++        return s;
++    }
++
++    std::optional<Message> Parse(std::string_view text, ParseError& error) {
++        error = ParseError::Malformed;
++        if (text.empty() || text.size() > MaxMessage || text.back() != '\n') return std::nullopt;
++        for (char c : text) if (c != '\n' && (c < 0x20 || c > 0x7e)) return std::nullopt;
++        std::size_t eol = text.find('\n');
++        std::vector<std::string_view> head;
++        for (auto part : std::views::split(text.substr(0, eol), ' ')) head.emplace_back(part);
++        if (head.size() < 2 || head[0] != Magic) return std::nullopt;
++        auto version = detail::Whole<int>(head[1]);
++        if (!version) return std::nullopt;
++        // the rest of another version's message is not looked at
++        if (*version != Version) { error = ParseError::OtherVersion; return std::nullopt; }
++        if (head.size() != 5 || head[2].empty()) return std::nullopt;
++        Message m;
++        m.type = head[2];
++        auto slot = detail::Whole<int>(head[3]);
++        auto generation = detail::Whole<std::int64_t>(head[4]);
++        if (!slot || *slot < 1 || !generation) return std::nullopt;
++        m.slot = *slot;
++        m.generation = *generation;
++        for (std::size_t at = eol + 1; at < text.size();) {
++            eol = text.find('\n', at);
++            std::string_view line = text.substr(at, eol - at);
++            at = eol + 1;
++            std::size_t eq = line.find('=');
++            if (eq == 0 || eq == std::string_view::npos || m.Find(line.substr(0, eq))) return std::nullopt;
++            m.Add(line.substr(0, eq), line.substr(eq + 1));
++        }
++        error = ParseError::None;
++        return m;
++    }
++
++    // ---- what the owner of the modem says -----------------------------------
++
++    // Whether the phone has packet service, and the serving cell as the value
++    // of P-Access-Network-Info (TS 24.229 7.2A.4); empty when the owner names
++    // no cell: the header is left out then, never made up.
++    struct Net {
++        std::int64_t id = 0;
++        bool service = false;
++        std::string pani;
++    };
++
++    std::optional<Net> ParseNet(const Message& m) {
++        Net n;
++        if (const std::string* id = m.Find("id")) {
++            auto v = detail::Whole<std::int64_t>(*id);
++            if (!v) return std::nullopt;
++            n.id = *v;
++        }
++        std::string service = m.Get("service");
++        if (service != "yes" && service != "no") return std::nullopt;
++        n.service = service == "yes";
++        if (!m.Find("cell")) return n;
++        std::string access = m.Get("access"), plmn = m.Get("plmn"), tac = m.Get("tac"), cell = m.Get("cell");
++        auto hex = [](std::string_view s) { return s.find_first_not_of("0123456789abcdefABCDEF") == std::string_view::npos; };
++        if ((access != "lte-fdd" && access != "lte-tdd") || !detail::Digits(plmn, 5, 6) || tac.size() != 4 || !hex(tac) || cell.size() != 7 || !hex(cell)) return std::nullopt;
++        n.pani = std::format("3GPP-E-UTRAN-{};utran-cell-id-3gpp={}{}{}", access == "lte-fdd" ? "FDD" : "TDD", plmn, tac, cell);
++        return n;
++    }
++
++    // One generation: the card's identity and the bearer to register on.
++    struct Session {
++        int slot = 0;
++        std::int64_t generation = 0;
++        imsd::aka::Identity derived;   // what the IMSI gives (TS 23.003)
++        imsd::aka::Identity id;        // the one to register: the ISIM's, else the derived one
++        std::string imei;
++        std::string app;               // where the challenge goes: usim or isim
++        std::string dev, address;
++        std::vector<std::string> pcscf;   // of the address's family, in the network's order, never empty
++        std::vector<std::string> emergency;
++        Net net;
++    };
++
++    // `why` names the key that is missing or wrong, never its value.
++    std::optional<Session> ParseSession(const Message& m, std::string& why) {
++        auto bad = [&](std::string_view key) { why = key; return std::nullopt; };
++        Session s;
++        s.slot = m.slot;
++        s.generation = m.generation;
++        if (s.generation <= 0) return bad("generation");
++        std::string imsi = m.Get("imsi"), mcc = m.Get("mcc"), mnc = m.Get("mnc");
++        if (!detail::Digits(mcc, 3, 3)) return bad("mcc");
++        if (!detail::Digits(mnc, 2, 3)) return bad("mnc");
++        if (!detail::Digits(imsi, 6, 15) || !imsi.starts_with(mcc + mnc)) return bad("imsi");
++        s.derived = imsd::aka::MakeIdentity(imsi, mcc, mnc);
++        s.id = s.derived;
++        s.imei = m.Get("imei");
++        if (!s.imei.empty() && !detail::Digits(s.imei, 15, 15)) return bad("imei");
++        s.app = m.Get("app");
++        if (s.app == "isim") {
++            auto id = imsd::aka::IsimIdentity(s.derived, m.Get("impi"), m.Get("domain"), m.Get("impu"));
++            if (!id) return bad("impi, domain or impu");
++            s.id = *id;
++        } else if (s.app != "usim") return bad("app");
++        s.dev = m.Get("dev");
++        if (s.dev.empty() || s.dev.size() > 15 || s.dev.find_first_of("/ ") != std::string::npos) return bad("dev");
++        // an address and whether it is IPv6; another spelling than the
++        // kernel's becomes the kernel's
++        auto address = [](std::string_view a) -> std::optional<std::string> {
++            if (detail::Ip4(a)) return std::string(a);
++            return a.contains('[') ? std::nullopt : imsd::util::CanonicalIp6(a);
++        };
++        auto own = address(m.Get("address"));
++        if (!own || *own == "::" || *own == "0.0.0.0" || own->starts_with("fe80:")) return bad("address");
++        s.address = *own;
++        auto list = detail::List(m.Get("pcscf"));
++        if (list.empty() || list.size() > MaxPcscf) return bad("pcscf");
++        for (const std::string& p : list) {
++            auto a = address(p);
++            if (!a) return bad("pcscf");
++            if (imsd::util::Is6(*a) == imsd::util::Is6(s.address) && std::ranges::find(s.pcscf, *a) == s.pcscf.end()) s.pcscf.push_back(*a);
++        }
++        if (s.pcscf.empty()) return bad("pcscf of the address's family");
++        s.emergency = detail::List(m.Get("emergency"));
++        for (const std::string& e : s.emergency) if (!detail::Digits(e, 2, 15)) return bad("emergency");
++        auto net = ParseNet(m);
++        if (!net) return bad("service or the cell");
++        s.net = *net;
++        return s;
++    }
++
++    // What the card made of a challenge.
++    struct AkaReply {
++        enum class Result { Ok, Sync, Mac, Refused, NoApp, Locked, Busy, Timeout, Error };
++        Result result = Result::Error;
++        imsd::aka::AkaResult keys;         // Ok
++        std::vector<std::uint8_t> auts;    // Sync
++        void WipeKeys() { Wipe(keys.res); Wipe(keys.ck); Wipe(keys.ik); }
++    };
++
++    inline std::string_view ResultName(AkaReply::Result r) {
++        constexpr std::string_view names[] = {"ok", "sync", "mac", "refused", "no-app", "locked", "busy", "timeout", "error"};
++        return names[static_cast<std::size_t>(r)];
++    }
++
++    // The lengths are those of TS 33.102 6.3: RES 4 to 16 bytes, CK and IK
++    // 16, AUTS 14.
++    std::optional<AkaReply> ParseAkaResult(const Message& m) {
++        using R = AkaReply::Result;
++        AkaReply a;
++        std::string result = m.Get("result");
++        bool known = false;
++        for (R r : {R::Ok, R::Sync, R::Mac, R::Refused, R::NoApp, R::Locked, R::Busy, R::Timeout, R::Error})
++            if (ResultName(r) == result) { a.result = r; known = true; }
++        if (!known) return std::nullopt;
++        auto take = [&](std::string_view key, std::size_t least, std::size_t most, std::vector<std::uint8_t>& to) {
++            const std::string* v = m.Find(key);
++            if (!v || !detail::Hex(*v, least * 2, most * 2)) return false;
++            auto bytes = imsd::util::FromHex(*v);
++            if (bytes) to = std::move(*bytes);
++            return bytes.has_value();
++        };
++        if (a.result == R::Ok && !(take("res", 4, 16, a.keys.res) && take("ck", 16, 16, a.keys.ck) && take("ik", 16, 16, a.keys.ik))) {
++            a.WipeKeys();
++            return std::nullopt;
++        }
++        if (a.result == R::Sync && !take("auts", 14, 14, a.auts)) return std::nullopt;
++        return a;
++    }
++
++    // The end of a generation. `network`: the bearer still carries, so the
++    // network can be told; `limit`: the milliseconds the owner waits for
++    // `stopped`.
++    struct Stop {
++        std::string reason;
++        bool network = false;
++        int limit = 0;
++    };
++
++    std::optional<Stop> ParseStop(const Message& m) {
++        Stop s;
++        s.reason = m.Get("reason");
++        std::string network = m.Get("network");
++        auto limit = detail::Whole<int>(m.Get("limit"));
++        if (s.reason.empty() || (network != "yes" && network != "no") || !limit || *limit > MaxStopLimit) return std::nullopt;
++        s.network = network == "yes";
++        s.limit = *limit;
++        return s;
++    }
++
++    // ---- what imsd says -----------------------------------------------------
++
++    Message AkaRequest(int slot, std::int64_t generation, std::int64_t id, std::string_view app, std::span<const std::uint8_t> rand16, std::span<const std::uint8_t> autn16) {
++        Message m{"aka", slot, generation, {}};
++        m.Add("id", std::to_string(id)).Add("app", app).Add("rand", imsd::util::ToHex(rand16)).Add("autn", imsd::util::ToHex(autn16));
++        return m;
++    }
++
++    // The state of the registration, in the words of the contract for IMS on
++    // the phone (registration and voice: yes, no, pending, unknown).
++    struct Status {
++        std::string registration = "unknown";
++        std::string voice = "unknown";
++        std::string reason = "none";
++        std::int64_t until = 0;   // milliseconds of CLOCK_BOOTTIME, 0: not known
++        bool operator==(const Status&) const = default;
++    };
++
++    Message StatusMessage(int slot, std::int64_t generation, const Status& s) {
++        Message m{"status", slot, generation, {}};
++        m.Add("registration", s.registration).Add("voice", s.voice).Add("reason", s.reason).Add("until", std::to_string(s.until));
++        return m;
++    }
++
++    // ---- AKA synchronisation failure ------------------------------------------
++
++    std::string ToBase64(std::span<const std::uint8_t> bytes) {
++        constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++        std::string out;
++        for (std::size_t i = 0; i < bytes.size(); i += 3) {
++            const std::size_t n = std::min<std::size_t>(3, bytes.size() - i);
++            std::uint32_t v = 0;
++            for (std::size_t k = 0; k < 3; k++) v = v << 8 | (k < n ? bytes[i + k] : 0);
++            for (std::size_t k = 0; k < 4; k++) out += k <= n ? alphabet[v >> (18 - 6 * k) & 63] : '=';
++        }
++        return out;
++    }
++
++    // The Authorization of the REGISTER that answers a challenge the card
++    // found out of sequence (RFC 3310 3.4): the challenge's nonce, the card's
++    // AUTS, and a digest made with an empty password.
++    std::string AuthAuts(const imsd::aka::Identity& id, std::string_view nonce, std::string_view cnonce, std::span<const std::uint8_t> auts) {
++        return std::format("Authorization: Digest username=\"{}\", realm=\"{}\", uri=\"{}\", nonce=\"{}\", qop=auth, nc=00000001, cnonce=\"{}\", response=\"{}\", algorithm=AKAv1-MD5, auts=\"{}\"",
++                           id.impi, id.domain, id.regUri, nonce, cnonce, imsd::aka::DigestAkav1(nonce, {}, cnonce, id.regUri, id.impi, id.domain), ToBase64(auts));
++    }
++}
+diff --git a/interfaces/Imsd.cppm b/interfaces/Imsd.cppm
+index 3baad7e..6db32df 100644
+--- a/interfaces/Imsd.cppm
++++ b/interfaces/Imsd.cppm
+@@ -15,3 +15,5 @@ export import :Sdp;
+ export import :Sms;
+ export import :Messages;
+ export import :Engine;
++export import :Guard;
++export import :Link;
+diff --git a/interfaces/ImsdHost.cppm b/interfaces/ImsdHost.cppm
+new file mode 100644
+index 0000000..6d86e1f
+--- /dev/null
++++ b/interfaces/ImsdHost.cppm
+@@ -0,0 +1,320 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++/*
++ImsdHost — imsd's end of the private channel to the owner of the modem
++(Imsd:Link has the messages). The owner listens on <directory>/sim<slot>; this
++connects, checks who is there, and waits without asking: where nobody listens
++yet, for the socket to appear (inotify).
++
++One thread uses it, the engine's. Await gives the next generation, Poll reads
++what has come without waiting, Aka and Network ask and wait for the answer. A
++generation is over when Poll, Aka or Network says so (Over is thrown); what
++belongs to another generation is dropped here and never seen.
++
++GLib-free, outside the core: it has the socket.
++*/
++
++module;
++#include <errno.h>
++#include <poll.h>
++#include <string.h>
++#include <sys/eventfd.h>
++#include <sys/inotify.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++export module ImsdHost;
++import std;
++import Imsd;
++
++export namespace imsd::host {
++
++// Interrupts every wait of the engine's thread, from any thread.
++class Wakeup {
++public:
++    Wakeup() : fd_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {}
++    void Wake() { eventfd_write(fd_, 1); }
++    void Clear() { eventfd_t v; eventfd_read(fd_, &v); }
++    int Fd() const { return fd_; }
++private:
++    int fd_;
++};
++
++// The generation has ended. Deliberately no std::exception: no step of a
++// registration may take it for a failure of its own and go on.
++struct Over {
++    std::string reason;      // the owner's word, or what happened to the channel
++    bool network = false;    // the bearer still carries
++    int limit = 0;           // milliseconds until the owner takes it down
++};
++
++class ModemLink {
++public:
++    ModemLink(int slot, std::string directory, uid_t owner, Wakeup& wake, void (*log)(std::string_view))
++        : slot_(slot), directory_(std::move(directory)), path_(std::format("{}/sim{}", directory_, slot)), owner_(owner), wake_(wake), log_(log) {}
++    ~ModemLink() { Close(); if (watch_ >= 0) close(watch_); }
++    ModemLink(const ModemLink&) = delete;
++    ModemLink& operator=(const ModemLink&) = delete;
++
++    // The next generation. nullopt once `quit` is set (Wakeup::Wake tells).
++    std::optional<imsd::link::Session> Await(const std::atomic<bool>& quit) {
++        while (!quit.load()) {
++            if (next_) {
++                auto s = std::move(*next_);
++                next_.reset();
++                generation_ = s.generation;
++                net_ = s.net;
++                sent_.reset();
++                return s;
++            }
++            if (fd_ < 0) {
++                Watch();   // before the attempt: a socket that appears after it is not missed
++                if (blocked_ || Now() < retryAt_ || !Connect()) {
++                    Wait(-1, watch_, blocked_ || retryAt_ <= Now() ? -1 : Milliseconds(retryAt_));
++                    if (Appeared()) { blocked_ = false; retryAt_ = 0; }
++                    continue;
++                }
++            }
++            const double limit = greeted_ ? 0 : greetBy_;
++            if (!Wait(fd_, -1, limit ? Milliseconds(limit) : -1) && limit && Now() >= limit) { Fail("no answer to the hello"); continue; }
++            while (fd_ >= 0 && !next_) if (!Read()) break;
++        }
++        return std::nullopt;
++    }
++
++    // Reads what has come. Throws Over when the generation has ended.
++    void Poll() {
++        while (!over_ && Read()) {}
++        if (over_) { Over o = *over_; over_.reset(); generation_ = 0; throw o; }
++    }
++
++    // The card's answer to a challenge. `tick` is called at least once a
++    // second while it waits.
++    imsd::link::AkaReply Aka(std::string_view app, std::span<const std::uint8_t> rand16, std::span<const std::uint8_t> autn16, const std::function<void()>& tick) {
++        aka_.reset();
++        const std::int64_t id = ++id_;
++        akaId_ = id;
++        auto m = imsd::link::AkaRequest(slot_, generation_, id, app, rand16, autn16);
++        Send(m);
++        m.WipeFields();
++        const double by = Now() + AkaWait;
++        while (!aka_ && Now() < by) { WaitTicked(by, tick); Poll(); }
++        akaId_ = 0;
++        if (!aka_) return {imsd::link::AkaReply::Result::Timeout, {}, {}};
++        auto a = std::move(*aka_);
++        aka_.reset();
++        return a;
++    }
++
++    // Service and cell, asked anew; the last known where no answer comes.
++    const imsd::link::Net& Network(const std::function<void()>& tick) {
++        const std::int64_t id = ++id_;
++        Send(imsd::link::Message{"net", slot_, generation_, {}}.Add("id", std::to_string(id)));
++        const double by = Now() + NetWait;
++        while (netId_ != id && Now() < by) { WaitTicked(by, tick); Poll(); }
++        return net_;
++    }
++    const imsd::link::Net& LastNetwork() const { return net_; }
++
++    void Report(const imsd::link::Status& s) {
++        if (fd_ < 0 || !generation_ || sent_ == s) return;
++        sent_ = s;
++        Send(imsd::link::StatusMessage(slot_, generation_, s));
++    }
++    // The generation's traces are gone from the kernel.
++    void Stopped(std::int64_t generation) { if (fd_ >= 0) Send(imsd::link::Message{"stopped", slot_, generation, {}}); }
++
++    int Fd() const { return fd_; }
++
++private:
++    static constexpr double AkaWait = 12, NetWait = 2, HelloWait = 5, RetryMin = 5, RetryMax = 300;
++
++    static double Now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
++    static int Milliseconds(double until) { return static_cast<int>(std::clamp((until - Now()) * 1000 + 1, 0.0, 1e9)); }
++
++    // Until `a`, `b` or the wakeup has something, or for `ms`. False on the
++    // time alone.
++    bool Wait(int a, int b, int ms) {
++        pollfd p[3] = {{wake_.Fd(), POLLIN, 0}, {a, POLLIN, 0}, {b, POLLIN, 0}};
++        int n = poll(p, 3, ms);
++        if (p[0].revents) wake_.Clear();
++        return n > 0;
++    }
++    // Not on the wakeup: who asked for it is served after this step.
++    void WaitTicked(double until, const std::function<void()>& tick) {
++        if (tick) tick();
++        pollfd p{fd_, POLLIN, 0};
++        poll(&p, 1, std::min(Milliseconds(until), 1000));
++    }
++
++    // Watches the directory; the one above it while it is not there.
++    void Watch() {
++        if (watch_ < 0) watch_ = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
++        const std::uint32_t events = IN_CREATE | IN_MOVED_TO | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
++        if (inotify_add_watch(watch_, directory_.c_str(), events) >= 0) return;
++        if (!told_) { told_ = true; log_("the channel's directory is not there; waiting for it"); }
++        inotify_add_watch(watch_, std::filesystem::path(directory_).parent_path().c_str(), IN_CREATE | IN_MOVED_TO);
++    }
++    // Whether what happened there concerns the channel. Only a new socket
++    // ends the wait after a version that did not fit.
++    bool Appeared() {
++        alignas(inotify_event) char buf[4096];
++        bool mine = false;
++        for (ssize_t n; (n = read(watch_, buf, sizeof buf)) > 0;)
++            for (char* at = buf; at < buf + n;) {
++                const auto* e = reinterpret_cast<const inotify_event*>(at);
++                const std::string_view name = e->len ? std::string_view(e->name) : std::string_view();
++                if (name == std::format("sim{}", slot_) || name == std::filesystem::path(directory_).filename().string() || (e->mask & (IN_DELETE_SELF | IN_MOVE_SELF))) mine = true;
++                at += sizeof *e + e->len;
++            }
++        return mine;
++    }
++
++    bool Connect() {
++        sockaddr_un a{};
++        a.sun_family = AF_UNIX;
++        if (path_.size() >= sizeof a.sun_path) { blocked_ = true; log_("the channel's path is too long"); return false; }
++        memcpy(a.sun_path, path_.c_str(), path_.size());
++        int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
++        if (fd < 0) { Later(); return false; }
++        if (connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) {
++            const int err = errno;
++            close(fd);
++            // nobody there, or nobody listening: its next socket appears
++            blocked_ = err != EAGAIN;
++            if (err == EAGAIN) Later();
++            if (err != ENOENT && err != ECONNREFUSED) log_(std::format("the modem's channel: {}", strerror(err)));
++            return false;
++        }
++        ucred who{};
++        socklen_t n = sizeof who;
++        if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &who, &n) != 0 || who.uid != owner_) {
++            log_(std::format("the modem's channel is offered by uid {}, not {}: not used", who.uid, owner_));
++            close(fd);
++            blocked_ = true;
++            return false;
++        }
++        fd_ = fd;
++        greeted_ = false;
++        greetBy_ = Now() + HelloWait;
++        Send(imsd::link::Message{"hello", slot_, 0, {}});
++        return fd_ >= 0;
++    }
++
++    void Later() { retryAt_ = Now() + retry_; retry_ = std::min(retry_ * 2, RetryMax); }
++    void Close() {
++        if (fd_ >= 0) close(fd_);
++        fd_ = -1;
++        if (generation_ && !over_) over_ = Over{"the modem's channel is gone", true, 2000};
++    }
++    void Fail(std::string_view why) {
++        log_(std::format("the modem's channel: {}; closed", why));
++        Close();
++        Later();
++    }
++
++    void Send(const imsd::link::Message& m) {
++        if (fd_ < 0) return;
++        std::string text = imsd::link::Format(m);
++        const ssize_t n = send(fd_, text.data(), text.size(), MSG_NOSIGNAL);
++        imsd::link::Wipe(text);
++        if (n < 0) Fail(strerror(errno));
++    }
++
++    // One message, if there is one. False when there is none, or no channel.
++    bool Read() {
++        if (fd_ < 0) return false;
++        std::string text(imsd::link::MaxMessage + 1, '\0');
++        ssize_t n = recv(fd_, text.data(), text.size(), 0);
++        if (n < 0 && (errno == EAGAIN || errno == EINTR)) return false;
++        if (n <= 0) {
++            if (greeted_) log_("the modem's channel was closed by its owner");
++            Close();
++            // its next socket appears; one that stays is asked again later
++            Later();
++            return false;
++        }
++        text.resize(static_cast<std::size_t>(n));
++        imsd::link::ParseError error;
++        auto m = imsd::link::Parse(text, error);
++        imsd::link::Wipe(text);
++        if (error == imsd::link::ParseError::OtherVersion) {
++            log_(std::format("the modem's channel speaks another version than {}: no IMS until its owner starts anew", imsd::link::Version));
++            blocked_ = true;
++            Close();
++            return false;
++        }
++        if (!m) { Fail("a message that cannot be read"); return false; }
++        const bool ok = Take(*m);
++        m->WipeFields();
++        return ok;
++    }
++
++    bool Take(imsd::link::Message& m) {
++        if (m.slot != slot_) { Fail("a message for another slot"); return false; }
++        if (m.type == "refuse") {
++            const std::string reason = m.Get("reason");
++            log_(std::format("the owner of the modem refuses the channel: {}", reason == "busy" || reason == "version-mismatch" ? reason : "error"));
++            blocked_ = reason == "version-mismatch";
++            Close();
++            Later();
++            return false;
++        }
++        if (m.type == "hello") { greeted_ = true; retry_ = RetryMin; return true; }
++        if (!greeted_) { Fail("a message before the hello"); return false; }
++        if (m.type == "session") {
++            std::string why;
++            auto s = imsd::link::ParseSession(m, why);
++            if (!s) { Fail(std::format("a session with a wrong {}", why)); return false; }
++            if (s->generation == generation_) return true;   // the running one again
++            if (s->generation < newest_) { Fail("a session older than the last one"); return false; }
++            newest_ = s->generation;
++            next_ = std::move(*s);
++            if (generation_ && !over_) over_ = Over{"another generation began", false, 0};
++            return true;
++        }
++        const bool known = m.type == "net" || m.type == "aka-result" || m.type == "stop";
++        if (!known) { Fail("a message of an unknown type"); return false; }
++        // a stop can overtake the start of the generation it ends
++        if (next_ && m.generation == next_->generation) {
++            if (m.type == "stop") { next_.reset(); Stopped(m.generation); }
++            else if (m.type == "net") { if (auto net = imsd::link::ParseNet(m)) next_->net = *net; }
++            return true;
++        }
++        if (!generation_ || m.generation != generation_) return true;   // another generation's: dropped
++        if (m.type == "net") {
++            auto net = imsd::link::ParseNet(m);
++            if (!net) { Fail("a net message with a wrong value"); return false; }
++            net_ = *net;
++            if (net->id) netId_ = net->id;
++        } else if (m.type == "aka-result") {
++            if (m.Get("id") != std::to_string(akaId_)) return true;   // too late, or no one asked
++            aka_ = imsd::link::ParseAkaResult(m);
++            if (!aka_) { Fail("an aka-result with a wrong value"); return false; }
++        } else {
++            auto s = imsd::link::ParseStop(m);
++            if (!s) { Fail("a stop with a wrong value"); return false; }
++            over_ = Over{s->reason, s->network, s->limit};
++        }
++        return true;
++    }
++
++    const int slot_;
++    const std::string directory_, path_;
++    const uid_t owner_;
++    Wakeup& wake_;
++    void (*log_)(std::string_view);
++    int fd_ = -1, watch_ = -1;
++    bool greeted_ = false, told_ = false;
++    bool blocked_ = false;                  // nothing to try before a new socket appears
++    double greetBy_ = 0, retryAt_ = 0, retry_ = RetryMin;
++    std::int64_t generation_ = 0, newest_ = 0;
++    std::int64_t id_ = 0, akaId_ = 0, netId_ = 0;
++    imsd::link::Net net_;
++    std::optional<imsd::link::Session> next_;
++    std::optional<Over> over_;
++    std::optional<imsd::link::AkaReply> aka_;
++    std::optional<imsd::link::Status> sent_;
++};
++
++}  // namespace imsd::host
+diff --git a/tests/Guard/main.cpp b/tests/Guard/main.cpp
+new file mode 100644
+index 0000000..7fef2b4
+--- /dev/null
++++ b/tests/Guard/main.cpp
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++/*
++What may stand in the journal, and which numbers are emergency calls.
++*/
++
++import std;
++import Imsd;
++
++namespace {
++int Failures = 0;
++void Check(bool ok, std::string_view what) {
++    if (ok) return;
++    Failures++;
++    std::println("FAIL {}", what);
++}
++void Gone(std::string_view text, std::string_view secret) {
++    const std::string out = imsd::guard::Scrub(text);
++    Check(!out.contains(secret), std::format("scrubbed: {} -> {}", text, out));
++}
++void Same(std::string_view text) {
++    const std::string out = imsd::guard::Scrub(text);
++    Check(out == text, std::format("left alone: {} -> {}", text, out));
++}
++}
++
++int main() {
++    using imsd::guard::IsEmergency;
++
++    Gone("SIM slot=1 IMSI=001010000000001 domain=x", "0010100");
++    Gone("private identity 001010000000001@ims.mnc001.mcc001.3gppnetwork.org, home", "001010000000001");
++    Gone("private identity someone@private.example.net, home", "someone");
++    Gone("binding: <sip:0f1e2d3c-aaaa@[2001:db8::17]:45062>;expires=600", "2001:db8");
++    Gone("binding: <sip:0f1e2d3c-aaaa@[2001:db8::17]:45062>;expires=600", "0f1e2d3c");
++    Gone("200 P-Associated-URI: <tel:+4915000000>, <sip:+4915000000@ims.example>", "4915");
++    Gone("incoming call ims-call-1 from +4915000000", "4915000000");
++    Gone("connect failed: cannot bind [2001:db8:0:1::17]:45061 (x)", "2001:db8");
++    Gone("P-CSCF 2001:db8::2: no answer", "2001:db8");
++    Gone("on ::1.", "::1");
++    Gone("to 192.0.2.17:5060", "192.0.2.17");
++    Gone("to 192.0.2.17.", "192.0.2.17");
++    Gone("key 0x00112233445566778899aabbccddeeff", "112233445566");
++    Gone("cell=2620312ab1234567", "1234567");
++    Gone("call ims-call-1: DTMF '4711' -> media leg", "4711");
++    Gone("dial(2255) refused: call in progress", "2255");
++    Same("selected mechanism 1 of 2: ipsec-3gpp; q=0.5; alg=hmac-sha-1-96; ealg=aes-cbc");
++    Same("keepalive re-REGISTER ok (cseq 12)");
++    Same("next: fresh registration in 21 min");
++    Same("slot 1: identity derived from the IMSI, domain ims.mnc001.mcc001.3gppnetwork.org, 3 P-CSCF");
++    Same("expected 401, got 403 Forbidden; Retry-After: 3600");
++
++    for (std::string_view n : {"112", "911", "110", "999", "000", "08", "118", "119", "1 1 2", "1-1-2", "+112", "tel:112", "TEL:911", "tel:112;phone-context=+49", "sip:112@ims.example;user=phone",
++                               "*31#112", "#31#110", "urn:service:sos", "urn:service:sos.police", " 112 "})
++        Check(IsEmergency(n), std::format("emergency: {}", n));
++    for (std::string_view n : {"", "0112", "1120", "+49112", "11", "08001234567", "*100#", "+4911234567", "115"})
++        Check(!IsEmergency(n), std::format("no emergency: {}", n));
++    const std::vector<std::string> extra{"115", ""};
++    Check(IsEmergency("115", extra) && IsEmergency("*31#115", extra) && !IsEmergency("", extra) && !IsEmergency("1155", extra), "the card's own numbers");
++
++    std::println("{}", Failures ? std::format("{} failed", Failures) : "Guard: passed");
++    return Failures ? 1 : 0;
++}
+diff --git a/tests/Link/main.cpp b/tests/Link/main.cpp
+new file mode 100644
+index 0000000..60ec070
+--- /dev/null
++++ b/tests/Link/main.cpp
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++/*
++The messages of the channel to the modem's owner, and what a synchronisation
++failure and a deregistration put on the wire. All data are made up.
++*/
++
++import std;
++import Imsd;
++
++namespace {
++int Failures = 0;
++void Check(bool ok, std::string_view what) {
++    if (ok) return;
++    Failures++;
++    std::println("FAIL {}", what);
++}
++using namespace imsd::link;
++
++std::optional<Message> Read(std::string_view text) { ParseError e; return Parse(text, e); }
++ParseError ErrorOf(std::string_view text) { ParseError e; (void)Parse(text, e); return e; }
++
++const std::string Good =
++    "imsd-modem 1 session 1 90000\nimsi=001010000000001\nmcc=001\nmnc=01\nimei=001010000000001\napp=usim\ndev=ccmni1\naddress=2001:DB8:0::17\n"
++    "pcscf=2001:db8::2,192.0.2.1,2001:db8:0::2,2001:db8::3\nemergency=112,110\nservice=yes\naccess=lte-fdd\nplmn=00101\ntac=0001\ncell=0000001\n";
++
++// The session with one line changed (empty: taken out).
++std::optional<Session> With(std::string_view key, std::string_view line) {
++    std::string t = Good;
++    const std::size_t at = t.find(std::format("\n{}=", key)) + 1;
++    t.replace(at, t.find('\n', at) + 1 - at, line.empty() ? std::string() : std::format("{}\n", line));
++    auto m = Read(t);
++    std::string why;
++    return m ? ParseSession(*m, why) : std::nullopt;
++}
++}
++
++int main() {
++    // framing
++    Check(Read("imsd-modem 1 hello 2 0\n").has_value(), "hello");
++    Check(ErrorOf("imsd-modem 2 hello 2 0\n") == ParseError::OtherVersion, "another version");
++    Check(ErrorOf("imsd-modem 2 something else entirely\n") == ParseError::OtherVersion, "another version, another form");
++    for (std::string_view t : {"", "\n", "imsd-modem 1 hello 2 0", "imsd-modem 1 hello 2\n", "imsd-modem 1 hello 0 0\n", "imsd-modem 1 hello 1 -5\n", "imsd-modem x hello 1 0\n", "other 1 hello 1 0\n",
++                               "imsd-modem 1 hello 1 0\nnovalue\n", "imsd-modem 1 hello 1 0\n=x\n", "imsd-modem 1 hello 1 0\na=1\na=2\n", "imsd-modem 1 hello 1 0\na=\t\n", "imsd-modem 1 hello 1 0 7\n"})
++        Check(ErrorOf(t) == ParseError::Malformed && !Read(t), std::format("malformed: {}", t));
++    Check(!Read("imsd-modem 1 hello 1 0\na=" + std::string(MaxMessage, 'x') + "\n"), "too long");
++    {
++        Message m{"status", 1, 5, {}};
++        m.Add("a", "b=c").Add("empty", "");
++        auto back = Read(Format(m));
++        Check(back && back->type == "status" && back->slot == 1 && back->generation == 5 && back->Get("a") == "b=c" && back->Find("empty") && !back->Find("x"), "there and back");
++    }
++
++    // session
++    {
++        std::string why;
++        auto s = ParseSession(*Read(Good), why);
++        Check(s.has_value(), std::format("a session ({})", why));
++        if (s) {
++            Check(s->address == "2001:db8::17", "the address in the kernel's form");
++            Check(s->pcscf == std::vector<std::string>{"2001:db8::2", "2001:db8::3"}, "P-CSCFs of the address's family, each once, in order");
++            Check(s->id.impi == "001010000000001@ims.mnc001.mcc001.3gppnetwork.org", "the derived identity");
++            Check(s->net.service && s->net.pani == "3GPP-E-UTRAN-FDD;utran-cell-id-3gpp=0010100010000001", "service and cell");
++            Check(s->emergency.size() == 2, "emergency numbers");
++        }
++    }
++    Check(With("address", "address=192.0.2.17").value_or(Session{}).pcscf == std::vector<std::string>{"192.0.2.1"}, "an IPv4 bearer");
++    Check(With("emergency", "").has_value() && With("imei", "").has_value() && With("service", "service=no").has_value(), "optional keys");
++    Check(With("emergency", "future=1").has_value(), "an unknown key is passed over");
++    Check(With("mnc", "mnc=010").has_value() && !With("mnc", "mnc=02"), "the IMSI begins with the MNC");
++    for (auto [key, line] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
++             {"imsi", ""}, {"imsi", "imsi=00101abc"}, {"mcc", ""}, {"imei", "imei=1"}, {"app", ""}, {"app", "app=csim"}, {"app", "app=isim"}, {"dev", ""}, {"dev", "dev=../x"},
++             {"dev", "dev=averyveryverylongname"}, {"address", ""}, {"address", "address=fe80::1"}, {"address", "address=::"}, {"address", "address=1.2.3"}, {"address", "address=1.2.3.256"},
++             {"pcscf", ""}, {"pcscf", "pcscf="}, {"pcscf", "pcscf=192.0.2.1"}, {"pcscf", "pcscf=pcscf.example"}, {"pcscf", "pcscf=::1,::2,::3,::4,::5,::6,::7,::8,::9"}, {"service", ""},
++             {"service", "service=maybe"}, {"cell", "cell=1"}, {"tac", ""}, {"emergency", "emergency=sos"}})
++        Check(!With(key, line), std::format("no session with '{}' for {}", line, key));
++    {
++        auto s = With("app", "app=isim\nimpi=me@private.example\ndomain=home.example\nimpu=sip:me@home.example");
++        Check(s && s->id.impi == "me@private.example" && s->id.regUri == "sip:home.example" && s->derived.domain != "home.example", "the ISIM's identity");
++        Check(!With("app", "app=isim\nimpi=me@private.example\ndomain=home.example\nimpu=tel:1"), "an ISIM's identity that cannot be registered");
++    }
++
++    // answers
++    auto aka = [](std::string_view body) { return ParseAkaResult(*Read(std::format("imsd-modem 1 aka-result 1 5\nid=1\n{}", body))); };
++    const std::string k(32, 'a'), auts(28, 'b');
++    Check(aka(std::format("result=ok\nres=0102030405060708\nck={}\nik={}\n", k, k)).value_or(AkaReply{}).keys.res.size() == 8, "keys");
++    Check(aka(std::format("result=sync\nauts={}\n", auts)).value_or(AkaReply{}).auts.size() == 14, "auts");
++    Check(aka("result=locked\n").value_or(AkaReply{}).result == AkaReply::Result::Locked, "locked");
++    for (const std::string& b : {std::string("result=ok\n"), std::format("result=ok\nres=0102\nck={}\nik={}\n", k, k), std::format("result=ok\nres=01020304\nck={}\nik=aa\n", k),
++                                 std::format("result=ok\nres=0102030x\nck={}\nik={}\n", k, k), std::string("result=sync\n"), std::string("result=sync\nauts=aabb\n"), std::string("result=fine\n"), std::string("\n").substr(1)})
++        Check(!aka(b), std::format("no answer: {}", b));
++    auto stop = [](std::string_view body) { return ParseStop(*Read(std::format("imsd-modem 1 stop 1 5\n{}", body))); };
++    Check(stop("reason=disabled\nnetwork=yes\nlimit=3000\n").value_or(Stop{}).network, "stop");
++    Check(!stop("reason=disabled\nnetwork=yes\n") && !stop("reason=x\nnetwork=yes\nlimit=99999\n") && !stop("network=no\nlimit=0\n") && !stop("reason=x\nnetwork=1\nlimit=0\n"), "no stop");
++
++    // synchronisation failure: RFC 3310 3.4, the digest of an empty password
++    {
++        const auto id = imsd::aka::MakeIdentity("001010000000001", "001", "01");
++        const std::vector<std::uint8_t> bytes{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
++        const std::string line = AuthAuts(id, "bm9uY2U=", "c0", bytes);
++        using imsd::util::Md5;
++        const std::string ha1 = Md5::HexDigest(std::format("{}:{}:", id.impi, id.domain)), ha2 = Md5::HexDigest(std::format("REGISTER:{}", id.regUri));
++        Check(line.contains(std::format("response=\"{}\"", Md5::HexDigest(std::format("{}:bm9uY2U=:00000001:c0:auth:{}", ha1, ha2)))), "auts: the response");
++        Check(line.ends_with("auts=\"AQIDBAUGBwgJCgsMDQ4=\"") && line.contains("nonce=\"bm9uY2U=\""), "auts: the parameter");
++        Check(ToBase64({}) == "" && ToBase64(std::vector<std::uint8_t>{'a'}) == "YQ==" && ToBase64(std::vector<std::uint8_t>{'a', 'b'}) == "YWI=", "base64");
++        imsd::msg::Context c;
++        c.id = id; c.local = "2001:db8::17";
++        const std::string again = imsd::msg::BuildRegisterInitial(c, "c", "f", "b", 1, 2, 2, line);
++        Check(again.contains("CSeq: 2 REGISTER\r\n") && again.contains("auts=") && !again.contains("nonce=\"\""), "auts: the REGISTER");
++        const std::string out = imsd::msg::BuildRegisterProtected(c, "c", "f", "b", 9, 1, 2, line, 0, 0);
++        Check(out.contains("\r\nExpires: 0\r\n") && out.contains(";expires=0\r\n") && !out.contains("600000"), "deregistration");
++    }
++
++    std::println("{}", Failures ? std::format("{} failed", Failures) : "Link: passed");
++    return Failures ? 1 : 0;
++}
