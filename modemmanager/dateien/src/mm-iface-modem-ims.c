@@ -59,6 +59,7 @@ typedef struct {
 
     /* what the modem reports */
     gboolean     enabled;
+    gboolean     leaving; /* ModemManager ends */
     guint        n_reports[MM_IMS_ACCESS_N];
     MMImsStatus  status[MM_IMS_ACCESS_N];
     gint         expiry_fd[MM_IMS_ACCESS_N];
@@ -169,6 +170,61 @@ reason_string (MMImsReason reason)
     }
 }
 
+static const gchar *
+call_access_string (MMImsCallAccess access)
+{
+    switch (access) {
+    case MM_IMS_CALL_NONE:
+        return "none";
+    case MM_IMS_CALL_CS:
+        return "cs";
+    case MM_IMS_CALL_LTE:
+        return "lte";
+    case MM_IMS_CALL_WLAN:
+        return "wlan";
+    case MM_IMS_CALL_UNKNOWN:
+    default:
+        return "unknown";
+    }
+}
+
+static gboolean has_known_calls (MMIfaceModemIms *self);
+
+static MMImsCallAccess
+call_access (MMIfaceModemIms *self)
+{
+    if (!has_known_calls (self))
+        return get_ims_context (self)->foreign_calls ? MM_IMS_CALL_UNKNOWN : MM_IMS_CALL_NONE;
+    if (!MM_IFACE_MODEM_IMS_GET_IFACE (self)->call_access)
+        return MM_IMS_CALL_UNKNOWN;
+    return MM_IFACE_MODEM_IMS_GET_IFACE (self)->call_access (self);
+}
+
+gboolean
+mm_iface_modem_ims_has_wlan_voice (MMIfaceModemIms *self)
+{
+    const MMImsStatus *wlan = &get_ims_context (self)->status[MM_IMS_ACCESS_WLAN];
+
+    return wlan->registration == MM_IMS_YES && wlan->voice == MM_IMS_YES;
+}
+
+/* Without a registration in the mobile network only emergency calls are allowed, except over WLAN */
+static void
+publish_emergency_only (MMIfaceModemIms *self)
+{
+    g_autoptr(MmGdbusModemVoiceSkeleton) skeleton = NULL;
+    MMModemState                         state = MM_MODEM_STATE_UNKNOWN;
+
+    g_object_get (self,
+                  MM_IFACE_MODEM_VOICE_DBUS_SKELETON, &skeleton,
+                  MM_IFACE_MODEM_STATE,               &state,
+                  NULL);
+    if (skeleton)
+        mm_gdbus_modem_voice_set_emergency_only (MM_GDBUS_MODEM_VOICE (skeleton),
+                                                 state < MM_MODEM_STATE_REGISTERED &&
+                                                 !mm_iface_modem_ims_has_wlan_voice (self));
+}
+
 static void
 publish (MMIfaceModemIms *self)
 {
@@ -209,8 +265,10 @@ publish (MMIfaceModemIms *self)
                   "vowifi-registration", answer_string (wlan->registration),
                   "vowifi-voice",        answer_string (wlan->voice),
                   "vowifi-reason",       reason_string (wlan->reason),
+                  "call-access",         call_access_string (call_access (self)),
                   "change-pending",      pending,
                   NULL);
+    publish_emergency_only (self);
 }
 
 /*****************************************************************************/
@@ -315,6 +373,30 @@ set_status (MMIfaceModemIms   *self,
                      answer_string (now->voice), reason_string (now->reason));
 }
 
+static gboolean
+works_without_radio (MMIfaceModemIms *self)
+{
+    return MM_IFACE_MODEM_IMS_GET_IFACE (self)->wlan_without_radio && !get_ims_context (self)->leaving;
+}
+
+gboolean
+mm_iface_modem_ims_stays_on (MMIfaceModemIms *self)
+{
+    return works_without_radio (self) && mm_iface_modem_ims_get_desired (self, MM_IMS_ACCESS_WLAN);
+}
+
+void
+mm_iface_modem_ims_leave (MMIfaceModemIms *self)
+{
+    get_ims_context (self)->leaving = TRUE;
+}
+
+void
+mm_iface_modem_ims_call_access_changed (MMIfaceModemIms *self)
+{
+    publish (self);
+}
+
 void
 mm_iface_modem_ims_update_status (MMIfaceModemIms   *self,
                                   MMImsAccess        access,
@@ -322,7 +404,7 @@ mm_iface_modem_ims_update_status (MMIfaceModemIms   *self,
 {
     ImsContext *ctx = get_ims_context (self);
 
-    if (!ctx->enabled || !ctx->offered[access])
+    if (!ctx->offered[access] || !(ctx->enabled || (access == MM_IMS_ACCESS_WLAN && works_without_radio (self))))
         return;
     ctx->n_reports[access]++;
     set_status (self, access, status);
@@ -339,7 +421,7 @@ forget_registration (MMIfaceModemIms *self,
     guint        a;
 
     for (a = 0; a < MM_IMS_ACCESS_N; a++) {
-        if (!ctx->offered[a])
+        if (!ctx->offered[a] || (!ctx->enabled && a == MM_IMS_ACCESS_WLAN && mm_iface_modem_ims_stays_on (self)))
             continue;
         status.supported = ctx->status[a].supported;
         status.reason = (status.supported == MM_IMS_NO) ? ctx->status[a].reason : reason;
@@ -564,6 +646,10 @@ apply_desired (MMIfaceModemIms *self)
     if (!ctx->calls_known)
         return;
 
+    /* without the radio only for Wi-Fi calling, the rest waits until the modem is enabled */
+    if (!ctx->enabled && !ctx->applied[MM_IMS_ACCESS_WLAN] && !mm_iface_modem_ims_get_desired (self, MM_IMS_ACCESS_WLAN))
+        return;
+
     if (ctx->applying) {
         ctx->apply_again = TRUE;
         return;
@@ -610,10 +696,9 @@ static gboolean
 calls_changed_cb (MMIfaceModemIms *self)
 {
     get_ims_context (self)->calls_changed_id = 0;
-    if (!has_calls (self)) {
+    if (!has_calls (self))
         apply_desired (self);
-        publish (self);
-    }
+    publish (self);
     return G_SOURCE_REMOVE;
 }
 
@@ -884,6 +969,7 @@ interface_enabling_step (GTask *task)
 
     case ENABLING_STEP_SET_DESIRED:
         ctx->calls_known = TRUE;
+        ctx->applied_known = FALSE;
         apply_desired (self);
         publish (self);
         if (ctx->applying) {
@@ -956,7 +1042,7 @@ mm_iface_modem_ims_disable (MMIfaceModemIms     *self,
     GTask      *task;
 
     ctx->enabled = FALSE;
-    ctx->calls_known = FALSE;
+    ctx->calls_known = works_without_radio (self);
     ctx->applied_known = FALSE;
     ctx->apply_again = FALSE;
     ctx->waiting = FALSE;

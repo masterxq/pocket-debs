@@ -533,6 +533,42 @@ def radio_off(b):
     b.told("10")
 
 
+def modem_does_it_all(b):
+    """A modem that chooses the access, has its own tunnel and moves calls: the plugin only passes on what it says."""
+    b.begin()
+    m = b.modems[1]
+    b.set(True)
+    b.set(True, what="Vowifi")
+    b.told("11")
+    m.registered(LTE)
+    m.ims(WLAN, registration="no", reason="epdg-unreachable")
+    b.expect(volte=READY, vowifi="True yes yes no no epdg-unreachable")
+    b.is_true(b.ims()["CallAccess"] == "none", "%s" % b.ims())
+    b.ring()
+    m.urc("+XACCESS: 3")
+    b.wait(lambda: b.ims()["CallAccess"] == "lte", "call over LTE")
+    # to WLAN, in the call
+    m.registered(WLAN)
+    m.ims(LTE, registration="no")
+    m.urc("+XACCESS: 4")
+    b.expect(volte="True yes yes no no none", vowifi=READY)
+    b.wait(lambda: b.ims()["CallAccess"] == "wlan", "call over WLAN")
+    b.hang_up()
+    b.wait(lambda: b.ims()["CallAccess"] == "none", "no call")
+    b.is_true(os.listdir(b.root) and not os.path.exists(b.root + "/run"), "a channel or tunnel of the phone")
+    # Wi-Fi calling without the radio, and its end
+    b.radio(1, False)
+    b.expect(volte="True yes yes unknown unknown unknown", vowifi=READY)
+    m.ims(WLAN, registration="no", reason="tunnel-lost")
+    b.expect(vowifi="True yes yes no no tunnel-lost")
+    m.registered(WLAN)
+    b.expect(vowifi=READY)
+    b.set(False, what="Vowifi")
+    b.told("10")
+    m.ims(WLAN, registration="no")
+    b.expect(vowifi=OFF)
+
+
 # Wish
 
 def restart(b):
