@@ -18,7 +18,7 @@ PARTS := Util Aka Ipsec Qmi Sip Sdp Sms Messages Engine Guard Link Media
 TESTS := $(PARTS)
 CORE := $(PARTS:%=Imsd-%.o) Imsd.o
 
-all: imsd $(TESTS:%=test-%)
+all: imsd imsd-epdg $(TESTS:%=test-%)
 
 std.pcm:
 	$(COMPILE) -Wno-reserved-module-identifier --precompile $(LLVM)/share/libc++/v1/std.cppm -o $@
@@ -34,6 +34,7 @@ Imsd-Messages.pcm: Imsd-Util.pcm Imsd-Aka.pcm Imsd-Ipsec.pcm Imsd-Sip.pcm
 Imsd-Engine.pcm: Imsd-Util.pcm Imsd-Sip.pcm Imsd-Sdp.pcm Imsd-Sms.pcm Imsd-Messages.pcm
 Imsd.pcm: $(PARTS:%=Imsd-%.pcm)
 ImsdHost.pcm ImsdXfrm.pcm: Imsd.pcm
+ImsdIke.pcm: std.pcm
 
 %.o: %.pcm
 	$(CXX) $(MODULES) $(filter-out -D% -I%,$(CXXFLAGS)) -Wno-unused-command-line-argument -c $< -o $@
@@ -47,6 +48,10 @@ imsd: $(SRC)/implementations/main.cpp ImsdBus.o ImsdHost.o ImsdXfrm.o libimsd-co
 
 test-%: $(SRC)/tests/%/main.cpp libimsd-core.a
 	$(LINK) $^ -o $@
+
+# libcrypto is a library of the system: security updates of it have to reach the tunnel.
+imsd-epdg: $(SRC)/implementations/epdg.cpp ImsdIke.o ImsdXfrm.o libimsd-core.a
+	$(LINK) $^ -lcrypto -o $@
 
 check: $(TESTS:%=test-%)
 	@for t in $^; do ./$$t || exit 1; done

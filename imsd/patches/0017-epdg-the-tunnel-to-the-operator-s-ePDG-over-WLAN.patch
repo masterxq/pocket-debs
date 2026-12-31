@@ -1,0 +1,2293 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 13:18:37 +0100
+Subject: [PATCH] epdg: the tunnel to the operator's ePDG over WLAN
+
+IKEv2 with EAP-AKA and ESP in UDP in a process of its own for each SIM, with
+a TUN device: the registration sees another bearer. The owner of the modem
+orders it and lends the card, as for a registration.
+---
+ implementations/epdg.cpp |  758 +++++++++++++++++++++
+ interfaces/ImsdIke.cppm  | 1378 ++++++++++++++++++++++++++++++++++++++
+ interfaces/ImsdXfrm.cppm |  111 +++
+ 3 files changed, 2247 insertions(+)
+ create mode 100644 implementations/epdg.cpp
+ create mode 100644 interfaces/ImsdIke.cppm
+
+diff --git a/implementations/epdg.cpp b/implementations/epdg.cpp
+new file mode 100644
+index 0000000..7542c04
+--- /dev/null
++++ b/implementations/epdg.cpp
+@@ -0,0 +1,758 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++/*
++imsd-epdg — the tunnel to the operator's ePDG over WLAN, one process for each
++SIM slot. The protocol is in ImsdIke; here are the sockets, the timers, the
++device, and the two channels:
++
++- <directory>/wlan<slot>, offered by the owner of the modem as sim<slot> is to
++  imsd (Imsd:Link has the form, the magic word is imsd-tunnel):
++    owner -> tunnel   hello
++                      connect     imsi mcc mnc [imei] apn want=yes|no
++                                  [address4 address6]: begins a generation, or
++                                  changes the wish of the running one
++                      aka-result  as to imsd
++                      disconnect  reason
++    tunnel -> owner   hello
++                      aka         as from imsd
++                      tunnel      state=connecting|up|suspended|down
++                                  up: dev [address4] [address6] pcscf mtu epdg
++                                  down: reason retry (seconds; 0: not before
++                                  something changes)
++- /run/imsd-tunnel/sim<slot>, offered here: who connects hears the same tunnel
++  messages, the last one at once, and may send `request want=yes|no [address4
++  address6]`. For a part of a phone whose modem orders its tunnel by itself.
++  The tunnel is wanted while either side wants it.
++
++Only a WLAN device carries it: the socket is bound to one with a default
++route, so nothing ever goes over the mobile network. No identity, address or
++key gets into the log.
++*/
++
++#include <arpa/inet.h>
++#include <errno.h>
++#include <ifaddrs.h>
++#include <linux/netlink.h>
++#include <linux/rtnetlink.h>
++#include <netdb.h>
++#include <netinet/in.h>
++#include <netinet/ip.h>
++#include <poll.h>
++#include <pwd.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/eventfd.h>
++#include <sys/inotify.h>
++#include <sys/prctl.h>
++#include <sys/signalfd.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <sys/timerfd.h>
++#include <sys/un.h>
++#include <time.h>
++#include <unistd.h>
++import std;
++import Imsd;
++import ImsdIke;
++import ImsdXfrm;
++
++namespace {
++namespace link = imsd::link;
++namespace ike = imsd::ike;
++constexpr std::string_view Magic = "imsd-tunnel";
++constexpr int Mtu = 1280;                         // the least of IPv6, and what fits any way in
++constexpr std::int64_t Never = std::numeric_limits<std::int64_t>::max();
++
++void Log(std::string_view s) { std::println("{}", s); std::fflush(stdout); }
++std::int64_t Now() { timespec t{}; clock_gettime(CLOCK_BOOTTIME, &t); return std::int64_t{t.tv_sec} * 1000 + t.tv_nsec / 1'000'000; }
++
++// What differs from TS 23.003 and the defaults, network by network.
++struct Operator { std::string_view mcc, mnc; std::string_view gateway; ike::Trust trust; };
++constexpr std::array<Operator, 0> Operators{};
++
++struct Options {
++    int slot = 1;
++    std::string channel = "/run/imsd-modem", offered = "/run/imsd-tunnel", state = "/run/imsd-tunnel";
++    std::string gateway;                          // instead of the operator's, for the bench
++    int port = 500, portNatt = 4500;
++    std::string device;                           // instead of a WLAN device, for the bench
++    std::string authorities;
++    int keepalive = 20, keepaliveAsleep = 110;    // seconds; asleep 0: the phone is not woken for it
++    std::int64_t rekeyIke = 0, rekeyChild = 0;    // seconds, for the bench
++};
++
++class File {
++public:
++    explicit File(int fd = -1) : fd_(fd) {}
++    File(File&& o) noexcept : fd_(std::exchange(o.fd_, -1)) {}
++    File& operator=(File&& o) noexcept { std::swap(fd_, o.fd_); return *this; }
++    ~File() { if (fd_ >= 0) close(fd_); }
++    operator int() const { return fd_; }
++private:
++    int fd_;
++};
++
++std::string ReadAll(const std::string& path) { std::ifstream f(path); return {std::istreambuf_iterator<char>(f), {}}; }
++
++// The WLAN device with a default route of the family, "" when there is none.
++std::string WlanDevice(int family) {
++    std::set<std::string> routed;
++    std::istringstream in(ReadAll(family == AF_INET6 ? "/proc/net/ipv6_route" : "/proc/net/route"));
++    for (std::string line; std::getline(in, line);) {
++        std::istringstream l(line);
++        std::vector<std::string> f;
++        for (std::string w; l >> w;) f.push_back(w);
++        if (family == AF_INET6 && f.size() >= 10 && f[0] == std::string(32, '0') && f[1] == "00" && f[9] != "lo") routed.insert(f[9]);
++        if (family == AF_INET && f.size() >= 8 && f[1] == "00000000" && f[7] == "00000000") routed.insert(f[0]);
++    }
++    std::error_code e;
++    for (const std::string& d : routed) if (std::filesystem::exists(std::format("/sys/class/net/{}/phy80211", d), e)) return d;
++    return "";
++}
++
++struct Address { sockaddr_storage a{}; socklen_t n = 0; std::string text; int family = 0; };
++
++// The lookup blocks, so it has a thread; whoever stops asking lets it go.
++class Lookup {
++public:
++    Lookup() : event_(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {}
++    int Fd() const { return event_; }
++    void Ask(const std::string& name) {
++        auto job = std::make_shared<Job>();
++        job->event = File(dup(event_));
++        job_ = job;
++        std::thread([job, name] {
++            addrinfo hint{}, *list = nullptr;
++            hint.ai_socktype = SOCK_DGRAM;
++            std::vector<Address> found;
++            if (getaddrinfo(name.c_str(), "500", &hint, &list) == 0) {
++                for (addrinfo* i = list; i; i = i->ai_next) {
++                    Address a;
++                    memcpy(&a.a, i->ai_addr, i->ai_addrlen);
++                    a.n = i->ai_addrlen;
++                    a.family = i->ai_family;
++                    char t[INET6_ADDRSTRLEN] = {};
++                    inet_ntop(i->ai_family, i->ai_family == AF_INET6 ? static_cast<void*>(&reinterpret_cast<sockaddr_in6*>(&a.a)->sin6_addr) : &reinterpret_cast<sockaddr_in*>(&a.a)->sin_addr, t, sizeof t);
++                    a.text = t;
++                    found.push_back(a);
++                }
++                freeaddrinfo(list);
++            }
++            { std::scoped_lock l(job->lock); job->found = std::move(found); job->done = true; }
++            eventfd_write(job->event, 1);
++        }).detach();
++    }
++    std::optional<std::vector<Address>> Take() {
++        eventfd_t v;
++        eventfd_read(event_, &v);
++        if (!job_) return std::nullopt;
++        std::scoped_lock l(job_->lock);
++        if (!job_->done) return std::nullopt;
++        auto r = std::move(job_->found);
++        std::exchange(job_, nullptr).swap(last_);   // its lock is held here
++        return r;
++    }
++    void Forget() { job_.reset(); }
++    bool Busy() const { return job_ != nullptr; }
++private:
++    struct Job { std::mutex lock; bool done = false; std::vector<Address> found; File event; };
++    File event_;
++    std::shared_ptr<Job> job_, last_;
++};
++
++// One end of a channel: whole messages, never waiting.
++bool SendTo(int fd, const link::Message& m) {
++    std::string text = link::Format(m, Magic);
++    const ssize_t n = send(fd, text.data(), text.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
++    link::Wipe(text);
++    return n >= 0;
++}
++enum class Got { Message, Nothing, End, Bad };
++Got Receive(int fd, int slot, link::Message& m) {
++    std::string text(link::MaxMessage + 1, '\0');
++    const ssize_t n = recv(fd, text.data(), text.size(), MSG_DONTWAIT);
++    if (n < 0 && (errno == EAGAIN || errno == EINTR)) return Got::Nothing;
++    if (n <= 0) return Got::End;
++    text.resize(static_cast<std::size_t>(n));
++    link::ParseError error;
++    auto r = link::Parse(text, error, Magic);
++    link::Wipe(text);
++    if (!r || r->slot != slot) return Got::Bad;
++    m = std::move(*r);
++    return Got::Message;
++}
++
++class Daemon {
++public:
++    explicit Daemon(Options o) : o_(std::move(o)), device_(o_.slot, std::format("ims-wlan{}", o_.slot)) {}
++
++    int Run() {
++        sigset_t set;
++        sigemptyset(&set);
++        sigaddset(&set, SIGTERM);
++        sigaddset(&set, SIGINT);
++        sigprocmask(SIG_BLOCK, &set, nullptr);
++        signals_ = File(signalfd(-1, &set, SFD_CLOEXEC | SFD_NONBLOCK));
++        awake_ = File(timerfd_create(CLOCK_BOOTTIME, TFD_CLOEXEC | TFD_NONBLOCK));
++        alarm_ = File(timerfd_create(CLOCK_BOOTTIME_ALARM, TFD_CLOEXEC | TFD_NONBLOCK));
++        if (alarm_ < 0 && o_.keepaliveAsleep) Log("no alarm timer: the tunnel is not kept open in sleep");
++        monitor_ = File(socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE));
++        sockaddr_nl a{};
++        a.nl_family = AF_NETLINK;
++        a.nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
++        if (bind(monitor_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) { Log("no word from the kernel on the network"); return 1; }
++        if (!Offer()) return 1;
++        watch_ = File(inotify_init1(IN_CLOEXEC | IN_NONBLOCK));
++        LoadBar();
++        Connect();
++        while (Turn()) {}
++        Stop("shutdown");
++        Drain();
++        unlink(offeredPath_.c_str());
++        return 0;
++    }
++
++private:
++    // ---- the loop
++
++    bool Turn() {
++        const std::int64_t due = Due(), wait = due == Never ? -1 : std::clamp<std::int64_t>(due - Now(), 0, 3'600'000);
++        itimerspec t{};
++        if (wait >= 0) { t.it_value.tv_sec = wait / 1000; t.it_value.tv_nsec = wait % 1000 * 1'000'000 + 1; }
++        timerfd_settime(awake_, 0, &t, nullptr);
++        std::vector<pollfd> p;
++        auto add = [&](int fd) { p.push_back({fd, POLLIN, 0}); };
++        for (int fd : {int(signals_), int(awake_), int(alarm_), int(monitor_), int(watch_), int(owner_), int(offered_), int(socket_), device_.Fd(), lookup_.Fd()}) add(fd);
++        for (const File& f : clients_) add(f);
++        if (poll(p.data(), p.size(), -1) < 0) return errno == EINTR;
++        const std::int64_t now = Now();
++        if (p[0].revents) return false;
++        std::uint64_t n;
++        if (p[1].revents) (void)!read(awake_, &n, sizeof n);
++        if (p[2].revents) { (void)!read(alarm_, &n, sizeof n); }
++        if (p[3].revents) TakeMonitor();
++        if (p[4].revents) TakeWatch();
++        // the clients first: accepting one changes their list. One that is gone is emptied, and taken out when nobody walks it
++        for (std::size_t i = 10; i < p.size(); i++) if (p[i].revents && !TakeClient(clients_[i - 10])) clients_[i - 10] = File();
++        std::erase_if(clients_, [](const File& f) { return f < 0; });
++        if (p[5].revents) TakeOwner();
++        if (p[6].revents) Accept();
++        if (p[7].revents) TakeSocket(now);
++        if (p[8].revents) TakeDevice(now);
++        if (p[9].revents) TakeLookup(now);
++        // the phone slept: whether the way through the NAT is still open is not known
++        if (lastTurn_ && now - lastTurn_ > 60'000 && session_ && session_->state == ike::State::Up && due != Never && now - due > 5'000) session_->Probe(now);
++        lastTurn_ = now;
++        Timers(Now());
++        return true;
++    }
++
++    std::int64_t Due() const {
++        std::int64_t t = Never;
++        if (retryOwner_) t = retryOwner_;
++        if (retry_) t = std::min(t, retry_);
++        if (holdUntil_) t = std::min(t, holdUntil_);
++        if (cardBy_) t = std::min(t, cardBy_);
++        if (networkChecked_) t = std::min(t, networkChecked_);
++        if (session_) { t = std::min(t, session_->Due()); if (session_->state == ike::State::Up && !holdUntil_) t = std::min({t, lastSent_ + o_.keepalive * std::int64_t{1000}, probeAt_}); }
++        return t;
++    }
++    void Timers(std::int64_t now) {
++        if (retryOwner_ && now >= retryOwner_) { retryOwner_ = 0; Connect(); }
++        if (networkChecked_ && now >= networkChecked_) { networkChecked_ = 0; CheckNetwork(now); }
++        if (holdUntil_ && now >= holdUntil_) { holdUntil_ = 0; session_.reset(); Down("no-network", 0); }
++        if (cardBy_ && now >= cardBy_) { cardBy_ = 0; Log("the card does not answer"); if (session_) { session_->Card({}, now); Settle(now); } }
++        if (session_) {
++            if (session_->state == ike::State::Up && !holdUntil_) {
++                if (now >= probeAt_) { probeAt_ = now + ProbeEvery; session_->Probe(now); }
++                if (now >= lastSent_ + o_.keepalive * std::int64_t{1000}) { const std::uint8_t one = 0xff; Put(ike::View(&one, 1), true); }
++            }
++            session_->Tick(now);
++            Settle(now);
++        }
++        if (retry_ && now >= retry_) { retry_ = 0; Begin(now); }
++    }
++
++    // ---- the wish
++
++    bool Wanted() const { return generation_ && (ownerWants_ || adapterWants_); }
++
++    void Wish() {
++        const std::int64_t now = Now();
++        if (!Wanted()) { if (session_ || retry_ || lookup_.Busy() || device_.Fd() >= 0) Stop("none"); return; }
++        if (!session_ && !lookup_.Busy() && !retry_) Begin(now);
++    }
++
++    void Begin(std::int64_t now) {
++        if (!Wanted() || session_ || lookup_.Busy()) return;
++        if (bar_ > now) { retry_ = bar_; Down(barReason_, (bar_ - now) / 1000); return; }
++        if (o_.device.empty() && WlanDevice(AF_INET).empty() && WlanDevice(AF_INET6).empty()) { Down("no-network", 0); return; }
++        Say(Message("tunnel").Add("state", "connecting"));
++        if (candidates_.empty()) lookup_.Ask(Gateway());
++        else Open(now);
++    }
++    const Operator* Known() const { for (const Operator& p : Operators) if (p.mcc == mcc_ && p.mnc == mnc_) return &p; return nullptr; }
++    std::string GatewayName() const {
++        if (const Operator* p = Known(); p && !p->gateway.empty()) return std::string(p->gateway);
++        return std::format("epdg.epc.mnc{:0>3}.mcc{}.pub.3gppnetwork.org", mnc_, mcc_);
++    }
++    std::string Gateway() const { return o_.gateway.empty() ? GatewayName() : o_.gateway; }
++
++    void TakeLookup(std::int64_t now) {
++        auto found = lookup_.Take();
++        if (!found || !Wanted() || session_) return;
++        candidates_ = std::move(*found);
++        if (candidates_.empty()) { Failed("epdg-unreachable", now); return; }
++        Open(now);
++    }
++    // A socket on the WLAN to the next address of the gateway.
++    void Open(std::int64_t now) {
++        while (!candidates_.empty()) {
++            peer_ = candidates_.front();
++            candidates_.erase(candidates_.begin());
++            if (!Bind()) continue;
++            ike::Config c;
++            c.identity = std::format("0{}@nai.epc.mnc{:0>3}.mcc{}.3gppnetwork.org", imsi_, mnc_, mcc_);
++            c.apn = apn_;
++            c.gateway = GatewayName();
++            c.imei = imei_;
++            c.address4 = keep4_;
++            c.address6 = keep6_;
++            c.authorities = o_.authorities;
++            if (const Operator* p = Known()) c.trust = p->trust;
++            if (o_.rekeyIke) c.rekeyIke = o_.rekeyIke * 1000;
++            if (o_.rekeyChild) c.rekeyChild = o_.rekeyChild * 1000;
++            session_ = std::make_unique<ike::Session>(std::move(c), Log);
++            session_->Start({local_, peer_.text, localPort_}, now);
++            Settle(now);
++            return;
++        }
++        Failed("epdg-unreachable", now);
++    }
++    // The socket for `peer_`, on the device that has the way there.
++    bool Bind() {
++        const std::string dev = o_.device.empty() ? WlanDevice(peer_.family) : o_.device;
++        if (dev.empty()) return false;
++        const std::string own = OwnAddress(dev);
++        if (own.empty()) return false;
++        File s(socket(peer_.family, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
++        if (s < 0 || setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE, dev.c_str(), static_cast<socklen_t>(dev.size())) != 0) return false;
++        const int pmtu = IP_PMTUDISC_DONT;   // rather in two pieces than not at all
++        setsockopt(s, peer_.family == AF_INET6 ? int(IPPROTO_IPV6) : int(IPPROTO_IP), peer_.family == AF_INET6 ? IPV6_MTU_DISCOVER : IP_MTU_DISCOVER, &pmtu, sizeof pmtu);
++        // not connected: two ports of the gateway answer
++        sockaddr_storage a{};
++        a.ss_family = static_cast<sa_family_t>(peer_.family);
++        socklen_t n = peer_.n;
++        inet_pton(peer_.family, own.c_str(), peer_.family == AF_INET6 ? static_cast<void*>(&reinterpret_cast<sockaddr_in6*>(&a)->sin6_addr) : &reinterpret_cast<sockaddr_in*>(&a)->sin_addr);
++        if (bind(s, reinterpret_cast<const sockaddr*>(&a), n) != 0 || getsockname(s, reinterpret_cast<sockaddr*>(&a), &n) != 0) return false;
++        localPort_ = ntohs(peer_.family == AF_INET6 ? reinterpret_cast<sockaddr_in6*>(&a)->sin6_port : reinterpret_cast<sockaddr_in*>(&a)->sin_port);
++        local_ = own;
++        wlan_ = dev;
++        socket_ = std::move(s);
++        tos_ = 0;
++        return true;
++    }
++
++    // The address the kernel takes on `dev` for the way to `peer_`; one of
++    // `dev` itself, since without any it lends that of another device.
++    std::string OwnAddress(const std::string& dev) const {
++        File s(socket(peer_.family, SOCK_DGRAM | SOCK_CLOEXEC, 0));
++        sockaddr_storage own{};
++        socklen_t n = sizeof own;
++        if (s < 0 || setsockopt(s, SOL_SOCKET, SO_BINDTODEVICE, dev.c_str(), static_cast<socklen_t>(dev.size())) != 0 || connect(s, reinterpret_cast<const sockaddr*>(&peer_.a), peer_.n) != 0 ||
++            getsockname(s, reinterpret_cast<sockaddr*>(&own), &n) != 0) return "";
++        auto text = [](const sockaddr* a) {
++            char t[INET6_ADDRSTRLEN] = {};
++            inet_ntop(a->sa_family, a->sa_family == AF_INET6 ? static_cast<const void*>(&reinterpret_cast<const sockaddr_in6*>(a)->sin6_addr) : &reinterpret_cast<const sockaddr_in*>(a)->sin_addr, t, sizeof t);
++            return std::string(t);
++        };
++        const std::string mine = text(reinterpret_cast<const sockaddr*>(&own));
++        ifaddrs* list = nullptr;
++        if (getifaddrs(&list) != 0) return "";
++        bool found = false;
++        for (const ifaddrs* i = list; i; i = i->ifa_next) found |= i->ifa_addr && i->ifa_addr->sa_family == own.ss_family && dev == i->ifa_name && text(i->ifa_addr) == mine;
++        freeifaddrs(list);
++        return found ? mine : "";
++    }
++
++    bool Put(ike::View data, bool encapsulated, int tos = 0) {
++        if (socket_ < 0) return false;
++        sockaddr_storage to = peer_.a;
++        const auto port = htons(static_cast<std::uint16_t>(encapsulated ? o_.portNatt : o_.port));
++        if (peer_.family == AF_INET6) reinterpret_cast<sockaddr_in6*>(&to)->sin6_port = port; else reinterpret_cast<sockaddr_in*>(&to)->sin_port = port;
++        if (tos != tos_) { tos_ = tos; setsockopt(socket_, peer_.family == AF_INET6 ? int(IPPROTO_IPV6) : int(IPPROTO_IP), peer_.family == AF_INET6 ? IPV6_TCLASS : IP_TOS, &tos, sizeof tos); }
++        const ssize_t n = sendto(socket_, data.data(), data.size(), MSG_NOSIGNAL, reinterpret_cast<const sockaddr*>(&to), peer_.n);
++        lastSent_ = Now();
++        SetAlarm();
++        return n >= 0;
++    }
++    // Wakes the phone if nothing else has gone out until then.
++    void SetAlarm() {
++        if (alarm_ < 0) return;
++        itimerspec t{};
++        if (session_ && session_->state == ike::State::Up && o_.keepaliveAsleep && !holdUntil_) t.it_value.tv_sec = o_.keepaliveAsleep;
++        timerfd_settime(alarm_, 0, &t, nullptr);
++    }
++
++    void TakeSocket(std::int64_t now) {
++        std::array<std::uint8_t, 65536> buf;
++        for (int i = 0; i < 64; i++) {
++            sockaddr_storage from{};
++            socklen_t n = sizeof from;
++            const ssize_t size = recvfrom(socket_, buf.data(), buf.size(), 0, reinterpret_cast<sockaddr*>(&from), &n);
++            if (size < 0) { if (errno == EAGAIN || errno == EINTR) break; continue; }   // an ICMP error is a hint only
++            if (!session_ || !FromPeer(from)) continue;
++            const unsigned port = ntohs(from.ss_family == AF_INET6 ? reinterpret_cast<sockaddr_in6*>(&from)->sin6_port : reinterpret_cast<sockaddr_in*>(&from)->sin_port);
++            if (port != static_cast<unsigned>(o_.port) && port != static_cast<unsigned>(o_.portNatt)) continue;
++            session_->Take(ike::View(buf.data(), static_cast<std::size_t>(size)), port == static_cast<unsigned>(o_.portNatt), now);
++            for (const auto& p : session_->inner) if (device_.Fd() >= 0) (void)!write(device_.Fd(), p.data(), p.size());
++            session_->inner.clear();
++        }
++        Settle(now);
++    }
++    bool FromPeer(const sockaddr_storage& from) const {
++        if (from.ss_family != peer_.a.ss_family) return false;
++        if (from.ss_family == AF_INET6) return memcmp(&reinterpret_cast<const sockaddr_in6*>(&from)->sin6_addr, &reinterpret_cast<const sockaddr_in6*>(&peer_.a)->sin6_addr, 16) == 0;
++        return reinterpret_cast<const sockaddr_in*>(&from)->sin_addr.s_addr == reinterpret_cast<const sockaddr_in*>(&peer_.a)->sin_addr.s_addr;
++    }
++    void TakeDevice(std::int64_t now) {
++        std::array<std::uint8_t, 2048> buf;
++        for (int i = 0; i < 64; i++) {
++            const ssize_t n = read(device_.Fd(), buf.data(), buf.size());
++            if (n <= 0) break;
++            if (!session_ || holdUntil_) continue;
++            const ike::View p(buf.data(), static_cast<std::size_t>(n));
++            if (auto out = session_->Wrap(p, now)) Put(*out, true, p[0] >> 4 == 6 ? (p[0] << 4 | p[1] >> 4) & 0xfc : p[1] & 0xfc);
++        }
++        Settle(now);
++    }
++
++    // What the session has left behind.
++    void Settle(std::int64_t now) {
++        if (!session_) return;
++        for (const auto& d : session_->send) Put(d.data, d.encapsulated);
++        session_->send.clear();
++        if (session_->challenge) {
++            const auto c = *std::exchange(session_->challenge, std::nullopt);
++            link::Message m = link::AkaRequest(o_.slot, generation_, ++akaId_, "usim", c.rand, c.autn);
++            const bool asked = Tell(m);
++            m.WipeFields();
++            cardBy_ = asked ? now + 12'000 : 0;
++            if (!asked) { session_->Card({}, now); Settle(now); return; }
++        }
++        if (session_->state == ike::State::Up && !up_) {
++            up_ = true;
++            const auto& t = session_->tunnel;
++            try { device_.Set(t.address4, t.address6, Mtu); }
++            catch (const std::exception& e) { Log(e.what()); session_->Close(now); }
++            if (session_->state == ike::State::Up) {
++                keep4_ = t.address4;
++                keep6_ = t.address6;
++                failures_ = 0;
++                probeAt_ = now + ProbeEvery;
++                SayUp();
++                SetAlarm();
++            }
++        }
++        if (session_->state == ike::State::Down) Ended(now);
++    }
++    void SayUp() {
++        const auto& t = session_->tunnel;
++        auto m = Message("tunnel").Add("state", "up").Add("dev", device_.Name());
++        if (!t.address4.empty()) m.Add("address4", t.address4);
++        if (!t.address6.empty()) m.Add("address6", t.address6);
++        std::string list;
++        for (const std::string& p : t.pcscf) list += (list.empty() ? "" : ",") + p;
++        if (!list.empty()) m.Add("pcscf", list);
++        Say(m.Add("mtu", std::to_string(Mtu)).Add("epdg", peer_.text));
++    }
++
++    void Ended(std::int64_t now) {
++        for (const auto& d : session_->send) Put(d.data, d.encapsulated);
++        const ike::Why why = session_->why;
++        const std::int64_t asked = session_->backoff;
++        const unsigned code = session_->code;
++        const bool was = std::exchange(up_, false);
++        cardBy_ = 0;
++        session_.reset();
++        socket_ = File();
++        SetAlarm();
++        using W = ike::Why;
++        if (why == W::Unreachable && !candidates_.empty()) { Open(now); return; }
++        candidates_.clear();
++        if (!Wanted()) { Down("none", 0); return; }
++        // up before, and nobody has refused anything: at once, with the same addresses
++        if (was && (why == W::Lost || why == W::Reauthenticate)) { Down("tunnel-lost", 1); retry_ = now + 1000; return; }
++        const char* reason = why == W::Unreachable ? "epdg-unreachable" : why == W::NotProvisioned ? "not-provisioned" : why == W::Card ? "sim-rejected" : why == W::Rejected ? "registration-rejected" : "error";
++        const bool refused = why == W::NotProvisioned || why == W::Card || why == W::Rejected || why == W::Certificate || why == W::Protocol;
++        if (!refused) { Failed(reason, now); return; }
++        // The operator has said no, or it is not the operator: seldom again, whatever changes here meanwhile
++        const std::int64_t wait = std::max<std::int64_t>(asked, std::min<std::int64_t>(1200LL << std::min(barTurns_, 5), 21'600));
++        barTurns_++;
++        bar_ = now + wait * 1000;
++        barReason_ = reason;
++        SaveBar();
++        Log(std::format("refused ({}), again in {} s", code, wait));
++        retry_ = bar_;
++        Down(reason, wait);
++    }
++    void Failed(const char* reason, std::int64_t now) {
++        const std::int64_t wait = std::min<std::int64_t>(30LL << std::min(failures_, 6), 1920);
++        failures_++;
++        retry_ = now + wait * 1000;
++        Down(reason, wait);
++    }
++    void Down(std::string_view reason, std::int64_t retry) {
++        device_.Drop();
++        Say(Message("tunnel").Add("state", "down").Add("reason", reason).Add("retry", std::to_string(retry)));
++    }
++    void Stop(std::string_view reason) {
++        lookup_.Forget();
++        candidates_.clear();
++        retry_ = holdUntil_ = cardBy_ = 0;
++        if (session_) { session_->Close(Now()); for (const auto& d : session_->send) Put(d.data, d.encapsulated); session_.reset(); }
++        up_ = false;
++        socket_ = File();
++        SetAlarm();
++        Down(reason, 0);
++    }
++
++    // A refusal outlives a restart of the process, so that no loop of
++    // restarts asks the operator again and again. Not the phone's restart.
++    std::string BarPath() const { return std::format("{}/refused{}", o_.state, o_.slot); }
++    void SaveBar() { std::ofstream(BarPath()) << bar_ << ' ' << barTurns_ << ' ' << barReason_ << ' ' << mcc_ << mnc_ << '\n'; }
++    void LoadBar() { std::ifstream f(BarPath()); if (!(f >> bar_ >> barTurns_ >> barReason_ >> barFor_)) bar_ = barTurns_ = 0; }
++
++    // ---- the network
++
++    void TakeMonitor() {
++        std::array<char, 16384> buf;
++        while (recv(monitor_, buf.data(), buf.size(), 0) > 0) {}
++        if (!networkChecked_) networkChecked_ = Now() + 500;   // the messages of one change come in a row
++    }
++    void CheckNetwork(std::int64_t now) {
++        if (!Wanted()) return;
++        const bool any = !o_.device.empty() ? DeviceUp() : !WlanDevice(AF_INET).empty() || !WlanDevice(AF_INET6).empty();
++        if (session_ && up_) {
++            const std::string was = local_;
++            const bool same = any && StillThere();
++            if (same && !holdUntil_) return;
++            if (same) { holdUntil_ = 0; SayUp(); session_->Probe(now); Settle(now); return; }
++            if (!any || !Bind()) {
++                if (!holdUntil_) { holdUntil_ = now + Hold; SetAlarm(); Say(Message("tunnel").Add("state", "suspended")); }
++                return;
++            }
++            const bool held = std::exchange(holdUntil_, 0);
++            if (session_->Move({local_, peer_.text, localPort_}, now)) { if (held) SayUp(); Settle(now); return; }
++            // a new tunnel that asks for the same addresses
++            session_.reset();
++            up_ = false;
++            Down("tunnel-lost", 1);
++            retry_ = now + 1;
++            return;
++        }
++        if (session_ && !(any && StillThere())) { session_.reset(); socket_ = File(); candidates_.clear(); Down("no-network", 0); }
++        // a network is there again: not what the operator refused, but what did not come through
++        if (!session_ && any && !lookup_.Busy() && bar_ <= now) { failures_ = 0; retry_ = now + 1; candidates_.clear(); }
++    }
++    // The device named for the bench has to be up; a phone has its WLAN.
++    bool DeviceUp() const { return ReadAll(std::format("/sys/class/net/{}/operstate", o_.device)).starts_with("up"); }
++    // The address of our socket is still the one to use.
++    bool StillThere() const { return (o_.device.empty() ? WlanDevice(peer_.family) == wlan_ : DeviceUp()) && OwnAddress(wlan_) == local_; }
++
++    // ---- the owner of the modem
++
++    link::Message Message(std::string_view type) const { return {std::string(type), o_.slot, generation_, {}}; }
++    bool Tell(const link::Message& m) { return owner_ >= 0 && SendTo(owner_, m); }
++    // To the owner and everyone who listens.
++    void Say(const link::Message& m) {
++        if (last_ && last_->fields == m.fields && last_->generation == m.generation) return;
++        last_ = m;
++        Log(std::format("{}{}{}", m.Get("state"), m.Find("reason") && m.Get("reason") != "none" ? ": " + m.Get("reason") : "", m.Find("retry") && m.Get("retry") != "0" ? std::format(", again in {} s", m.Get("retry")) : ""));
++        if (generation_) Tell(m);
++        for (const File& f : clients_) if (f >= 0) SendTo(f, m);   // who does not read misses it
++    }
++
++    void Connect() {
++        inotify_add_watch(watch_, o_.channel.c_str(), IN_CREATE | IN_MOVED_TO | IN_ONLYDIR);
++        inotify_add_watch(watch_, std::filesystem::path(o_.channel).parent_path().c_str(), IN_CREATE | IN_MOVED_TO | IN_ONLYDIR);
++        if (owner_ >= 0) return;
++        sockaddr_un a{};
++        a.sun_family = AF_UNIX;
++        const std::string path = std::format("{}/wlan{}", o_.channel, o_.slot);
++        if (path.size() >= sizeof a.sun_path) return;
++        memcpy(a.sun_path, path.c_str(), path.size());
++        File s(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
++        if (s < 0 || connect(s, reinterpret_cast<const sockaddr*>(&a), sizeof a) != 0) { if (errno == EAGAIN) retryOwner_ = Now() + 5000; return; }
++        ucred who{};
++        socklen_t n = sizeof who;
++        struct stat dir{};
++        // the one who owns the directory, as at imsd root
++        if (getsockopt(s, SOL_SOCKET, SO_PEERCRED, &who, &n) != 0 || stat(o_.channel.c_str(), &dir) != 0 || who.uid != dir.st_uid || (dir.st_mode & 02)) { Log("the modem's channel is offered by someone else: not used"); return; }
++        owner_ = std::move(s);
++        greeted_ = false;
++        SendTo(owner_, {"hello", o_.slot, 0, {}});
++    }
++    void TakeWatch() {
++        alignas(inotify_event) std::array<char, 4096> buf;
++        while (read(watch_, buf.data(), buf.size()) > 0) {}
++        Connect();
++    }
++    void OwnerGone(bool again) {
++        owner_ = File();
++        if (again) retryOwner_ = Now() + 30'000;
++        // The card answers no more, but the tunnel needs it only to begin. The
++        // owner that comes back finds it by its last message
++        if (!up_ && !adapterWants_) { generation_ = 0; ownerWants_ = false; Wish(); }
++    }
++    void TakeOwner() {
++        for (;;) {
++            link::Message m;
++            const Got g = Receive(owner_, o_.slot, m);
++            if (g == Got::Nothing) return;
++            if (g == Got::End) { Log("the modem's owner has closed the channel"); OwnerGone(false); return; }
++            if (g == Got::Bad) { Log("the modem's owner says something that cannot be read"); OwnerGone(true); return; }
++            const bool ok = FromOwner(m);
++            m.WipeFields();
++            if (!ok) { Log("the modem's owner says something out of place"); OwnerGone(true); return; }
++        }
++    }
++    bool FromOwner(const link::Message& m) {
++        const std::int64_t now = Now();
++        if (m.type == "hello") { greeted_ = true; return true; }
++        if (m.type == "refuse") { OwnerGone(true); return true; }
++        if (!greeted_) return false;
++        if (m.type == "connect") {
++            const std::string imsi = m.Get("imsi"), mcc = m.Get("mcc"), mnc = m.Get("mnc"), imei = m.Get("imei"), apn = m.Find("apn") ? m.Get("apn") : "ims", want = m.Get("want");
++            auto digits = [](std::string_view s, std::size_t least, std::size_t most) { return s.size() >= least && s.size() <= most && std::ranges::all_of(s, [](char c) { return c >= '0' && c <= '9'; }); };
++            if (m.generation <= 0 || !digits(mcc, 3, 3) || !digits(mnc, 2, 3) || !digits(imsi, 6, 15) || !imsi.starts_with(mcc + mnc) || (!imei.empty() && !digits(imei, 15, 15)) || apn.empty() || apn.size() > 100 || (want != "yes" && want != "no")) return false;
++            const bool other = imsi != imsi_ || mnc != mnc_ || apn != apn_;
++            // another card: nothing of the former one goes on. The same card: a tunnel that stands is taken over
++            if (other) {
++                if (generation_) Stop("sim-change");
++                keep4_.clear(); keep6_.clear(); failures_ = 0;
++                if (!barFor_.empty() && barFor_ != mcc + mnc) bar_ = barTurns_ = 0;
++                if (!imsi_.empty()) bar_ = barTurns_ = 0;
++            }
++            generation_ = m.generation;
++            imsi_ = imsi; mcc_ = mcc; mnc_ = mnc; imei_ = imei; apn_ = apn;
++            ownerWants_ = want == "yes";
++            Keep(m);
++            if (last_ && !other) { last_->generation = generation_; if (up_) Tell(*last_); }
++            Wish();
++            return true;
++        }
++        if (m.generation != generation_) return true;
++        if (m.type == "aka-result") {
++            if (m.Get("id") != std::to_string(akaId_) || !session_) return true;
++            auto r = link::ParseAkaResult(m);
++            if (!r) return false;
++            ike::CardAnswer a;
++            using R = link::AkaReply::Result;
++            if (r->result == R::Ok) { a.kind = ike::CardAnswer::Kind::Ok; a.res = ike::Secret(r->keys.res); a.ck = ike::Secret(r->keys.ck); a.ik = ike::Secret(r->keys.ik); }
++            if (r->result == R::Sync) { a.kind = ike::CardAnswer::Kind::Sync; a.auts = r->auts; }
++            if (r->result == R::Mac) a.kind = ike::CardAnswer::Kind::Mac;
++            if (r->result != R::Ok) Log(std::format("the card: {}", link::ResultName(r->result)));
++            r->WipeKeys();
++            cardBy_ = 0;
++            session_->Card(a, now);
++            Settle(now);
++            return true;
++        }
++        if (m.type == "disconnect") { ownerWants_ = false; Wish(); return true; }
++        return false;
++    }
++    // Addresses the IMS bearer had on the other access, for the network to keep.
++    void Keep(const link::Message& m) {
++        const std::string a4 = m.Get("address4"), a6 = m.Get("address6");
++        in6_addr b;
++        if (!a4.empty() && inet_pton(AF_INET, a4.c_str(), &b) == 1) keep4_ = a4;
++        if (!a6.empty() && inet_pton(AF_INET6, a6.c_str(), &b) == 1) keep6_ = a6;
++    }
++
++    // ---- who listens here
++
++    bool Offer() {
++        offeredPath_ = std::format("{}/sim{}", o_.offered, o_.slot);
++        sockaddr_un a{};
++        a.sun_family = AF_UNIX;
++        const std::string first = offeredPath_ + ".new";
++        if (first.size() >= sizeof a.sun_path) return false;
++        memcpy(a.sun_path, first.c_str(), first.size());
++        unlink(first.c_str());
++        offered_ = File(socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0));
++        if (offered_ < 0 || bind(offered_, reinterpret_cast<const sockaddr*>(&a), sizeof a) != 0 || chmod(first.c_str(), 0660) != 0 || listen(offered_, 4) != 0 || rename(first.c_str(), offeredPath_.c_str()) != 0) {
++            Log(std::format("cannot offer the tunnel: {}", strerror(errno)));
++            return false;
++        }
++        return true;
++    }
++    void Accept() {
++        File f(accept4(offered_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK));
++        if (f < 0 || clients_.size() >= 4) return;
++        SendTo(f, {"hello", o_.slot, 0, {}});
++        if (last_) SendTo(f, *last_);
++        clients_.push_back(std::move(f));
++    }
++    bool TakeClient(const File& f) {
++        for (;;) {
++            link::Message m;
++            const Got g = Receive(f, o_.slot, m);
++            if (g == Got::Nothing) return true;
++            if (g != Got::Message) { if (adapter_ == int(f)) { adapter_ = -1; adapterWants_ = false; Wish(); } return false; }
++            if (m.type != "request") continue;
++            adapterWants_ = m.Get("want") == "yes";
++            adapter_ = f;
++            Keep(m);
++            Wish();
++        }
++    }
++    void Drain() { clients_.clear(); owner_ = File(); }
++
++    static constexpr std::int64_t Hold = 30'000;           // a WLAN that is away for a moment
++    static constexpr std::int64_t ProbeEvery = 1'200'000;  // of the timer that runs awake; NAT and gateway forget otherwise unseen
++
++    Options o_;
++    imsd::kernel::TunnelDevice device_;
++    File signals_, awake_, alarm_, monitor_, watch_, owner_, offered_, socket_;
++    std::vector<File> clients_;
++    Lookup lookup_;
++    std::unique_ptr<ike::Session> session_;
++    std::vector<Address> candidates_;
++    Address peer_;
++    std::string local_, wlan_, offeredPath_, keep4_, keep6_, imsi_, mcc_, mnc_, imei_, apn_ = "ims", barReason_ = "error", barFor_;
++    unsigned localPort_ = 0;
++    int tos_ = 0, failures_ = 0, barTurns_ = 0, adapter_ = -1;
++    std::int64_t generation_ = 0, akaId_ = 0, cardBy_ = 0, retry_ = 0, retryOwner_ = 0, holdUntil_ = 0, networkChecked_ = 0, lastSent_ = 0, probeAt_ = 0, lastTurn_ = 0, bar_ = 0;
++    bool ownerWants_ = false, adapterWants_ = false, greeted_ = false, up_ = false;
++    std::optional<link::Message> last_;
++};
++}
++
++int main(int argc, char** argv) {
++    Options o;
++    auto number = [](std::string_view s) { long v = 0; auto [e, c] = std::from_chars(s.data(), s.data() + s.size(), v); return c == std::errc{} && e == s.data() + s.size() && v >= 0 ? v : -1; };
++    for (int i = 1; i < argc; i++) {
++        const std::string_view a(argv[i]);
++        const std::string v = i + 1 < argc ? argv[i + 1] : "";
++        if (v.empty()) { std::println(std::cerr, "usage: imsd-epdg --slot <n> [--keepalive <s>] [--keepalive-asleep <s>]"); return 2; }
++        i++;
++        if (a == "--slot" && number(v) >= 1 && number(v) <= 7) o.slot = static_cast<int>(number(v));
++        else if (a == "--keepalive" && number(v) >= 5) o.keepalive = static_cast<int>(number(v));
++        else if (a == "--keepalive-asleep" && number(v) >= 0) o.keepaliveAsleep = static_cast<int>(number(v));
++        else if (a == "--channel") o.channel = v;
++        else if (a == "--offered") o.offered = o.state = v;
++        else if (a == "--gateway") o.gateway = v;
++        else if (a == "--device") o.device = v;
++        else if (a == "--authorities") o.authorities = v;
++        else if (a == "--rekey-ike") o.rekeyIke = number(v);
++        else if (a == "--rekey-tunnel") o.rekeyChild = number(v);
++        else { std::println(std::cerr, "unknown: {}", a); return 2; }
++    }
++    umask(0077);
++    prctl(PR_SET_DUMPABLE, 0);
++    signal(SIGPIPE, SIG_IGN);
++    return Daemon(std::move(o)).Run();
++}
+diff --git a/interfaces/ImsdIke.cppm b/interfaces/ImsdIke.cppm
+new file mode 100644
+index 0000000..5747ed8
+--- /dev/null
++++ b/interfaces/ImsdIke.cppm
+@@ -0,0 +1,1378 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++/*
++ImsdIke — the UE's side of the tunnel to an ePDG (TS 24.302 clause 7, TS 33.402
++clause 8): IKEv2 (RFC 7296) with EAP-AKA (RFC 4187), and ESP in UDP (RFC 3948)
++for the one CHILD SA it carries.
++
++No socket, no clock and no thread: datagrams, the time (milliseconds of
++CLOCK_BOOTTIME, which runs on in sleep) and the card's answers go in;
++datagrams, inner packets, a question for the card and the state come out. The
++algorithms are those of libcrypto, nothing of a key or an identity is logged.
++
++What it does of IKEv2, and no more:
++- one IKE SA with one CHILD SA, both rekeyed from either side; a rekeying that
++  meets one of ours is told to come again (TEMPORARY_FAILURE, 2.25)
++- always UDP encapsulated: the hash of our own address is made not to fit, as
++  2.23 allows, so ESP needs no protocol of its own on the way
++- the gateway proves itself with a certificate for its name before the card's
++  answer goes out, and once more with the key EAP gave; Trust::Card leaves
++  the first out where an operator's certificate leads to no known authority
++- MOBIKE (RFC 4555) moves the tunnel to another address where the gateway has
++  it; fragments (RFC 7383) are put together, own messages never need them
++*/
++
++module;
++#include <arpa/inet.h>
++#include <openssl/bn.h>
++#include <openssl/core_names.h>
++#include <openssl/crypto.h>
++#include <openssl/dh.h>
++#include <openssl/ecdsa.h>
++#include <openssl/evp.h>
++#include <openssl/hmac.h>
++#include <openssl/objects.h>
++#include <openssl/param_build.h>
++#include <openssl/rand.h>
++#include <openssl/rsa.h>
++#include <openssl/sha.h>
++#include <openssl/x509.h>
++#include <openssl/x509_vfy.h>
++#include <openssl/x509v3.h>
++#include <string.h>
++export module ImsdIke;
++import std;
++
++export namespace imsd::ike {
++
++using Bytes = std::vector<std::uint8_t>;
++using View = std::span<const std::uint8_t>;
++
++// Bytes that are overwritten when they go.
++class Secret {
++public:
++    Secret() = default;
++    explicit Secret(std::size_t n) : b_(n) {}
++    explicit Secret(View v) : b_(v.begin(), v.end()) {}
++    Secret(const Secret&) = default;
++    Secret(Secret&& o) noexcept : b_(std::move(o.b_)) { o.b_.clear(); }
++    Secret& operator=(Secret o) noexcept { b_.swap(o.b_); return *this; }
++    ~Secret() { if (!b_.empty()) OPENSSL_cleanse(b_.data(), b_.size()); }
++    std::uint8_t* Data() { return b_.data(); }
++    std::size_t Size() const { return b_.size(); }
++    operator View() const { return b_; }
++private:
++    Bytes b_;
++};
++
++enum class Trust { Certificate, Card };
++
++struct Config {
++    std::string identity;            // the NAI, 0<IMSI>@nai.epc.mnc<MNC>.mcc<MCC>.3gppnetwork.org
++    std::string apn = "ims";
++    std::string gateway;             // the name that was looked up; the certificate has to have it
++    std::string imei;                // told only when the gateway asks
++    std::string address4, address6;  // to be kept, from the other access or from before
++    std::string authorities;         // a file of certificates; empty: the system's
++    Trust trust = Trust::Certificate;
++    std::int64_t rekeyIke = 81'000'000, rekeyChild = 72'000'000;   // ms, a tenth less at random
++};
++
++enum class State { Idle, Connecting, Up, Down };
++
++// Why it is Down, in the words of the contract for IMS on the phone.
++enum class Why { None, Unreachable, Rejected, NotProvisioned, Card, Certificate, Lost, Protocol, Closed, Reauthenticate };
++
++struct Tunnel {
++    std::string address4, address6;
++    std::vector<std::string> pcscf;
++};
++
++struct Datagram { bool encapsulated = false; Bytes data; };   // to port 4500, else to 500
++struct Challenge { std::array<std::uint8_t, 16> rand, autn; };
++struct CardAnswer {
++    enum class Kind { Ok, Sync, Mac, Failed } kind = Kind::Failed;
++    Secret res, ck, ik;
++    Bytes auts;
++};
++
++namespace detail {
++
++struct Fail : std::runtime_error { using runtime_error::runtime_error; };
++[[noreturn]] void Bad(const char* what) { throw Fail(what); }
++
++class Writer {
++public:
++    Writer& U8(unsigned v) { b.push_back(static_cast<std::uint8_t>(v)); return *this; }
++    Writer& U16(unsigned v) { return U8(v >> 8).U8(v & 255); }
++    Writer& U32(std::uint32_t v) { return U16(v >> 16).U16(v & 0xffff); }
++    Writer& Put(View v) { b.insert(b.end(), v.begin(), v.end()); return *this; }
++    Writer& Put(std::string_view v) { b.insert(b.end(), v.begin(), v.end()); return *this; }
++    Writer& Zero(std::size_t n) { b.resize(b.size() + n); return *this; }
++    Bytes b;
++};
++
++class Reader {
++public:
++    explicit Reader(View v) : v_(v) {}
++    std::size_t Left() const { return v_.size(); }
++    View Take(std::size_t n) { if (n > v_.size()) Bad("a message is cut off"); View r = v_.first(n); v_ = v_.subspan(n); return r; }
++    unsigned U8() { return Take(1)[0]; }
++    unsigned U16() { View t = Take(2); return t[0] << 8 | t[1]; }
++    std::uint32_t U32() { const std::uint32_t h = U16(); return h << 16 | U16(); }
++    View Rest() { return Take(v_.size()); }
++private:
++    View v_;
++};
++
++enum Payload : std::uint8_t { SA = 33, KE, IDi, IDr, CERT, CERTREQ, AUTH, Nonce, N, D, V, TSi, TSr, SK, CP, EAP, SKF = 53 };
++enum Exchange : std::uint8_t { INIT = 34, AUTHX, CREATE, INFO };
++enum Transform : std::uint8_t { ENCR = 1, PRF, INTEG, DH, ESN };
++enum Note : std::uint16_t {
++    InvalidSyntax = 7, NoProposal = 14, InvalidKe = 17, AuthFailed = 24, NoAdditionalSas = 35, TsUnacceptable = 38, TemporaryFailure = 43, ChildNotFound = 44,
++    InitialContact = 16384, NatSource = 16388, NatDestination = 16389, Cookie = 16390, RekeySa = 16393, Mobike = 16396, UpdateAddresses = 16400, Cookie2 = 16401, AuthLifetime = 16403,
++    FragmentationSupported = 16430, SignatureHashes = 16431, BackoffTimer = 41041, DeviceIdentity = 41101,
++};
++
++using Part = std::pair<std::uint8_t, Bytes>;
++Bytes Chain(const std::vector<Part>& ps) {
++    Writer w;
++    for (std::size_t i = 0; i < ps.size(); i++) w.U8(i + 1 < ps.size() ? ps[i + 1].first : 0).U8(0).U16(static_cast<unsigned>(4 + ps[i].second.size())).Put(ps[i].second);
++    return std::move(w.b);
++}
++std::vector<Part> Unchain(unsigned type, View data) {
++    std::vector<Part> out;
++    Reader r(data);
++    while (type) {
++        const unsigned next = r.U8(), flags = r.U8(), n = r.U16();
++        if (n < 4 || out.size() > 64) Bad("a payload with a wrong length");
++        View body = r.Take(n - 4);
++        if ((type < 33 || type > 53) && (flags & 0x80)) Bad("an unknown critical payload");
++        out.emplace_back(static_cast<std::uint8_t>(type), Bytes(body.begin(), body.end()));
++        type = next;
++    }
++    return out;
++}
++const Bytes* Find(const std::vector<Part>& ps, unsigned type) {
++    for (const auto& [t, b] : ps) if (t == type) return &b;
++    return nullptr;
++}
++struct Notification { unsigned type = 0; unsigned protocol = 0; Bytes spi, data; };
++Notification ReadNote(View b) {
++    Reader r(b);
++    Notification n;
++    n.protocol = r.U8();
++    const unsigned size = r.U8();
++    n.type = r.U16();
++    View spi = r.Take(size), data = r.Rest();
++    n.spi.assign(spi.begin(), spi.end());
++    n.data.assign(data.begin(), data.end());
++    return n;
++}
++std::optional<Notification> FindNote(const std::vector<Part>& ps, unsigned type) {
++    for (const auto& [t, b] : ps) if (t == N) if (auto n = ReadNote(b); n.type == type) return n;
++    return std::nullopt;
++}
++// The first error; types from 16384 on are no errors.
++unsigned FindError(const std::vector<Part>& ps) {
++    for (const auto& [t, b] : ps) if (t == N) if (auto n = ReadNote(b); n.type < 16384) return n.type;
++    return 0;
++}
++Part MakeNote(unsigned type, View data = {}, unsigned protocol = 0, View spi = {}) {
++    Writer w;
++    w.U8(protocol).U8(static_cast<unsigned>(spi.size())).U16(type).Put(spi).Put(data);
++    return {N, std::move(w.b)};
++}
++
++// ---- proposals --------------------------------------------------------------
++
++struct Item { std::uint8_t type; std::uint16_t id; std::uint16_t bits; bool operator==(const Item&) const = default; };
++struct Proposal { std::uint8_t number = 1, protocol = 0; Bytes spi; std::vector<Item> items; };
++
++constexpr std::uint16_t AesCbc = 12, HmacSha1 = 2, HmacSha256 = 12, PrfSha1 = 2, PrfSha256 = 5;
++Part MakeSa(const Proposal& p) {
++    Writer t;
++    for (std::size_t i = 0; i < p.items.size(); i++) {
++        const Item& x = p.items[i];
++        t.U8(i + 1 < p.items.size() ? 3 : 0).U8(0).U16(x.bits ? 12 : 8).U8(x.type).U8(0).U16(x.id);
++        if (x.bits) t.U16(0x800e).U16(x.bits);
++    }
++    Writer w;
++    w.U8(0).U8(0).U16(static_cast<unsigned>(8 + p.spi.size() + t.b.size())).U8(p.number).U8(p.protocol).U8(static_cast<unsigned>(p.spi.size())).U8(static_cast<unsigned>(p.items.size())).Put(p.spi).Put(t.b);
++    return {SA, std::move(w.b)};
++}
++std::vector<Proposal> ReadSa(View b) {
++    std::vector<Proposal> out;
++    Reader r(b);
++    while (r.Left()) {
++        r.U16();
++        const unsigned n = r.U16();
++        if (n < 8) Bad("a proposal with a wrong length");
++        Reader p(r.Take(n - 4));
++        Proposal x;
++        x.number = static_cast<std::uint8_t>(p.U8());
++        x.protocol = static_cast<std::uint8_t>(p.U8());
++        const unsigned spi = p.U8(), count = p.U8();
++        View s = p.Take(spi);
++        x.spi.assign(s.begin(), s.end());
++        for (unsigned i = 0; i < count; i++) {
++            p.U16();
++            const unsigned m = p.U16();
++            if (m < 8) Bad("a transform with a wrong length");
++            Reader q(p.Take(m - 4));
++            Item it{static_cast<std::uint8_t>(q.U8()), 0, 0};
++            q.U8();
++            it.id = static_cast<std::uint16_t>(q.U16());
++            while (q.Left()) {
++                const unsigned a = q.U16(), v = q.U16();
++                if (a == 0x800e) it.bits = static_cast<std::uint16_t>(v);
++                else if (!(a & 0x8000)) q.Take(v);
++            }
++            x.items.push_back(it);
++        }
++        out.push_back(std::move(x));
++    }
++    return out;
++}
++
++const EVP_MD* Hash(std::uint16_t id) { return id == HmacSha1 || id == PrfSha1 ? EVP_sha1() : EVP_sha256(); }   // the two of PRF and of INTEG share no number that differs in hash
++struct Suite {
++    std::uint16_t bits = 0, prf = 0, integ = 0, group = 0;
++    std::size_t Cipher() const { return bits / 8u; }
++    std::size_t Mac() const { return integ == HmacSha1 ? 20 : 32; }
++    std::size_t Tag() const { return integ == HmacSha1 ? 12 : 16; }
++    std::size_t Prf() const { return prf == PrfSha1 ? 20 : 32; }
++};
++bool Known(const Item& i) {
++    switch (i.type) {
++    case ENCR: return i.id == AesCbc && (i.bits == 128 || i.bits == 256);
++    case PRF: return i.id == PrfSha1 || i.id == PrfSha256;
++    case INTEG: return i.id == HmacSha1 || i.id == HmacSha256;
++    case DH: return i.id >= 14 && i.id <= 16;
++    case ESN: return i.id == 0;
++    default: return false;
++    }
++}
++// What of `p` we take, the first known of each type. Every type offered has
++// to be served (3.3.3); DH NONE stands for its absence.
++std::optional<std::pair<Suite, std::vector<Item>>> Choose(const Proposal& p, bool ike) {
++    Suite s;
++    std::vector<Item> took;
++    std::set<unsigned> types, done;
++    bool none = false;
++    for (const Item& i : p.items) { types.insert(i.type); if (i.type == DH && i.id == 0) none = true; }
++    for (const Item& i : p.items) {
++        if (done.contains(i.type) || !Known(i)) continue;
++        done.insert(i.type);
++        took.push_back(i);
++        if (i.type == ENCR) s.bits = i.bits;
++        if (i.type == PRF) s.prf = i.id;
++        if (i.type == INTEG) s.integ = i.id;
++        if (i.type == DH) s.group = i.id;
++    }
++    if (none && !done.contains(DH)) types.erase(DH);
++    if (done != types || !s.bits || !s.integ || (ike && (!s.prf || !s.group))) return std::nullopt;
++    return std::pair{s, took};
++}
++
++// ---- cryptography -----------------------------------------------------------
++
++template <class T, void (*F)(T*)> struct Free { void operator()(T* p) const { F(p); } };
++using Key = std::unique_ptr<EVP_PKEY, Free<EVP_PKEY, EVP_PKEY_free>>;
++using KeyContext = std::unique_ptr<EVP_PKEY_CTX, Free<EVP_PKEY_CTX, EVP_PKEY_CTX_free>>;
++using DigestContext = std::unique_ptr<EVP_MD_CTX, Free<EVP_MD_CTX, EVP_MD_CTX_free>>;
++using CipherContext = std::unique_ptr<EVP_CIPHER_CTX, Free<EVP_CIPHER_CTX, EVP_CIPHER_CTX_free>>;
++using Certificate = std::unique_ptr<X509, Free<X509, X509_free>>;
++
++Bytes Random(std::size_t n) { Bytes b(n); if (RAND_bytes(b.data(), static_cast<int>(n)) != 1) Bad("no random numbers"); return b; }
++
++Secret Hmac(const EVP_MD* md, View key, std::initializer_list<View> data) {
++    Secret whole([&] { std::size_t n = 0; for (View d : data) n += d.size(); return n; }());
++    std::size_t at = 0;
++    for (View d : data) { if (!d.empty()) memcpy(whole.Data() + at, d.data(), d.size()); at += d.size(); }
++    Secret out(static_cast<std::size_t>(EVP_MD_get_size(md)));
++    static const std::uint8_t none = 0;
++    if (!HMAC(md, key.empty() ? &none : key.data(), static_cast<int>(key.size()), View(whole).data() ? View(whole).data() : &none, whole.Size(), out.Data(), nullptr)) Bad("HMAC failed");
++    return out;
++}
++Secret Plus(const EVP_MD* md, View key, View seed, std::size_t n) {
++    Secret out(n), t;
++    std::size_t at = 0;
++    for (std::uint8_t i = 1; at < n; i++) {
++        t = Hmac(md, key, {t, seed, View(&i, 1)});
++        const std::size_t k = std::min(n - at, t.Size());
++        memcpy(out.Data() + at, t.Data(), k);
++        at += k;
++    }
++    return out;
++}
++Secret Part_(View whole, std::size_t& at, std::size_t n) { Secret s(whole.subspan(at, n)); at += n; return s; }
++bool Same(View a, View b) { return a.size() == b.size() && CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0; }
++
++Bytes Cbc(bool encrypt, View key, View iv, View in) {
++    if (in.size() % 16 || iv.size() != 16) Bad("a message of an odd length");
++    CipherContext c(EVP_CIPHER_CTX_new());
++    Bytes out(in.size() + 16);
++    int n = 0, m = 0;
++    if (!c || EVP_CipherInit_ex(c.get(), key.size() == 32 ? EVP_aes_256_cbc() : EVP_aes_128_cbc(), nullptr, key.data(), iv.data(), encrypt) != 1 ||
++        EVP_CIPHER_CTX_set_padding(c.get(), 0) != 1 || EVP_CipherUpdate(c.get(), out.data(), &n, in.data(), static_cast<int>(in.size())) != 1 ||
++        EVP_CipherFinal_ex(c.get(), out.data() + n, &m) != 1) Bad("the cipher failed");
++    out.resize(static_cast<std::size_t>(n + m));
++    return out;
++}
++
++const char* GroupName(unsigned g) { return g == 14 ? "modp_2048" : g == 15 ? "modp_3072" : "modp_4096"; }
++std::size_t GroupSize(unsigned g) { return g == 14 ? 256 : g == 15 ? 384 : 512; }
++class Exchange_ {   // Diffie-Hellman
++public:
++    explicit Exchange_(unsigned group) : group_(group) {
++        KeyContext c(EVP_PKEY_CTX_new_from_name(nullptr, "DH", nullptr));
++        OSSL_PARAM p[] = {OSSL_PARAM_construct_utf8_string(OSSL_PKEY_PARAM_GROUP_NAME, const_cast<char*>(GroupName(group)), 0), OSSL_PARAM_construct_end()};
++        EVP_PKEY* k = nullptr;
++        if (!c || EVP_PKEY_keygen_init(c.get()) != 1 || EVP_PKEY_CTX_set_params(c.get(), p) != 1 || EVP_PKEY_generate(c.get(), &k) != 1) Bad("no Diffie-Hellman key");
++        key_.reset(k);
++    }
++    unsigned Group() const { return group_; }
++    Part Payload() const {
++        BIGNUM* y = nullptr;
++        Bytes b(GroupSize(group_));
++        const bool ok = EVP_PKEY_get_bn_param(key_.get(), OSSL_PKEY_PARAM_PUB_KEY, &y) == 1 && BN_bn2binpad(y, b.data(), static_cast<int>(b.size())) > 0;
++        BN_free(y);
++        if (!ok) Bad("no Diffie-Hellman key");
++        Writer w;
++        w.U16(group_).U16(0).Put(b);
++        return {KE, std::move(w.b)};
++    }
++    Secret Shared(View payload) const {
++        Reader r(payload);
++        if (r.U16() != group_) Bad("a key of another group");
++        r.U16();
++        View y = r.Rest();
++        if (y.size() != GroupSize(group_)) Bad("a key of a wrong length");
++        OSSL_PARAM_BLD* bld = OSSL_PARAM_BLD_new();
++        BIGNUM* n = BN_bin2bn(y.data(), static_cast<int>(y.size()), nullptr);
++        OSSL_PARAM_BLD_push_utf8_string(bld, OSSL_PKEY_PARAM_GROUP_NAME, GroupName(group_), 0);
++        OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_PUB_KEY, n);
++        OSSL_PARAM* p = OSSL_PARAM_BLD_to_param(bld);
++        KeyContext c(EVP_PKEY_CTX_new_from_name(nullptr, "DH", nullptr));
++        EVP_PKEY* k = nullptr;
++        if (c && EVP_PKEY_fromdata_init(c.get()) == 1) EVP_PKEY_fromdata(c.get(), &k, EVP_PKEY_PUBLIC_KEY, p);
++        OSSL_PARAM_free(p);
++        OSSL_PARAM_BLD_free(bld);
++        BN_free(n);
++        Key peer(k);
++        KeyContext d(EVP_PKEY_CTX_new(key_.get(), nullptr));
++        Secret z(GroupSize(group_));
++        std::size_t size = z.Size();
++        // the check of the peer's value is part of set_peer; the padding keeps leading zeros (2.14)
++        if (!peer || !d || EVP_PKEY_derive_init(d.get()) != 1 || EVP_PKEY_CTX_set_dh_pad(d.get(), 1) != 1 || EVP_PKEY_derive_set_peer(d.get(), peer.get()) != 1 ||
++            EVP_PKEY_derive(d.get(), z.Data(), &size) != 1 || size != z.Size()) Bad("a Diffie-Hellman value that is not valid");
++        return z;
++    }
++private:
++    unsigned group_;
++    Key key_;
++};
++
++// ---- EAP-AKA ----------------------------------------------------------------
++
++// The generator of FIPS 186-2, change notice 1 (RFC 4187 7), over the
++// compression function of SHA-1.
++Secret FipsPrf(View seed20, std::size_t n) {
++    Secret out(n), k(seed20);
++    std::size_t at = 0;
++    while (at < n) {
++        std::array<std::uint8_t, 64> block{};
++        memcpy(block.data(), k.Data(), 20);
++        SHA_CTX c;
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++        SHA1_Init(&c);
++        SHA1_Transform(&c, block.data());
++#pragma clang diagnostic pop
++        std::array<std::uint8_t, 20> w;
++        const std::uint32_t h[5] = {c.h0, c.h1, c.h2, c.h3, c.h4};
++        for (std::size_t i = 0; i < 20; i++) w[i] = static_cast<std::uint8_t>(h[i / 4] >> (24 - 8 * (i % 4)));
++        const std::size_t m = std::min<std::size_t>(20, n - at);
++        memcpy(out.Data() + at, w.data(), m);
++        at += m;
++        unsigned carry = 1;
++        for (int i = 19; i >= 0; i--) { carry += k.Data()[i] + w[static_cast<std::size_t>(i)]; k.Data()[i] = static_cast<std::uint8_t>(carry); carry >>= 8; }
++        OPENSSL_cleanse(&c, sizeof c);
++        OPENSSL_cleanse(w.data(), w.size());
++        OPENSSL_cleanse(block.data(), block.size());
++    }
++    return out;
++}
++
++class Eap {
++public:
++    explicit Eap(std::string identity) : identity_(std::move(identity)) {}
++    enum class Step { Reply, Ask, Success, Failure };
++    // Takes a packet. Reply: `out` goes back; Ask: `challenge` is for the card.
++    Step Take(View p, Bytes& out, Challenge& challenge) {
++        Reader r(p);
++        const unsigned code = r.U8();
++        id_ = r.U8();
++        const unsigned size = r.U16();
++        if (size < 4 || size > p.size()) Bad("an EAP packet with a wrong length");
++        if (code == 3) return msk_.Size() ? Step::Success : throw Fail("EAP ended without a challenge");
++        if (code == 4) return Step::Failure;
++        if (code != 1) Bad("an EAP packet that is no request");
++        p = p.first(size);
++        Reader b(p.subspan(4));
++        const unsigned type = b.U8();
++        Writer w;
++        if (type == 1) { w.U8(2).U8(id_).U16(static_cast<unsigned>(5 + identity_.size())).U8(1).Put(identity_); out = std::move(w.b); return Step::Reply; }
++        if (type == 2) { w.U8(2).U8(id_).U16(5).U8(2); out = std::move(w.b); return Step::Reply; }
++        if (type != 23) { w.U8(2).U8(id_).U16(6).U8(3).U8(23); out = std::move(w.b); return Step::Reply; }
++        const unsigned subtype = b.U8();
++        b.U16();
++        std::map<unsigned, std::pair<std::size_t, View>> at;   // offset of the value, value
++        while (b.Left()) {
++            const std::size_t from = p.size() - b.Left();
++            const unsigned t = b.U8(), n = b.U8() * 4u;
++            if (n < 4) Bad("an EAP attribute with a wrong length");
++            at.emplace(t, std::pair{from + 2, b.Take(n - 2)});
++        }
++        auto need = [&](unsigned t, std::size_t n) { auto i = at.find(t); if (i == at.end() || i->second.second.size() < n) Bad("an EAP attribute is missing"); return i->second.second; };
++        if (subtype == 5) {
++            // the permanent identity, whichever is asked for: it was in the first message already
++            Writer a;
++            a.U16(static_cast<unsigned>(identity_.size())).Put(identity_);
++            out = Reply(5, {Attribute(14, a.b)}, false);
++            seen_.insert(seen_.end(), p.begin(), p.end());
++            seen_.insert(seen_.end(), out.begin(), out.end());
++            if (++identities_ > 3) Bad("EAP asks for the identity again and again");
++            return Step::Reply;
++        }
++        if (subtype == 12) {
++            const View v = need(12, 2);
++            notification = static_cast<unsigned>(v[0] << 8 | v[1]);
++            const bool proven = !(notification & 0x4000);
++            if (proven) { if (!aut_.Size() || !MacFits(p, at)) Bad("an EAP notification that proves nothing"); }
++            out = Reply(12, {}, proven);
++            return Step::Reply;
++        }
++        if (subtype != 1) Bad("an EAP-AKA message of an unknown type");
++        memcpy(challenge.rand.data(), need(1, 18).data() + 2, 16);
++        memcpy(challenge.autn.data(), need(2, 18).data() + 2, 16);
++        need(11, 18);
++        checkcode_ = at.contains(134);
++        request_.assign(p.begin(), p.end());
++        mac_ = at.at(11).first + 2;
++        if (++challenges_ > 3) Bad("EAP asks the card again and again");
++        return Step::Ask;
++    }
++    // The card's word on the last challenge.
++    Bytes Answer(const CardAnswer& a) {
++        using K = CardAnswer::Kind;
++        if (a.kind == K::Sync) { Writer w; w.U8(4).U8(4).Put(a.auts); return Reply(4, {w.b}, false); }
++        if (a.kind == K::Mac) return Reply(2, {}, false);
++        if (a.kind != K::Ok) return Reply(14, {Attribute(22, Bytes(2))}, false);
++        Secret all(identity_.size() + 32);
++        memcpy(all.Data(), identity_.data(), identity_.size());
++        memcpy(all.Data() + identity_.size(), View(a.ik).data(), 16);
++        memcpy(all.Data() + identity_.size() + 16, View(a.ck).data(), 16);
++        Secret mk(20);
++        SHA1(View(all).data(), all.Size(), mk.Data());
++        const Secret k = FipsPrf(mk, 96);
++        aut_ = Secret(View(k).subspan(16, 16));
++        Bytes zero = request_;
++        std::fill_n(zero.begin() + static_cast<std::ptrdiff_t>(mac_), 16, 0);
++        if (!Same(View(Hmac(EVP_sha1(), aut_, {zero})).first(16), View(request_).subspan(mac_, 16))) Bad("the EAP challenge has a wrong MAC");
++        msk_ = Secret(View(k).subspan(32, 64));
++        Writer r;
++        r.U16(static_cast<unsigned>(a.res.Size() * 8)).Put(View(a.res));
++        std::vector<Bytes> as{Attribute(3, r.b)};
++        if (checkcode_) {
++            Writer c;
++            c.U16(0);
++            if (!seen_.empty()) { std::array<std::uint8_t, 20> h; SHA1(seen_.data(), seen_.size(), h.data()); c.Put(h); }
++            as.push_back(Attribute(134, c.b));
++        }
++        return Reply(1, as, true);
++    }
++    const Secret& Msk() const { return msk_; }
++    unsigned notification = 0;
++private:
++    static Bytes Attribute(unsigned t, View v) {
++        Writer w;
++        const std::size_t n = (v.size() + 2 + 3) / 4;
++        w.U8(t).U8(static_cast<unsigned>(n)).Put(v).Zero(n * 4 - 2 - v.size());
++        return std::move(w.b);
++    }
++    Bytes Reply(unsigned subtype, const std::vector<Bytes>& as, bool mac) const {
++        Writer w;
++        w.U8(2).U8(id_).U16(0).U8(23).U8(subtype).U16(0);
++        for (const Bytes& a : as) w.Put(a);
++        if (mac) w.Put(Attribute(11, Bytes(18)));
++        w.b[2] = static_cast<std::uint8_t>(w.b.size() >> 8);
++        w.b[3] = static_cast<std::uint8_t>(w.b.size());
++        if (mac) { const Secret m = Hmac(EVP_sha1(), aut_, {w.b}); std::copy_n(View(m).begin(), 16, w.b.end() - 16); }
++        return std::move(w.b);
++    }
++    bool MacFits(View p, const std::map<unsigned, std::pair<std::size_t, View>>& at) const {
++        auto i = at.find(11);
++        if (i == at.end() || i->second.second.size() < 18) return false;
++        Bytes zero(p.begin(), p.end());
++        const std::size_t from = i->second.first + 2;
++        std::fill_n(zero.begin() + static_cast<std::ptrdiff_t>(from), 16, 0);
++        return Same(View(Hmac(EVP_sha1(), aut_, {zero})).first(16), p.subspan(from, 16));
++    }
++    std::string identity_;
++    unsigned id_ = 0;
++    int identities_ = 0, challenges_ = 0;
++    Bytes seen_, request_;
++    std::size_t mac_ = 0;
++    bool checkcode_ = false;
++    Secret aut_, msk_;
++};
++
++// ---- the gateway's certificate ----------------------------------------------
++
++struct Proof { bool ok = false; std::string why; };
++Proof CheckCertificate(const std::vector<Bytes>& ders, const std::string& name, const std::string& authorities) {
++    if (ders.empty()) return {false, "the gateway sent no certificate"};
++    std::vector<Certificate> cs;
++    for (const Bytes& d : ders) {
++        const unsigned char* at = d.data();
++        cs.emplace_back(d2i_X509(nullptr, &at, static_cast<long>(d.size())));
++        if (!cs.back()) return {false, "a certificate that cannot be read"};
++    }
++    std::unique_ptr<X509_STORE, Free<X509_STORE, X509_STORE_free>> store(X509_STORE_new());
++    std::unique_ptr<X509_STORE_CTX, Free<X509_STORE_CTX, X509_STORE_CTX_free>> c(X509_STORE_CTX_new());
++    if (!store || !c || (authorities.empty() ? X509_STORE_set_default_paths(store.get()) : X509_STORE_load_file(store.get(), authorities.c_str())) != 1) return {false, "no authorities to check against"};
++    STACK_OF(X509)* chain = sk_X509_new_null();
++    for (std::size_t i = 1; i < cs.size(); i++) sk_X509_push(chain, cs[i].get());
++    Proof p;
++    if (X509_STORE_CTX_init(c.get(), store.get(), cs[0].get(), chain) == 1) {
++        X509_VERIFY_PARAM* v = X509_STORE_CTX_get0_param(c.get());
++        X509_VERIFY_PARAM_set1_host(v, name.c_str(), 0);
++        X509_VERIFY_PARAM_set_hostflags(v, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
++        p.ok = X509_verify_cert(c.get()) == 1;
++        if (!p.ok) p.why = X509_verify_cert_error_string(X509_STORE_CTX_get_error(c.get()));
++    }
++    sk_X509_free(chain);
++    return p;
++}
++// AUTH over `octets` by the first certificate (RFC 7296 2.15, RFC 7427).
++bool CheckSignature(View auth, View octets, const Bytes& der) {
++    Reader r(auth);
++    const unsigned method = r.U8();
++    r.Take(3);
++    const unsigned char* at = der.data();
++    Certificate cert(d2i_X509(nullptr, &at, static_cast<long>(der.size())));
++    EVP_PKEY* key = cert ? X509_get0_pubkey(cert.get()) : nullptr;
++    if (!key) return false;
++    const EVP_MD* md = nullptr;
++    int salt = -1;   // PSS where it is not negative
++    Bytes signature;
++    const int type = EVP_PKEY_get_base_id(key);
++    if (method == 1 && type == EVP_PKEY_RSA) { md = EVP_sha1(); View s = r.Rest(); signature.assign(s.begin(), s.end()); }
++    else if (method >= 9 && method <= 11 && type == EVP_PKEY_EC) {
++        md = method == 9 ? EVP_sha256() : method == 10 ? EVP_sha384() : EVP_sha512();
++        View s = r.Rest();
++        ECDSA_SIG* e = ECDSA_SIG_new();
++        ECDSA_SIG_set0(e, BN_bin2bn(s.data(), static_cast<int>(s.size() / 2), nullptr), BN_bin2bn(s.data() + s.size() / 2, static_cast<int>(s.size() - s.size() / 2), nullptr));
++        unsigned char* out = nullptr;
++        const int n = i2d_ECDSA_SIG(e, &out);
++        if (n > 0) signature.assign(out, out + n);
++        OPENSSL_free(out);
++        ECDSA_SIG_free(e);
++    } else if (method == 14) {
++        View a = r.Take(r.U8()), s = r.Rest();
++        signature.assign(s.begin(), s.end());
++        const unsigned char* p = a.data();
++        X509_ALGOR* alg = d2i_X509_ALGOR(nullptr, &p, static_cast<long>(a.size()));
++        if (!alg) return false;
++        const ASN1_OBJECT* o = nullptr;
++        int kind = 0;
++        const void* value = nullptr;
++        X509_ALGOR_get0(&o, &kind, &value, alg);
++        const int nid = OBJ_obj2nid(o);
++        int hash = 0, pk = 0;
++        if (nid == NID_rsassaPss) {
++            RSA_PSS_PARAMS* pss = kind == V_ASN1_SEQUENCE ? static_cast<RSA_PSS_PARAMS*>(ASN1_TYPE_unpack_sequence(ASN1_ITEM_rptr(RSA_PSS_PARAMS), alg->parameter)) : nullptr;
++            if (pss) {
++                const ASN1_OBJECT* h = nullptr;
++                if (pss->hashAlgorithm) X509_ALGOR_get0(&h, nullptr, nullptr, pss->hashAlgorithm);
++                md = h ? EVP_get_digestbyobj(h) : EVP_sha1();
++                salt = pss->saltLength ? static_cast<int>(ASN1_INTEGER_get(pss->saltLength)) : 20;
++                RSA_PSS_PARAMS_free(pss);
++            }
++        } else if (OBJ_find_sigid_algs(nid, &hash, &pk)) md = EVP_get_digestbynid(hash);
++        X509_ALGOR_free(alg);
++    }
++    if (!md || EVP_MD_get_size(md) < 20) return false;
++    DigestContext c(EVP_MD_CTX_new());
++    EVP_PKEY_CTX* k = nullptr;
++    if (!c || EVP_DigestVerifyInit(c.get(), &k, md, nullptr, key) != 1) return false;
++    if (salt >= 0 && (EVP_PKEY_CTX_set_rsa_padding(k, RSA_PKCS1_PSS_PADDING) != 1 || EVP_PKEY_CTX_set_rsa_pss_saltlen(k, salt) != 1)) return false;
++    return EVP_DigestVerify(c.get(), signature.data(), signature.size(), octets.data(), octets.size()) == 1;
++}
++
++// ---- addresses --------------------------------------------------------------
++
++std::optional<Bytes> Binary(const std::string& text) {
++    Bytes b(text.contains(':') ? 16 : 4);
++    if (inet_pton(b.size() == 16 ? AF_INET6 : AF_INET, text.c_str(), b.data()) != 1) return std::nullopt;
++    return b;
++}
++std::string Text(View b) {
++    char t[INET6_ADDRSTRLEN] = {};
++    inet_ntop(b.size() == 16 ? AF_INET6 : AF_INET, b.data(), t, sizeof t);
++    return t;
++}
++}  // namespace detail
++
++// The key of a NAT detection hash: an address and a port as text and number.
++struct Path { std::string local, peer; unsigned localPort = 0; };
++
++class Session {
++public:
++    Session(Config config, std::function<void(std::string_view)> log) : config_(std::move(config)), log_(std::move(log)), eap_(config_.identity) {}
++    Session(const Session&) = delete;
++    Session& operator=(const Session&) = delete;
++
++    // What came out, for the caller to take.
++    std::vector<Datagram> send;
++    std::vector<Bytes> inner;                 // IP packets for the phone
++    std::optional<Challenge> challenge;       // for the card: Card() brings the answer
++    State state = State::Idle;
++    Why why = Why::None;
++    unsigned code = 0;                        // the notification that ended it, where there was one
++    std::int64_t backoff = 0;                 // seconds the network asks us to stay away
++    Tunnel tunnel;
++    bool nat = false;                         // between us and the gateway
++
++    void Start(const Path& path, std::int64_t now) {
++        state = State::Connecting;
++        path_ = path;
++        ike_.spiI = detail::Random(8);
++        SendInit(14, now);
++    }
++
++    // A datagram from the gateway; `encapsulated`: from its port 4500.
++    void Take(View data, bool encapsulated, std::int64_t now) {
++        if (state != State::Connecting && state != State::Up) return;
++        if (encapsulated) {
++            if (data.size() < 5) return;   // a keepalive, or nothing
++            if (data[0] | data[1] | data[2] | data[3]) { TakeEsp(data); return; }
++            data = data.subspan(4);
++        }
++        Guarded(now, [&] { TakeIke(data, now); });
++    }
++
++    void Card(const CardAnswer& a, std::int64_t now) {
++        if (!waitsForCard_ || state != State::Connecting) return;
++        waitsForCard_ = false;
++        if (a.kind == CardAnswer::Kind::Mac || a.kind == CardAnswer::Kind::Failed) cardFailed_ = true;
++        Guarded(now, [&] { SendEap(eap_.Answer(a), now); });
++    }
++
++    // Milliseconds; the maximum when nothing is due.
++    std::int64_t Due() const {
++        std::int64_t t = std::numeric_limits<std::int64_t>::max();
++        if (state != State::Connecting && state != State::Up) return t;
++        if (request_) t = request_->next;
++        if (state == State::Up) {
++            if (!request_) t = std::min({t, ike_.rekeyAt, child_.empty() ? t : child_.back().rekeyAt});
++            if (reauthAt_) t = std::min(t, reauthAt_);
++            if (unanswered_ && !request_) t = std::min(t, unanswered_ + Unanswered);
++        }
++        return t;
++    }
++    void Tick(std::int64_t now) {
++        if (now < Due()) return;
++        Guarded(now, [&] {
++            if (request_ && now >= request_->next) { Repeat(now); return; }
++            if (state != State::Up) return;
++            if (reauthAt_ && now >= reauthAt_) { End(Why::Reauthenticate, now); return; }
++            if (request_) return;
++            if (now >= ike_.rekeyAt) RekeyIke(now);
++            else if (!child_.empty() && now >= child_.back().rekeyAt) RekeyChild(now);
++            else if (unanswered_ && now >= unanswered_ + Unanswered) Probe(now);
++        });
++    }
++
++    // Asks the gateway whether it is still there.
++    void Probe(std::int64_t now) {
++        if (state == State::Up && !request_) { purpose_ = Purpose::Probe; Request(detail::INFO, {}, now); }
++    }
++    bool Mobile() const { return mobike_; }
++    // The phone has another address. False: the gateway cannot follow, a new
++    // tunnel is needed.
++    bool Move(const Path& path, std::int64_t now) {
++        if (state != State::Up || !mobike_) return false;
++        path_ = path;
++        if (request_) { moveDue_ = true; request_->tries = 0; request_->next = now; return true; }
++        SendMove(now);
++        return true;
++    }
++
++    // An IP packet of the phone. Nothing when there is no tunnel or it is not
++    // ours to send.
++    std::optional<Bytes> Wrap(View packet, std::int64_t now) {
++        using namespace detail;
++        if (state != State::Up || child_.empty() || packet.size() < 20) return std::nullopt;
++        const bool v6 = packet[0] >> 4 == 6;
++        if (v6 ? packet.size() < 40 || address6_.empty() || !Same(packet.subspan(8, 16), address6_) : address4_.empty() || !Same(packet.subspan(12, 4), address4_)) return std::nullopt;
++        Child& c = child_.back();
++        if (c.sent >= 0xffffff00u) return std::nullopt;
++        Bytes plain(packet.begin(), packet.end());
++        const std::size_t pad = (16 - (plain.size() + 2) % 16) % 16;
++        for (std::size_t i = 1; i <= pad; i++) plain.push_back(static_cast<std::uint8_t>(i));
++        plain.push_back(static_cast<std::uint8_t>(pad));
++        plain.push_back(v6 ? 41 : 4);
++        const Bytes iv = Random(16);
++        Writer w;
++        w.Put(c.spiOut).U32(++c.sent).Put(iv).Put(Cbc(true, c.encOut, iv, plain));
++        w.Put(View(Hmac(Hash(c.suite.integ), c.macOut, {w.b})).first(c.suite.Tag()));
++        if (c.sent == 0x80000000u) c.rekeyAt = now;
++        if (!unanswered_) unanswered_ = now;
++        return std::move(w.b);
++    }
++
++    // Takes the tunnel down in order. The state is Down at once; what is in
++    // `send` still has to go.
++    void Close(std::int64_t now) {
++        if (state == State::Up) {
++            request_.reset();
++            Guarded(now, [&] { detail::Writer w; w.U8(1).U8(0).U16(0); Request(detail::INFO, {{detail::D, w.b}}, now); });
++            request_.reset();
++        }
++        if (state != State::Down) { state = State::Down; why = Why::Closed; }
++    }
++
++private:
++    static constexpr std::int64_t Unanswered = 10'000;   // of silence after a packet of ours before the gateway is asked
++    static constexpr int Tries = 4;                      // after 2, 4 and 8 s; 14 s in all to set it up
++
++    struct Sa {
++        Bytes spiI, spiR;
++        detail::Suite suite;
++        bool initiator = true;
++        Secret d, macOut, macIn, encOut, encIn, pi, pr;
++        std::uint32_t nextOut = 0, nextIn = 0;
++        Bytes answer;                       // to the gateway's last request, for its repetition
++        std::int64_t rekeyAt = std::numeric_limits<std::int64_t>::max();
++    };
++    struct Child {
++        Bytes spiIn, spiOut;
++        detail::Suite suite;
++        Secret encOut, macOut, encIn, macIn;
++        std::uint32_t sent = 0, top = 0;
++        std::uint64_t window = 0;
++        std::int64_t rekeyAt = 0;
++        std::int64_t gone = 0;              // replaced: still taken from until then
++    };
++    struct Pending { std::uint8_t exchange = 0; std::uint32_t id = 0; Bytes data; bool encapsulated = false; int tries = 0; std::int64_t next = 0; Bytes spiI; };
++    enum class Purpose { Setup, Probe, RekeyIke, RekeyChild, Delete, Move };
++
++    template <class F> void Guarded(std::int64_t now, F f) {
++        try { f(); }
++        catch (const std::exception& e) {
++            log_(std::format("the tunnel ends: {}", e.what()));
++            End(why == Why::None ? Why::Protocol : why, now);
++        }
++    }
++    void End(Why w, std::int64_t now) {
++        if (state == State::Up && w != Why::Lost) { state = State::Up; Close(now); }
++        state = State::Down;
++        why = w;
++        request_.reset();
++        challenge.reset();
++    }
++
++    detail::Part NatHash(unsigned type, const Bytes& spiI, const Bytes& spiR, const std::string& address, unsigned port) const {
++        const auto a = detail::Binary(address);
++        detail::Writer w;
++        w.Put(spiI).Put(spiR).Put(a ? *a : Bytes()).U16(port);
++        std::array<std::uint8_t, 20> h;
++        SHA1(w.b.data(), w.b.size(), h.data());
++        return detail::MakeNote(type, h);
++    }
++
++    void SendInit(unsigned group, std::int64_t now) {
++        using namespace detail;
++        dh_ = std::make_unique<Exchange_>(group);
++        ni_ = Random(32);
++        Proposal p{1, 1, {}, {{ENCR, AesCbc, 256}, {ENCR, AesCbc, 128}, {PRF, PrfSha256, 0}, {PRF, PrfSha1, 0}, {INTEG, HmacSha256, 0}, {INTEG, HmacSha1, 0}}};
++        for (std::uint16_t g = 14; g <= 16; g++) p.items.push_back({DH, g, 0});
++        std::vector<Part> ps;
++        if (!cookie_.empty()) ps.push_back(MakeNote(Cookie, cookie_));
++        ps.push_back(MakeSa(p));
++        ps.push_back(dh_->Payload());
++        ps.emplace_back(Nonce, ni_);
++        ps.push_back(MakeNote(NatSource, Random(20)));   // never fits: encapsulated in any case
++        ps.push_back(NatHash(NatDestination, ike_.spiI, Bytes(8), path_.peer, 500));
++        ps.push_back(MakeNote(FragmentationSupported));
++        ps.push_back(MakeNote(SignatureHashes, Bytes{0, 1, 0, 2, 0, 3, 0, 4}));
++        const Bytes body = Chain(ps);
++        Writer w;
++        w.Put(ike_.spiI).Zero(8).U8(ps[0].first).U8(0x20).U8(INIT).U8(8).U32(0).U32(static_cast<std::uint32_t>(28 + body.size())).Put(body);
++        initOut_ = w.b;
++        ike_.nextOut = 1;
++        purpose_ = Purpose::Setup;
++        request_ = Pending{INIT, 0, std::move(w.b), false, 0, now, ike_.spiI};
++        Repeat(now);
++    }
++
++    static Bytes Seal(const Sa& sa, std::uint8_t exchange, const std::vector<detail::Part>& ps, std::uint32_t id, bool response) {
++        using namespace detail;
++        Bytes plain = Chain(ps);
++        const std::size_t pad = 15 - plain.size() % 16;
++        plain.resize(plain.size() + pad);
++        plain.push_back(static_cast<std::uint8_t>(pad));
++        const Bytes iv = Random(16), cipher = Cbc(true, sa.encOut, iv, plain);
++        const std::size_t size = 4 + 16 + cipher.size() + sa.suite.Tag();
++        Writer w;
++        w.Put(sa.spiI).Put(sa.spiR).U8(SK).U8(0x20).U8(exchange).U8((sa.initiator ? 8u : 0u) | (response ? 0x20u : 0u)).U32(id).U32(static_cast<std::uint32_t>(28 + size));
++        w.U8(ps.empty() ? 0 : ps[0].first).U8(0).U16(static_cast<unsigned>(size)).Put(iv).Put(cipher);
++        w.Put(View(Hmac(Hash(sa.suite.integ), sa.macOut, {w.b})).first(sa.suite.Tag()));
++        return std::move(w.b);
++    }
++    static Bytes Marked(View ike) { Bytes b(4); b.insert(b.end(), ike.begin(), ike.end()); return b; }
++
++    void Request(std::uint8_t exchange, const std::vector<detail::Part>& ps, std::int64_t now) {
++        const std::uint32_t id = ike_.nextOut++;
++        request_ = Pending{exchange, id, Marked(Seal(ike_, exchange, ps, id, false)), true, 0, now, ike_.spiI};
++        Repeat(now);
++    }
++    void SendAuth(const std::vector<detail::Part>& ps, std::int64_t now) { Request(detail::AUTHX, ps, now); }
++    void SendEap(const Bytes& reply, std::int64_t now) {
++        std::vector<detail::Part> ps{{detail::EAP, reply}};
++        if (std::exchange(deviceAsked_, false)) ps.push_back(*device_);
++        SendAuth(ps, now);
++    }
++    void Repeat(std::int64_t now) {
++        if (request_->tries >= Tries) {
++            log_("the gateway does not answer");
++            const bool up = state == State::Up;
++            End(up ? Why::Lost : Why::Unreachable, now);
++            return;
++        }
++        send.push_back({request_->encapsulated, request_->data});
++        request_->next = now + (std::int64_t{2000} << std::min(request_->tries, 2)) / (state == State::Up ? 2 : 1);
++        request_->tries++;
++    }
++
++    // ---- messages in
++
++    void TakeIke(View m, std::int64_t now) {
++        using namespace detail;
++        if (m.size() < 28 || m.size() > 65535) return;
++        Reader r(m);
++        const View spiI = r.Take(8), spiR = r.Take(8);
++        const unsigned next = r.U8(), version = r.U8(), exchange = r.U8(), flags = r.U8();
++        const std::uint32_t id = r.U32(), size = r.U32();
++        if (size != m.size() || version >> 4 != 2) return;
++        const bool response = flags & 0x20;
++        if (exchange == INIT) {
++            // not protected: what does not fit is dropped, never an end
++            if (!response || !request_ || request_->exchange != INIT || !std::ranges::equal(spiI, ike_.spiI) || (flags & 8)) return;
++            std::vector<Part> ps;
++            try { ps = Unchain(next, m.subspan(28)); } catch (const Fail&) { return; }
++            TakeInit(m, spiR, ps, now);
++            return;
++        }
++        Sa* sa = nullptr;
++        for (Sa* s : {&ike_, old_ ? &*old_ : nullptr}) if (s && s->d.Size() && std::ranges::equal(spiI, s->spiI) && std::ranges::equal(spiR, s->spiR)) sa = s;
++        if (!sa || static_cast<bool>(flags & 8) == sa->initiator) return;
++        const auto ps = Open(*sa, m, next, id, response);
++        if (!ps) return;
++        unanswered_ = 0;
++        if (response) {
++            if (!request_ || request_->id != id || request_->exchange != exchange || request_->spiI != sa->spiI) return;
++            request_.reset();
++            Answered(*ps, now);
++            return;
++        }
++        if (id + 1 == sa->nextIn && !sa->answer.empty()) { send.push_back({true, sa->answer}); return; }
++        if (id != sa->nextIn || state != State::Up) return;
++        sa->nextIn++;
++        sa->answer = Marked(Seal(*sa, static_cast<std::uint8_t>(exchange), Serve(*sa, exchange, *ps, old_ && sa == &*old_, now), id, true));
++        send.push_back({true, sa->answer});
++        // what of it touches the SAs themselves, now that the answer is sealed
++        if (pendingReplace_) { Sa fresh = std::move(*pendingReplace_); pendingReplace_.reset(); Replace(std::move(fresh), now); }
++        if (dropOld_) { dropOld_ = false; old_.reset(); }
++        if (gatewayEnds_) { state = State::Down; why = Why::Lost; request_.reset(); }
++    }
++
++    std::optional<std::vector<detail::Part>> Open(Sa& sa, View m, unsigned next, std::uint32_t id, bool response) {
++        using namespace detail;
++        const std::size_t tag = sa.suite.Tag();
++        if ((next != SK && next != SKF) || m.size() < 28 + 4 + 16 + 16 + tag) return std::nullopt;
++        if (!Same(View(Hmac(Hash(sa.suite.integ), sa.macIn, {m.first(m.size() - tag)})).first(tag), m.last(tag))) return std::nullopt;
++        Reader r(m.subspan(28, m.size() - 28 - tag));
++        const unsigned first = r.U8();
++        r.U8();
++        if (r.U16() != m.size() - 28) Bad("a sealed payload with a wrong length");
++        unsigned number = 1, total = 1;
++        if (next == SKF) { number = r.U16(); total = r.U16(); }
++        const View iv = r.Take(16);
++        Bytes plain = Cbc(false, sa.encIn, iv, r.Rest());
++        const std::size_t pad = plain.back() + 1u;
++        if (pad > plain.size()) Bad("a sealed payload with a wrong padding");
++        plain.resize(plain.size() - pad);
++        if (next == SK) return Unchain(first, plain);
++        if (!number || number > total || total > 32) Bad("a fragment with a wrong number");
++        if (fragmentId_ != std::pair{id, response} || fragments_.size() != total) { fragmentId_ = {id, response}; fragments_.assign(total, std::nullopt); }
++        if (number == 1) fragmentFirst_ = first;
++        fragments_[number - 1] = std::move(plain);
++        Bytes whole;
++        for (const auto& f : fragments_) { if (!f) return std::nullopt; whole.insert(whole.end(), f->begin(), f->end()); }
++        fragments_.clear();
++        return Unchain(fragmentFirst_, whole);
++    }
++
++    void TakeInit(View m, View spiR, const std::vector<detail::Part>& ps, std::int64_t now) {
++        using namespace detail;
++        if (!Find(ps, SA)) {
++            if (++initTurns_ > 4) return;
++            if (auto c = FindNote(ps, Cookie); c && c->data.size() <= 64) { cookie_ = c->data; SendInit(dh_->Group(), now); return; }
++            if (auto k = FindNote(ps, InvalidKe); k && k->data.size() == 2) {
++                const unsigned g = static_cast<unsigned>(k->data[0] << 8 | k->data[1]);
++                if (g >= 14 && g <= 16 && g != dh_->Group()) { SendInit(g, now); return; }
++            }
++            code = FindError(ps);
++            if (!code) return;
++            log_(std::format("the gateway refuses before any identity: {}", code));
++            End(Why::Rejected, now);
++            return;
++        }
++        const Bytes *ke = Find(ps, KE), *nonce = Find(ps, Nonce);
++        const auto offers = ReadSa(*Find(ps, SA));
++        if (!ke || !nonce || nonce->size() < 16 || offers.size() != 1) return;
++        const auto chosen = Choose(offers[0], true);
++        if (!chosen || chosen->first.group != dh_->Group() || chosen->second.size() != offers[0].items.size()) Bad("the gateway chose what was not offered");
++        ike_.spiR.assign(spiR.begin(), spiR.end());
++        ike_.suite = chosen->first;
++        nr_ = *nonce;
++        initIn_.assign(m.begin(), m.end());
++        Bytes both = ni_;
++        both.insert(both.end(), nr_.begin(), nr_.end());
++        Derive(ike_, Hmac(Hash(ike_.suite.prf), both, {dh_->Shared(*ke)}), ni_, nr_);
++        dh_.reset();
++        request_.reset();
++        const auto seen = FindNote(ps, NatDestination);
++        const Part own = NatHash(NatDestination, ike_.spiI, ike_.spiR, path_.local, path_.localPort);
++        nat = !seen || seen->data.size() != 20 || !std::ranges::equal(seen->data, View(own.second).subspan(4));
++        log_(std::format("gateway answers: AES-{}, integrity {}, PRF {}, group {}, NAT {}", ike_.suite.bits, ike_.suite.integ, ike_.suite.prf, ike_.suite.group, nat ? "yes" : "no"));
++
++        Writer id;
++        id.U8(3).Zero(3).Put(config_.identity);   // ID_RFC822_ADDR
++        idi_ = id.b;
++        Writer apn;
++        apn.U8(2).Zero(3).Put(config_.apn);       // ID_FQDN
++        idr_ = apn.b;
++        pendingChild_ = Random(4);
++        pendingChild_[0] |= 1;                    // not zero, not of the reserved ones
++        std::vector<Part> out{{IDi, idi_}, {IDr, idr_}, {CP, Wanted()}, MakeSa(ChildOffer(pendingChild_, 0))};
++        out.emplace_back(TSi, AnyTraffic());
++        out.emplace_back(TSr, AnyTraffic());
++        out.push_back(MakeNote(InitialContact));   // there is never a second one of this identity
++        out.push_back(MakeNote(Mobike));
++        SendAuth(out, now);
++    }
++
++    static detail::Proposal ChildOffer(const Bytes& spi, std::uint16_t group) {
++        using namespace detail;
++        Proposal p{1, 3, spi, {{ENCR, AesCbc, 256}, {ENCR, AesCbc, 128}, {INTEG, HmacSha256, 0}, {INTEG, HmacSha1, 0}}};
++        if (group) p.items.push_back({DH, group, 0});
++        p.items.push_back({ESN, 0, 0});
++        return p;
++    }
++    static Bytes AnyTraffic() {
++        detail::Writer w;
++        w.U8(2).Zero(3).U8(7).U8(0).U16(16).U16(0).U16(65535).U32(0).U32(0xffffffff).U8(8).U8(0).U16(40).U16(0).U16(65535).Zero(16);
++        for (int i = 0; i < 4; i++) w.U32(0xffffffff);
++        return std::move(w.b);
++    }
++    Bytes Wanted() const {
++        detail::Writer w;
++        w.U8(1).Zero(3);
++        const auto a4 = detail::Binary(config_.address4), a6 = detail::Binary(config_.address6);
++        if (a4 && a4->size() == 4) w.U16(1).U16(4).Put(*a4); else w.U16(1).U16(0);
++        w.U16(3).U16(0);
++        if (a6 && a6->size() == 16) w.U16(8).U16(17).Put(*a6).U8(64); else w.U16(8).U16(0);
++        for (unsigned t : {10u, 20u, 21u}) w.U16(t).U16(0);
++        return std::move(w.b);
++    }
++
++    static void Derive(Sa& sa, const Secret& seed, View ni, View nr) {
++        using namespace detail;
++        const Suite& s = sa.suite;
++        Writer w;
++        w.Put(ni).Put(nr).Put(sa.spiI).Put(sa.spiR);
++        const Secret k = Plus(Hash(s.prf), seed, w.b, 3 * s.Prf() + 2 * s.Mac() + 2 * s.Cipher());
++        std::size_t at = 0;
++        sa.d = Part_(k, at, s.Prf());
++        Secret ai = Part_(k, at, s.Mac()), ar = Part_(k, at, s.Mac()), ei = Part_(k, at, s.Cipher()), er = Part_(k, at, s.Cipher());
++        sa.pi = Part_(k, at, s.Prf());
++        sa.pr = Part_(k, at, s.Prf());
++        if (!sa.initiator) { std::swap(ai, ar); std::swap(ei, er); }
++        sa.macOut = std::move(ai); sa.macIn = std::move(ar); sa.encOut = std::move(ei); sa.encIn = std::move(er);
++    }
++    std::int64_t Within(std::int64_t ms) const { std::uint32_t r; const Bytes b = detail::Random(4); memcpy(&r, b.data(), 4); return ms - static_cast<std::int64_t>(r % static_cast<std::uint32_t>(std::max<std::int64_t>(1, ms / 10))); }
++
++    // `first`: the keys of the side that began the exchange are ours.
++    void AddChild(const detail::Suite& suite, Bytes in, View out, bool first, View shared, View ni, View nr, std::int64_t now) {
++        using namespace detail;
++        Child c;
++        c.suite = suite;
++        c.spiIn = std::move(in);
++        c.spiOut.assign(out.begin(), out.end());
++        Secret seed(shared.size() + ni.size() + nr.size());
++        std::size_t at = 0;
++        for (View v : {shared, ni, nr}) { if (!v.empty()) memcpy(seed.Data() + at, v.data(), v.size()); at += v.size(); }
++        const Secret k = Plus(Hash(ike_.suite.prf), ike_.d, seed, 2 * (suite.Cipher() + suite.Mac()));
++        at = 0;
++        Secret ei = Part_(k, at, suite.Cipher()), ai = Part_(k, at, suite.Mac()), er = Part_(k, at, suite.Cipher()), ar = Part_(k, at, suite.Mac());
++        if (!first) { std::swap(ei, er); std::swap(ai, ar); }
++        c.encOut = std::move(ei); c.macOut = std::move(ai); c.encIn = std::move(er); c.macIn = std::move(ar);
++        c.rekeyAt = now + Within(config_.rekeyChild);
++        std::erase_if(child_, [&](const Child& x) { return x.gone && now > x.gone; });
++        for (Child& x : child_) if (!x.gone) x.gone = now + 30'000;
++        child_.push_back(std::move(c));
++    }
++
++    // ---- answers
++
++    void Answered(const std::vector<detail::Part>& ps, std::int64_t now) {
++        using namespace detail;
++        if (state == State::Connecting) { TakeAuth(ps, now); return; }
++        const unsigned error = FindError(ps);
++        switch (std::exchange(purpose_, Purpose::Probe)) {
++        case Purpose::RekeyChild: {
++            const auto dh = std::move(dh_);
++            const Bytes *sa = Find(ps, SA), *nonce = Find(ps, Nonce), *ke = Find(ps, KE);
++            if (error == InvalidKe) { childGroup_ = 14; child_.back().rekeyAt = now; break; }
++            if (error || !sa || !nonce) { log_(std::format("the rekeying of the tunnel is put off: {}", error)); child_.back().rekeyAt = now + Within(60'000); if (error != TemporaryFailure && ++refusals_ > 3) End(Why::Lost, now); break; }
++            const auto offers = ReadSa(*sa);
++            const auto c = offers.size() == 1 && offers[0].spi.size() == 4 ? Choose(offers[0], false) : std::nullopt;
++            if (!c || c->first.group != (dh ? dh->Group() : 0) || (dh && !ke)) Bad("a wrong answer to the rekeying of the tunnel");
++            const Bytes was = child_.back().spiIn;
++            AddChild(c->first, pendingChild_, offers[0].spi, true, dh ? dh->Shared(*ke) : Secret(), ni_, *nonce, now);
++            refusals_ = 0;
++            log_("the tunnel has new keys");
++            Writer w;
++            w.U8(3).U8(4).U16(1).Put(was);
++            purpose_ = Purpose::Delete;
++            Request(INFO, {{D, w.b}}, now);
++            return;
++        }
++        case Purpose::RekeyIke: {
++            const auto dh = std::move(dh_);
++            const Bytes *sa = Find(ps, SA), *nonce = Find(ps, Nonce), *ke = Find(ps, KE);
++            if (error || !sa || !nonce || !ke) { log_(std::format("the rekeying of the gateway's channel is put off: {}", error)); ike_.rekeyAt = now + Within(60'000); if (error != TemporaryFailure && ++refusals_ > 3) End(Why::Lost, now); break; }
++            const auto offers = ReadSa(*sa);
++            const auto c = offers.size() == 1 && offers[0].spi.size() == 8 ? Choose(offers[0], true) : std::nullopt;
++            if (!c || c->first.group != dh->Group()) Bad("a wrong answer to the rekeying of the gateway's channel");
++            Sa fresh;
++            fresh.initiator = true;
++            fresh.spiI = pendingIke_;
++            fresh.spiR = offers[0].spi;
++            fresh.suite = c->first;
++            Derive(fresh, Hmac(Hash(ike_.suite.prf), ike_.d, {dh->Shared(*ke), ni_, *nonce}), ni_, *nonce);
++            Writer w;
++            w.U8(1).U8(0).U16(0);
++            // the last word on the old one: not waited for
++            const Bytes bye = Marked(Seal(ike_, INFO, {{D, w.b}}, ike_.nextOut++, false));
++            send.push_back({true, bye});
++            Replace(std::move(fresh), now);
++            refusals_ = 0;
++            break;
++        }
++        case Purpose::Move:
++            if (error) { log_("the gateway does not follow to the new address"); End(Why::Lost, now); return; }
++            log_("the tunnel is on the new address");
++            break;
++        default: break;
++        }
++        if (moveDue_ && state == State::Up) SendMove(now);
++    }
++    void Replace(Sa fresh, std::int64_t now) {
++        old_ = std::move(ike_);
++        ike_ = std::move(fresh);
++        ike_.rekeyAt = now + Within(config_.rekeyIke);
++        log_("the gateway's channel has new keys");
++    }
++
++    void TakeAuth(const std::vector<detail::Part>& ps, std::int64_t now) {
++        using namespace detail;
++        const Bytes* e = Find(ps, EAP);
++        if (auto b = FindNote(ps, BackoffTimer)) backoff = Timer(b->data);
++        if (const unsigned error = FindError(ps); error && !e) {
++            code = error;
++            log_(std::format("the gateway refuses: {}", error));
++            // TS 24.302 8.1.2.2: what stands for the subscription, and what for the moment
++            End(error == 9000 || error == 9002 || error == 9003 || error == 9001 ? Why::NotProvisioned : cardFailed_ ? Why::Card : Why::Rejected, now);
++            return;
++        }
++        if (!proven_) {
++            proven_ = true;
++            if (const Bytes* id = Find(ps, IDr)) idr_ = *id;
++            std::vector<Bytes> certs;
++            for (const auto& [t, b] : ps) if (t == CERT && b.size() > 1 && b[0] == 4) certs.emplace_back(b.begin() + 1, b.end());
++            const Bytes* auth = Find(ps, AUTH);
++            Proof p = CheckCertificate(certs, config_.gateway, config_.authorities);
++            if (auth && !certs.empty()) {
++                const Secret mac = Hmac(Hash(ike_.suite.prf), ike_.pr, {idr_});
++                Bytes octets = initIn_;
++                octets.insert(octets.end(), ni_.begin(), ni_.end());
++                octets.insert(octets.end(), View(mac).begin(), View(mac).end());
++                // a certificate without its key is an impostor's, whatever the trust
++                if (!CheckSignature(*auth, octets, certs[0])) { why = Why::Certificate; Bad("the gateway's signature is wrong"); }
++            } else p = {false, "the gateway has not signed"};
++            if (!p.ok) {
++                log_(std::format("the gateway's certificate: {}{}", p.why, config_.trust == Trust::Card ? "; the card's proof is taken" : ""));
++                if (config_.trust != Trust::Card) { why = Why::Certificate; Bad("the gateway is not who it should be"); }
++            } else log_("the gateway's certificate is right");
++        }
++        if (auto id = FindNote(ps, DeviceIdentity); id && config_.imei.size() == 15) {
++            Writer w;
++            w.U16(9).U8(1);
++            for (std::size_t i = 0; i < 15; i += 2) w.U8(static_cast<unsigned>((i + 1 < 15 ? config_.imei[i + 1] - '0' : 15) << 4 | (config_.imei[i] - '0')));
++            device_ = MakeNote(DeviceIdentity, w.b);
++            deviceAsked_ = true;
++        }
++        if (!sentAuth_) {
++            if (!e) Bad("the gateway leaves EAP out");
++            Bytes reply;
++            Challenge c;
++            switch (eap_.Take(*e, reply, c)) {
++            case Eap::Step::Ask: waitsForCard_ = true; challenge = c; return;
++            case Eap::Step::Reply: SendEap(reply, now); return;
++            case Eap::Step::Failure:
++                log_(std::format("the operator refuses the card (EAP{})", eap_.notification ? std::format(" notification {}", eap_.notification) : ""));
++                End(eap_.notification == 1031 ? Why::NotProvisioned : Why::Card, now);
++                return;
++            case Eap::Step::Success: break;
++            }
++            sentAuth_ = true;
++            Writer w;
++            w.U8(2).Zero(3).Put(Shared(initOut_, nr_, ike_.pi, idi_));
++            SendAuth({{AUTH, w.b}}, now);
++            return;
++        }
++        const Bytes *auth = Find(ps, AUTH), *sa = Find(ps, SA), *cp = Find(ps, CP);
++        if (const Bytes* id = Find(ps, IDr)) idr_ = *id;
++        if (!auth || auth->size() < 4 || (*auth)[0] != 2 || !Same(View(*auth).subspan(4), Shared(initIn_, ni_, ike_.pr, idr_))) { why = Why::Certificate; Bad("the gateway does not have the card's key"); }
++        const auto offers = sa ? ReadSa(*sa) : std::vector<Proposal>();
++        const auto c = offers.size() == 1 && offers[0].spi.size() == 4 ? Choose(offers[0], false) : std::nullopt;
++        if (!c || !cp) Bad("the gateway gives no tunnel");
++        AddChild(c->first, pendingChild_, offers[0].spi, true, {}, ni_, nr_, now);
++        ReadConfiguration(*cp);
++        if (address4_.empty() && address6_.empty()) Bad("the gateway gives no address");
++        mobike_ = FindNote(ps, Mobike).has_value();
++        if (auto l = FindNote(ps, AuthLifetime); l && l->data.size() == 4) TakeLifetime(l->data, now);
++        ike_.rekeyAt = now + Within(config_.rekeyIke);
++        initIn_.clear(); initOut_.clear();
++        state = State::Up;
++        purpose_ = Purpose::Probe;
++        log_(std::format("the tunnel stands: AES-{}, integrity {}, {}{}{} P-CSCF{}", c->first.bits, c->first.integ, address4_.empty() ? "" : "IPv4 ", address6_.empty() ? "" : "IPv6 ", tunnel.pcscf.size(), mobike_ ? ", MOBIKE" : ""));
++    }
++    Secret Shared(View message, View nonce, const Secret& p, View id) const {
++        using namespace detail;
++        const EVP_MD* md = Hash(ike_.suite.prf);
++        constexpr std::string_view pad = "Key Pad for IKEv2";
++        const Secret k = Hmac(md, eap_.Msk(), {View(reinterpret_cast<const std::uint8_t*>(pad.data()), pad.size())});
++        return Hmac(md, k, {message, nonce, Hmac(md, p, {id})});
++    }
++    void TakeLifetime(View b, std::int64_t now) {
++        const std::int64_t s = static_cast<std::int64_t>(detail::Reader(b).U32());
++        reauthAt_ = now + std::max<std::int64_t>(60, s - std::min<std::int64_t>(300, s / 10)) * 1000;
++    }
++    // GPRS timer 3 (TS 24.008 10.5.7.4a), in seconds.
++    static std::int64_t Timer(View b) {
++        if (b.size() < 2) return 0;
++        constexpr std::int64_t unit[] = {600, 3600, 36000, 2, 30, 60, 1'152'000, 0};
++        return unit[b[1] >> 5] * (b[1] & 31);
++    }
++    void ReadConfiguration(View b) {
++        using namespace detail;
++        Reader r(b);
++        r.Take(4);
++        std::vector<std::string> six, four;
++        while (r.Left()) {
++            const unsigned type = r.U16() & 0x7fff, size = r.U16();
++            const View v = r.Take(size);
++            if (type == 1 && size == 4) address4_.assign(v.begin(), v.end());
++            if (type == 8 && (size == 17 || size == 16)) address6_.assign(v.begin(), v.begin() + 16);
++            if (type == 20 && size == 4) four.push_back(Text(v));
++            if (type == 21 && size == 16) six.push_back(Text(v));
++        }
++        if (!address4_.empty()) tunnel.address4 = Text(address4_);
++        if (!address6_.empty()) tunnel.address6 = Text(address6_);
++        tunnel.pcscf = std::move(six);
++        tunnel.pcscf.append_range(four);
++        if (tunnel.pcscf.size() > 8) tunnel.pcscf.resize(8);
++    }
++
++    // ---- our own requests
++
++    void RekeyChild(std::int64_t now) {
++        using namespace detail;
++        purpose_ = Purpose::RekeyChild;
++        ni_ = Random(32);
++        pendingChild_ = Random(4);
++        pendingChild_[0] |= 1;
++        dh_ = childGroup_ ? std::make_unique<Exchange_>(childGroup_) : nullptr;
++        std::vector<Part> ps{MakeNote(RekeySa, {}, 3, child_.back().spiIn), MakeSa(ChildOffer(pendingChild_, childGroup_)), {Nonce, ni_}};
++        if (dh_) ps.push_back(dh_->Payload());
++        ps.emplace_back(TSi, AnyTraffic());
++        ps.emplace_back(TSr, AnyTraffic());
++        Request(CREATE, ps, now);
++    }
++    void RekeyIke(std::int64_t now) {
++        using namespace detail;
++        purpose_ = Purpose::RekeyIke;
++        ni_ = Random(32);
++        pendingIke_ = Random(8);
++        dh_ = std::make_unique<Exchange_>(ike_.suite.group);
++        const Suite& s = ike_.suite;
++        const Proposal p{1, 1, pendingIke_, {{ENCR, AesCbc, s.bits}, {PRF, s.prf, 0}, {INTEG, s.integ, 0}, {DH, s.group, 0}}};
++        Request(CREATE, {MakeSa(p), {Nonce, ni_}, dh_->Payload()}, now);
++    }
++    void SendMove(std::int64_t now) {
++        using namespace detail;
++        moveDue_ = false;
++        purpose_ = Purpose::Move;
++        Request(INFO, {MakeNote(UpdateAddresses), MakeNote(NatSource, Random(20)), NatHash(NatDestination, ike_.spiI, ike_.spiR, path_.peer, 4500)}, now);
++    }
++
++    // ---- the gateway's requests
++
++    std::vector<detail::Part> Serve(Sa& sa, unsigned exchange, const std::vector<detail::Part>& ps, bool isOld, std::int64_t now) {
++        using namespace detail;
++        if (exchange == INFO) {
++            std::vector<Part> out;
++            for (const auto& [t, b] : ps) {
++                if (t == D) {
++                    Reader r(b);
++                    const unsigned protocol = r.U8(), size = r.U8(), count = r.U16();
++                    if (protocol == 1) {
++                        if (isOld) { dropOld_ = true; continue; }
++                        log_("the gateway ends the tunnel");
++                        gatewayEnds_ = true;
++                    } else if (protocol == 3 && size == 4) {
++                        Writer w;
++                        for (unsigned i = 0; i < count; i++) {
++                            const View spi = r.Take(4);   // the gateway's inbound: our outbound
++                            auto c = std::ranges::find_if(child_, [&](const Child& x) { return std::ranges::equal(x.spiOut, spi); });
++                            if (c == child_.end()) continue;
++                            w.Put(c->spiIn);
++                            child_.erase(c);
++                        }
++                        if (!w.b.empty()) { Writer d; d.U8(3).U8(4).U16(static_cast<unsigned>(w.b.size() / 4)).Put(w.b); out.emplace_back(D, d.b); }
++                        if (child_.empty()) { log_("the gateway ends the tunnel's keys"); gatewayEnds_ = true; }
++                    }
++                } else if (t == CP && !b.empty() && b[0] == 1) {
++                    // TS 24.302 7.2.x: another P-CSCF. The present one goes on until the registration fails there
++                    log_("the gateway sends a configuration");
++                } else if (t == N) {
++                    const auto n = ReadNote(b);
++                    if (n.type == Cookie2) out.push_back(MakeNote(Cookie2, n.data));
++                    if (n.type == AuthLifetime && n.data.size() == 4) TakeLifetime(n.data, now);
++                    if (n.type == DeviceIdentity && config_.imei.size() == 15 && device_) out.push_back(*device_);
++                }
++            }
++            return out;
++        }
++        if (exchange != CREATE || isOld) return {MakeNote(isOld ? TemporaryFailure : InvalidSyntax)};
++        const Bytes *offer = Find(ps, SA), *nonce = Find(ps, Nonce), *ke = Find(ps, KE);
++        if (!offer || !nonce || nonce->size() < 16) return {MakeNote(InvalidSyntax)};
++        if (request_ && request_->exchange == CREATE) return {MakeNote(TemporaryFailure)};   // ours is on the way
++        const auto rekeyed = FindNote(ps, RekeySa);
++        const auto offers = ReadSa(*offer);
++        const bool ike = !offers.empty() && offers[0].protocol == 1;
++        if (!ike && !rekeyed) return {MakeNote(NoAdditionalSas)};
++        if (rekeyed && std::ranges::none_of(child_, [&](const Child& c) { return c.spiOut == rekeyed->spi; })) return {MakeNote(ChildNotFound, {}, 3, rekeyed->spi)};
++        for (const Proposal& p : offers) {
++            const auto c = Choose(p, ike);
++            if (!c || p.spi.size() != (ike ? 8u : 4u) || p.protocol != (ike ? 1 : 3)) continue;
++            Suite suite = c->first;
++            std::vector<Item> items = c->second;
++            if (suite.group) {
++                const unsigned theirs = ke && ke->size() > 4 ? static_cast<unsigned>((*ke)[0] << 8 | (*ke)[1]) : 0;
++                if (theirs != suite.group && std::ranges::contains(p.items, Item{DH, static_cast<std::uint16_t>(theirs), 0}) && Known({DH, static_cast<std::uint16_t>(theirs), 0})) {
++                    for (Item& i : items) if (i.type == DH) i.id = static_cast<std::uint16_t>(theirs);
++                    suite.group = static_cast<std::uint16_t>(theirs);
++                }
++                if (theirs != suite.group) return {MakeNote(InvalidKe, Bytes{0, static_cast<std::uint8_t>(suite.group)})};
++            }
++            const Bytes nr = Random(32), spi = [&] { Bytes b = Random(ike ? 8 : 4); b[0] |= 1; return b; }();
++            const auto dh = suite.group ? std::make_unique<Exchange_>(suite.group) : nullptr;
++            const Secret shared = dh ? dh->Shared(*ke) : Secret();
++            std::vector<Part> out{MakeSa({p.number, p.protocol, spi, items}), {Nonce, nr}};
++            if (dh) out.push_back(dh->Payload());
++            if (ike) {
++                Sa fresh;
++                fresh.initiator = false;
++                fresh.spiI = p.spi;
++                fresh.spiR = spi;
++                fresh.suite = suite;
++                Derive(fresh, Hmac(Hash(sa.suite.prf), sa.d, {shared, *nonce, nr}), *nonce, nr);
++                // the answer is still sealed by the one that was asked
++                pendingReplace_ = std::move(fresh);
++            } else {
++                AddChild(suite, spi, p.spi, false, shared, *nonce, nr, now);
++                for (unsigned t : {TSi, TSr}) if (const Bytes* ts = Find(ps, t)) out.emplace_back(static_cast<std::uint8_t>(t), *ts);
++                log_("the tunnel has new keys, the gateway's wish");
++            }
++            return out;
++        }
++        return {MakeNote(NoProposal)};
++    }
++
++    // ---- packets in
++
++    void TakeEsp(View m) {
++        using namespace detail;
++        if (state != State::Up) return;
++        for (Child& c : child_) {
++            if (!std::ranges::equal(m.first(4), c.spiIn)) continue;
++            const std::size_t tag = c.suite.Tag();
++            if (m.size() < 8 + 16 + 16 + tag || (m.size() - 24 - tag) % 16) return;
++            const std::uint32_t seq = static_cast<std::uint32_t>(m[4]) << 24 | static_cast<std::uint32_t>(m[5]) << 16 | static_cast<std::uint32_t>(m[6]) << 8 | m[7];
++            if (!seq || (seq <= c.top && (c.top - seq >= 64 || c.window >> (c.top - seq) & 1))) return;
++            if (!Same(View(Hmac(Hash(c.suite.integ), c.macIn, {m.first(m.size() - tag)})).first(tag), m.last(tag))) return;
++            if (seq > c.top) { const std::uint32_t d = seq - c.top; c.window = d >= 64 ? 1 : c.window << d | 1; c.top = seq; }
++            else c.window |= std::uint64_t{1} << (c.top - seq);
++            Bytes p;
++            try { p = Cbc(false, c.encIn, m.subspan(8, 16), m.subspan(24, m.size() - 24 - tag)); } catch (const Fail&) { return; }
++            unanswered_ = 0;
++            const unsigned next = p.back(), pad = p[p.size() - 2];
++            if (pad + 2u > p.size()) return;
++            p.resize(p.size() - pad - 2);
++            // for us, and nobody else: the gateway is trusted with our IMS traffic, not with the phone's other addresses
++            const bool ours = next == 41 ? p.size() >= 40 && p[0] >> 4 == 6 && Same(View(p).subspan(24, 16), address6_) : next == 4 && p.size() >= 20 && p[0] >> 4 == 4 && Same(View(p).subspan(16, 4), address4_);
++            if (ours) inner.push_back(std::move(p));
++            return;
++        }
++    }
++
++    Config config_;
++    std::function<void(std::string_view)> log_;
++    Path path_;
++    detail::Eap eap_;
++    Sa ike_;
++    std::optional<Sa> old_, pendingReplace_;
++    std::vector<Child> child_;
++    std::optional<Pending> request_;
++    Purpose purpose_ = Purpose::Setup;
++    std::unique_ptr<detail::Exchange_> dh_;
++    Bytes ni_, nr_, cookie_, initOut_, initIn_, idi_, idr_, pendingChild_, pendingIke_, address4_, address6_;
++    std::optional<detail::Part> device_;
++    std::pair<std::uint32_t, bool> fragmentId_{};
++    unsigned fragmentFirst_ = 0;
++    std::vector<std::optional<Bytes>> fragments_;
++    int initTurns_ = 0, refusals_ = 0;
++    unsigned childGroup_ = 0;
++    bool deviceAsked_ = false, proven_ = false, sentAuth_ = false, waitsForCard_ = false, cardFailed_ = false, mobike_ = false, moveDue_ = false, gatewayEnds_ = false, dropOld_ = false;
++    std::int64_t unanswered_ = 0, reauthAt_ = 0;
++};
++
++}  // namespace imsd::ike
+diff --git a/interfaces/ImsdXfrm.cppm b/interfaces/ImsdXfrm.cppm
+index ecbc64e..1a144dc 100644
+--- a/interfaces/ImsdXfrm.cppm
++++ b/interfaces/ImsdXfrm.cppm
+@@ -27,8 +27,14 @@ module;
+ #include <linux/rtnetlink.h>
+ #include <linux/xfrm.h>
+ #include <net/if.h>
++#include <fcntl.h>
++#include <linux/fib_rules.h>
++#include <linux/if_addr.h>
++#include <linux/if_link.h>
++#include <linux/if_tun.h>
+ #include <netinet/in.h>
+ #include <string.h>
++#include <sys/ioctl.h>
+ #include <sys/socket.h>
+ #include <sys/time.h>
+ #include <unistd.h>
+@@ -475,4 +481,109 @@ private:
+     Socket route_{NETLINK_ROUTE};
+ };
+ 
++// The network device of the tunnel to an ePDG: a TUN device whose packets the
++// process reads and writes, with the addresses the gateway gave. What the
++// phone sends from one of them goes there by a rule and a table of its own;
++// nothing else does, and the main table does not know the device.
++class TunnelDevice {
++public:
++    TunnelDevice(int slot, std::string name) : table_(ReqidBase(slot)), name_(std::move(name)) {}
++    ~TunnelDevice() { Drop(); }
++    TunnelDevice(const TunnelDevice&) = delete;
++    TunnelDevice& operator=(const TunnelDevice&) = delete;
++
++    int Fd() const { return fd_; }
++    const std::string& Name() const { return name_; }
++
++    // The device with exactly these addresses, empty: none of that family.
++    void Set(const std::string& address4, const std::string& address6, int mtu) {
++        if (fd_ >= 0 && address4 == address4_ && address6 == address6_) return;
++        Drop();
++        fd_ = open("/dev/net/tun", O_RDWR | O_CLOEXEC | O_NONBLOCK);
++        if (fd_ < 0) throw Error(std::format("no tunnel device: {}", strerror(errno)));
++        ifreq q{};
++        q.ifr_flags = IFF_TUN | IFF_NO_PI;
++        strncpy(q.ifr_name, name_.c_str(), IFNAMSIZ - 1);
++        if (ioctl(fd_, TUNSETIFF, &q) != 0) { const int err = errno; Drop(); throw Error(std::format("no tunnel device: {}", strerror(err))); }
++        const int index = static_cast<int>(if_nametoindex(name_.c_str()));
++        try {
++            {
++                // no address of the kernel's own making on it
++                Request r(RTM_SETLINK, NLM_F_ACK);
++                ifinfomsg m{};
++                m.ifi_index = index;
++                struct { rtattr family; rtattr mode; std::uint8_t none; std::uint8_t pad[3]; } spec{{sizeof(rtattr) + sizeof(rtattr) + 4, AF_INET6}, {sizeof(rtattr) + 1, IFLA_INET6_ADDR_GEN_MODE}, IN6_ADDR_GEN_MODE_NONE, {}};
++                r.Body(m).Attribute(IFLA_AF_SPEC, spec);
++                (void)route_.Run(r);   // a phone without IPv6 has nothing to turn off
++            }
++            {
++                Request r(RTM_NEWLINK, NLM_F_ACK);
++                ifinfomsg m{};
++                m.ifi_index = index;
++                m.ifi_flags = m.ifi_change = IFF_UP;
++                r.Body(m).Attribute(IFLA_MTU, static_cast<std::uint32_t>(mtu));
++                Must(route_.Run(r), "the device");
++            }
++            for (const std::string& text : {address4, address6}) {
++                if (text.empty()) continue;
++                const auto a = ToAddress(text);
++                if (!a) throw Error("not an address");
++                const std::size_t n = a->family == AF_INET6 ? 16 : 4;
++                {
++                    Request r(RTM_NEWADDR, NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE);
++                    ifaddrmsg m{};
++                    m.ifa_family = static_cast<unsigned char>(a->family);
++                    m.ifa_prefixlen = static_cast<unsigned char>(n * 8);
++                    m.ifa_index = static_cast<unsigned>(index);
++                    r.Body(m).Attribute(IFA_LOCAL, &a->a, n).Attribute(IFA_ADDRESS, &a->a, n).Attribute(IFA_FLAGS, static_cast<std::uint32_t>(IFA_F_NODAD | IFA_F_NOPREFIXROUTE));
++                    Must(route_.Run(r), "the address");
++                }
++                {
++                    Request r(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE);
++                    rtmsg m{};
++                    m.rtm_family = static_cast<unsigned char>(a->family);
++                    m.rtm_protocol = RTPROT_STATIC;
++                    m.rtm_scope = a->family == AF_INET6 ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK;
++                    m.rtm_type = RTN_UNICAST;
++                    r.Body(m).Attribute(RTA_TABLE, table_).Attribute(RTA_OIF, index);
++                    Must(route_.Run(r), "the route");
++                }
++                Must(Rule(RTM_NEWRULE, a->family, &*a), "the rule");
++            }
++        } catch (...) { Drop(); throw; }
++        address4_ = address4;
++        address6_ = address6;
++    }
++    // The device and all that hangs on it.
++    void Drop() {
++        // every rule to the table, also what a killed process has left
++        for (int family : {AF_INET, AF_INET6}) for (int i = 0; i < 8 && Rule(RTM_DELRULE, family, nullptr) == 0; i++) {}
++        address4_.clear();
++        address6_.clear();
++        if (fd_ >= 0) close(fd_);
++        fd_ = -1;
++    }
++
++private:
++    static void Must(int err, std::string_view what) { if (err) throw Error(std::format("{} of the tunnel is not in the kernel: {}", what, strerror(err))); }
++    int Rule(int type, int family, const Address* a) {
++        const std::size_t n = !a ? 0 : family == AF_INET6 ? 16 : 4;
++        Request r(type, NLM_F_ACK | (type == RTM_NEWRULE ? NLM_F_CREATE | NLM_F_EXCL : 0));
++        fib_rule_hdr m{};
++        m.family = static_cast<std::uint8_t>(family);
++        m.src_len = static_cast<std::uint8_t>(n * 8);
++        m.action = FR_ACT_TO_TBL;
++        r.Body(m);
++        if (a) r.Attribute(FRA_SRC, &a->a, n);
++        r.Attribute(FRA_TABLE, table_).Attribute(FRA_PRIORITY, RulePriority);
++        return route_.Run(r);
++    }
++    static constexpr std::uint32_t RulePriority = 5000;
++    const std::uint32_t table_;
++    const std::string name_;
++    std::string address4_, address6_;
++    int fd_ = -1;
++    Socket route_{NETLINK_ROUTE};
++};
++
+ }  // namespace imsd::kernel
