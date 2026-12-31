@@ -101,8 +101,10 @@
 #define APN_STORE_FILE   "/var/lib/lisbon-modem/attach-apn"
 /* PDN type of the attach without settings for the SIM */
 #define APN_DEFAULT_PROT "IPV4V6"
-/* PDN types of all bearers for "any bearer" in the APN table */
+/* Radio technologies an APN is for, in the APN table: all. The internet is not for WLAN (bit 17, IWLAN): with Wi-Fi calling the
+ * modem would try to move its PDN there every second, in vain, and wake the phone each time. */
 #define PS_ANY_BEARER    "2147483647"
+#define PS_NOT_WLAN      "2147352575"
 /* The SMS part of the modem answers ERROR for some seconds after READY */
 #define SMS_READY_TRIES    15
 #define SMS_READY_INTERVAL 2 /* seconds */
@@ -1998,8 +2000,9 @@ mm_broadband_modem_mtk_eccci_apn_entry_new (gboolean     ims,
                                           apn, user ? user : "", password ? password : "");
     entry->settings = g_strdup_printf ("+EAPNSET=\"%s\",2,\"type=%s;protocol=%s;roaming_protocol=%s;"
                                        "authtype=%u;carrier_enabled=1;max_conns=0;max_conns_time=0;"
-                                       "wait_time=0;bearer_bitmask=" PS_ANY_BEARER ";inactive_timer=0\"",
-                                       apn, ims ? "ims" : "default", protocol, protocol, authtype);
+                                       "wait_time=0;bearer_bitmask=%s;inactive_timer=0\"",
+                                       apn, ims ? "ims" : "default", protocol, protocol, authtype,
+                                       ims ? PS_ANY_BEARER : PS_NOT_WLAN);
     return entry;
 }
 

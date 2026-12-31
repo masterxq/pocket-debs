@@ -148,6 +148,8 @@ def wlan_there_and_back(b):
     b.internet()
     s, t = begin(b)
     lte = s.now
+    masks = {re.search("type=(\\w+)", c).group(1): int(re.search(r"bearer_bitmask=(\d+)", c).group(1)) for c in b.sent(1, r'AT\+EAPNSET=".*",2,')}
+    b.is_true(masks == {"default": 0x7ffdffff, "ims": 0x7fffffff}, "WLAN only for the APN of IMS: %s" % masks)
     shows(b, "no", "no-network")
     b.is_true(t.wants("no")["imsi"] == imsi(1), "connect: %s" % t.now)
     wlan(b, -60)

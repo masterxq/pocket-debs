@@ -22,8 +22,10 @@
  * The WLAN is taken away once before the first use: a ModemManager that ended
  * without a word can have left it.
  *
- * With WLAN in front the modem tries to move a bearer for IMS on LTE about once a
- * second, in vain. It does no harm, but is for the way to WLAN only.
+ * With WLAN in front the modem tries to move every PDN that its APN table allows
+ * on WLAN about once a second, in vain, and wakes the phone each time. The one of
+ * the internet is not allowed there (PS_NOT_WLAN); the one for IMS on LTE goes as
+ * soon as the registration over WLAN stands.
  *
  * The commands go over the channel of the messages: ATD must not wait for them.
  */
