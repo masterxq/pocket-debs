@@ -1,0 +1,179 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 07:47:53 +0100
+Subject: [PATCH] effect/animationeffect: don't keep closed windows that are
+ not painted
+
+Animations advance in prePaintWindow(), which is only called for windows
+that are painted. A window that is closed while the session is locked is
+not, so its close animation never ends. The animation holds an
+EffectWindowDeletedRef, and the closed window keeps the last buffer that
+the client attached.
+
+A client that shows and hides the same wl_surface commits a new buffer
+each time. After a few on-screen displays on the locked screen all buffers
+of the swapchain of plasmashell were held by closed windows of the
+fadingpopups effect. Mesa waited for a release that never came, and
+plasmashell hung.
+
+Cancel the animations of a window that is closed while it is not visible,
+and those of closed windows when the screen gets locked.
+---
+ .../popup_open_close_animation_test.cpp       | 57 +++++++++++++++++++
+ src/effect/animationeffect.cpp                | 38 +++++++++++++
+ src/effect/animationeffect.h                  |  2 +
+ 3 files changed, 97 insertions(+)
+
+diff --git a/autotests/integration/effects/popup_open_close_animation_test.cpp b/autotests/integration/effects/popup_open_close_animation_test.cpp
+index c343b4796..47568eb7b 100644
+--- a/autotests/integration/effects/popup_open_close_animation_test.cpp
++++ b/autotests/integration/effects/popup_open_close_animation_test.cpp
+@@ -35,6 +35,8 @@ private Q_SLOTS:
+     void cleanup();
+ 
+     void testAnimatePopups();
++    void testClosedPopupOnLockedScreen_data();
++    void testClosedPopupOnLockedScreen();
+     void testAnimateUserActionsPopup();
+     void testAnimateDecorationTooltips();
+ };
+@@ -135,6 +137,61 @@ void PopupOpenCloseAnimationTest::testAnimatePopups()
+     QVERIFY(Test::waitForWindowClosed(mainWindow));
+ }
+ 
++void PopupOpenCloseAnimationTest::testClosedPopupOnLockedScreen_data()
++{
++    QTest::addColumn<bool>("lockFirst");
++
++    QTest::addRow("closed on the locked screen") << true;
++    QTest::addRow("locked during the close animation") << false;
++}
++
++void PopupOpenCloseAnimationTest::testClosedPopupOnLockedScreen()
++{
++    // Windows are not painted on the locked screen, so an animation doesn't advance. This test
++    // verifies that the effect doesn't keep a closed popup, with the last buffer of the client.
++    QFETCH(bool, lockFirst);
++
++    std::unique_ptr<KWayland::Client::Surface> mainWindowSurface(Test::createSurface());
++    std::unique_ptr<Test::XdgToplevel> mainWindowShellSurface(Test::createXdgToplevelSurface(mainWindowSurface.get()));
++    Window *mainWindow = Test::renderAndWaitForShown(mainWindowSurface.get(), QSize(100, 50), Qt::blue);
++    QVERIFY(mainWindow);
++
++    const QString effectName = QStringLiteral("fadingpopups");
++    QVERIFY(effects->loadEffect(effectName));
++    Effect *effect = effects->findEffect(effectName);
++    QVERIFY(effect);
++
++    std::unique_ptr<KWayland::Client::Surface> popupSurface(Test::createSurface());
++    std::unique_ptr<Test::XdgPositioner> positioner(Test::createXdgPositioner());
++    positioner->set_size(20, 20);
++    positioner->set_anchor_rect(0, 0, 10, 10);
++    positioner->set_gravity(Test::XdgPositioner::gravity_bottom_right);
++    positioner->set_anchor(Test::XdgPositioner::anchor_bottom_left);
++    std::unique_ptr<Test::XdgPopup> popupShellSurface(Test::createXdgPopupSurface(popupSurface.get(), mainWindowShellSurface->xdgSurface(), positioner.get()));
++    Window *popup = Test::renderAndWaitForShown(popupSurface.get(), QSize(20, 20), Qt::red);
++    QVERIFY(popup);
++    QTRY_VERIFY(!effect->isActive());
++
++    QSignalSpy closedSpy(popup, &Window::closed);
++    QSignalSpy destroyedSpy(popup, &QObject::destroyed);
++
++    if (lockFirst) {
++        QVERIFY(Test::lockScreen());
++    }
++    popupShellSurface.reset();
++    popupSurface.reset();
++    QVERIFY(closedSpy.count() || closedSpy.wait());
++    if (!lockFirst) {
++        QVERIFY(effect->isActive());
++        QVERIFY(Test::lockScreen());
++    }
++
++    QVERIFY(!effect->isActive());
++    QTRY_COMPARE(destroyedSpy.count(), 1);
++
++    QVERIFY(Test::unlockScreen());
++}
++
+ void PopupOpenCloseAnimationTest::testAnimateUserActionsPopup()
+ {
+     // This test verifies that popup open/close animation effects try
+diff --git a/src/effect/animationeffect.cpp b/src/effect/animationeffect.cpp
+index d2638d9c7..1ae3a35f0 100644
+--- a/src/effect/animationeffect.cpp
++++ b/src/effect/animationeffect.cpp
+@@ -81,6 +81,7 @@ void AnimationEffect::init()
+      * and has pot. started an animation so we have the window in our hash :) */
+     connect(effects, &EffectsHandler::windowClosed, this, &AnimationEffect::_windowClosed);
+     connect(effects, &EffectsHandler::windowDeleted, this, &AnimationEffect::_windowDeleted);
++    connect(effects, &EffectsHandler::screenLockingChanged, this, &AnimationEffect::_screenLockingChanged);
+ }
+ 
+ bool AnimationEffect::isActive() const
+@@ -951,6 +952,12 @@ void AnimationEffect::_windowClosed(EffectWindow *w)
+         return;
+     }
+     auto &[animations, rect] = it->second;
++    // Animations advance only while the window is painted, which a window that is not visible (e.g. on
++    // a locked screen) is not. They would keep the closed window and its last buffer forever.
++    if (!w->windowItem()->isVisible()) {
++        cancelAll(w);
++        return;
++    }
+     for (auto &animation : animations) {
+         if (animation.keepAlive) {
+             animation.deletedRef = EffectWindowDeletedRef(w);
+@@ -958,6 +965,37 @@ void AnimationEffect::_windowClosed(EffectWindow *w)
+     }
+ }
+ 
++void AnimationEffect::_screenLockingChanged(bool locked)
++{
++    if (!locked) {
++        return;
++    }
++    // No closed window is painted on the locked screen, see _windowClosed().
++    std::vector<EffectWindow *> closed;
++    for (const auto &[window, pair] : d->m_animations) {
++        if (window->isDeleted()) {
++            closed.push_back(window);
++        }
++    }
++    for (EffectWindow *window : closed) {
++        cancelAll(window);
++    }
++}
++
++void AnimationEffect::cancelAll(EffectWindow *w)
++{
++    const EffectWindowDeletedRef ref(w); // delete the window once we're done updating m_animations
++    std::vector<quint64> ids;
++    if (const auto it = d->m_animations.find(w); it != d->m_animations.end()) {
++        for (const auto &animation : it->second.first) {
++            ids.push_back(animation.id);
++        }
++    }
++    for (const quint64 id : ids) {
++        cancel(id);
++    }
++}
++
+ void AnimationEffect::_windowDeleted(EffectWindow *w)
+ {
+     d->m_animations.erase(w);
+diff --git a/src/effect/animationeffect.h b/src/effect/animationeffect.h
+index 448ccd695..303cda8d7 100644
+--- a/src/effect/animationeffect.h
++++ b/src/effect/animationeffect.h
+@@ -520,6 +520,8 @@ private Q_SLOTS:
+     void triggerRepaint();
+     void _windowClosed(KWin::EffectWindow *w);
+     void _windowDeleted(KWin::EffectWindow *w);
++    void _screenLockingChanged(bool locked);
++    void cancelAll(KWin::EffectWindow *w);
+     void _windowExpandedGeometryChanged(KWin::EffectWindow *w);
+ 
+ private:
+-- 
+2.53.0
+
