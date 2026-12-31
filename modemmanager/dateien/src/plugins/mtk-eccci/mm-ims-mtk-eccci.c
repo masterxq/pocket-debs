@@ -36,6 +36,11 @@
  * up to RETRY_MAX; the timer does not wake the phone. If the service goes
  * away the bearer stays, and it gets the same session when it is back.
  *
+ * The modem carries the sound of a call by itself when it knows the bearer for
+ * it. The network adds a dedicated one to the PDN during a call: its identity
+ * goes to the service at once, and also when it is gone ("Bearer for the
+ * sound"). Between calls the modem is not asked anything.
+ *
  * Voice is "yes" only when the service says that it can make calls, which
  * needs a way for their sound. Until then calls are circuit switched and the
  * service refuses the ones that come over IMS. The calls themselves are in
@@ -52,6 +57,7 @@
 #include <libmm-glib.h>
 
 #include "mm-base-bearer.h"
+#include "mm-base-modem-at.h"
 #include "mm-broadband-bearer-mtk-eccci.h"
 #include "mm-base-call.h"
 #include "mm-base-sim.h"
@@ -66,6 +72,7 @@
 #include "mm-ims-mtk-eccci.h"
 #include "mm-ims-netdev-mtk-eccci.h"
 #include "mm-log-object.h"
+#include "mm-modem-helpers.h"
 
 #define IMS_APN          "ims"
 #define ADDRESS_TIMEOUT  30   /* seconds */
@@ -118,6 +125,10 @@ typedef struct {
     gchar                    *pcscf;
     GList                    *stop_tasks;
 
+    guint                     voice_cid;   /* the dedicated bearer of the PDN, 0: none */
+    guint                     voice_ebi;   /* 0: none, or not known yet */
+    gboolean                  voice_asked;
+
     guint                     evaluate_id;
     guint                     retry_id;
     guint                     retry_delay;
@@ -154,6 +165,7 @@ peek_ims (gpointer modem)
 
 static void evaluate      (Ims *ims);
 static void evaluate_soon (Ims *ims);
+static void watch_dedicated (Ims *ims, gboolean on);
 
 /*****************************************************************************/
 /* Status for the clients */
@@ -418,6 +430,7 @@ static void
 release (Ims *ims)
 {
     ims->attempt++;
+    watch_dedicated (ims, FALSE);
     mm_ims_channel_mtk_eccci_end_generation (ims->channel);
     calls_lost (ims);
     clear_netdev (ims);
@@ -515,6 +528,25 @@ emergency_numbers (MMBaseSim *sim)
     return g_string_free (list, !n);
 }
 
+/* The id of the PDN, -1: none */
+static gint
+pdn_of (Ims   *ims,
+        guint *ebi)
+{
+    *ebi = 0;
+    return ims->bearer ? mm_broadband_bearer_mtk_eccci_get_pdn (MM_BROADBAND_BEARER_MTK_ECCCI (ims->bearer), ebi) : -1;
+}
+
+static void
+send_net (Ims     *ims,
+          guint64  id)
+{
+    guint ebi;
+
+    pdn_of (ims, &ebi);
+    mm_ims_channel_mtk_eccci_send_net (ims->channel, id, ims->service, ebi, ims->voice_ebi);
+}
+
 /* FALSE: the identity of the card is not known */
 static gboolean
 send_session (Ims *ims)
@@ -546,7 +578,10 @@ send_session (Ims *ims)
     session.dev = ims->dev;
     session.address = ims->address;
     session.pcscf = ims->pcscf;
+    pdn_of (ims, &session.ebi);
     mm_ims_channel_mtk_eccci_send_session (ims->channel, &session, ims->service);
+    if (ims->voice_ebi)
+        send_net (ims, 0);
     return TRUE;
 }
 
@@ -555,6 +590,7 @@ begin_session (Ims *ims)
 {
     set_state (ims, STATE_RUNNING);
     ims->attempt++;
+    watch_dedicated (ims, TRUE);
     mm_ims_channel_mtk_eccci_begin_generation (ims->channel);
     calls_lost (ims);
     if (!send_session (ims)) {
@@ -564,6 +600,174 @@ begin_session (Ims *ims)
     }
     mm_obj_info (ims->modem, "IMS: the service can register on %s", ims->dev);
     publish_state (ims, MM_IMS_PENDING, MM_IMS_REASON_NONE);
+}
+
+/*****************************************************************************/
+/* Bearer for the sound
+ *
+ * The network activates a dedicated bearer in the PDN for IMS for a call:
+ *   +CGEV: NW ACT <p_cid>,<cid>,<event type>
+ * and AT+CGSCONTRDP=<cid> has its identity. The modem can answer ATA only once
+ * the service has set up the sound, so this must not wait on the command
+ * channel: it goes over the channel of the messages.
+ *
+ * These messages are off while the phone sleeps and for some seconds after:
+ * a call that has its sound and no bearer yet looks for one
+ * (calls_needs_sound()). */
+
+#define DEDICATED_REGEX "\\r\\n\\+CGEV:\\s*(?:NW|ME) (ACT|DEACT)\\s+(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*\\d+[^\\r\\n]*\\r\\n"
+
+typedef struct {
+    GObject *modem;
+    guint    attempt;
+    guint    cid;   /* 0: whichever there is */
+    gboolean again; /* asked with AT+CGCONTRDP */
+} DedicatedContext;
+
+static void
+voice_bearer (Ims   *ims,
+              guint  cid,
+              guint  ebi)
+{
+    gboolean changed = ims->voice_ebi != ebi;
+
+    ims->voice_cid = cid;
+    ims->voice_ebi = ebi;
+    if (!changed)
+        return;
+    mm_obj_info (ims->modem, "IMS: %s", ebi ? "the network has a bearer for the sound" : "the bearer for the sound is gone");
+    send_net (ims, 0);
+}
+
+static void dedicated_ready (MMBaseModem *modem, GAsyncResult *res, DedicatedContext *ctx);
+
+static void
+dedicated_command (DedicatedContext *ctx,
+                   const gchar      *cmd)
+{
+    MMBaseModem    *modem = MM_BASE_MODEM (ctx->modem);
+    MMPortSerialAt *port = mm_base_modem_peek_port_secondary (modem);
+
+    if (!port)
+        port = mm_base_modem_peek_port_primary (modem);
+    if (port) {
+        mm_base_modem_at_command_full (modem, MM_IFACE_PORT_AT (port), cmd, 5, FALSE, FALSE, NULL,
+                                       (GAsyncReadyCallback) dedicated_ready, ctx);
+        return;
+    }
+    g_object_unref (ctx->modem);
+    g_free (ctx);
+}
+
+static void
+dedicated_ready (MMBaseModem      *modem,
+                 GAsyncResult     *res,
+                 DedicatedContext *ctx)
+{
+    g_autoptr(GError)  error = NULL;
+    Ims               *ims = peek_ims (modem);
+    const gchar       *response = mm_base_modem_at_command_full_finish (modem, res, &error);
+    guint              cid = ctx->cid;
+    guint              ebi = 0;
+    guint              pdn_ebi;
+    gint               aid;
+
+    if (ims && !cid)
+        ims->voice_asked = FALSE;
+    if (ims && ims->state == STATE_RUNNING && ims->attempt == ctx->attempt && !ims->voice_ebi && ims->voice_cid == cid) {
+        aid = pdn_of (ims, &pdn_ebi);
+        if (response && ctx->again) {
+            g_autoptr(MMMtkEccciPdnDetails) details = mm_mtk_eccci_pdn_details_new (response, cid);
+
+            ebi = details->ebi;
+        } else if (response && aid >= 0)
+            mm_mtk_eccci_parse_dedicated_bearer (response, (guint) aid, &cid, &ebi);
+        if (ebi)
+            voice_bearer (ims, cid, ebi);
+        else if (cid && !ctx->again) {
+            g_autofree gchar *cmd = g_strdup_printf ("+CGCONTRDP=%u", cid);
+
+            ctx->again = TRUE;
+            dedicated_command (ctx, cmd);
+            return;
+        } else if (cid)
+            mm_obj_warn (modem, "IMS: the modem does not tell the identity of the bearer for the sound");
+    }
+    g_object_unref (ctx->modem);
+    g_free (ctx);
+}
+
+/* cid 0: look whether there is one */
+static void
+ask_dedicated (Ims   *ims,
+               guint  cid)
+{
+    DedicatedContext *ctx;
+    g_autofree gchar *cmd = cid ? g_strdup_printf ("+CGSCONTRDP=%u", cid) : g_strdup ("+CGSCONTRDP");
+
+    if (!cid) {
+        if (ims->voice_asked || ims->voice_cid)
+            return;
+        ims->voice_asked = TRUE;
+    }
+    ctx = g_new0 (DedicatedContext, 1);
+    ctx->modem = g_object_ref (G_OBJECT (ims->modem));
+    ctx->attempt = ims->attempt;
+    ctx->cid = cid;
+    dedicated_command (ctx, cmd);
+}
+
+static void
+dedicated_received (MMPortSerialAt *port,
+                    GMatchInfo     *match_info,
+                    GObject        *modem)
+{
+    g_autofree gchar *what = g_match_info_fetch (match_info, 1);
+    Ims              *ims = peek_ims (modem);
+    guint             p_cid = 0;
+    guint             cid = 0;
+    guint             ebi;
+
+    if (!mm_get_uint_from_match_info (match_info, 2, &p_cid) || !mm_get_uint_from_match_info (match_info, 3, &cid) || !cid)
+        return;
+    /* all that ModemManager does with it */
+    mm_obj_msg (modem, "secondary context %u of %u: %s", cid, p_cid, what);
+    if (!ims || ims->state != STATE_RUNNING || pdn_of (ims, &ebi) != (gint) p_cid)
+        return;
+    if (g_str_equal (what, "DEACT")) {
+        if (cid == ims->voice_cid)
+            voice_bearer (ims, 0, 0);
+        return;
+    }
+    if (cid == ims->voice_cid)
+        return;
+    voice_bearer (ims, cid, 0);
+    ask_dedicated (ims, cid);
+}
+
+/* While the service runs these messages come here instead of to the handler of ModemManager */
+static void
+watch_dedicated (Ims      *ims,
+                 gboolean  on)
+{
+    g_autoptr(GRegex)  regex = g_regex_new (DEDICATED_REGEX, G_REGEX_RAW, 0, NULL);
+    MMPortSerialAt    *ports[2];
+    guint              i;
+
+    ims->voice_cid = 0;
+    ims->voice_ebi = 0;
+    ims->voice_asked = FALSE;
+    ports[0] = mm_base_modem_peek_port_primary (MM_BASE_MODEM (ims->modem));
+    ports[1] = mm_base_modem_peek_port_secondary (MM_BASE_MODEM (ims->modem));
+    for (i = 0; i < G_N_ELEMENTS (ports); i++) {
+        if (!ports[i])
+            continue;
+        if (on)
+            mm_port_serial_at_add_unsolicited_msg_handler (ports[i], regex,
+                                                           (MMPortSerialAtUnsolicitedMsgFn) dedicated_received,
+                                                           ims->modem, NULL);
+        mm_port_serial_at_enable_unsolicited_msg_handler (ports[i], regex, on);
+    }
 }
 
 /*****************************************************************************/
@@ -916,7 +1120,7 @@ network_changed (GObject *modem)
         ims->service = service;
         /* not for another cell: that would wake the phone all the time while it moves */
         if (ims->state == STATE_RUNNING)
-            mm_ims_channel_mtk_eccci_send_net (ims->channel, 0, service);
+            send_net (ims, 0);
     }
     if (ims->enabled)
         evaluate_soon (ims);
@@ -968,7 +1172,7 @@ channel_net (guint64  id,
 {
     Ims *ims = user_data;
 
-    mm_ims_channel_mtk_eccci_send_net (ims->channel, id, ims->service);
+    send_net (ims, id);
 }
 
 static void
@@ -1046,10 +1250,20 @@ calls_others_busy (gpointer user_data)
     return others_have_calls (user_data);
 }
 
+static void
+calls_needs_sound (gpointer user_data)
+{
+    Ims *ims = user_data;
+
+    if (ims->state == STATE_RUNNING && !ims->voice_ebi)
+        ask_dedicated (ims, 0);
+}
+
 static const MMImsCallsMtkEccciEvents calls_events = {
     .can_dial    = calls_can_dial,
     .wanted      = calls_wanted,
     .others_busy = calls_others_busy,
+    .needs_sound = calls_needs_sound,
 };
 
 static void
@@ -1402,6 +1616,7 @@ mm_ims_mtk_eccci_dispose (MMBroadbandModemMtkEccci *modem)
     all = g_list_remove (all, ims);
     g_signal_handlers_disconnect_by_data (modem, ims);
     if (ims->channel) {
+        watch_dedicated (ims, FALSE);
         /* set_valid() has ended it before; for the case that nobody called that */
         mm_ims_channel_mtk_eccci_send_stop (ims->channel, "modem-reset", FALSE, 0);
         /* no events from here on */

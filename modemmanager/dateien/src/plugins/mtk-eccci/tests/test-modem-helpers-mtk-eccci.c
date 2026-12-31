@@ -281,6 +281,58 @@ test_cgla (void)
     g_assert (!mm_mtk_eccci_is_hex ("09afAg", 6));
 }
 
+static void
+test_bearer_identity (void)
+{
+    static const struct {
+        const gchar *response;
+        guint        ebi;
+    } pdn[] = {
+        { "+CGCONTRDP: 1,5,\"ims\"", 5 },
+        { "+CGCONTRDP: 1,15,\"ims\"", 15 },
+        /* the first line that has one; not that of another PDN */
+        { "+CGCONTRDP: 2,7,\"ims\"\r\n+CGCONTRDP: 1,,\"ims\"\r\n+CGCONTRDP: 1,6,\"ims\"", 6 },
+        { "+CGCONTRDP: 1,4,\"ims\"", 0 },
+        { "+CGCONTRDP: 1,16,\"ims\"", 0 },
+        { "+CGCONTRDP: 1,0,\"ims\"", 0 },
+        { "+CGCONTRDP: 1,\"\",\"ims\"", 0 },
+        { "+CGCONTRDP: 1", 0 },
+        { "", 0 },
+    };
+    static const struct {
+        const gchar *response;
+        guint        cid; /* asked for */
+        guint        found;
+        guint        ebi;
+    } dedicated[] = {
+        { "+CGSCONTRDP: 11,1,7,0", 11, 11, 7 },
+        { "+CGSCONTRDP: 11,1,7", 0, 11, 7 },
+        { "\r\n+CGSCONTRDP: 10,2,6,0\r\n+CGSCONTRDP: 11,1,7,0\r\n+CGSCONTRDP: 12,1,8,0\r\n", 0, 11, 7 },
+        { "+CGSCONTRDP: 11,1,7,0\r\n+CGSCONTRDP: 12,1,8,0", 12, 12, 8 },
+        { "+CGSCONTRDP: 11,2,7,0", 0, 0, 0 },
+        { "+CGSCONTRDP: 11,1,7,0", 12, 0, 0 },
+        { "+CGSCONTRDP: 11,1,4,0\r\n+CGSCONTRDP: 12,1,16,0", 0, 0, 0 },
+        { "+CGSCONTRDP: 11,1", 0, 0, 0 },
+        { "+CGCONTRDP: 11,1,7,0", 0, 0, 0 },
+        { "", 0, 0, 0 },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (pdn); i++) {
+        g_autoptr(MMMtkEccciPdnDetails) d = mm_mtk_eccci_pdn_details_new (pdn[i].response, 1);
+
+        g_assert_cmpuint (d->ebi, ==, pdn[i].ebi);
+    }
+    for (i = 0; i < G_N_ELEMENTS (dedicated); i++) {
+        guint cid = dedicated[i].cid;
+        guint ebi = 0;
+
+        g_assert_cmpint (mm_mtk_eccci_parse_dedicated_bearer (dedicated[i].response, 1, &cid, &ebi), ==, !!dedicated[i].ebi);
+        g_assert_cmpuint (cid, ==, dedicated[i].ebi ? dedicated[i].found : dedicated[i].cid);
+        g_assert_cmpuint (ebi, ==, dedicated[i].ebi);
+    }
+}
+
 int main (int argc, char **argv)
 {
     setlocale (LC_ALL, "");
@@ -288,6 +340,7 @@ int main (int argc, char **argv)
 
     g_test_add_func ("/MM/mtk-eccci/address", test_address);
     g_test_add_func ("/MM/mtk-eccci/cgcontrdp", test_details);
+    g_test_add_func ("/MM/mtk-eccci/bearer-identity", test_bearer_identity);
     g_test_add_func ("/MM/mtk-eccci/apn", test_apn);
     g_test_add_func ("/MM/mtk-eccci/same-pdn", test_same_pdn);
     g_test_add_func ("/MM/mtk-eccci/eif", test_eif);

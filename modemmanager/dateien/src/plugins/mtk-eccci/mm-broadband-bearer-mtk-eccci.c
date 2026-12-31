@@ -144,6 +144,7 @@
 
 struct _MMBroadbandBearerMtkEccciPrivate {
     gint aid;    /* active PDN, -1: none */
+    guint ebi;   /* EPS bearer identity of that PDN, 0: not reported */
     gint eif_id; /* interface id from +EIF of that PDN, -1: none */
     gint released_eif_id; /* interface of the last PDN this bearer deactivated, -1: none */
 
@@ -391,6 +392,7 @@ typedef struct {
     GPtrArray                *pcscf4;
     GPtrArray                *pcscf6;
     gint                      signalling;
+    guint                     ebi; /* EPS bearer identity, 0: not reported */
 } ConnectContext;
 
 static void
@@ -517,6 +519,14 @@ MMImsNetdevMtkEccci *
 mm_broadband_bearer_mtk_eccci_peek_ims_netdev (MMBroadbandBearerMtkEccci *self)
 {
     return self->priv->netdev;
+}
+
+gint
+mm_broadband_bearer_mtk_eccci_get_pdn (MMBroadbandBearerMtkEccci *self,
+                                       guint                     *ebi)
+{
+    *ebi = self->priv->aid >= 0 ? self->priv->ebi : 0;
+    return self->priv->aid;
 }
 
 static void
@@ -797,6 +807,7 @@ connect_finish_success (GTask *task)
                  mtu);
 
     self->priv->aid = ctx->aid;
+    self->priv->ebi = ctx->ebi;
     self->priv->eif_id = ctx->trans_id;
     self->priv->pending_eif_id = -1;
     self->priv->down_verified = FALSE;
@@ -846,6 +857,8 @@ take_details (MMBroadbandBearerMtkEccci *self,
     add_addresses (ctx->pcscf6, details->pcscf6);
     if (details->signalling >= 0)
         ctx->signalling = details->signalling;
+    if (details->ebi)
+        ctx->ebi = details->ebi;
 }
 
 static void

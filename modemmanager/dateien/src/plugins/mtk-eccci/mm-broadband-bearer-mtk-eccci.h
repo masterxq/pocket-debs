@@ -58,4 +58,8 @@ gboolean      mm_broadband_bearer_mtk_eccci_eif_ifdown (MMBroadbandBearerMtkEccc
 /* The net device of a bearer for IMS from before it is connected until its PDN is gone, else NULL */
 MMImsNetdevMtkEccci *mm_broadband_bearer_mtk_eccci_peek_ims_netdev (MMBroadbandBearerMtkEccci *self);
 
+/* The active PDN: its id, -1: none, and its EPS bearer identity, 0: not reported */
+gint                 mm_broadband_bearer_mtk_eccci_get_pdn         (MMBroadbandBearerMtkEccci *self,
+                                                                    guint                     *ebi);
+
 #endif /* MM_BROADBAND_BEARER_MTK_ECCCI_H */

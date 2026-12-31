@@ -255,6 +255,44 @@ add_server (GPtrArray   *v4_list,
         g_ptr_array_add (v6_list, g_steal_pointer (&v6));
 }
 
+/* 3GPP TS 24.301 9.3.2: 5 to 15 */
+static gboolean
+parse_ebi (const gchar *field,
+           guint       *ebi)
+{
+    guint value;
+
+    if (!mm_get_uint_from_str (field, &value) || value < 5 || value > 15)
+        return FALSE;
+    *ebi = value;
+    return TRUE;
+}
+
+gboolean
+mm_mtk_eccci_parse_dedicated_bearer (const gchar *response,
+                                     guint        p_cid,
+                                     guint       *cid,
+                                     guint       *ebi)
+{
+    g_auto(GStrv) lines = g_strsplit_set (response, "\r\n", -1);
+    guint         i;
+
+    for (i = 0; lines[i]; i++) {
+        g_auto(GStrv) fields = NULL;
+        guint         id, parent;
+
+        if (!g_str_has_prefix (lines[i], "+CGSCONTRDP:"))
+            continue;
+        fields = mm_mtk_eccci_split_fields (lines[i], "+CGSCONTRDP:");
+        if (g_strv_length (fields) < 3 || !mm_get_uint_from_str (fields[0], &id) || (*cid && id != *cid) ||
+            !mm_get_uint_from_str (fields[1], &parent) || parent != p_cid || !parse_ebi (fields[2], ebi))
+            continue;
+        *cid = id;
+        return TRUE;
+    }
+    return FALSE;
+}
+
 MMMtkEccciPdnDetails *
 mm_mtk_eccci_pdn_details_new (const gchar *response,
                               guint        cid)
@@ -290,6 +328,8 @@ mm_mtk_eccci_pdn_details_new (const gchar *response,
         if (!n || !mm_get_uint_from_str (fields[0], &id) || id != cid)
             continue;
         details->lines++;
+        if (n > 1 && !details->ebi)
+            parse_ebi (fields[1], &details->ebi);
 
         if (n > 2 && fields[2][0]) {
             if (!details->apn)

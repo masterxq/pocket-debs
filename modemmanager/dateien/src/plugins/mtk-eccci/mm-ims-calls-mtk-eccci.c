@@ -18,7 +18,8 @@
  *              its first word; without one in FIRST_WORD_LIMIT, or when the
  *              service goes, the same object is dialed with ATD
  *   LEG        the modem takes part ("leg"): ATD was given to it, the network
- *              still sees one call only
+ *              still sees one call only. Without another word in LEG_LIMIT the
+ *              call is the modem's
  *   DIALED     the INVITE goes out. No second attempt from here on, unless
  *              the service says that the network has no such call ("retry=cs")
  *
@@ -36,8 +37,24 @@
  *
  * A call the modem knows nothing of (no "leg") has an index above those of
  * the modem, and is added to the list of the modem (+CLCC), which would end it
- * otherwise. The state of a call with a leg comes from the service, its
- * commands go to the modem as for any other call.
+ * otherwise.
+ *
+ * A call with a leg has its sound and its context in the modem, which gives it
+ * an id as to a circuit switched one. Its states come from the service, but
+ * +ECPI 133 ends it, too: whichever is first. The commands go to the modem,
+ * which asks the service (ATA, AT+CHLD=1<id>, AT+VTS), only holding does not:
+ * AT+CHLD=2 is refused for it. "moved", or when the service goes: the modem
+ * has it alone, an ordinary call with the same id.
+ *
+ *   Out  "dial", "leg", ATD with exactly that number, +ECPI 130 with the id,
+ *        "dialing". When the network has no such call the modem dials circuit
+ *        switched by itself: "moved", and no second ATD
+ *   In   +EAIC, approved at once as for every call, for the service waits for
+ *        it. Then "incoming" and +ECPI 0, in either order: announced(),
+ *        incoming(), mm_ims_calls_mtk_eccci_reported()
+ *
+ * There is one such call at a time, on both SIM cards together, and no other
+ * one beside it.
  *
  * Two calls: both go over IMS or both circuit switched, on one SIM card. The
  * modem knows of no call over IMS and would answer, or dial, beside it. So
@@ -46,7 +63,9 @@
  * over IMS it fails. "switch" has the order: one is held or ended, then the
  * other one gets the sound, and never do two of them have it.
  *
- * Emergency calls are never made over IMS, and end every call that is.
+ * Emergency calls are never made over IMS, and end every call that is. ATD
+ * waits for none of that: the service is told to end a call with a leg, for
+ * the reply to AT+CHLD would keep the command channel.
  */
 
 #include <config.h>
@@ -76,6 +95,14 @@
 #define DTMF_MAX         32
 #define LEFTOVER_LIMIT   3  /* until the modem has ended its part of a call that is over */
 #define FIRST_INDEX      128
+/* with a leg */
+#define LEG_LIMIT        10  /* the service itself waits 3 s for the modem */
+#define LEG_ANSWER_LIMIT 10  /* until "active" after ATA */
+#define LEG_REPLY_LIMIT  60  /* a late reply must not be taken for the one to the next command */
+#define ANNOUNCED_LIMIT  10  /* until "incoming" after +EAIC, the service waits 3.5 s for the answer */
+/* an emergency call */
+#define EMERGENCY_REPLY  300 /* ms for the reply to a command for the call that it ends */
+#define EMERGENCY_AGAIN  500 /* ms until ATD once more, when the modem still had that call */
 #define ECPI_SETUP         0
 #define ECPI_ID_ASSIGNED   130
 #define ECPI_DISCONNECTED  133
@@ -91,6 +118,15 @@ typedef enum {
     CLOSING
 } Stage;
 
+/* ATA or a hangup for a call with a leg, on its way. It outlives the entry. */
+typedef struct {
+    MMBroadbandModemMtkEccci *modem;
+    MMBaseCall               *call;
+    GCancellable             *cancellable;
+    GList                    *tasks; /* who waits for it */
+    gboolean                  chup;  /* AT+CHUP, after which there is nothing else to try */
+} Command;
+
 typedef struct {
     MMImsCallsMtkEccci *owner;
     gchar               name[MM_IMS_CHANNEL_MTK_ECCCI_NAME_LEN + 1];
@@ -99,6 +135,9 @@ typedef struct {
     gulong              state_id;
     Stage               stage;
     gboolean            leg;
+    guint               id;     /* leg, incoming: as the modem has announced it, 0: not known */
+    Command            *answer; /* leg */
+    Command            *hangup; /* leg */
     gboolean            incoming;
     gboolean            held;   /* ACTIVE, without the sound */
     GTask              *start;
@@ -142,6 +181,16 @@ struct _MMImsCallsMtkEccci {
 
     gint64                           refused_until; /* g_get_monotonic_time() */
     gchar                           *refused;
+
+    /* the last +EAIC nobody has claimed */
+    guint                            announced_id;
+    gchar                           *announced;
+    gint64                           announced_until;
+
+    /* commands for calls with a leg */
+    GCancellable                    *commands;
+    guint                            n_commands;
+    guint                            cancel_id;
 };
 
 static GList *all; /* one for each SIM card */
@@ -308,7 +357,19 @@ modem_has_call (MMImsCallsMtkEccci *self,
     return !!ctx[2];
 }
 
-/* Another call that only the service has */
+/* The one call with a leg */
+static Entry *
+find_with_leg (MMImsCallsMtkEccci *self)
+{
+    GList *l;
+
+    for (l = self->entries; l; l = g_list_next (l))
+        if (((Entry *) l->data)->leg)
+            return l->data;
+    return NULL;
+}
+
+/* Another call over IMS */
 static gboolean
 beside (MMImsCallsMtkEccci *self,
         Entry              *entry)
@@ -318,7 +379,7 @@ beside (MMImsCallsMtkEccci *self,
     for (l = self->entries; l; l = g_list_next (l)) {
         Entry *other = l->data;
 
-        if (other != entry && other->call && !other->leg && other->stage != ORPHANED)
+        if (other != entry && (other->call || other->leg) && other->stage != ORPHANED)
             return TRUE;
     }
     return FALSE;
@@ -380,10 +441,23 @@ mm_ims_calls_mtk_eccci_only_ims (MMBroadbandModemMtkEccci *modem,
     return FALSE;
 }
 
+gboolean
+mm_ims_calls_mtk_eccci_follows_service (MMBroadbandModemMtkEccci *modem,
+                                        MMBaseCall               *call)
+{
+    MMImsCallsMtkEccci *self = peek (modem);
+    Entry              *entry = self ? find_call (self, call) : NULL;
+
+    /* LEG: the reply to ATD can still come */
+    return entry && !(entry->leg && entry->stage == LEG);
+}
+
 /*****************************************************************************/
 /* Entries */
 
 static void call_state_changed (Entry *entry);
+static void hand_over          (Entry *entry, guint id);
+static void answer_leg         (Entry *entry, GTask *task);
 
 static void
 set_timer (Entry       *entry,
@@ -538,16 +612,109 @@ entry_over (Entry             *entry,
     g_autoptr(GTask)       start = g_steal_pointer (&entry->start);
     GList                 *accepts = g_steal_pointer (&entry->accepts);
     GList                 *hangups = g_steal_pointer (&entry->hangups);
+    GList                 *answers = entry->answer ? g_steal_pointer (&entry->answer->tasks) : NULL;
     MMImsCallsMtkEccci    *self = entry->owner;
 
+    if (entry->hangup)
+        hangups = g_list_concat (hangups, g_steal_pointer (&entry->hangup->tasks));
     entry_free (entry);
     if (call)
         mm_base_call_change_state (call, MM_CALL_STATE_TERMINATED, reason);
     if (start)
         g_task_return_error (start, g_error_copy (error));
     return_tasks (&accepts, error);
+    return_tasks (&answers, error);
     return_tasks (&hangups, NULL);
     ring_alone (self);
+}
+
+/*****************************************************************************/
+/* Commands to the modem for a call with a leg */
+
+static void
+leg_command_ready (MMBaseModem  *modem,
+                   GAsyncResult *res,
+                   GTask        *task)
+{
+    MMImsCallsMtkEccci *self = peek (MM_BROADBAND_MODEM_MTK_ECCCI (modem));
+    const gchar        *response;
+    GError             *error = NULL;
+
+    response = mm_base_modem_at_command_full_finish (modem, res, &error);
+    if (self && self->n_commands)
+        self->n_commands--;
+    if (response && *response)
+        error = g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "unhandled response '%s'", response);
+    if (error)
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+/* The callback gets a task with a boolean */
+static void
+leg_command (MMImsCallsMtkEccci  *self,
+             const gchar         *cmd,
+             GAsyncReadyCallback  callback,
+             gpointer             user_data)
+{
+    MMPortSerialAt *port = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self->modem));
+    GTask          *task = g_task_new (self->modem, NULL, callback, user_data);
+
+    if (!port) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_ABORTED, "the modem has gone");
+        g_object_unref (task);
+        return;
+    }
+    self->n_commands++;
+    mm_base_modem_at_command_full (MM_BASE_MODEM (self->modem), MM_IFACE_PORT_AT (port), cmd, LEG_REPLY_LIMIT, FALSE, FALSE,
+                                   self->commands, (GAsyncReadyCallback) leg_command_ready, task);
+}
+
+static Command *
+command_new (Entry *entry,
+             GTask *task)
+{
+    Command *command = g_new0 (Command, 1);
+
+    command->modem = g_object_ref (entry->owner->modem);
+    command->call = g_object_ref (entry->call);
+    command->cancellable = g_object_ref (entry->owner->commands);
+    command->tasks = task ? g_list_append (NULL, task) : NULL;
+    return command;
+}
+
+/* Takes the error */
+static void
+command_over (Command *command,
+              GError  *error)
+{
+    return_tasks (&command->tasks, error);
+    g_clear_error (&error);
+    g_object_unref (command->cancellable);
+    g_object_unref (command->call);
+    g_object_unref (command->modem);
+    g_free (command);
+}
+
+static Entry *
+command_entry (Command *command)
+{
+    MMImsCallsMtkEccci *self = peek (command->modem);
+
+    return self ? find_call (self, command->call) : NULL;
+}
+
+static gboolean
+commands_cancel_cb (MMImsCallsMtkEccci *self)
+{
+    g_autoptr(GCancellable) commands = g_steal_pointer (&self->commands);
+
+    self->cancel_id = 0;
+    self->commands = g_cancellable_new ();
+    g_cancellable_cancel (commands);
+    return G_SOURCE_REMOVE;
 }
 
 /*****************************************************************************/
@@ -580,7 +747,7 @@ leftover_end_cb (Leftover *leftover)
     g_autofree gchar *cmd = g_strdup_printf ("+CHLD=1%u", leftover->id);
 
     mm_obj_warn (leftover->owner->modem, "the modem still has call %u, which is over: ending it", leftover->id);
-    mm_base_modem_at_command (MM_BASE_MODEM (leftover->owner->modem), cmd, 60, FALSE, NULL, NULL);
+    leg_command (leftover->owner, cmd, NULL, NULL);
     leftover->timer = 0;
     leftover_free (leftover);
     return G_SOURCE_REMOVE;
@@ -592,7 +759,7 @@ leftover_new (MMImsCallsMtkEccci *self,
 {
     Leftover *leftover;
 
-    if (!id || find_leftover (self, id))
+    if (!id || id >= FIRST_INDEX || find_leftover (self, id))
         return;
     leftover = g_new0 (Leftover, 1);
     leftover->owner = self;
@@ -608,7 +775,9 @@ typedef struct {
     MMBaseCall   *call;
     GCancellable *cancellable;
     gulong        state_id;
-    GTask        *start; /* NULL: the client has its answer already */
+    GTask        *start;  /* NULL: the client has its answer already */
+    gchar        *number; /* NULL: as the client gave it */
+    gboolean      again;
 } Atd;
 
 static MMBaseCallClass *
@@ -625,6 +794,23 @@ atd_state_changed (Atd *atd)
         g_cancellable_cancel (atd->cancellable);
 }
 
+static void atd (Atd *atd);
+
+static GList *redials; /* calls between two ATD */
+
+static gboolean
+atd_again_cb (Atd *ctx)
+{
+    g_autoptr(MMBaseModem) modem = NULL;
+
+    redials = g_list_remove (redials, ctx->call);
+    g_object_get (ctx->call, MM_BASE_CALL_MODEM, &modem, NULL);
+    if (modem)
+        mm_broadband_modem_mtk_eccci_calls_changed (MM_BROADBAND_MODEM_MTK_ECCCI (modem), FALSE);
+    atd (ctx);
+    return G_SOURCE_REMOVE;
+}
+
 static void
 atd_ready (MMBaseCall   *call,
            GAsyncResult *res,
@@ -634,6 +820,13 @@ atd_ready (MMBaseCall   *call,
     gboolean           ok = circuit_switched ()->start_finish (call, res, &error);
     MMCallStateReason  reason = MM_CALL_STATE_REASON_UNKNOWN;
 
+    if (!ok && atd->again && mm_base_call_get_state (call) != MM_CALL_STATE_TERMINATED) {
+        mm_obj_warn (call, "couldn't dial (%s), once more", error->message);
+        atd->again = FALSE;
+        redials = g_list_prepend (redials, call);
+        g_timeout_add (EMERGENCY_AGAIN, (GSourceFunc) atd_again_cb, atd);
+        return;
+    }
     g_signal_handler_disconnect (call, atd->state_id);
     if (atd->start && ok)
         g_task_return_boolean (atd->start, TRUE);
@@ -650,26 +843,83 @@ atd_ready (MMBaseCall   *call,
     g_clear_object (&atd->start);
     g_object_unref (atd->cancellable);
     g_object_unref (atd->call);
+    g_free (atd->number);
     g_free (atd);
 }
 
-/* Takes the task */
 static void
-dial_circuit_switched (MMImsCallsMtkEccci *self,
-                       MMBaseCall         *call,
-                       GTask              *start)
+atd_number_ready (MMBaseModem  *modem,
+                  GAsyncResult *res,
+                  GTask        *task)
 {
-    Atd *atd = g_new0 (Atd, 1);
+    const gchar *response;
+    GError      *error = NULL;
 
-    mm_broadband_modem_mtk_eccci_calls_changed (self->modem, FALSE);
+    response = mm_base_modem_at_command_full_finish (modem, res, &error);
+    if (response && *response)
+        error = g_error_new (MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "unhandled response '%s'", response);
+    if (error)
+        g_task_return_error (task, error);
+    else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+atd (Atd *atd)
+{
+    g_autoptr(MMBaseModem)  modem = NULL;
+    g_autofree gchar       *cmd = NULL;
+    MMPortSerialAt         *port;
+
+    g_object_get (atd->call, MM_BASE_CALL_MODEM, &modem, NULL);
+    port = (atd->number && modem) ? mm_base_modem_peek_port_primary (modem) : NULL;
+    if (!port) {
+        circuit_switched ()->start (atd->call, atd->cancellable, (GAsyncReadyCallback) atd_ready, atd);
+        return;
+    }
+    cmd = g_strdup_printf ("ATD%s;", atd->number);
+    mm_base_modem_at_command_full (modem, MM_IFACE_PORT_AT (port), cmd, 90, FALSE, FALSE, atd->cancellable,
+                                   (GAsyncReadyCallback) atd_number_ready,
+                                   g_task_new (atd->call, NULL, (GAsyncReadyCallback) atd_ready, atd));
+}
+
+gboolean
+mm_ims_calls_mtk_eccci_redials (MMBroadbandModemMtkEccci *modem)
+{
+    GList *l;
+
+    for (l = redials; l; l = g_list_next (l)) {
+        g_autoptr(MMBaseModem) other = NULL;
+
+        g_object_get (l->data, MM_BASE_CALL_MODEM, &other, NULL);
+        if (other == MM_BASE_MODEM (modem))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+/* Takes the task. number: NULL: as the client gave it; again: once more when the modem refuses it */
+static void
+dial_circuit_switched (MMBroadbandModemMtkEccci *modem,
+                       MMBaseCall               *call,
+                       const gchar              *number,
+                       GTask                    *start,
+                       gboolean                  again)
+{
+    Atd *ctx = g_new0 (Atd, 1);
+
+    mm_broadband_modem_mtk_eccci_calls_changed (modem, FALSE);
     mm_base_call_set_index (call, 0);
     if (mm_base_call_get_state (call) != MM_CALL_STATE_DIALING)
         mm_base_call_change_state (call, MM_CALL_STATE_DIALING, MM_CALL_STATE_REASON_OUTGOING_STARTED);
-    atd->call = g_object_ref (call);
-    atd->cancellable = g_cancellable_new ();
-    atd->start = start;
-    atd->state_id = g_signal_connect_swapped (call, "state-changed", G_CALLBACK (atd_state_changed), atd);
-    circuit_switched ()->start (call, atd->cancellable, (GAsyncReadyCallback) atd_ready, atd);
+    ctx->call = g_object_ref (call);
+    ctx->cancellable = g_cancellable_new ();
+    ctx->start = start;
+    ctx->number = g_strdup (number);
+    ctx->again = again;
+    ctx->state_id = g_signal_connect_swapped (call, "state-changed", G_CALLBACK (atd_state_changed), ctx);
+    atd (ctx);
 }
 
 /* The one place where a call that was meant for IMS goes to ATD */
@@ -683,7 +933,7 @@ fall_back (Entry       *entry,
 
     mm_obj_msg (call, "not over IMS (%s): dialing circuit switched", why);
     entry_free (entry);
-    dial_circuit_switched (self, call, start);
+    dial_circuit_switched (self->modem, call, NULL, start, FALSE);
 }
 
 /*****************************************************************************/
@@ -726,6 +976,7 @@ hand_over (Entry *entry,
     MMImsCallsMtkEccci    *self = entry->owner;
     g_autoptr(MMBaseCall)  call = entry->call ? g_object_ref (entry->call) : NULL;
     gboolean               was_leg = entry->leg;
+    guint                  leg = entry->id;
     gboolean               ringing = entry->stage == RINGING || entry->stage == ORPHANED;
     GTask                 *start = g_steal_pointer (&entry->start);
     GList                 *accepts = g_steal_pointer (&entry->accepts);
@@ -737,6 +988,8 @@ hand_over (Entry *entry,
         return;
     if (id || !was_leg)
         mm_base_call_set_index (call, id);
+    else if (mm_base_call_get_index (call) >= FIRST_INDEX)
+        mm_base_call_set_index (call, leg);
     if (start) {
         g_task_return_boolean (start, TRUE);
         g_object_unref (start);
@@ -778,6 +1031,25 @@ orphan (Entry *entry)
     set_timer (entry, SECOND_WAY_LIMIT, (GSourceFunc) second_way_cb);
 }
 
+/* No word after ATD: the states of the modem count from here on, whichever way it took */
+static gboolean
+leg_limit_cb (Entry *entry)
+{
+    entry->timer = 0;
+    mm_obj_warn (entry->owner->modem, "the IMS service says nothing about the call the modem dials");
+    hand_over (entry, 0);
+    return G_SOURCE_REMOVE;
+}
+
+/* The id the modem has for it, 0: not known. The object loses its index when it ends. */
+static guint
+leg_id (Entry *entry)
+{
+    guint index = entry->call ? mm_base_call_get_index (entry->call) : 0;
+
+    return (index && index < FIRST_INDEX) ? index : entry->id;
+}
+
 /* The service does not do what it has to: it ends its calls when the channel goes */
 static gboolean
 limit_cb (Entry *entry)
@@ -799,6 +1071,12 @@ call_state_changed (Entry *entry)
 
     if (mm_base_call_get_state (entry->call) != MM_CALL_STATE_TERMINATED)
         return;
+    if (entry->leg) {
+        /* hung up at the modem, or it refused: it will say when it is through */
+        leftover_new (self, leg_id (entry));
+        entry_over (entry, MM_CALL_STATE_REASON_TERMINATED);
+        return;
+    }
     if (entry->stage == ORPHANED || entry->stage == WAITS) {
         entry_over (entry, MM_CALL_STATE_REASON_TERMINATED);
         return;
@@ -881,6 +1159,11 @@ mm_ims_calls_mtk_eccci_lost (MMImsCallsMtkEccci *self)
             entry_over (entry, MM_CALL_STATE_REASON_UNKNOWN);
             continue;
         }
+        if (entry->leg) {
+            /* the modem has it, and will say when it ends */
+            hand_over (entry, 0);
+            continue;
+        }
         switch (entry->stage) {
         case WAITS:
             fall_back (entry, "the IMS service has gone");
@@ -891,14 +1174,8 @@ mm_ims_calls_mtk_eccci_lost (MMImsCallsMtkEccci *self)
             else
                 fall_back (entry, "the IMS service has gone");
             break;
-        case LEG:
-            /* the modem has it and goes on, or not */
-            hand_over (entry, 0);
-            break;
         case RINGING:
-            if (entry->leg)
-                hand_over (entry, 0);
-            else if (entry->hangups)
+            if (entry->hangups)
                 entry_over (entry, MM_CALL_STATE_REASON_TERMINATED);
             else
                 orphan (entry);
@@ -906,9 +1183,9 @@ mm_ims_calls_mtk_eccci_lost (MMImsCallsMtkEccci *self)
         case DIALED:
         case ACTIVE:
             /* Whether it reached the other side is not known: not dialed again */
-            leftover_new (self, entry->leg ? mm_base_call_get_index (entry->call) : 0);
             entry_over (entry, entry->hangups ? MM_CALL_STATE_REASON_TERMINATED : MM_CALL_STATE_REASON_ERROR);
             break;
+        case LEG: /* above */
         case ORPHANED:
         case CLOSING:
         default:
@@ -923,6 +1200,7 @@ mm_ims_calls_mtk_eccci_lost (MMImsCallsMtkEccci *self)
 
 typedef struct {
     MMImsCallsMtkEccci *self;
+    guint               id;     /* 0: the number tells */
     const gchar        *number;
     MMBaseCall         *found;
 } FindCallerContext;
@@ -935,27 +1213,63 @@ find_caller_cb (MMBaseCall        *call,
 
     if (mm_base_call_get_direction (call) == MM_CALL_DIRECTION_INCOMING &&
         (state == MM_CALL_STATE_RINGING_IN || state == MM_CALL_STATE_WAITING) &&
-        !find_call (ctx->self, call) && same_caller (mm_base_call_get_number (call), ctx->number))
+        !find_call (ctx->self, call) &&
+        (ctx->id ? ctx->id == mm_base_call_get_index (call) : same_caller (mm_base_call_get_number (call), ctx->number)))
         ctx->found = call;
 }
 
 /* One of the modem that rings */
 static MMBaseCall *
 find_caller (MMImsCallsMtkEccci *self,
+             guint               id,
              const gchar        *number)
 {
     MMCallList        *list = peek_list (self);
-    FindCallerContext  ctx = { self, number, NULL };
+    FindCallerContext  ctx = { self, id, number, NULL };
 
     if (list)
         mm_call_list_foreach (list, (MMCallListForeachFunc) find_caller_cb, &ctx);
     return ctx.found;
 }
 
+/* The id of the +EAIC that belongs to "incoming", 0: none */
+static guint
+claim_announced (MMImsCallsMtkEccci *self,
+                 const gchar        *number)
+{
+    guint id = self->announced_id;
+
+    if (!id || g_get_monotonic_time () >= self->announced_until || !same_caller (self->announced, number))
+        return 0;
+    self->announced_id = 0;
+    return id;
+}
+
+static gboolean
+has_id (MMImsCallsMtkEccci *self,
+        guint               id)
+{
+    MMCallList *list = peek_list (self);
+    MMBaseCall *call = (list && id) ? mm_call_list_get_call_by_index (list, (guint8) id) : NULL;
+
+    return call && mm_base_call_get_state (call) != MM_CALL_STATE_TERMINATED;
+}
+
+/* The service has announced a call, and the modem does not ring */
+static gboolean
+unreported_cb (Entry *entry)
+{
+    entry->timer = 0;
+    mm_obj_warn (entry->owner->modem, "a call over IMS does not ring at the modem");
+    entry_over (entry, MM_CALL_STATE_REASON_ERROR);
+    return G_SOURCE_REMOVE;
+}
+
 /* The caller did not wait for the second way and calls anew */
 static gboolean
 again (MMImsCallsMtkEccci             *self,
-       const MMImsChannelMtkEccciCall *word)
+       const MMImsChannelMtkEccciCall *word,
+       guint                           id)
 {
     GList *l;
 
@@ -967,6 +1281,13 @@ again (MMImsCallsMtkEccci             *self,
         g_strlcpy (entry->name, word->call, sizeof (entry->name));
         entry->stage = RINGING;
         set_timer (entry, 0, NULL);
+        if (word->leg) {
+            /* accepted already: answered when it rings at the modem, see bind_leg() */
+            entry->leg = TRUE;
+            entry->id = id;
+            set_timer (entry, ANNOUNCED_LIMIT, (GSourceFunc) unreported_cb);
+            return TRUE;
+        }
         if (entry->accepts) {
             set_timer (entry, ANSWER_LIMIT, (GSourceFunc) limit_cb);
             mm_ims_channel_mtk_eccci_accept (self->channel, word->call);
@@ -985,21 +1306,31 @@ incoming (MMImsCallsMtkEccci             *self,
     MMBaseCall   *call;
     Entry        *entry;
     gboolean      waiting;
+    guint         id;
     static guint  last;
 
     if (find_name (self, word->call))
         return;
-    call = find_caller (self, word->number);
     if (word->leg) {
-        entry = entry_new (self, word->call, RINGING);
-        entry->leg = TRUE;
-        entry->incoming = TRUE;
-        entry->number = g_strdup (word->number);
-        if (call)
-            attach (entry, call);
+        id = claim_announced (self, word->number);
+        /* it rings at the modem already: that call is the object */
+        call = (!id || has_id (self, id)) ? find_caller (self, id, word->number) : NULL;
+        if (call || !again (self, word, id)) {
+            entry = entry_new (self, word->call, RINGING);
+            entry->leg = TRUE;
+            entry->id = id;
+            entry->incoming = TRUE;
+            entry->number = g_strdup (word->number);
+            if (call)
+                attach (entry, call);
+            else
+                set_timer (entry, ANNOUNCED_LIMIT, (GSourceFunc) unreported_cb);
+        }
+        self->events->needs_sound (self->user_data);
         return;
     }
-    if (again (self, word))
+    call = find_caller (self, 0, word->number);
+    if (again (self, word, 0))
         return;
     if (call || !self->events->wanted (self->user_data)) {
         mm_obj_info (self->modem, "a call over IMS is refused: %s", call ? "it is here already" : "not wanted");
@@ -1080,9 +1411,12 @@ try_adopt (MMImsCallsMtkEccci *self,
 gboolean
 mm_ims_calls_mtk_eccci_announced (MMBroadbandModemMtkEccci *modem,
                                   guint                     id,
-                                  const gchar              *number)
+                                  const gchar              *number,
+                                  gboolean                  over_ims)
 {
     MMImsCallsMtkEccci *self = peek (modem);
+    Leftover           *leftover;
+    Entry              *entry;
     GList              *l;
 
     if (others_over_ims (modem)) {
@@ -1091,19 +1425,39 @@ mm_ims_calls_mtk_eccci_announced (MMBroadbandModemMtkEccci *modem,
     }
     if (!self)
         return FALSE;
-    if (g_get_monotonic_time () < self->refused_until && same_caller (self->refused, number)) {
+    /* the id is free again */
+    if ((leftover = find_leftover (self, id)))
+        leftover_free (leftover);
+    if ((entry = find_with_leg (self))) {
+        if (!entry->call && entry->incoming && !entry->id && same_caller (entry->number, number)) {
+            /* the word was faster */
+            entry->id = id;
+            return FALSE;
+        }
+        mm_obj_info (modem, "call %u is refused: there is one over IMS", id);
+        return TRUE;
+    }
+    if (over_ims && self->events->others_busy (self->user_data)) {
+        mm_obj_info (modem, "call %u over IMS is refused: there is one on the other SIM card", id);
+        return TRUE;
+    }
+    /* over IMS it is a new one */
+    if (!over_ims && g_get_monotonic_time () < self->refused_until && same_caller (self->refused, number)) {
         mm_obj_info (modem, "call %u is the one that was refused over IMS", id);
         return TRUE;
     }
     /* the modem does not know that there is a call, and could not hold it */
     for (l = (number && *number) ? self->entries : NULL; l; l = g_list_next (l)) {
-        Entry *entry = l->data;
-
+        entry = l->data;
         if (entry->call && !entry->leg && entry->stage != ORPHANED && !same_caller (entry->number, number)) {
             mm_obj_info (modem, "call %u is refused: there is one over IMS", id);
             return TRUE;
         }
     }
+    self->announced_id = id;
+    self->announced_until = g_get_monotonic_time () + ANNOUNCED_LIMIT * G_USEC_PER_SEC;
+    g_free (self->announced);
+    self->announced = g_strdup (number);
     return FALSE;
 }
 
@@ -1121,6 +1475,7 @@ take_leg_id (MMImsCallsMtkEccci *self,
         Entry *entry = l->data;
 
         if (entry->leg && !entry->incoming && entry->call && !mm_base_call_get_index (entry->call)) {
+            entry->id = id;
             mm_base_call_set_index (entry->call, id);
             return TRUE;
         }
@@ -1137,10 +1492,34 @@ find_leg (MMImsCallsMtkEccci *self,
     for (l = self->entries; l; l = g_list_next (l)) {
         Entry *entry = l->data;
 
-        if (entry->leg && entry->call && mm_base_call_get_index (entry->call) == id)
+        if (entry->leg && leg_id (entry) == id)
             return entry;
     }
     return NULL;
+}
+
+/* An incoming call with a leg rings at the modem, and its object is here already: it came another way before */
+static void
+bind_leg (MMImsCallsMtkEccci *self,
+          guint               id,
+          const gchar        *number)
+{
+    GList *l;
+
+    for (l = self->entries; l; l = g_list_next (l)) {
+        Entry *entry = l->data;
+        GList *accepts;
+
+        if (!entry->leg || !entry->incoming || !entry->call || mm_base_call_get_index (entry->call) < FIRST_INDEX ||
+            (entry->id ? entry->id != id : !same_caller (entry->number, number)))
+            continue;
+        entry->id = id;
+        mm_base_call_set_index (entry->call, id);
+        set_timer (entry, 0, NULL);
+        for (accepts = g_steal_pointer (&entry->accepts); accepts; accepts = g_list_delete_link (accepts, accepts))
+            answer_leg (entry, accepts->data);
+        return;
+    }
 }
 
 gboolean
@@ -1148,27 +1527,47 @@ mm_ims_calls_mtk_eccci_progress (MMBroadbandModemMtkEccci *modem,
                                  guint                     id,
                                  guint                     type,
                                  gboolean                  incoming_call,
-                                 const gchar              *number)
+                                 const gchar              *number,
+                                 MMCallStateReason         reason)
 {
     MMImsCallsMtkEccci *self = peek (modem);
     Leftover           *leftover;
+    Entry              *entry;
 
     if (!self)
         return FALSE;
     if ((leftover = find_leftover (self, id))) {
-        if (type == ECPI_DISCONNECTED)
+        gboolean reused = type == ECPI_ID_ASSIGNED && !incoming_call;
+
+        if (type == ECPI_DISCONNECTED || reused)
             leftover_free (leftover);
-        return TRUE;
+        if (!reused)
+            return TRUE;
     }
     if (!self->entries)
         return FALSE;
     if (type == ECPI_SETUP && incoming_call) {
+        bind_leg (self, id, number);
         try_adopt (self, id, number);
         return FALSE;
     }
     if (type == ECPI_ID_ASSIGNED && !incoming_call)
         return take_leg_id (self, id);
-    return !!find_leg (self, id);
+    entry = find_leg (self, id);
+    if (!entry)
+        return FALSE;
+    if (type == ECPI_DISCONNECTED)
+        entry_over (entry, reason);
+    return TRUE;
+}
+
+gboolean
+mm_ims_calls_mtk_eccci_is_over (MMBroadbandModemMtkEccci *modem,
+                                guint                     id)
+{
+    MMImsCallsMtkEccci *self = peek (modem);
+
+    return self && find_leftover (self, id);
 }
 
 void
@@ -1181,8 +1580,10 @@ mm_ims_calls_mtk_eccci_reported (MMBroadbandModemMtkEccci *modem)
         Entry      *entry = l->data;
         MMBaseCall *call;
 
-        if (entry->leg && !entry->call && entry->stage != CLOSING && (call = find_caller (self, entry->number)))
+        if (entry->leg && !entry->call && entry->stage != CLOSING && (call = find_caller (self, entry->id, entry->number))) {
+            set_timer (entry, 0, NULL);
             attach (entry, call);
+        }
     }
 }
 
@@ -1197,6 +1598,7 @@ mm_ims_calls_mtk_eccci_complete_list (MMBroadbandModemMtkEccci *modem,
 
     if (!self || (!self->entries && !self->leftovers))
         return list;
+    mm_ims_calls_mtk_eccci_reported (modem);
     calls = peek_list (self);
     for (l = list; l; l = next) {
         MMCallInfo *info = l->data;
@@ -1245,9 +1647,22 @@ ended (Entry                          *entry,
 {
     MMImsCallsMtkEccci *self = entry->owner;
 
-    if (entry->call && entry->leg)
+    if (entry->leg) {
         /* the modem hears of the end from the owner of its media */
-        leftover_new (self, mm_base_call_get_index (entry->call));
+        leftover_new (self, leg_id (entry));
+        if (word->retry && entry->stage == RINGING && entry->call && !entry->hangup) {
+            /* the caller comes circuit switched next, then it goes on as a call without a leg */
+            mm_obj_info (entry->call, "ended over IMS (%s): waiting for it to come circuit switched", word->reason);
+            entry->leg = FALSE;
+            entry->id = 0;
+            set_free_index (entry->call);
+            mm_broadband_modem_mtk_eccci_calls_changed (self->modem, FALSE);
+            orphan (entry);
+            return;
+        }
+        entry_over (entry, end_reason (word->reason));
+        return;
+    }
     if (entry->call && word->retry && !entry->leg && !entry->hangups && !beside (self, entry)) {
         if (entry->stage == SENT || entry->stage == DIALED) {
             fall_back (entry, word->reason);
@@ -1266,7 +1681,8 @@ void
 mm_ims_calls_mtk_eccci_word (MMImsCallsMtkEccci             *self,
                              const MMImsChannelMtkEccciCall *word)
 {
-    Entry *entry;
+    g_autofree gchar *number = NULL;
+    Entry            *entry;
 
     if (g_str_equal (word->state, "incoming")) {
         incoming (self, word);
@@ -1290,8 +1706,9 @@ mm_ims_calls_mtk_eccci_word (MMImsCallsMtkEccci             *self,
             return;
         entry->stage = LEG;
         entry->leg = TRUE;
-        set_timer (entry, 0, NULL);
-        dial_circuit_switched (self, entry->call, g_steal_pointer (&entry->start));
+        set_timer (entry, LEG_LIMIT, (GSourceFunc) leg_limit_cb);
+        number = plain_number (mm_base_call_get_number (entry->call));
+        dial_circuit_switched (self->modem, entry->call, number, g_steal_pointer (&entry->start), FALSE);
     } else if (g_str_equal (word->state, "dialing")) {
         if (entry->stage != SENT && entry->stage != LEG)
             return;
@@ -1306,11 +1723,13 @@ mm_ims_calls_mtk_eccci_word (MMImsCallsMtkEccci             *self,
     } else if (g_str_equal (word->state, "ringing")) {
         if (entry->stage == DIALED && entry->call)
             mm_base_call_change_state (entry->call, MM_CALL_STATE_RINGING_OUT, MM_CALL_STATE_REASON_OUTGOING_STARTED);
+        if (entry->leg)
+            self->events->needs_sound (self->user_data);
     } else if (g_str_equal (word->state, "active")) {
         if (!entry->call)
             return;
         if (entry->stage == ACTIVE) {
-            if (entry->held && !entry->hangups)
+            if (entry->held && !entry->hangups && !entry->hangup)
                 mm_base_call_change_state (entry->call, MM_CALL_STATE_ACTIVE, MM_CALL_STATE_REASON_UNKNOWN);
             entry->held = FALSE;
             return;
@@ -1318,18 +1737,104 @@ mm_ims_calls_mtk_eccci_word (MMImsCallsMtkEccci             *self,
         if (entry->stage != DIALED && entry->stage != RINGING)
             return;
         entry->stage = ACTIVE;
-        if (entry->hangups)
+        if (entry->leg)
+            self->events->needs_sound (self->user_data);
+        if (entry->hangups || entry->hangup)
             return;
         set_timer (entry, 0, NULL);
         mm_base_call_change_state (entry->call, MM_CALL_STATE_ACTIVE, MM_CALL_STATE_REASON_ACCEPTED);
         return_tasks (&entry->accepts, NULL);
+        if (entry->answer)
+            return_tasks (&entry->answer->tasks, NULL);
     } else if (g_str_equal (word->state, "held")) {
-        if (entry->stage != ACTIVE || !entry->call || entry->leg)
+        if (entry->stage != ACTIVE || !entry->call)
             return;
         entry->held = TRUE;
-        if (!entry->hangups)
+        if (!entry->hangups && !entry->hangup)
             mm_base_call_change_state (entry->call, MM_CALL_STATE_HELD, MM_CALL_STATE_REASON_UNKNOWN);
     }
+}
+
+/*****************************************************************************/
+/* A call with a leg: the modem asks the service */
+
+static void
+answer_ready (MMBroadbandModemMtkEccci *modem,
+              GAsyncResult             *res,
+              Command                  *command)
+{
+    GError *error = NULL;
+    Entry  *entry = command_entry (command);
+
+    g_task_propagate_boolean (G_TASK (res), &error);
+    if (entry && entry->answer == command)
+        entry->answer = NULL;
+    if (entry && entry->stage == ORPHANED) {
+        /* it comes another way and is accepted there */
+        entry->accepts = g_list_concat (entry->accepts, g_steal_pointer (&command->tasks));
+        g_clear_error (&error);
+    } else if (error && command->tasks)
+        mm_obj_warn (command->call, "couldn't accept call: %s", error->message);
+    command_over (command, error);
+}
+
+/* Takes the task */
+static void
+answer_leg (Entry *entry,
+            GTask *task)
+{
+    if (entry->answer) {
+        entry->answer->tasks = g_list_append (entry->answer->tasks, task);
+        return;
+    }
+    entry->answer = command_new (entry, task);
+    set_timer (entry, LEG_ANSWER_LIMIT, (GSourceFunc) limit_cb);
+    leg_command (entry->owner, "ATA", (GAsyncReadyCallback) answer_ready, entry->answer);
+}
+
+static void
+hang_up_leg_ready (MMBroadbandModemMtkEccci *modem,
+                   GAsyncResult             *res,
+                   Command                  *command)
+{
+    GError *error = NULL;
+    Entry  *entry = command_entry (command);
+
+    g_task_propagate_boolean (G_TASK (res), &error);
+    if (error && entry && entry->hangup == command && command->tasks &&
+        !g_error_matches (error, MM_SERIAL_ERROR, MM_SERIAL_ERROR_RESPONSE_TIMEOUT) &&
+        !g_cancellable_is_cancelled (command->cancellable) && !command->chup) {
+        mm_obj_info (command->call, "hanging up refused (%s), trying AT+CHUP", error->message);
+        g_error_free (error);
+        /* there is no other call it could mean */
+        command->chup = TRUE;
+        leg_command (entry->owner, "+CHUP", (GAsyncReadyCallback) hang_up_leg_ready, command);
+        return;
+    }
+    if (entry && entry->hangup == command)
+        entry->hangup = NULL;
+    /* the client is told, and that ends the object: call_state_changed() */
+    command_over (command, error);
+}
+
+/* Takes the task */
+static void
+hang_up_leg (Entry *entry,
+             GTask *task)
+{
+    guint             id = leg_id (entry);
+    g_autofree gchar *cmd = id ? g_strdup_printf ("+CHLD=1%u", id) : g_strdup ("+CHUP");
+
+    if (entry->hangup) {
+        entry->hangup->tasks = g_list_append (entry->hangup->tasks, task);
+        return;
+    }
+    if (entry->incoming && entry->stage == RINGING)
+        remember_refused (entry->owner, entry);
+    set_timer (entry, 0, NULL);
+    entry->hangup = command_new (entry, task);
+    entry->hangup->chup = !id;
+    leg_command (entry->owner, cmd, (GAsyncReadyCallback) hang_up_leg_ready, entry->hangup);
 }
 
 /*****************************************************************************/
@@ -1369,13 +1874,40 @@ switch_calls (MMImsCallsMtkEccci *self,
     mm_ims_channel_mtk_eccci_switch (self->channel, self->switch_id, from ? from->name : NULL, to ? to->name : NULL, end);
 }
 
-static void
+/* For an emergency call: nothing here waits. TRUE: there was one the modem has a part in. */
+static gboolean
 hang_up_everywhere (void)
 {
-    GList *l;
+    gboolean  any = FALSE;
+    GList    *l;
 
-    for (l = all; l; l = g_list_next (l))
-        mm_ims_calls_mtk_eccci_hangup_all (((MMImsCallsMtkEccci *) l->data)->modem);
+    for (l = all; l; l = g_list_next (l)) {
+        MMImsCallsMtkEccci *self = l->data;
+        Entry              *entry = find_with_leg (self);
+        GList              *m;
+
+        if (entry) {
+            any = TRUE;
+            mm_ims_channel_mtk_eccci_hangup (self->channel, entry->name, NULL);
+        }
+        /* a channel that broke with it has handed the call over */
+        if ((entry = find_with_leg (self))) {
+            leftover_new (self, leg_id (entry));
+            entry_over (entry, MM_CALL_STATE_REASON_TERMINATED);
+        }
+        /* no command for them now: the id could be the one of the emergency call */
+        for (m = self->leftovers; m; m = g_list_next (m)) {
+            Leftover *leftover = m->data;
+
+            if (leftover->timer)
+                g_source_remove (leftover->timer);
+            leftover->timer = 0;
+        }
+        if (self->n_commands && !self->cancel_id)
+            self->cancel_id = g_timeout_add (EMERGENCY_REPLY, (GSourceFunc) commands_cancel_cb, self);
+        mm_ims_calls_mtk_eccci_hangup_all (self->modem);
+    }
+    return any;
 }
 
 /* Not over IMS, and beside another call over IMS not at all */
@@ -1420,8 +1952,7 @@ numbers_ready (MMBaseModem    *modem,
 
         mm_obj_msg (call, "an emergency number of the network: dialing circuit switched");
         entry_free (entry);
-        hang_up_everywhere ();
-        dial_circuit_switched (self, call, start);
+        dial_circuit_switched (self->modem, call, NULL, start, hang_up_everywhere ());
     } else if (!self->events->can_dial (self->user_data))
         other_way (entry, "the IMS service cannot make calls any more");
     else {
@@ -1482,6 +2013,31 @@ mm_ims_calls_mtk_eccci_done (MMImsCallsMtkEccci *self,
     ring_alone (self);
 }
 
+/* HangupAndAccept, HoldAndAccept with a call that has a leg, which is the only one. Takes the task. */
+static void
+switch_leg (Entry    *entry,
+            gboolean  hangup,
+            GTask    *task)
+{
+    MMImsCallsMtkEccci *self = entry->owner;
+
+    if (entry->stage == RINGING)
+        answer_leg (entry, task);
+    else if (entry->stage != ACTIVE) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_WRONG_STATE, "a call is still being set up");
+        g_object_unref (task);
+    } else if (self->switch_id || entry->hangup) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_IN_PROGRESS,
+                                 "another command for the calls is under way");
+        g_object_unref (task);
+    } else if (entry->held)
+        switch_calls (self, NULL, entry, FALSE, task, NULL);
+    else if (hangup)
+        hang_up_leg (entry, task);
+    else
+        switch_calls (self, entry, NULL, FALSE, task, NULL);
+}
+
 gboolean
 mm_ims_calls_mtk_eccci_switch (MMBroadbandModemMtkEccci *modem,
                                gboolean                  hangup,
@@ -1495,6 +2051,10 @@ mm_ims_calls_mtk_eccci_switch (MMBroadbandModemMtkEccci *modem,
     const gchar        *why = NULL;
     GList              *l;
 
+    if (self && (active = find_with_leg (self)) && active->call) {
+        switch_leg (active, hangup, g_task_new (modem, NULL, callback, user_data));
+        return TRUE;
+    }
     if (!mm_ims_calls_mtk_eccci_only_ims (modem, NULL))
         return FALSE;
     active = find_answered (self, FALSE);
@@ -1594,13 +2154,17 @@ mm_ims_calls_mtk_eccci_start (MMBroadbandModemMtkEccci *modem,
     const gchar        *why = NULL;
 
     if (is_emergency (modem, self, dialled)) {
-        hang_up_everywhere ();
-        return FALSE;
+        if (!hang_up_everywhere ())
+            return FALSE;
+        dial_circuit_switched (modem, call, NULL, g_task_new (call, NULL, callback, user_data), TRUE);
+        return TRUE;
     }
     number = plain_number (dialled);
     /* the modem would make it beside the one it does not know */
     if (others_over_ims (modem))
         why = "there is a call over IMS on the other SIM card";
+    else if (self && find_with_leg (self))
+        why = "there is a call over IMS already";
     else if (self && beside (self, NULL)) {
         if (!all_answered (self) || self->switch_id)
             why = "another call is still being set up";
@@ -1642,11 +2206,15 @@ mm_ims_calls_mtk_eccci_accept (MMBroadbandModemMtkEccci *modem,
     Entry              *entry = self ? find_call (self, call) : NULL;
     gboolean            first;
 
-    if (!entry || entry->leg)
+    if (!entry)
         return FALSE;
+    if (entry->leg && mm_base_call_get_index (call) < FIRST_INDEX) {
+        answer_leg (entry, g_task_new (call, NULL, callback, user_data));
+        return TRUE;
+    }
     first = !entry->accepts;
     entry->accepts = g_list_append (entry->accepts, g_task_new (call, NULL, callback, user_data));
-    if (first && entry->stage == RINGING && !entry->hangups) {
+    if (first && entry->stage == RINGING && !entry->hangups && !entry->leg) {
         set_timer (entry, ANSWER_LIMIT, (GSourceFunc) limit_cb);
         mm_ims_channel_mtk_eccci_accept (self->channel, entry->name);
     }
@@ -1683,9 +2251,26 @@ mm_ims_calls_mtk_eccci_hangup (MMBroadbandModemMtkEccci *modem,
     MMImsCallsMtkEccci *self = peek (modem);
     Entry              *entry = self ? find_call (self, call) : NULL;
 
-    if (!entry || entry->leg)
+    if (!entry)
         return FALSE;
-    hang_up (entry, g_task_new (call, NULL, callback, user_data));
+    if (entry->leg)
+        hang_up_leg (entry, g_task_new (call, NULL, callback, user_data));
+    else
+        hang_up (entry, g_task_new (call, NULL, callback, user_data));
+    return TRUE;
+}
+
+gboolean
+mm_ims_calls_mtk_eccci_hangup_leg (MMBroadbandModemMtkEccci *modem,
+                                   GAsyncReadyCallback       callback,
+                                   gpointer                  user_data)
+{
+    MMImsCallsMtkEccci *self = peek (modem);
+    Entry              *entry = self ? find_with_leg (self) : NULL;
+
+    if (!entry || !entry->call)
+        return FALSE;
+    hang_up_leg (entry, g_task_new (modem, NULL, callback, user_data));
     return TRUE;
 }
 
@@ -1724,6 +2309,7 @@ mm_ims_calls_mtk_eccci_new (MMBroadbandModemMtkEccci        *modem,
     self->events = events;
     self->user_data = user_data;
     self->emergency = g_ptr_array_new_with_free_func (g_free);
+    self->commands = g_cancellable_new ();
     g_object_set_qdata (G_OBJECT (modem), calls_quark (), self);
     all = g_list_append (all, self);
     return self;
@@ -1745,6 +2331,10 @@ mm_ims_calls_mtk_eccci_free (MMImsCallsMtkEccci *self)
     while (self->leftovers)
         leftover_free (self->leftovers->data);
     watch_list (self, NULL);
+    if (self->cancel_id)
+        g_source_remove (self->cancel_id);
+    g_object_unref (self->commands);
+    g_free (self->announced);
     g_ptr_array_unref (self->emergency);
     g_free (self->refused);
     g_free (self);

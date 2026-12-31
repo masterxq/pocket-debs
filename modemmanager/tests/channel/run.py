@@ -610,7 +610,7 @@ def session_values(b):
     d = device(dev)
     prefix = "2001:db8:%x:" % (0x1000 + p.id)
     want = {"imsi": imsi(1), "mcc": "001", "mnc": "01", "imei": IMEI, "app": "usim", "dev": dev, "pcscf": ",".join(PCSCF),
-            "service": "yes", "emergency": "115,123", "address": m["address"]}
+            "service": "yes", "emergency": "115,123", "address": m["address"], "ebi": "5"}
     b.is_true({k: v for k, v in m.items() if k not in ("type", "generation")} == want, "session: %s" % m)
     b.is_true(m["address"].startswith(prefix) and m["address"] in d["addresses"], "address %s, on the device %s" % (m["address"], d))
     b.is_true(m["generation"] > 0 and m["generation"] <= time.clock_gettime(time.CLOCK_BOOTTIME) * 1000, "generation")

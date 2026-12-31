@@ -40,6 +40,7 @@ typedef struct {
     GPtrArray *pcscf4;      /* P-CSCF in the order reported, without repetitions */
     GPtrArray *pcscf6;
     gint       signalling;  /* IM CN subsystem signalling flag, -1: not reported */
+    guint      ebi;         /* EPS bearer identity, 5 to 15, 0: not reported */
 } MMMtkEccciPdnDetails;
 
 MMMtkEccciPdnDetails *mm_mtk_eccci_pdn_details_new  (const gchar          *response,
@@ -47,6 +48,14 @@ MMMtkEccciPdnDetails *mm_mtk_eccci_pdn_details_new  (const gchar          *respo
 void                  mm_mtk_eccci_pdn_details_free (MMMtkEccciPdnDetails *details);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (MMMtkEccciPdnDetails, mm_mtk_eccci_pdn_details_free)
+
+/* A dedicated bearer of the PDN p_cid from a +CGSCONTRDP reply:
+ *   +CGSCONTRDP: <cid>,<p_cid>,<bearer_id>[,<signalling>]
+ * cid: which one, 0: the first. FALSE: none. */
+gboolean mm_mtk_eccci_parse_dedicated_bearer (const gchar *response,
+                                              guint        p_cid,
+                                              guint       *cid,
+                                              guint       *ebi);
 
 /* The APN of a PDN as reported: the requested one, alone or with the complete operator suffix */
 gboolean mm_mtk_eccci_apn_matches (const gchar *apn,

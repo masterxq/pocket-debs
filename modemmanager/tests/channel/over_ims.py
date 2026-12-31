@@ -1310,6 +1310,684 @@ def calls_leg_in(b):
     b.is_true(len(b.states) == 2 and not s.all("accept"), "calls: %s" % b.states)
 
 
+# ---- calls the modem has a part in ("leg"): it has their context and their sound, and asks the service
+
+def offer(b, number=A, mode=20):
+    """The service has a call from the network and gives it to the modem, which asks here first."""
+    m = b.modem
+    c, before = calls.Call(1, True, number.lstrip("+"), 4), len(m.commands)
+    m.urc('+EAIC: %d,"%s",%d,%d,7,,,0' % (c.idx, c.number, 145 if c.number else 128, mode))
+    b.wait(lambda: any(x.startswith("AT+EAIC=") for x in m.commands[before:]), "an answer for the call", 2)
+    return c if "AT+EAIC=0,1,7" in m.commands[before:] else None
+
+
+def rings(b, c):
+    b.modem.calls.append(c)
+    b.modem.ring(c)
+    b.modem.urc(b.modem.ecpi(c, 0), b.modem.ecpi(c, 4))
+
+
+def leg_rings(b, s, number=A, n="call1"):
+    c = offer(b, number)
+    b.is_true(c, "the call was refused")
+    w = s.ring(number, leg="yes")
+    rings(b, c)
+    b.expect(**{n: "ringing-in"})
+    return c, w
+
+
+def leg_dials(b, s, *words, count=1, number=A):
+    r = b.dial(number)
+    w = s.dialled(count)
+    s.word(w, "leg")
+    b.done(r)
+    for x in words:
+        s.word(w, x)
+    return w, b.modem.calls[0]
+
+
+def leg_talks(b):
+    """Dialled and answered."""
+    s = line(b)
+    w, c = leg_dials(b, s, "dialing", "ringing", "active")
+    b.expect(call1="active")
+    b.modem.commands.clear()
+    return s, w, c
+
+
+def nothing_to_service(b, s):
+    """The modem asks the service, so there is nothing for it from here."""
+    b.is_true(not any(s.all(k) for k in ("accept", "hangup", "dtmf")), "said to the service: %s" % s.got)
+
+
+@scenario
+def leg_out_number(b):
+    """The modem gets the number the service has, whatever the client put between the digits."""
+    s = line(b)
+    leg_dials(b, s, number="030 (123) 401-0")
+    b.is_true(s.all("dial")[0]["number"] == "0301234010" and dialled(b) == ["0301234010"], "%s, %s" % (s.all("dial"), dialled(b)))
+
+
+@scenario
+def leg_out_refused(b):
+    """The modem refuses ATD, the network the call: dialled once each."""
+    s = line(b)
+    b.modem.fail["D%s;" % A] = "+CME ERROR: 30"
+    r = b.dial(A)
+    n = s.dialled()
+    s.word(n, "leg")
+    error(b, r, "(?i)network|service|30")
+    b.expect()
+    s.word(n, "moved")
+    b.steady(1)
+    b.modem.fail.clear()
+    for i, (reason, want) in enumerate((("refused", "refused-or-busy"), ("unreachable", "error")), 2):
+        n, c = leg_dials(b, s, "dialing", count=i)
+        s.ended(n, reason, "cs")
+        b.expect()
+        b.is_true(b.events[-1].endswith("(%s)" % want), "reason: %s" % b.events[-1])
+        b.modem.end(c, 17)
+        b.steady(1)
+    told_modem(b, *["ATD%s;" % A] * 3)
+    nothing_to_service(b, s)
+
+
+@scenario
+def leg_out_moved(b):
+    """The network has no such call over IMS, and the modem goes on by itself: one ATD, the same object, its own states."""
+    s = line(b)
+    n, c = leg_dials(b, s, "dialing")
+    b.modem.urc(b.modem.ecpi(c, 5).replace("5,0,", "5,1,", 1))      # already before the word
+    b.steady(1, call1="dialing")
+    s.word(n, "moved")
+    b.expect(2, call1="ringing-out")
+    b.modem.connect(c)
+    b.steady(call1="active")
+    s.close()
+    b.done(b.voice("HoldAndAccept"))
+    b.expect(call1="held")
+    b.done(b.call("call1", "Hangup"))
+    b.steady(3)
+    told_modem(b, "ATD%s;" % A, "AT+CHLD=2", "AT+CHLD=11")
+    b.is_true(len(b.states) == 1, "calls: %s" % b.states)
+
+
+@scenario
+def leg_out_moved_at_once(b):
+    """... or it never asked the service, and has not told the id of the call."""
+    s = line(b)
+    b.modem.progress = False
+    n, c = leg_dials(b, s)
+    s.word(n, "moved")
+    b.steady(1, call1="dialing")
+    b.modem.progress = True
+    b.modem.connect(c)
+    b.steady(call1="active")
+    b.done(b.call("call1", "Hangup"))
+    told_modem(b, "ATD%s;" % A, "AT+CHLD=11")
+
+
+@scenario
+def leg_out_silent(b):
+    """No word after ATD: the states of the modem count, and the channel stays."""
+    s = line(b)
+    n, c = leg_dials(b, s)
+    b.modem.connect(c)
+    b.steady(7, call1="dialing")
+    b.expect(5, call1="active")
+    b.is_true(s.open and dialled(b) == [A], "open %s, dialled %s" % (s.open, dialled(b)))
+    s.word(n, "dialing")
+    b.steady(1, call1="active")
+    b.modem.end(c, 16)
+    b.expect()
+
+
+@scenario
+def leg_in_order(b):
+    """The ring of the modem and the word of the service, whichever is first; the caller in another spelling, or none."""
+    s = line(b)
+    for i, (first, told, word) in enumerate(((True, A, A), (False, A, A), (True, A, A_HOME), (False, A, A_HOME), (True, "", ""), (False, "", "")), 1):
+        name = "call%d" % i
+        b.modem.commands.clear()
+        c = offer(b, told)
+        if first:
+            n = s.ring(word, leg="yes")
+            pause(0.2)
+        rings(b, c)
+        b.expect(**{name: "ringing-in"})
+        if not first:
+            n = s.ring(word, leg="yes")
+        b.steady(1, **{name: "ringing-in"})
+        r = b.call(name, "Accept")
+        b.wait(lambda: "ATA" in b.modem.commands, "ATA")
+        s.word(n, "active")
+        b.done(r)
+        b.steady(2.5, **{name: "active"})
+        told_modem(b, "AT+EAIC=0,1,7", "ATA")
+        s.ended(n, "remote-hangup")
+        b.expect()
+        b.modem.end(c, 16)
+        b.steady(1)
+        b.is_true(len(b.states) == i, "calls: %s" % b.states)
+    nothing_to_service(b, s)
+
+
+@scenario
+def leg_in_answer(b):
+    """The modem answers ATA when the service is through: longer than an ordinary call takes, and only once."""
+    s = line(b)
+    c, n = leg_rings(b, s)
+    b.modem.hold = {"A"}
+    r = b.call("call1", "Accept")
+    r2 = b.call("call1", "Accept")
+    b.wait(lambda: "ATA" in b.modem.commands, "ATA")
+    b.steady(4, call1="ringing-in")
+    b.is_true(not r and not r2, "Accept: %s %s" % (r, r2))
+    s.word(n, "active")
+    b.done(r)
+    b.done(r2)
+    b.steady(1, call1="active")
+    b.modem.release()
+    b.steady(call1="active")
+    told_modem(b, "AT+EAIC=0,1,7", "ATA")
+    b.done(b.call("call1", "Hangup"))
+    b.steady(1)
+    told_modem(b, "AT+EAIC=0,1,7", "ATA", "AT+CHLD=11")
+    nothing_to_service(b, s)
+
+
+@scenario
+def leg_in_answer_silent(b):
+    """The service does not answer the modem: the channel is closed, and the modem says how it ends."""
+    s = line(b)
+    c, n = leg_rings(b, s)
+    b.modem.hold = {"A"}
+    r = b.call("call1", "Accept")
+    b.wait(lambda: not s.open, "end of the channel", 12)
+    c.stat = 4
+    b.steady(1, call1="ringing-in")
+    b.modem.calls.remove(c)
+    b.modem.urc(b.modem.ecpi(c, 133, 16))
+    b.expect()
+    b.modem.held, b.modem.hold = [], set()
+    b.modem.send(b.modem.primary, "\r\nNO CARRIER\r\n\r\nERROR\r\n")
+    b.wait(lambda: r, "answer")
+    b.steady(1)
+    b.is_true(len(b.states) == 1, "calls: %s" % b.states)
+
+
+@scenario
+def leg_in_answer_refused(b):
+    """The caller was gone."""
+    s = line(b)
+    c, n = leg_rings(b, s)
+    b.modem.fail["A"] = "+CME ERROR: 100"
+    error(b, b.call("call1", "Accept"), ".")
+    b.expect()
+    s.ended(n, "remote-hangup")
+    calls.Modem.gone(b.modem, c)
+    b.steady(4)
+    told_modem(b, "AT+EAIC=0,1,7", "ATA")
+
+
+@scenario
+def leg_in_rejected(b):
+    """Rejected at the modem; the caller is not offered again circuit switched, but when he calls anew over IMS."""
+    s = line(b)
+    c, n = leg_rings(b, s)
+    b.done(b.call("call1", "Hangup"))
+    s.ended(n, "local-hangup")
+    b.steady(1)
+    told_modem(b, "AT+EAIC=0,1,7", "AT+CHLD=11")
+    nothing_to_service(b, s)
+    b.is_true(not offer(b, A_HOME, 0), "not refused")
+    leg_rings(b, s, n="call2")
+    b.steady(1, call2="ringing-in")
+
+
+@scenario
+def leg_in_given_up(b):
+    """The caller hangs up: before it rings, and then whoever says it first."""
+    s = line(b)
+    c = offer(b)
+    n = s.ring(leg="yes")
+    s.ended(n, "remote-hangup")
+    pause(0.2)
+    rings(b, c)         # had been on its way
+    b.modem.calls.remove(c)
+    b.modem.urc(b.modem.ecpi(c, 133, 16))
+    b.steady(1)
+    b.is_true(not b.states, "calls: %s" % b.states)
+    c, n = leg_rings(b, s)
+    s.ended(n, "remote-hangup")
+    b.expect()
+    calls.Modem.gone(b.modem, c)
+    b.steady(1)
+    c, n = leg_rings(b, s, n="call2")
+    calls.Modem.gone(b.modem, c)
+    b.expect()
+    s.ended(n, "remote-hangup")
+    b.steady(1)
+    b.is_true(len(b.states) == 2 and all(e.endswith("(terminated)") for e in b.events if "-> terminated" in e), "events: %s" % b.events)
+    nothing_to_service(b, s)
+
+
+@scenario
+def leg_in_never_rings(b):
+    """The service has a call, the modem says nothing of it: it does not stand in the way of others for long."""
+    s = line(b)
+    offer(b)
+    s.ring(leg="yes")
+    pause(0.2)
+    b.is_true(not offer(b, B, 0), "a second one was let in")
+    pause(11)
+    b.is_true(announce(b, B), "refused")
+    b.steady(1, call1="ringing-in")
+
+
+@scenario
+def leg_in_without_word(b):
+    """The service is gone before it says that the call is its own: the modem's, like any other."""
+    s = line(b)
+    c = offer(b)
+    s.close()
+    rings(b, c)
+    b.steady(call1="ringing-in")
+    b.done(b.call("call1", "Accept"))
+    b.expect(call1="active")
+    b.modem.end(c, 16)
+    b.expect()
+
+
+@scenario
+def leg_in_second_way(b):
+    """The service cannot go on with a call that rings: the object waits for the caller, by either way."""
+    s = line(b)
+    c, n = leg_rings(b, s)
+    s.ended(n, "media-failed", "cs")
+    calls.Modem.gone(b.modem, c)
+    b.steady(3, call1="ringing-in")
+    c = announce(b, A_HOME)
+    b.steady(1, call1="ringing-in")
+    b.done(b.call("call1", "Accept"))
+    b.steady(1, call1="active")
+    told_modem(b, "AT+EAIC=0,1,7", "AT+EAIC=0,1,1", "ATA")
+    b.modem.end(c, 16)
+    b.expect()
+    # over IMS once more, accepted in between
+    b.modem.commands.clear()
+    c, n = leg_rings(b, s, n="call2")
+    s.ended(n, "media-failed", "cs")
+    calls.Modem.gone(b.modem, c)
+    r = b.call("call2", "Accept")
+    b.steady(1, call2="ringing-in")
+    c = offer(b)
+    n = s.ring(leg="yes")
+    pause(0.2)
+    rings(b, c)
+    b.wait(lambda: "ATA" in b.modem.commands, "ATA")
+    s.word(n, "active")
+    b.done(r)
+    b.steady(call2="active")
+    told_modem(b, "AT+EAIC=0,1,7", "AT+EAIC=0,1,7", "ATA")
+    b.done(b.call("call2", "Hangup"))
+    b.steady(1)
+    b.is_true(len(b.states) == 2, "calls: %s" % b.states)
+
+
+@scenario
+def leg_ends(b):
+    """Whoever says it first, once; the cause of the modem counts when the service is late; an id that stays is hung up."""
+    s, n, c = leg_talks(b)
+    b.modem.end(c, 17)
+    b.expect()
+    b.is_true(b.events[-1].endswith("(refused-or-busy)"), "reason: %s" % b.events[-1])
+    s.ended(n, "remote-hangup")
+    b.steady(1)
+    n, c = leg_dials(b, s, "dialing", "active", count=2)
+    b.expect(call2="active")
+    c.stat = 0
+    b.modem.commands.clear()
+    s.ended(n, "remote-hangup")
+    b.steady(2.5)               # still in the list of the modem, and active there
+    told_modem(b)
+    b.steady(2)
+    told_modem(b, "AT+CHLD=11")
+    b.is_true(len(b.states) == 2, "calls: %s" % b.states)
+    nothing_to_service(b, s)
+
+
+@scenario
+def leg_ends_late(b):
+    """The modem still has a call that is over, in the call list the next one needs: it does not come back."""
+    s, n, c = leg_talks(b)
+    c.stat = 0
+    s.ended(n, "remote-hangup")
+    b.expect()
+    rings(b, calls.Call(2, True, B.lstrip("+"), 4))
+    b.steady(2.7, call2="ringing-in")
+    b.is_true("AT+CLCC" in b.modem.commands, "not asked: %s" % b.modem.commands)
+    b.steady(2, call2="ringing-in")
+    b.is_true("AT+CHLD=11" in b.modem.commands, "not ended: %s" % b.modem.commands)
+
+
+@scenario
+def leg_id_used_again(b):
+    """The end was not reported, and the next call has the same id."""
+    s, n, c = leg_talks(b)
+    b.modem.calls.clear()
+    s.ended(n, "remote-hangup")
+    b.expect()
+    c = announce(b, B)
+    b.is_true(c and c.idx == 1, "refused")
+    b.steady(call2="ringing-in")
+    told_modem(b, "AT+EAIC=0,1,1")
+    b.modem.end(c, 16)
+    b.expect()
+    n, c = leg_dials(b, s, "dialing", "active", count=2)
+    b.modem.calls.clear()
+    s.ended(n, "remote-hangup")
+    b.expect()
+    b.modem.commands.clear()
+    leg_dials(b, s, "dialing", "active", count=3)
+    b.steady(4, call4="active")
+    told_modem(b, "ATD%s;" % A)
+
+
+@scenario
+def leg_hangup(b):
+    """At the modem, which may refuse, and take its time; asked twice; by HangupAll and HangupAndAccept."""
+    s, n, c = leg_talks(b)
+    b.modem.fail["+CHLD=11"] = "+CME ERROR: 100"
+    b.done(b.call("call1", "Hangup"))
+    b.expect()
+    told_modem(b, "AT+CHLD=11", "AT+CHUP")
+    s.ended(n, "local-hangup")
+    b.steady(1)
+    b.modem.fail.clear()
+    for i, how in enumerate(("Hangup", "HangupAll", "HangupAndAccept"), 2):
+        name = "call%d" % i
+        n, c = leg_dials(b, s, "dialing", "active", count=i)
+        b.expect(**{name: "active"})
+        b.modem.commands.clear()
+        b.modem.hold = {"+CHLD=11"}
+        b.modem.progress = False        # the reply is all there is
+        r = b.call(name, how) if how == "Hangup" else b.voice(how)
+        b.wait(lambda: "AT+CHLD=11" in b.modem.commands, "a command")
+        r2 = b.call(name, "Hangup")
+        b.steady(1, **{name: "active"})
+        b.is_true(not r and not r2, "did not wait")
+        b.modem.release()
+        b.modem.progress = True
+        b.done(r)
+        b.done(r2)
+        b.expect()
+        told_modem(b, "AT+CHLD=11")
+        s.ended(n, "local-hangup")
+        b.modem.urc(b.modem.ecpi(c, 133, 16))
+        b.steady(4)
+        told_modem(b, "AT+CHLD=11")
+    nothing_to_service(b, s)
+
+
+@scenario
+def leg_hold(b):
+    """The service holds it: AT+CHLD=2 is refused by the modem."""
+    s, n, c = leg_talks(b)
+    r = b.voice("HoldAndAccept")
+    i = switched(b, s, 1, from_=n)
+    b.modem.urc(b.modem.ecpi(c, b.modem.set(c, 1)))
+    b.steady(1, call1="active")
+    s.word(n, "held")
+    finish(s, i)
+    b.done(r)
+    b.steady(call1="held")
+    r = b.voice("HangupAndAccept")
+    i = switched(b, s, 2, to=n)
+    s.word(n, "active")
+    finish(s, i)
+    b.done(r)
+    b.modem.set(c, 0)
+    b.steady(call1="active")
+    r = b.voice("HoldAndAccept")
+    i = switched(b, s, 3, from_=n)
+    finish(s, i, False)
+    error(b, r, "held")
+    b.steady(1, call1="active")
+    told_modem(b)
+    b.modem.end(c, 16)
+    b.expect()
+
+
+@scenario
+def leg_tones(b):
+    s, n, c = leg_talks(b)
+    b.done(b.request(next(p for p, x in b.paths.items() if x == "call1"), MM + ".Call", "SendDtmf", GLib.Variant("(s)", ("5",))))
+    told_modem(b, "AT+VTS=5")
+    nothing_to_service(b, s)
+
+
+@scenario
+def leg_alone(b):
+    """No other call beside it, on both SIM cards: neither out nor in."""
+    s, n, c = leg_talks(b)
+    error(b, b.dial(B), "second call")
+    b.is_true(offer(b, B, 0) is None and b.modem.commands[-1].startswith("AT+EAIC=1,"), "let in: %s" % b.modem.commands)
+    b.use(2)
+    b.modem.primary = "1"
+    b.modem.commands.clear()
+    error(b, b.dial(B), "other SIM")
+    b.is_true(not announce(b, B), "a call on the other SIM card was let in")
+    told_modem(b, "AT+EAIC=1,1,1")
+    b.steady(call1="active")
+    b.is_true(len(s.all("dial")) == 1, "dial: %s" % s.all("dial"))
+    b.use(1)
+    s.ended(n, "remote-hangup")
+    b.modem.end(c, 16)
+    b.expect()
+    b.use(2)
+    b.modem.commands.clear()
+    b.done(b.dial(B))
+    b.is_true(dialled(b) == [B], "dialled %s" % dialled(b))
+
+
+def emergency_beside(b, here, other):
+    """A call with a leg on the SIM card "here", an emergency call on "other": ATD at once, and the service ends the call."""
+    s = line(b, here)
+    b.modem.primary = "1"
+    n, c = leg_dials(b, s, "dialing", "active")
+    b.expect(call1="active")
+    b.modem.commands.clear()
+    b.use(other)
+    b.modem.primary = "1"
+    b.modem.commands.clear()
+    start = time.monotonic()
+    r = b.dial("112")
+    b.wait(lambda: dialled(b), "ATD", 1)
+    b.is_true(time.monotonic() - start < 0.3, "after %.1f s" % (time.monotonic() - start))
+    b.done(r)
+    s.told("hangup", n)
+    s.ended(n, "local-hangup")
+    b.steady(5, call2="dialing")         # and no late command that could end it
+    told_modem(b, "ATD112;")
+    if here != other:
+        b.use(here)
+        told_modem(b)
+
+
+@scenario
+def leg_emergency(b):
+    emergency_beside(b, 1, 1)
+
+
+@scenario
+def leg_emergency_other_sim(b):
+    emergency_beside(b, 1, 2)
+
+
+@scenario
+def leg_emergency_other_sim_reversed(b):
+    emergency_beside(b, 2, 1)
+
+
+@scenario
+def leg_emergency_both_registered(b):
+    """Both SIM cards could make calls over IMS."""
+    line(b, 2)
+    emergency_beside(b, 1, 2)
+    b.use(2)
+    b.is_true(not b.services[0].all("dial"), "dial: %s" % b.services[0].got)
+
+
+@scenario
+def leg_emergency_waits_for_nothing(b):
+    """While the modem owes the reply to a command for the call; and once more when it still had the call."""
+    s = line(b)
+    c, n = leg_rings(b, s)
+    b.modem.hold = {"A"}
+    r = b.call("call1", "Accept")
+    b.wait(lambda: "ATA" in b.modem.commands, "ATA")
+    b.modem.hold = set()
+    b.modem.fail["D112;"] = "+CME ERROR: 100"
+    b.modem.commands.clear()
+    start = time.monotonic()
+    e = b.dial("112")
+    b.wait(lambda: dialled(b), "ATD", 2)
+    b.is_true(time.monotonic() - start < 0.6, "after %.1f s" % (time.monotonic() - start))
+    s.told("hangup", n)
+    b.modem.fail.clear()
+    b.wait(lambda: len(dialled(b)) == 2, "ATD once more", 2)
+    b.done(e)
+    b.steady(1, call2="dialing")
+    b.is_true(r, "Accept still waits")
+    told_modem(b, "ATD112;", "ATD112;")
+
+
+@scenario
+def leg_service_gone(b):
+    """In each part of a call: it is the modem's then, and ends when the modem says so."""
+    for i, words in enumerate(((), ("dialing",), ("dialing", "ringing"), ("dialing", "active"), ("dialing", "active", "held")), 1):
+        s = line(b)
+        name = "call%d" % i
+        n, c = leg_dials(b, s, *words)
+        c.stat = {"active": 0, "held": 1, "ringing": 3}.get((words or ("",))[-1], 2)
+        want = {0: "active", 1: "held", 2: "dialing", 3: "ringing-out"}[c.stat]
+        b.expect(**{name: want})
+        b.modem.commands.clear()
+        s.close()
+        b.steady(3, **{name: want})
+        told_modem(b)
+        if i % 2:
+            b.modem.end(c, 16)
+        else:
+            b.done(b.call(name, "Hangup"))
+            told_modem(b, "AT+CHLD=11")
+        b.expect()
+        b.steady(1)
+    s = line(b)
+    c, n = leg_rings(b, s, n="call6")
+    s.close()
+    b.steady(3, call6="ringing-in")
+    calls.Modem.gone(b.modem, c)
+    b.expect()
+    b.is_true(len(b.states) == 6, "calls: %s" % b.states)
+
+
+@scenario
+def leg_bearer_lost(b):
+    s, n, c = leg_talks(b)
+    c.stat = 0
+    b.slots[1].gone("ims")
+    b.wait(lambda: s.all("stop"), "stop")
+    b.steady(call1="active")
+    b.modem.end(c, 16)
+    b.expect()
+
+
+@scenario
+def leg_moved(b):
+    """An answered call goes to the circuit switched side: the same object and id, held at the modem from then on."""
+    s, n, c = leg_talks(b)
+    c.stat = 0
+    s.word(n, "moved")
+    b.steady(call1="active")
+    b.done(b.voice("HoldAndAccept"))
+    b.expect(call1="held")
+    b.is_true(not s.all("switch"), "asked the service")
+    b.done(b.call("call1", "Hangup"))
+    b.steady(1)
+    told_modem(b, "AT+CHLD=2", "AT+CHLD=11")
+
+
+@scenario
+def leg_client_forgets(b):
+    s, n, c = leg_talks(b)
+    path = next(p for p, x in b.paths.items() if x == "call1")
+    b.done(b.request(b.path, MM + ".Modem.Voice", "DeleteCall", GLib.Variant("(o)", (path,))))
+    pause(4)
+    told_modem(b, "AT+CHLD=11")
+    s.ended(n, "local-hangup")
+    b.dial(B)
+    s.dialled(2)
+
+
+@scenario
+def leg_sound(b):
+    """The identities of the bearers: of the PDN with the session, of the one for the sound as soon as the modem has it."""
+    s = line(b)
+    m, cid = b.modem, b.ims_pdn().cid
+    b.is_true(s.now["ebi"] == "5", "session: %s" % s.now)
+
+    def net(count, *want):
+        b.wait(lambda: len(s.all("net")) >= count, "net %d" % count, 3)
+        got = [(x["id"], x.get("ebi"), x.get("voice-ebi")) for x in s.all("net")]
+        b.is_true(got == [("0", "5", x) for x in want], "net: %s" % got)
+    pause(3)
+    b.is_true(not [x for x in m.commands if "CONTRDP" in x or "CGACT" in x] and not s.all("net"), "asked without a call: %s" % m.commands)
+    c, n = leg_rings(b, s)
+    m.hold = {"A"}
+    r = b.call("call1", "Accept")
+    b.wait(lambda: "ATA" in m.commands, "ATA")
+    m.dedicated = {11: (9, 8), 10: (cid, 7)}
+    m.urc("+CGEV: NW ACT 9, 11, 0")                 # another PDN
+    m.urc("+CGEV: NW ACT %d, 10, 0" % cid)
+    net(1, "7")                                     # and ATA has no reply yet
+    s.word(n, "active")
+    b.done(r)
+    m.release()
+    m.dedicated = {}
+    m.urc("+CGEV: NW DEACT 9, 11, 0")
+    m.urc("+CGEV: NW DEACT %d, 10, 0" % cid)
+    net(2, "7", None)
+    # known in the other reply only
+    m.pdns[10] = m.pdns[cid]
+    m.details = lambda p: '+CGCONTRDP: 10,6,"ims"'
+    m.urc("+CGEV: NW ACT %d,10,0" % cid)
+    net(3, "7", None, "6")
+    m.urc("+CGEV: ME DEACT %d,10,0" % cid)
+    net(4, "7", None, "6", None)
+    del m.pdns[10]
+    s.ended(n, "remote-hangup")
+    m.end(c, 16)
+    b.expect()
+
+
+@scenario
+def leg_sound_unreported(b):
+    """The messages are off for some seconds after the phone has slept: looked for when the call is there."""
+    s = line(b)
+    b.modem.dedicated = {10: (b.ims_pdn().cid, 7)}
+    leg_rings(b, s)
+    b.wait(lambda: s.all("net"), "net")
+    b.is_true(s.all("net")[0]["voice-ebi"] == "7" and b.modem.commands.count("AT+CGSCONTRDP") == 1, "net: %s" % s.all("net"))
+    s.close()
+    s = Caller(b)
+    b.services.append(s)
+    s.session()
+    b.wait(lambda: s.all("net"), "net")
+    b.is_true(s.now["ebi"] == "5" and s.all("net")[0]["voice-ebi"] == "7", "again: %s" % s.got)
+
+
 @scenario
 def calls_moved(b):
     """The network puts an active call to the circuit switched side: the same object, and it ends there."""

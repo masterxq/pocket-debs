@@ -1127,8 +1127,13 @@ ecpi_received (MMPortSerialAt           *port,
         (type >= ECPI_ID_ASSIGNED && type <= ECPI_DISCONNECTED))
         self->priv->call_changes++;
 
-    if (mm_ims_calls_mtk_eccci_progress (self, id, type, has_dir && dir == 1, number))
+    if (mm_ims_calls_mtk_eccci_progress (self, id, type, has_dir && dir == 1, number,
+                                         has_cause ? ecpi_cause_reason (cause) : MM_CALL_STATE_REASON_UNKNOWN)) {
+        /* for the call list, should the modem have gone on circuit switched already */
+        if (type == ECPI_PROGRESS && ibt == 1 && has_dir && dir == 0 && id < 32)
+            self->priv->inband_calls |= (1u << id);
         return;
+    }
 
     g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
     if (!list)
@@ -1224,7 +1229,17 @@ cen_received (MMPortSerialAt           *port,
  * AT+EAIC=0,<id>,<seq no>. This plugin approves every call here:
  * ModemManager learns about the call from the reports
  * that follow. AT+EAIC=1,<id>,<seq no> refuses it: a caller who was refused
- * over IMS already, and is put through once more. */
+ * over IMS already, and is put through once more, or a second call beside one
+ * over IMS.
+ *
+ * A call over IMS with its context in the modem is announced in the same way,
+ * before the service has said a word about it, and the service gives the
+ * modem some seconds for the answer: it cannot wait for that word. */
+
+/* <call mode> of calls over IMS: voice, video, conferences. Not seen on the device yet, so nothing depends on it but
+ * whether a caller refused a moment ago rings again. */
+#define CALL_MODE_IMS_FIRST 20
+#define CALL_MODE_IMS_LAST  25
 
 static void
 eaic_approve_ready (MMBaseModem  *self,
@@ -1262,7 +1277,8 @@ eaic_received (MMPortSerialAt           *port,
         mm_obj_warn (self, "incoming call %u announced without sequence number: not approved", id);
         return;
     }
-    refuse = mm_ims_calls_mtk_eccci_announced (self, id, g_ptr_array_index (fields, 0));
+    refuse = mm_ims_calls_mtk_eccci_announced (self, id, g_ptr_array_index (fields, 0),
+                                               mode >= CALL_MODE_IMS_FIRST && mode <= CALL_MODE_IMS_LAST);
     mm_obj_info (self, "incoming call %u announced (type %u, mode %u, seq %u): %s", id, type, mode, seq,
                  refuse ? "refusing" : "approving");
     cmd = g_strdup_printf ("+EAIC=%u,%u,%u", refuse ? 1 : 0, id, seq);
@@ -4230,6 +4246,12 @@ voice_load_call_list_finish (MMIfaceModemVoice  *self,
         g_propagate_error (error, inner_error);
         return FALSE;
     }
+    /* the modem does not know this one yet, and a list without it would end it */
+    if (mm_ims_calls_mtk_eccci_redials (MM_BROADBAND_MODEM_MTK_ECCCI (self))) {
+        mm_3gpp_call_info_list_free (list);
+        g_set_error_literal (error, MM_CORE_ERROR, MM_CORE_ERROR_RETRY, "a call is dialed once more");
+        return FALSE;
+    }
     /* now, not when the reply came: this is compared with the calls at once */
     *call_info_list = mm_ims_calls_mtk_eccci_complete_list (MM_BROADBAND_MODEM_MTK_ECCCI (self), list);
     return TRUE;
@@ -4270,6 +4292,7 @@ voice_adopt_running_calls (MMBroadbandModemMtkEccci *self,
 
         if ((info->state != MM_CALL_STATE_ACTIVE && info->state != MM_CALL_STATE_HELD) ||
             info->direction == MM_CALL_DIRECTION_UNKNOWN ||
+            mm_ims_calls_mtk_eccci_is_over (self, info->index) ||
             mm_call_list_get_call_by_index (calls, info->index))
             continue;
         /* answered before its id was known (no +ECPI): not a new one */
@@ -4434,7 +4457,7 @@ static void
 call_find_dialing (MMBaseCall         *call,
                    FindDialingContext *ctx)
 {
-    if (mm_base_call_get_state (call) == MM_CALL_STATE_DIALING && !mm_ims_calls_mtk_eccci_only_ims (ctx->self, call))
+    if (mm_base_call_get_state (call) == MM_CALL_STATE_DIALING && !mm_ims_calls_mtk_eccci_follows_service (ctx->self, call))
         ctx->call = call;
 }
 
@@ -4770,6 +4793,9 @@ voice_hangup_all (MMIfaceModemVoice   *self,
 {
     gboolean over_ims = mm_ims_calls_mtk_eccci_only_ims (MM_BROADBAND_MODEM_MTK_ECCCI (self), NULL);
 
+    /* the only one there is then */
+    if (mm_ims_calls_mtk_eccci_hangup_leg (MM_BROADBAND_MODEM_MTK_ECCCI (self), callback, user_data))
+        return;
     if (over_ims) {
         mm_ims_calls_mtk_eccci_hangup_all (MM_BROADBAND_MODEM_MTK_ECCCI (self));
         if (!call_count (MM_BROADBAND_MODEM_MTK_ECCCI (self))) {

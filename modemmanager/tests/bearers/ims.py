@@ -119,6 +119,7 @@ class Slot(Plain):
         self.change = None          # called with each new PDN before it is reported
         self.cgev = "reply"         # where "+CGEV: ME PDN ACT" comes: reply, urc, or a list that keeps it back
         self.reject = {}            # APN type -> error
+        self.dedicated = {}         # dedicated bearers: id -> (id of the PDN, EPS bearer identity)
         self.details = None         # replaces the reply to AT+CGCONTRDP: function(id)
         self.release_error = None
         self.cireg = "0,0"
@@ -231,6 +232,9 @@ class Slot(Plain):
             if cmd.startswith("+CGPADDR"):
                 return "+CGPADDR: %d," % p.cid + ",".join('"%s"' % a for a in (p.v4, p.v6) if a)
             return cmd.endswith('"addr"') and '+EPDN: %d,"addr",%d,"%s"' % (p.cid, 1 if p.v4 else 2, p.v4 or p.v6) or None
+        m = re.fullmatch(r"\+CGSCONTRDP(?:=(\d+))?", cmd)
+        if m:
+            return "\r\n".join("+CGSCONTRDP: %d,%d,%d,0" % (c, *d) for c, d in self.dedicated.items() if m.group(1) in (None, str(c)))
         m = re.match(r"\+CGCONTRDP=(\d+)", cmd)
         if m:
             p = self.pdns[int(m.group(1))]

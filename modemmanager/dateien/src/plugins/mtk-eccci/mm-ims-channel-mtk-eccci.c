@@ -18,8 +18,8 @@
  *   to the service    hello
  *                     refuse      reason
  *                     session     imsi mcc mnc [imei] app dev address pcscf
- *                                 [emergency] service
- *                     net         id service
+ *                                 [emergency] service [ebi]
+ *                     net         id service [ebi] [voice-ebi]
  *                     aka-result  id result [res ck ik | auts]
  *                     stop        reason network limit
  *
@@ -46,6 +46,13 @@
  *          moved     goes on circuit switched
  *          ended     retry=cs: the network has no such call, it can be made
  *                    circuit switched
+ *
+ * A call the modem reports, too ("leg"), has its context and its sound there.
+ * The client answers and ends it at the modem (ATA, AT+CHLD=1<id>), so there
+ * is no accept, hangup or dtmf for it, but switch as for others. One
+ * exception: hangup ends it for an emergency call, which cannot wait for the
+ * reply of the modem. ebi and voice-ebi are the EPS bearer identities of the
+ * bearer and of the dedicated one for the sound; no key: there is none.
  *
  * switch holds the call "from", or ends it, and only then answers or resumes
  * the call "to". The words about both come before its "done".
@@ -752,13 +759,17 @@ mm_ims_channel_mtk_eccci_send_session (MMImsChannelMtkEccci              *self,
         g_string_append_printf (text, "imei=%s\n", session->imei);
     if (session->emergency)
         g_string_append_printf (text, "emergency=%s\n", session->emergency);
+    if (session->ebi)
+        g_string_append_printf (text, "ebi=%u\n", session->ebi);
     send_text (self, self->fd, text);
 }
 
 void
 mm_ims_channel_mtk_eccci_send_net (MMImsChannelMtkEccci *self,
                                    guint64               id,
-                                   gboolean              service)
+                                   gboolean              service,
+                                   guint                 ebi,
+                                   guint                 voice_ebi)
 {
     GString *text;
 
@@ -766,6 +777,10 @@ mm_ims_channel_mtk_eccci_send_net (MMImsChannelMtkEccci *self,
         return;
     text = message_new (self, "net", self->generation);
     g_string_append_printf (text, "id=%" G_GUINT64_FORMAT "\nservice=%s\n", id, service ? "yes" : "no");
+    if (ebi)
+        g_string_append_printf (text, "ebi=%u\n", ebi);
+    if (voice_ebi)
+        g_string_append_printf (text, "voice-ebi=%u\n", voice_ebi);
     send_text (self, self->fd, text);
 }
 

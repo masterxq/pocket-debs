@@ -19,6 +19,7 @@ typedef struct {
     gboolean (* can_dial)     (gpointer user_data); /* registered, with service, and wanted */
     gboolean (* wanted)       (gpointer user_data);
     gboolean (* others_busy)  (gpointer user_data); /* the other SIM has a call */
+    void     (* needs_sound)  (gpointer user_data); /* a call the modem has a part in goes on to its sound */
 } MMImsCallsMtkEccciEvents;
 
 /* One per modem object with IMS, found by the functions below that take the modem object; without one those do nothing
@@ -63,26 +64,40 @@ gboolean mm_ims_calls_mtk_eccci_switch (MMBroadbandModemMtkEccci *modem,
                                         gboolean                  hangup,
                                         GAsyncReadyCallback       callback,
                                         gpointer                  user_data);
-/* Hangs up all of them, and does not wait */
+/* Hangs up all of them that only the service has, and does not wait */
 void     mm_ims_calls_mtk_eccci_hangup_all (MMBroadbandModemMtkEccci *modem);
+/* Hangs up the one the modem has a part in. FALSE: there is none. */
+gboolean mm_ims_calls_mtk_eccci_hangup_leg (MMBroadbandModemMtkEccci *modem,
+                                            GAsyncReadyCallback       callback,
+                                            gpointer                  user_data);
 
 /* The modem knows nothing of this call; call NULL: whether there is such a call */
 gboolean mm_ims_calls_mtk_eccci_only_ims (MMBroadbandModemMtkEccci *modem,
                                           MMBaseCall               *call);
+/* The states of this call come from the service, not from the modem */
+gboolean mm_ims_calls_mtk_eccci_follows_service (MMBroadbandModemMtkEccci *modem,
+                                                 MMBaseCall               *call);
 
 /* What the modem says of calls */
-/* +EAIC; TRUE: refuse it */
+/* An id of a call that is over, but not yet for the modem */
+gboolean mm_ims_calls_mtk_eccci_is_over       (MMBroadbandModemMtkEccci *modem,
+                                               guint                     id);
+/* +EAIC; over_ims: the modem says so; TRUE: refuse it */
 gboolean mm_ims_calls_mtk_eccci_announced     (MMBroadbandModemMtkEccci *modem,
                                                guint                     id,
-                                               const gchar              *number);
-/* +ECPI; TRUE: nothing for the call list */
+                                               const gchar              *number,
+                                               gboolean                  over_ims);
+/* +ECPI; reason: of an end; TRUE: nothing for the call list */
 gboolean mm_ims_calls_mtk_eccci_progress      (MMBroadbandModemMtkEccci *modem,
                                                guint                     id,
                                                guint                     type,
                                                gboolean                  incoming,
-                                               const gchar              *number);
+                                               const gchar              *number,
+                                               MMCallStateReason         reason);
 /* The call was put into the call list */
 void     mm_ims_calls_mtk_eccci_reported      (MMBroadbandModemMtkEccci *modem);
+/* A call waits to be dialed once more: +CLCC says nothing about it now */
+gboolean mm_ims_calls_mtk_eccci_redials       (MMBroadbandModemMtkEccci *modem);
 /* +CLCC, before the calls are compared with it: a list of MMCallInfo */
 GList   *mm_ims_calls_mtk_eccci_complete_list (MMBroadbandModemMtkEccci *modem,
                                                GList                    *list);
