@@ -996,6 +996,63 @@ def internet_with_the_same_identifier(b):
         b.gone()
 
 
+def networkd(b):
+    """The real one, as on the phone: it runs, but has no configuration for the net devices of the modem."""
+    log = open(b.dir + "/networkd.log", "w")
+    # /sys: it waits for udev otherwise, and that does not know the devices of this namespace
+    script = "mount -t sysfs -o ro sysfs /sys && mkdir -p /run/systemd/netif && mount -t tmpfs tmpfs /run/systemd/netif && exec /usr/lib/systemd/systemd-networkd"
+    b.procs.append(subprocess.Popen(["unshare", "-m", "sh", "-c", script], stdout=log, stderr=subprocess.STDOUT,
+                                    env={"PATH": os.environ["PATH"], "DBUS_SYSTEM_BUS_ADDRESS": b.address, "SYSTEMD_LOG_LEVEL": "debug", "SYSTEMD_LOG_TARGET": "console"}))
+    owned = GLib.Variant("(s)", ("org.freedesktop.network1",))
+    b.wait(lambda: b.dbus("/", "org.freedesktop.DBus", "NameHasOwner", owned, "org.freedesktop.DBus")[0], "networkd on the bus")
+    pause(1)
+
+    def text():
+        with open(log.name) as f:
+            return f.read()
+    return b.procs[-1], text
+
+
+def same_bearer_on_another_device(b):
+    """Two SIMs: a bearer comes back on another net device while its first one belongs to the other SIM, and goes again."""
+    daemon, text = networkd(b)
+
+    def connect(path, n):
+        b.network.last = None
+        b.done(b.bring_up(path))
+        b.is_true(b.get(path, "Interface") == "ccmni%d" % n, "on %s, not ccmni%d" % (b.get(path, "Interface"), n))
+
+    def in_use(n):      # what the client of that bearer does
+        sh("ip", "link", "set", "ccmni%d" % n, "up", "mtu", "1440")
+        sh("ip", "addr", "add", "192.0.2.%d/32" % (200 + n), "dev", "ccmni%d" % n)
+        sh("ip", "route", "add", "198.51.100.%d" % n, "dev", "ccmni%d" % n)
+        return device("ccmni%d" % n)
+    net, ims = b.bearer(1, two.INTERNET, None, two.IPV4), b.bearer(2)
+    for first, other in ((ims, net), (net, ims)):
+        connect(first, 0)
+        b.done(b.take_down(first))
+        pause(0.5)
+        connect(other, 0)
+        now = in_use(0)
+        connect(first, 1)
+        pause(0.5)
+        b.is_true(device("ccmni0") == now, "after the connection: %s, was %s" % (device("ccmni0"), now))
+        b.done(b.take_down(first))
+        pause(1)
+        b.is_true(device("ccmni0") == now, "after the end of the other bearer: %s, was %s" % (device("ccmni0"), now))
+        b.is_true(b.on(other) and b.get(other, "Interface") == "ccmni0", "the bearer of the other SIM is not on ccmni0")
+        b.is_true(not b.on(first) and not b.get(first, "Interface"), "still with a device: %s" % b.get(first, "Interface"))
+        sh("ip", "addr", "flush", "dev", "ccmni0")
+        sh("ip", "link", "set", "ccmni0", "down", "mtu", "1500")
+        b.done(b.take_down(other))
+        pause(0.5)
+    b.is_true(daemon.poll() is None and "ccmni0" in text(), "networkd does not run")
+    b.is_true("ModemManager announces" not in text(), "networkd follows the bearers")
+
+
+same_bearer_on_another_device.setup = {"system_policy": True}
+
+
 def used_in_turns(b):
     """The same net device for the internet and for IMS, in both orders: nothing of the one is left for the other."""
     # as NetworkManager leaves a device: its own settings, addresses and routes
@@ -1604,7 +1661,7 @@ def main():
         return inside(os.path.abspath(a.build), a.scenario[0], a.v, a.keep)
     first = list(globals()).index("session_values")
     names = a.scenario or [n for n, f in list(globals().items())[first:]
-                           if n not in ("nothing", "inside", "main", "Flood") and callable(f)]
+                           if n not in ("nothing", "inside", "main", "Flood", "networkd") and callable(f)]
     names = [n for n in names + (list(SCENARIOS) if not a.scenario else []) if a.scenario or not getattr(SCENARIOS.get(n), "setup", {}).get("long")]
     names = [n for n in names if a.imsd or not n.startswith("real_")]
     os.makedirs("/run/netns", exist_ok=True)
