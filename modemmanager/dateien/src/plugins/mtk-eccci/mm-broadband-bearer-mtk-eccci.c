@@ -59,7 +59,9 @@
  *     to the entry of the internet bearer,
  *   - no AT+EDALLOW: the modem exempts exactly the type ims from the
  *     permission, and asking for it would take data from the other SIM,
- *   - AT+EIMSCFG=1,0,0,0,0,0 instead: voice over LTE on, for this SIM. The
+ *   - AT+EIMSCFG=1,0,0,0,0,1 instead: voice over LTE on, for this SIM, and
+ *     with the last field IMS itself in the modem, which else has no part in
+ *     a call: it never asks its host for a registration (+EIMS: 0). The
  *     modem refuses the type ims without it (+CME ERROR: 5873) and has it off
  *     after each start. It cannot be read, so it is sent before every
  *     activation; without a change it does nothing. Never sent with 0,
@@ -133,8 +135,8 @@
 /* waits for the packet service attach, 10 s each */
 #define IN_PROGRESS_WAIT_MS 500
 #define IN_PROGRESS_TRIES   10 /* 5 s for the modem to finish its own PDN procedure */
-/* voice over LTE on; video, both over Wi-Fi, SMS and emergency calls over IMS off */
-#define IMS_SWITCH        "+EIMSCFG=1,0,0,0,0,0"
+/* voice over LTE and IMS in the modem on; video, both over Wi-Fi and SMS over IMS off */
+#define IMS_SWITCH        "+EIMSCFG=1,0,0,0,0,1"
 #define ATTACH_WAITS_BEFORE 3
 #define ATTACH_WAITS_RETRY  6
 /* the APN table is written by another bearer */

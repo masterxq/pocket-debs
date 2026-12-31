@@ -194,7 +194,7 @@ class Slot(Plain):
         m = re.match(r'\+EAPNSET="([^"]*)",2,"([^"]*)"', cmd)
         if m:
             self.table[m.group(1)] = m.group(2)
-        if cmd == "+EIMSCFG=1,0,0,0,0,0":
+        if cmd == "+EIMSCFG=1,0,0,0,0,1":
             def on():
                 self.switch = True
             GLib.timeout_add(self.switch_delay, on) if self.switch_delay else on()
@@ -369,7 +369,7 @@ class Bench(run.Bench):
             raise Failed("internet was %s, is %s" % (self.kept, self.state_of_internet()))
 
 
-SWITCH = "AT+EIMSCFG=1,0,0,0,0,0"
+SWITCH = "AT+EIMSCFG=1,0,0,0,0,1"
 PCSCF = ["2001:db8:0:1::500%d" % i for i in range(3)]
 
 
