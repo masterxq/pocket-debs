@@ -32,6 +32,18 @@
 #define GROUP_DEFAULT "default"
 #define KEY_CONFIG    "config"
 #define KEY_IP_TYPE   "ims-ip-type"
+#define KEY_WIFI      "wifi-calling"
+
+/* IMS settings, which the modem keeps; libqmi has no TLV for the preference in the answer */
+#define IMS_SET_SERVICES                0x008F
+#define IMS_SET_SERVICES_TLV_VOICE      0x10
+#define IMS_SET_SERVICES_TLV_WIFI       0x14
+#define IMS_SET_SERVICES_TLV_PREFERENCE 0x15
+#define IMS_GET_SERVICES                0x0090
+#define IMS_GET_SERVICES_TLV_VOICE      0x11
+#define IMS_GET_SERVICES_TLV_WIFI       0x15
+#define IMS_GET_SERVICES_TLV_PREFERENCE 0x16
+#define IMS_TIMEOUT_SECS                10
 
 /* PDC messages; libqmi has no TLV for the subscription, which counts from 0 here */
 #define PDC_TYPE_SOFTWARE               1
@@ -59,6 +71,7 @@ typedef struct {
     QmiDevice *device;
     QmiClient *pdc;
     QmiClient *imsa;
+    QmiClient *ims;        /* settings; only if the phone model offers Wi-Fi calling */
     guint      registration_id;
     guint      services_id;
     guint32    token;
@@ -105,6 +118,7 @@ private_free (Private *priv)
     if (priv->device) {
         release_client (priv->device, &priv->pdc);
         release_client (priv->device, &priv->imsa);
+        release_client (priv->device, &priv->ims);
         g_object_unref (priv->device);
     }
     g_slice_free (Private, priv);
@@ -185,6 +199,24 @@ find_network (GKeyFile    *networks,
     return NULL;
 }
 
+/* Whether the network of a group has Wi-Fi calling, and what is preferred while there is LTE as well */
+static gboolean
+network_has_wifi_calling (GKeyFile                  *networks,
+                          const gchar               *network,
+                          QmiImsCallModePreference  *preference)
+{
+    g_autofree gchar *value = NULL;
+
+    value = network ? g_key_file_get_string (networks, network, KEY_WIFI, NULL) : NULL;
+    if (!g_strcmp0 (value, "wlan"))
+        *preference = QMI_IMS_CALL_MODE_PREFERENCE_WIFI;
+    else if (!g_strcmp0 (value, "cellular"))
+        *preference = QMI_IMS_CALL_MODE_PREFERENCE_CELLULAR;
+    else
+        return FALSE;
+    return TRUE;
+}
+
 /* Whether a configuration is one with voice over LTE of this file */
 static gboolean
 is_network_config (GKeyFile    *networks,
@@ -213,6 +245,15 @@ dup_imsi (gpointer self)
     return sim ? mm_gdbus_sim_dup_imsi (MM_GDBUS_SIM (sim)) : NULL;
 }
 
+static gboolean
+model_offers_wifi_calling (gpointer self)
+{
+    gboolean offered[MM_IMS_ACCESS_N] = { FALSE };
+
+    mm_ims_settings_load_model (mm_context_get_test_ims_root (), offered, self);
+    return offered[MM_IMS_ACCESS_WLAN];
+}
+
 /*****************************************************************************/
 /* QMI clients of their own: not all are among the ones of the modem object */
 
@@ -222,6 +263,79 @@ ensure_clients_finish (gpointer       self,
                        GError       **error)
 {
     return g_task_propagate_boolean (G_TASK (res), error);
+}
+
+/* Without this client there is no Wi-Fi calling, but all the rest */
+static void
+ims_client_failed (GTask  *task,
+                   GError *error)
+{
+    gpointer  self;
+    Private  *priv;
+
+    self = g_task_get_source_object (task);
+    priv = get_private (self);
+    release_client (priv->device, &priv->ims);
+    mm_obj_warn (self, "no access to the IMS settings, no Wi-Fi calling: %s", error->message);
+    g_error_free (error);
+    g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+ims_bind_ready (QmiClientIms *client,
+                GAsyncResult *res,
+                GTask        *task)
+{
+    g_autoptr(QmiMessageImsBindOutput)  output = NULL;
+    GError                             *error = NULL;
+
+    output = qmi_client_ims_bind_finish (client, res, &error);
+    if (!output || !qmi_message_ims_bind_output_get_result (output, &error)) {
+        ims_client_failed (task, error);
+        return;
+    }
+    g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+ims_allocate_ready (QmiDevice    *device,
+                    GAsyncResult *res,
+                    GTask        *task)
+{
+    g_autoptr(QmiMessageImsBindInput)  input = NULL;
+    gpointer                           self;
+    Private                           *priv;
+    GError                            *error = NULL;
+
+    self = g_task_get_source_object (task);
+    priv = get_private (self);
+    priv->ims = qmi_device_allocate_client_finish (device, res, &error);
+    if (!priv->ims) {
+        ims_client_failed (task, error);
+        return;
+    }
+    input = qmi_message_ims_bind_input_new ();
+    qmi_message_ims_bind_input_set_binding (input, get_subscription_index (self), NULL);
+    qmi_client_ims_bind (QMI_CLIENT_IMS (priv->ims), input, 5, NULL, (GAsyncReadyCallback) ims_bind_ready, task);
+}
+
+static void
+ensure_ims (GTask *task)
+{
+    gpointer  self;
+    Private  *priv;
+
+    self = g_task_get_source_object (task);
+    priv = get_private (self);
+    if (priv->ims || !model_offers_wifi_calling (self)) {
+        g_task_return_boolean (task, TRUE);
+        g_object_unref (task);
+        return;
+    }
+    qmi_device_allocate_client (priv->device, QMI_SERVICE_IMS, QMI_CID_NONE, 10, NULL,
+                                (GAsyncReadyCallback) ims_allocate_ready, task);
 }
 
 static void
@@ -240,9 +354,10 @@ imsa_bind_ready (QmiClientImsa *client,
         release_client (priv->device, &priv->imsa);
         g_prefix_error (&error, "couldn't select the subscription for the IMS status: ");
         g_task_return_error (task, error);
-    } else
-        g_task_return_boolean (task, TRUE);
-    g_object_unref (task);
+        g_object_unref (task);
+        return;
+    }
+    ensure_ims (task);
 }
 
 static void
@@ -276,8 +391,7 @@ ensure_imsa (GTask *task)
 
     priv = get_private (g_task_get_source_object (task));
     if (priv->imsa) {
-        g_task_return_boolean (task, TRUE);
-        g_object_unref (task);
+        ensure_ims (task);
         return;
     }
     qmi_device_allocate_client (priv->device, QMI_SERVICE_IMSA, QMI_CID_NONE, 10, NULL,
@@ -597,10 +711,16 @@ wait_for_sibling_calls (gpointer self)
     return TRUE;
 }
 
+gboolean
+mm_ims_qcom_soc_has_wifi_calling (MMBroadbandModemQmiQcomSoc *self)
+{
+    return get_private (self)->ims != NULL;
+}
+
 /*****************************************************************************/
-/* Bring the modem configuration in line with the wish
+/* Bring the modem configuration in line with the wish. It is the same one for voice over LTE and Wi-Fi calling.
  *
- * Only what differs is written. A modem configuration that is not from the file stays while voice over LTE is off. */
+ * Only what differs is written. A modem configuration that is not from the file stays while both are off. */
 
 typedef enum {
     APPLY_STEP_FIRST,
@@ -621,9 +741,8 @@ typedef enum {
 
 typedef struct {
     ApplyStep            step;
-    gboolean             volte;
     GKeyFile            *networks;
-    gchar               *network;       /* group of the file, NULL without voice over LTE */
+    gchar               *network;       /* group of the file, NULL if nothing is wanted */
     gchar               *wanted;        /* configuration */
     GBytes              *active_id;     /* NULL without one */
     gchar               *active;
@@ -1123,12 +1242,14 @@ static void
 apply (gpointer             self,
        const gchar         *imsi,
        gboolean             volte,
+       gboolean             vowifi,
        GAsyncReadyCallback  callback,
        gpointer             user_data)
 {
-    ApplyContext *ctx;
-    GTask        *task;
-    GError       *error = NULL;
+    QmiImsCallModePreference  preference;
+    ApplyContext             *ctx;
+    GTask                    *task;
+    GError                   *error = NULL;
 
     task = g_task_new (self, NULL, callback, user_data);
     ctx = g_slice_new0 (ApplyContext);
@@ -1141,8 +1262,10 @@ apply (gpointer             self,
         g_object_unref (task);
         return;
     }
-    if (volte)
+    if (volte || vowifi)
         ctx->network = find_network (ctx->networks, imsi);
+    if (!volte && !network_has_wifi_calling (ctx->networks, ctx->network, &preference))
+        g_clear_pointer (&ctx->network, g_free);
     ensure_clients (self, (GAsyncReadyCallback) apply_clients_ready, task);
 }
 
@@ -1205,12 +1328,14 @@ mm_ims_qcom_soc_setup (MMBroadbandModemQmiQcomSoc *self,
 
     task = g_task_new (self, NULL, callback, user_data);
     mm_ims_settings_load_model (mm_context_get_test_ims_root (), offered, self);
-    if (!offered[MM_IMS_ACCESS_LTE]) {
+    if (!offered[MM_IMS_ACCESS_LTE] && !offered[MM_IMS_ACCESS_WLAN]) {
         g_task_return_boolean (task, TRUE);
         g_object_unref (task);
         return;
     }
-    apply (self, imsi, mm_iface_modem_ims_get_desired (MM_IFACE_MODEM_IMS (self), MM_IMS_ACCESS_LTE),
+    apply (self, imsi,
+           mm_iface_modem_ims_get_desired (MM_IFACE_MODEM_IMS (self), MM_IMS_ACCESS_LTE),
+           mm_iface_modem_ims_get_desired (MM_IFACE_MODEM_IMS (self), MM_IMS_ACCESS_WLAN),
            (GAsyncReadyCallback) setup_apply_ready, task);
 }
 
@@ -1224,8 +1349,8 @@ check_support_finish (MMIfaceModemIms  *self,
                       gboolean         *vowifi,
                       GError          **error)
 {
-    *vowifi = FALSE;
     *volte = g_task_propagate_boolean (G_TASK (res), error);
+    *vowifi = *volte && mm_ims_qcom_soc_has_wifi_calling (MM_BROADBAND_MODEM_QMI_QCOM_SOC (self));
     return *volte;
 }
 
@@ -1317,22 +1442,203 @@ set_desired_finish (MMIfaceModemIms  *self,
     return g_task_propagate_boolean (G_TASK (res), error);
 }
 
+/* Wi-Fi calling is a setting of its own in the modem. It makes its connections over the data interface, also before the
+ * first one to the internet: that has to be set up for several connections by then. */
+
+typedef struct {
+    gboolean volte;
+    gboolean vowifi;
+} Wish;
+
+static void
+data_path_ready (MMPortQmi    *port,
+                 GAsyncResult *res,
+                 GTask        *task)
+{
+    GError *error = NULL;
+
+    if (!mm_port_qmi_setup_data_format_finish (port, res, &error)) {
+        g_prefix_error (&error, "couldn't set up the data interface for Wi-Fi calling: ");
+        g_task_return_error (task, error);
+    } else
+        g_task_return_boolean (task, TRUE);
+    g_object_unref (task);
+}
+
+static void
+open_data_path (GTask *task)
+{
+    g_autoptr(MMPort)  data = NULL;
+    MMBaseModem       *self;
+    MMPortQmi         *port;
+    Wish              *wish;
+
+    self = g_task_get_source_object (task);
+    wish = g_task_get_task_data (task);
+    if (!wish->vowifi) {
+        g_task_return_boolean (task, TRUE);
+        g_object_unref (task);
+        return;
+    }
+    data = mm_base_modem_get_best_data_port (self, MM_PORT_TYPE_NET);
+    port = mm_broadband_modem_qmi_peek_port_qmi (MM_BROADBAND_MODEM_QMI (self));
+    if (!data || !port) {
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "no data interface for Wi-Fi calling");
+        g_object_unref (task);
+        return;
+    }
+    mm_port_qmi_setup_data_format (port, data, MM_PORT_QMI_SETUP_DATA_FORMAT_ACTION_SET_MULTIPLEX,
+                                   (GAsyncReadyCallback) data_path_ready, task);
+}
+
+static void
+write_u8 (QmiMessage *message,
+          guint8      type,
+          guint8      value)
+{
+    gsize tlv;
+
+    tlv = qmi_message_tlv_write_init (message, type, NULL);
+    qmi_message_tlv_write_guint8 (message, value, NULL);
+    qmi_message_tlv_write_complete (message, tlv, NULL);
+}
+
+/* FALSE if the modem does not tell */
+static gboolean
+read_u8 (QmiMessage *message,
+         guint8      type,
+         guint8     *value)
+{
+    gsize offset = 0;
+    gsize init_offset;
+
+    init_offset = qmi_message_tlv_read_init (message, type, NULL, NULL);
+    return init_offset && qmi_message_tlv_read_guint8 (message, init_offset, &offset, value, NULL);
+}
+
+static gboolean
+read_u32 (QmiMessage *message,
+          guint8      type,
+          guint32    *value)
+{
+    gsize offset = 0;
+    gsize init_offset;
+
+    init_offset = qmi_message_tlv_read_init (message, type, NULL, NULL);
+    return init_offset && qmi_message_tlv_read_guint32 (message, init_offset, &offset, QMI_ENDIAN_LITTLE, value, NULL);
+}
+
+static void
+set_services_ready (MMPortQmi    *port,
+                    GAsyncResult *res,
+                    GTask        *task)
+{
+    g_autoptr(QmiMessage)  reply = NULL;
+    GError                *error = NULL;
+
+    reply = mm_port_qmi_command_finish (port, res, &error);
+    if (!reply) {
+        g_prefix_error (&error, "couldn't change the setting for Wi-Fi calling: ");
+        g_task_return_error (task, error);
+        g_object_unref (task);
+        return;
+    }
+    open_data_path (task);
+}
+
+static void
+get_services_enabled_ready (MMPortQmi    *port,
+                            GAsyncResult *res,
+                            GTask        *task)
+{
+    g_autoptr(QmiMessage)     reply = NULL;
+    g_autoptr(QmiMessage)     request = NULL;
+    g_autoptr(GKeyFile)       networks = NULL;
+    g_autofree gchar         *imsi = NULL;
+    g_autofree gchar         *network = NULL;
+    gpointer                  self;
+    Wish                     *wish;
+    GError                   *error = NULL;
+    QmiImsCallModePreference  wanted_preference = QMI_IMS_CALL_MODE_PREFERENCE_NONE;
+    guint32                   preference = 0;
+    guint8                    voice = 0;
+    guint8                    wifi = 0;
+    gboolean                  change = FALSE;
+
+    self = g_task_get_source_object (task);
+    wish = g_task_get_task_data (task);
+    reply = mm_port_qmi_command_finish (port, res, &error);
+    if (!reply) {
+        /* So it is on a subscription without a configuration for IMS */
+        if (!wish->vowifi) {
+            mm_obj_dbg (self, "no IMS settings: %s", error->message);
+            g_clear_error (&error);
+            g_task_return_boolean (task, TRUE);
+        } else {
+            g_prefix_error (&error, "couldn't read the setting for Wi-Fi calling: ");
+            g_task_return_error (task, error);
+        }
+        g_object_unref (task);
+        return;
+    }
+
+    networks = load_networks (NULL);
+    imsi = dup_imsi (self);
+    network = networks ? find_network (networks, imsi) : NULL;
+    wish->vowifi = wish->vowifi && networks && network_has_wifi_calling (networks, network, &wanted_preference);
+
+    request = mm_port_qmi_message_new (get_private (self)->ims, IMS_SET_SERVICES);
+    if (read_u8 (reply, IMS_GET_SERVICES_TLV_WIFI, &wifi) ? wifi != wish->vowifi : wish->vowifi) {
+        write_u8 (request, IMS_SET_SERVICES_TLV_WIFI, wish->vowifi);
+        change = TRUE;
+    }
+    if (wish->vowifi) {
+        if (!read_u32 (reply, IMS_GET_SERVICES_TLV_PREFERENCE, &preference) || preference != wanted_preference) {
+            write_u32 (request, IMS_SET_SERVICES_TLV_PREFERENCE, wanted_preference);
+            change = TRUE;
+        }
+        /* The configuration is the same one: without this it would also register over LTE */
+        if (read_u8 (reply, IMS_GET_SERVICES_TLV_VOICE, &voice) && voice != wish->volte) {
+            write_u8 (request, IMS_SET_SERVICES_TLV_VOICE, wish->volte);
+            change = TRUE;
+        }
+    } else if (wish->volte && read_u8 (reply, IMS_GET_SERVICES_TLV_VOICE, &voice) && !voice) {
+        write_u8 (request, IMS_SET_SERVICES_TLV_VOICE, TRUE);
+        change = TRUE;
+    }
+    if (!change) {
+        open_data_path (task);
+        return;
+    }
+    mm_obj_msg (self, "Wi-Fi calling switched %s in the modem", wish->vowifi ? "on" : "off");
+    mm_port_qmi_command (port, request, IMS_TIMEOUT_SECS, NULL, (GAsyncReadyCallback) set_services_ready, task);
+}
+
 static void
 set_desired_apply_ready (gpointer      self,
                          GAsyncResult *res,
                          GTask        *task)
 {
-    gboolean  changed = FALSE;
-    GError   *error = NULL;
+    g_autoptr(QmiMessage)  request = NULL;
+    gboolean               changed = FALSE;
+    GError                *error = NULL;
 
-    if (!apply_finish (self, res, &changed, &error))
+    if (!apply_finish (self, res, &changed, &error)) {
         g_task_return_error (task, error);
-    else
+        g_object_unref (task);
+        return;
+    }
+    /* The rest is done when the modem object is there again */
+    if (changed || !get_private (self)->ims) {
         g_task_return_boolean (task, TRUE);
-    g_object_unref (task);
-
-    if (changed)
-        reinit (MM_BASE_MODEM (self));
+        g_object_unref (task);
+        if (changed)
+            reinit (MM_BASE_MODEM (self));
+        return;
+    }
+    request = mm_port_qmi_message_new (get_private (self)->ims, IMS_GET_SERVICES);
+    mm_port_qmi_command (mm_broadband_modem_qmi_peek_port_qmi (MM_BROADBAND_MODEM_QMI (self)), request,
+                         IMS_TIMEOUT_SECS, NULL, (GAsyncReadyCallback) get_services_enabled_ready, task);
 }
 
 static void
@@ -1343,9 +1649,17 @@ set_desired (MMIfaceModemIms     *self,
              gpointer             user_data)
 {
     g_autofree gchar *imsi = NULL;
+    GTask            *task;
+    Wish             *wish;
+
+    task = g_task_new (self, NULL, callback, user_data);
+    wish = g_new (Wish, 1);
+    wish->volte = volte;
+    wish->vowifi = vowifi;
+    g_task_set_task_data (task, wish, g_free);
 
     imsi = dup_imsi (self);
-    apply (self, imsi, volte, (GAsyncReadyCallback) set_desired_apply_ready, g_task_new (self, NULL, callback, user_data));
+    apply (self, imsi, volte, vowifi, (GAsyncReadyCallback) set_desired_apply_ready, task);
 }
 
 /*****************************************************************************/
@@ -1355,15 +1669,19 @@ static void
 get_status (gpointer    self,
             MMImsStatus status[MM_IMS_ACCESS_N])
 {
-    g_autoptr(GKeyFile)  networks = NULL;
-    g_autofree gchar    *imsi = NULL;
-    g_autofree gchar    *network = NULL;
-    Private             *priv;
-    MMImsStatus         *lte;
+    g_autoptr(GKeyFile)       networks = NULL;
+    g_autofree gchar         *imsi = NULL;
+    g_autofree gchar         *network = NULL;
+    QmiImsCallModePreference  preference;
+    Private                  *priv;
+    MMImsStatus              *lte;
+    MMImsStatus              *wlan;
+    guint                     i;
 
     priv = get_private (self);
     memset (status, 0, sizeof (MMImsStatus) * MM_IMS_ACCESS_N);
     lte = &status[MM_IMS_ACCESS_LTE];
+    wlan = &status[MM_IMS_ACCESS_WLAN];
 
     imsi = dup_imsi (self);
     networks = load_networks (NULL);
@@ -1372,33 +1690,42 @@ get_status (gpointer    self,
         lte->supported = network ? MM_IMS_YES : MM_IMS_NO;
         if (!network)
             lte->reason = MM_IMS_REASON_NOT_SUPPORTED;
+        wlan->supported = network_has_wifi_calling (networks, network, &preference) ? MM_IMS_YES : MM_IMS_NO;
+        if (wlan->supported == MM_IMS_NO)
+            wlan->reason = MM_IMS_REASON_NOT_SUPPORTED;
     }
 
     if (!priv->registration_known)
         return;
 
+    /* There is one registration, and the modem chooses the access. It names the access only once it is registered. */
     switch (priv->registration) {
     case QMI_IMSA_IMS_REGISTERED:
     case QMI_IMSA_IMS_LIMITED_REGISTERED:
-        /* Over Wi-Fi it is none over LTE */
-        lte->registration = (priv->access_known && priv->access != QMI_IMSA_REGISTERED_WWAN) ? MM_IMS_NO : MM_IMS_YES;
+        lte->registration = wlan->registration = MM_IMS_NO;
+        if (priv->access_known && priv->access != QMI_IMSA_REGISTERED_WWAN)
+            wlan->registration = MM_IMS_YES;
+        else
+            lte->registration = MM_IMS_YES;
         break;
     case QMI_IMSA_IMS_REGISTERING:
-        lte->registration = MM_IMS_PENDING;
+        lte->registration = wlan->registration = MM_IMS_PENDING;
         break;
     case QMI_IMSA_IMS_NOT_REGISTERED:
-        lte->registration = MM_IMS_NO;
-        if (priv->registration_error && lte->supported != MM_IMS_NO)
-            lte->reason = MM_IMS_REASON_REGISTRATION_REJECTED;
+        for (i = 0; i < MM_IMS_ACCESS_N; i++) {
+            status[i].registration = MM_IMS_NO;
+            if (priv->registration_error && status[i].supported != MM_IMS_NO)
+                status[i].reason = MM_IMS_REASON_REGISTRATION_REJECTED;
+        }
         break;
     default:
         break;
     }
-    if (priv->voice_known) {
+    for (i = 0; priv->voice_known && i < MM_IMS_ACCESS_N; i++) {
         if (priv->voice == QMI_IMSA_SERVICE_AVAILABLE)
-            lte->voice = MM_IMS_YES;
+            status[i].voice = MM_IMS_YES;
         else if (priv->voice == QMI_IMSA_SERVICE_UNAVAILABLE)
-            lte->voice = MM_IMS_NO;
+            status[i].voice = MM_IMS_NO;
     }
 }
 
@@ -1406,9 +1733,11 @@ static void
 report_status (gpointer self)
 {
     MMImsStatus status[MM_IMS_ACCESS_N];
+    guint       i;
 
     get_status (self, status);
-    mm_iface_modem_ims_update_status (MM_IFACE_MODEM_IMS (self), MM_IMS_ACCESS_LTE, &status[MM_IMS_ACCESS_LTE]);
+    for (i = 0; i < MM_IMS_ACCESS_N; i++)
+        mm_iface_modem_ims_update_status (MM_IFACE_MODEM_IMS (self), i, &status[i]);
 }
 
 static void
