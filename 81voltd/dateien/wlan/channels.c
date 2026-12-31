@@ -14,6 +14,7 @@
 #include "netlink.h"
 #include "path-bpf.h"
 #include "path.skel.h"
+#include "wowlan.h"
 
 #define MAIN_DEVICE "rmnet_ipa0"
 
@@ -153,6 +154,7 @@ struct channels {
 	guint watch_id;
 	guint check_id;
 	char *reserved_ports;		/* before, NULL if not changed */
+	int wake_ifindex;		/* the WLAN device that wakes for the tunnels, 0: none */
 };
 
 /* The kernel side of a direct connection */
@@ -206,6 +208,32 @@ static guint32 channel_if_id(const struct channel *channel)
 	return FIRST_IF_ID + channel->index;
 }
 
+/* A packet through a tunnel can be a call, so it has to wake the phone */
+static void update_wake(Channels *channels)
+{
+	WakeSource sources[N_CHANNELS] = { 0 };
+	int ifindex = channels->wlan.ifindex;
+	guint i, k, n = 0;
+
+	for (i = 0; ifindex != 0 && i < N_CHANNELS; i++) {
+		const struct channel *channel = &channels->channels[i];
+
+		if (channel->tunnel_ifindex == 0)
+			continue;
+		for (k = 0; k < n && !address_equal(&sources[k].source, &channel->in.source); k++)
+			;
+		if (k < n)
+			continue;
+		sources[n].source = channel->in.source;
+		sources[n++].source_port = channel->in.source_port;
+	}
+	if (channels->wake_ifindex != 0 && (n == 0 || channels->wake_ifindex != ifindex))
+		wowlan_set_sources(channels->wake_ifindex, NULL, 0);
+	if (n > 0)
+		wowlan_set_sources(ifindex, sources, n);
+	channels->wake_ifindex = n > 0 ? ifindex : 0;
+}
+
 static void take_down_tunnel(struct channel *channel)
 {
 	guint32 device;
@@ -229,6 +257,7 @@ static void take_down_tunnel(struct channel *channel)
 		close(channel->encapsulation_fd);
 	channel->encapsulation_fd = -1;
 	channel->tunnel_ifindex = 0;
+	update_wake(channel->channels);
 }
 
 /* The kernel takes ESP in UDP only through a socket on its port. The modem uses the same port for the tunnels of both SIMs,
@@ -363,6 +392,7 @@ static gboolean set_up_tunnel(struct channel *channel, EspState *in, EspState *o
 	channel->out = *out;
 	forget_keys(&channel->in);
 	forget_keys(&channel->out);
+	update_wake(channel->channels);
 	return TRUE;
 }
 
