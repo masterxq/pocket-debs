@@ -33,8 +33,21 @@
  * nobody waits.
  *
  * A failed attempt is repeated after RETRY_FIRST s, twice that the next time,
- * up to RETRY_MAX; the timer does not wake the phone. If the service goes
+ * up to RETRY_MAX; the timer does not wake the phone. A bearer the network has
+ * taken away is set up again after RETRY_LOST, once in LOST_AGAIN. If the service goes
  * away the bearer stays, and it gets the same session when it is back.
+ *
+ * Wi-Fi calling: mm-ims-access.c decides whether the registration is to be on
+ * LTE or on WLAN, and has the tunnel. A registration over WLAN is a generation
+ * like the others, without a bearer of the modem ("over_wlan"); the states above are
+ * those of the way over LTE only. There is one generation at any time:
+ *
+ *   to WLAN   the tunnel is up. The bearer for IMS is released, the modem told
+ *             that WLAN is in front, and then a new generation begins
+ *   to LTE    CHECKING to ADDRESS while the one over WLAN goes on, then a new
+ *             generation, and only then the tunnel is not needed any more
+ *
+ * It goes on while the modem is disabled and its radio off.
  *
  * The modem carries the sound of a call by itself when it knows the bearer for
  * it. The network adds a dedicated one to the PDN during a call: its identity
@@ -66,11 +79,13 @@
 #include "mm-iface-modem.h"
 #include "mm-iface-modem-3gpp.h"
 #include "mm-iface-modem-voice.h"
+#include "mm-ims-access.h"
 #include "mm-ims-calls-mtk-eccci.h"
 #include "mm-ims-card-mtk-eccci.h"
 #include "mm-ims-channel-mtk-eccci.h"
 #include "mm-ims-mtk-eccci.h"
 #include "mm-ims-netdev-mtk-eccci.h"
+#include "mm-ims-wlan-mtk-eccci.h"
 #include "mm-log-object.h"
 #include "mm-modem-helpers.h"
 
@@ -81,6 +96,8 @@
 #define RETRY_FIRST      30   /* seconds */
 #define RETRY_MAX        1920
 #define RETRY_NETWORK    5    /* the network is back */
+#define RETRY_LOST       2    /* the bearer is gone, but not the network */
+#define LOST_AGAIN       300
 #define SETTLE_HOME      1    /* registration and access technology are reported one after the other */
 #define MAX_PCSCF        8
 #define MAX_EMERGENCY    16
@@ -99,6 +116,24 @@ static const gchar *state_names[] = {
     "idle", "checking the SIM card", "connecting", "waiting for an address", "running", "stopping", "releasing"
 };
 
+/* The registration over WLAN */
+typedef enum {
+    WLAN_NONE,
+    WLAN_PREPARING, /* the modem is being told */
+    WLAN_RUNNING,
+    WLAN_STOPPING
+} WlanState;
+
+/* A challenge for the SIM card, of the registration or of the tunnel */
+typedef struct {
+    GObject  *modem;
+    gboolean  tunnel;
+    guint64   id;
+    guint     session;
+    gchar     rand[33];
+    gchar     autn[33];
+} Challenge;
+
 typedef struct {
     MMBroadbandModemMtkEccci *modem; /* not a reference */
     /* both or none: without them there is no IMS, only the calls of this SIM count for the other one */
@@ -107,8 +142,10 @@ typedef struct {
     MMImsCallsMtkEccci       *calls;
 
     gboolean                  enabled;
-    gboolean                  desired;
+    gboolean                  desired; /* voice over LTE */
     gboolean                  stopped; /* until the modem is enabled again */
+    gboolean                  vowifi_desired;
+    gboolean                  wlan_stopped; /* the same, if Wi-Fi calling does not go on without the radio */
     gboolean                  watching_network;
     gboolean                  service; /* registered on LTE */
     gboolean                  home;    /* the same at the own provider, for SETTLE_HOME */
@@ -117,7 +154,8 @@ typedef struct {
     gboolean                  version_differs;
 
     State                     state;
-    guint                     attempt; /* counts them and the generations, results of an earlier one are dropped */
+    guint                     attempt; /* counts them, results of an earlier one are dropped */
+    guint                     session; /* counts the generations */
     guint                     timer;   /* of the state */
     MMBaseBearer             *bearer;
     gchar                    *dev;
@@ -134,7 +172,30 @@ typedef struct {
     guint                     retry_delay;
     MMImsReason               failed; /* why the last attempt did */
 
+    gint64                    lost_at;
+
+    /* Wi-Fi calling, NULL: the modem object has no IMS */
+    MMImsAccessControl       *control;
+    MMImsWlanMtkEccci        *wlan;
+    gboolean                  control_on;
+    MMImsAccess               target;      /* where the registration is to be */
+    WlanState                 wlan_state;
+    guint                     wlan_timer;
+    gchar                    *tunnel_dev;  /* NULL: there is none */
+    gchar                    *tunnel_address;
+    gchar                    *tunnel_pcscf;
+    gboolean                  tunnel_carries;
+    MMImsStatus               wlan_status;
+    MMPortSerial             *ports[2];    /* held open, ModemManager closes them when it disables the modem */
+    gboolean                  registered;  /* in a network, for calls */
+    gboolean                  roaming;
+    gint                      rsrp;
+    gboolean                  rsrp_asked;
+    Challenge                *asked;       /* the card has it */
+    Challenge                *waiting;     /* of the other one of the two */
+
     GObject                  *calls_watch; /* owner of the signal handlers, while something waits for the end of a call */
+    guint                     calls_watched; /* number of modem objects */
     gboolean                  wish_waits;
 
     MMImsStatus               status;
@@ -165,10 +226,50 @@ peek_ims (gpointer modem)
 
 static void evaluate      (Ims *ims);
 static void evaluate_soon (Ims *ims);
+static void end_wlan      (Ims *ims, const gchar *reason, gboolean carries);
 static void watch_dedicated (Ims *ims, gboolean on);
+
+/* The generation is one over the tunnel */
+static gboolean
+over_wlan (Ims *ims)
+{
+    return ims->wlan_state == WLAN_RUNNING || ims->wlan_state == WLAN_STOPPING;
+}
+
+/* There is a generation, and it is to go on */
+static gboolean
+runs (Ims *ims)
+{
+    return ims->state == STATE_RUNNING || ims->wlan_state == WLAN_RUNNING;
+}
+
+static gboolean
+vowifi_wanted (Ims *ims)
+{
+    return ims->vowifi_desired && !ims->wlan_stopped;
+}
+
+/* It can be begun, or goes on */
+static gboolean
+volte_wanted (Ims *ims)
+{
+    return ims->enabled && ims->desired && !ims->stopped;
+}
 
 /*****************************************************************************/
 /* Status for the clients */
+
+static void
+publish_wlan (Ims               *ims,
+              const MMImsStatus *status)
+{
+    MMImsStatus now = *status;
+
+    if (now.voice == MM_IMS_YES && !ims->calls_ready)
+        now.voice = MM_IMS_NO;
+    ims->wlan_status = now;
+    mm_ims_access_control_status (ims->control, &now);
+}
 
 static void
 publish (Ims               *ims,
@@ -202,7 +303,7 @@ publish_state (Ims         *ims,
 static void
 publish_waiting (Ims *ims)
 {
-    if (!ims->desired)
+    if (!ims->desired || ims->target == MM_IMS_ACCESS_WLAN || ims->wlan_state != WLAN_NONE)
         publish_state (ims, MM_IMS_NO, MM_IMS_REASON_NONE);
     else if (ims->version_differs)
         publish_state (ims, MM_IMS_NO, MM_IMS_REASON_VERSION_MISMATCH);
@@ -282,7 +383,6 @@ watch_call (MMBaseCall *call,
 static void
 watched_call_added (MMCallList  *list,
                     const gchar *path,
-                    gboolean     received,
                     GObject     *watch)
 {
     MMBaseCall *call = mm_call_list_get_call (list, path);
@@ -297,8 +397,10 @@ watch_calls (Ims *ims)
 {
     GList *l;
 
-    if (ims->calls_watch)
+    if (ims->calls_watch && ims->calls_watched == g_list_length (all))
         return;
+    g_clear_object (&ims->calls_watch);
+    ims->calls_watched = g_list_length (all);
     ims->calls_watch = g_object_new (G_TYPE_OBJECT, NULL);
     g_object_set_data (ims->calls_watch, "ims", ims);
     for (l = all; l; l = g_list_next (l)) {
@@ -363,12 +465,24 @@ set_state (Ims   *ims,
 /*****************************************************************************/
 /* Taking down */
 
+/* What is not wanted is gone, and the modem has the settings for it */
+static gboolean
+is_down (Ims *ims)
+{
+    return (volte_wanted (ims) || ims->state == STATE_IDLE) &&
+           (vowifi_wanted (ims) ||
+            (ims->wlan_state == WLAN_NONE && (!ims->wlan || mm_ims_wlan_mtk_eccci_is (ims->wlan, MM_IMS_WLAN_MTK_ECCCI_OFF))));
+}
+
 static void
 return_stop_tasks (Ims *ims)
 {
-    GList *tasks = g_steal_pointer (&ims->stop_tasks);
+    GList *tasks;
     GList *l;
 
+    if (!is_down (ims))
+        return;
+    tasks = g_steal_pointer (&ims->stop_tasks);
     for (l = tasks; l; l = g_list_next (l)) {
         g_task_return_boolean (l->data, TRUE);
         g_object_unref (l->data);
@@ -431,8 +545,10 @@ release (Ims *ims)
 {
     ims->attempt++;
     watch_dedicated (ims, FALSE);
-    mm_ims_channel_mtk_eccci_end_generation (ims->channel);
-    calls_lost (ims);
+    if (!over_wlan (ims)) {
+        mm_ims_channel_mtk_eccci_end_generation (ims->channel);
+        calls_lost (ims);
+    }
     clear_netdev (ims);
     set_state (ims, STATE_RELEASING);
     if (ims->bearer && mm_base_bearer_get_status (ims->bearer) != MM_BEARER_STATUS_DISCONNECTED)
@@ -495,8 +611,36 @@ give_up (Ims         *ims,
          const gchar *stop_reason,
          gboolean     carries)
 {
+    gboolean leaving = ims->wlan_state == WLAN_RUNNING && ims->target == MM_IMS_ACCESS_LTE;
+
     retry_later (ims, reason);
+    /* with a WLAN there the registration can be on that meanwhile */
+    if (ims->control_on && reason != MM_IMS_REASON_NO_NETWORK &&
+        mm_ims_access_control_failed (ims->control, MM_IMS_ACCESS_LTE)) {
+        mm_obj_info (ims->modem, "IMS: the registration stays on WLAN");
+        ims->target = MM_IMS_ACCESS_WLAN;
+    } else if (leaving)
+        end_wlan (ims, "disabled", TRUE);
     take_down (ims, stop_reason, carries);
+    publish_waiting (ims);
+}
+
+/* The network has taken the bearer away. Some do that when the card registers over WLAN: back at once, but not again and
+ * again. */
+static void
+bearer_lost (Ims *ims)
+{
+    gint64 now = g_get_monotonic_time ();
+
+    if (!ims->service || (ims->lost_at && now - ims->lost_at < LOST_AGAIN * G_USEC_PER_SEC)) {
+        give_up (ims, MM_IMS_REASON_NO_NETWORK, "bearer-lost", FALSE);
+        return;
+    }
+    ims->lost_at = now;
+    forget_failures (ims);
+    ims->failed = MM_IMS_REASON_NO_NETWORK;
+    ims->retry_id = g_timeout_add_seconds (RETRY_LOST, (GSourceFunc) retry_cb, ims);
+    take_down (ims, "bearer-lost", FALSE);
     publish_waiting (ims);
 }
 
@@ -544,37 +688,81 @@ send_net (Ims     *ims,
     guint ebi;
 
     pdn_of (ims, &ebi);
-    mm_ims_channel_mtk_eccci_send_net (ims->channel, id, ims->service, ebi, ims->voice_ebi);
+    if (over_wlan (ims))
+        mm_ims_channel_mtk_eccci_send_net (ims->channel, id, ims->tunnel_carries, 0, 0, TRUE);
+    else
+        mm_ims_channel_mtk_eccci_send_net (ims->channel, id, ims->service, ebi, ims->voice_ebi, FALSE);
 }
+
+typedef struct {
+    gchar *imsi;
+    gchar *mcc;
+    gchar *mnc;
+    gchar *imei; /* NULL: not known */
+} Identity;
+
+static void
+identity_clear (Identity *identity)
+{
+    g_free (identity->imsi);
+    g_free (identity->mcc);
+    g_free (identity->mnc);
+    g_free (identity->imei);
+}
+
+G_DEFINE_AUTO_CLEANUP_CLEAR_FUNC (Identity, identity_clear)
 
 /* FALSE: the identity of the card is not known */
 static gboolean
-send_session (Ims *ims)
+load_identity (Ims       *ims,
+               MMBaseSim *sim,
+               Identity  *identity)
 {
-    g_autoptr(MMBaseSim)                sim = NULL;
     g_autoptr(MmGdbusModem3gppSkeleton) skeleton = NULL;
-    g_autofree gchar                   *mcc = NULL;
-    g_autofree gchar                   *emergency = NULL;
     const gchar                        *operator;
-    MMImsChannelMtkEccciSession         session = { 0 };
+    const gchar                        *imsi;
 
-    g_object_get (ims->modem, MM_IFACE_MODEM_SIM, &sim, MM_IFACE_MODEM_3GPP_DBUS_SKELETON, &skeleton, NULL);
     if (!sim)
         return FALSE;
     /* the length of the MNC is on the card (EF_AD) */
     operator = mm_gdbus_sim_get_operator_identifier (MM_GDBUS_SIM (sim));
-    session.imsi = mm_gdbus_sim_get_imsi (MM_GDBUS_SIM (sim));
-    if (!all_digits (operator, 5, 6) || !all_digits (session.imsi, 6, 15) || !g_str_has_prefix (session.imsi, operator))
+    imsi = mm_gdbus_sim_get_imsi (MM_GDBUS_SIM (sim));
+    if (!all_digits (operator, 5, 6) || !all_digits (imsi, 6, 15) || !g_str_has_prefix (imsi, operator))
         return FALSE;
-    mcc = g_strndup (operator, 3);
-    session.mcc = mcc;
-    session.mnc = operator + 3;
-    if (skeleton)
-        session.imei = mm_gdbus_modem3gpp_get_imei (MM_GDBUS_MODEM3GPP (skeleton));
-    if (!all_digits (session.imei, 15, 15))
-        session.imei = NULL;
+    identity->imsi = g_strdup (imsi);
+    identity->mcc = g_strndup (operator, 3);
+    identity->mnc = g_strdup (operator + 3);
+    g_object_get (ims->modem, MM_IFACE_MODEM_3GPP_DBUS_SKELETON, &skeleton, NULL);
+    if (skeleton && all_digits (mm_gdbus_modem3gpp_get_imei (MM_GDBUS_MODEM3GPP (skeleton)), 15, 15))
+        identity->imei = g_strdup (mm_gdbus_modem3gpp_get_imei (MM_GDBUS_MODEM3GPP (skeleton)));
+    return TRUE;
+}
+
+static gboolean
+send_session (Ims *ims)
+{
+    g_autoptr(MMBaseSim)         sim = NULL;
+    g_auto(Identity)             identity = { 0 };
+    g_autofree gchar            *emergency = NULL;
+    MMImsChannelMtkEccciSession  session = { 0 };
+
+    g_object_get (ims->modem, MM_IFACE_MODEM_SIM, &sim, NULL);
+    if (!load_identity (ims, sim, &identity))
+        return FALSE;
+    session.imsi = identity.imsi;
+    session.mcc = identity.mcc;
+    session.mnc = identity.mnc;
+    session.imei = identity.imei;
     emergency = emergency_numbers (sim);
     session.emergency = emergency;
+    if (over_wlan (ims)) {
+        session.dev = ims->tunnel_dev;
+        session.address = ims->tunnel_address;
+        session.pcscf = ims->tunnel_pcscf;
+        session.wlan = TRUE;
+        mm_ims_channel_mtk_eccci_send_session (ims->channel, &session, ims->tunnel_carries);
+        return TRUE;
+    }
     session.dev = ims->dev;
     session.address = ims->address;
     session.pcscf = ims->pcscf;
@@ -588,11 +776,22 @@ send_session (Ims *ims)
 static void
 begin_session (Ims *ims)
 {
+    gboolean from_wlan = over_wlan (ims);
+
     set_state (ims, STATE_RUNNING);
     ims->attempt++;
+    ims->session++;
+    if (from_wlan) {
+        clear_timer (&ims->wlan_timer);
+        ims->wlan_state = WLAN_NONE;
+    }
     watch_dedicated (ims, TRUE);
     mm_ims_channel_mtk_eccci_begin_generation (ims->channel);
     calls_lost (ims);
+    if (ims->control_on) {
+        mm_ims_access_control_moved (ims->control, MM_IMS_ACCESS_LTE);
+        mm_ims_wlan_mtk_eccci_set (ims->wlan, MM_IMS_WLAN_MTK_ECCCI_ALLOWED);
+    }
     if (!send_session (ims)) {
         mm_obj_warn (ims->modem, "IMS: no usable identity on the SIM card");
         give_up (ims, MM_IMS_REASON_ERROR, "bearer-lost", FALSE);
@@ -600,6 +799,251 @@ begin_session (Ims *ims)
     }
     mm_obj_info (ims->modem, "IMS: the service can register on %s", ims->dev);
     publish_state (ims, MM_IMS_PENDING, MM_IMS_REASON_NONE);
+}
+
+/*****************************************************************************/
+/* Registration over WLAN */
+
+static void
+begin_wlan_session (Ims *ims)
+{
+    static const MMImsStatus pending = { .registration = MM_IMS_PENDING, .voice = MM_IMS_NO, .reason = MM_IMS_REASON_NONE };
+
+    ims->wlan_state = WLAN_RUNNING;
+    ims->session++;
+    mm_ims_channel_mtk_eccci_begin_generation (ims->channel);
+    calls_lost (ims);
+    if (!send_session (ims)) {
+        mm_obj_warn (ims->modem, "IMS: no usable identity on the SIM card");
+        end_wlan (ims, "bearer-lost", FALSE);
+        return;
+    }
+    mm_obj_info (ims->modem, "IMS: the service can register over WLAN, on %s", ims->tunnel_dev);
+    publish_wlan (ims, &pending);
+}
+
+static void
+wlan_ended (Ims *ims)
+{
+    clear_timer (&ims->wlan_timer);
+    ims->wlan_state = WLAN_NONE;
+    ims->session++;
+    if (ims->state != STATE_RUNNING) {
+        mm_ims_channel_mtk_eccci_end_generation (ims->channel);
+        calls_lost (ims);
+    }
+    memset (&ims->wlan_status, 0, sizeof (ims->wlan_status));
+    /* before the tunnel goes: the modem must not count on it */
+    mm_ims_wlan_mtk_eccci_set (ims->wlan, vowifi_wanted (ims) ? MM_IMS_WLAN_MTK_ECCCI_ALLOWED : MM_IMS_WLAN_MTK_ECCCI_OFF);
+    if (ims->control_on && ims->target == MM_IMS_ACCESS_LTE)
+        mm_ims_access_control_moved (ims->control, MM_IMS_ACCESS_LTE);
+    return_stop_tasks (ims);
+    evaluate_soon (ims);
+}
+
+static gboolean
+wlan_stop_limit_cb (Ims *ims)
+{
+    ims->wlan_timer = 0;
+    mm_obj_warn (ims->modem, "IMS: the service did not end the registration in time");
+    wlan_ended (ims);
+    return G_SOURCE_REMOVE;
+}
+
+/* carries: the tunnel and the card are still there */
+static void
+end_wlan (Ims         *ims,
+          const gchar *reason,
+          gboolean     carries)
+{
+    switch (ims->wlan_state) {
+    case WLAN_PREPARING:
+        wlan_ended (ims);
+        break;
+    case WLAN_STOPPING:
+        if (!carries)
+            wlan_ended (ims);
+        break;
+    case WLAN_RUNNING:
+        mm_obj_info (ims->modem, "IMS: ending the registration over WLAN (%s)", reason);
+        carries = carries && ims->tunnel_carries;
+        mm_ims_channel_mtk_eccci_send_stop (ims->channel, reason, carries, carries ? STOP_LIMIT : 0);
+        if (!carries || !mm_ims_channel_mtk_eccci_is_connected (ims->channel)) {
+            wlan_ended (ims);
+            break;
+        }
+        ims->wlan_state = WLAN_STOPPING;
+        ims->wlan_timer = g_timeout_add (STOP_LIMIT, (GSourceFunc) wlan_stop_limit_cb, ims);
+        break;
+    case WLAN_NONE:
+    default:
+        break;
+    }
+}
+
+/* The modem has taken the settings */
+static void
+modem_told (gpointer user_data)
+{
+    Ims *ims = user_data;
+
+    return_stop_tasks (ims);
+    evaluate_soon (ims);
+}
+
+static void
+control_move (MMImsAccess        access,
+              const MMImsTunnel *tunnel,
+              gboolean           gone,
+              gpointer           user_data)
+{
+    Ims *ims = user_data;
+
+    ims->target = access;
+    forget_failures (ims);
+    if (tunnel) {
+        g_free (ims->tunnel_dev);
+        g_free (ims->tunnel_address);
+        g_free (ims->tunnel_pcscf);
+        ims->tunnel_dev = g_strdup (tunnel->dev);
+        ims->tunnel_address = g_strdup (tunnel->address);
+        ims->tunnel_pcscf = g_strdup (tunnel->pcscf);
+        ims->tunnel_carries = TRUE;
+        /* another tunnel is another generation, without a stop before it */
+        if (ims->wlan_state == WLAN_RUNNING)
+            begin_wlan_session (ims);
+    } else if (gone) {
+        ims->tunnel_carries = FALSE;
+        end_wlan (ims, "bearer-lost", FALSE);
+    }
+    evaluate_soon (ims);
+}
+
+static void
+control_carries (gboolean carries,
+                 gpointer user_data)
+{
+    Ims *ims = user_data;
+
+    ims->tunnel_carries = carries;
+    if (ims->wlan_state == WLAN_RUNNING)
+        send_net (ims, 0);
+}
+
+static void
+cesq_ready (MMBaseModem  *modem,
+            GAsyncResult *res)
+{
+    Ims         *ims = peek_ims (modem);
+    const gchar *response = mm_base_modem_at_command_full_finish (modem, res, NULL);
+    guint        rxlev, ber, rscp, ecn0, rsrq, rsrp;
+
+    if (!ims)
+        return;
+    ims->rsrp_asked = FALSE;
+    /* 3GPP TS 27.007: 1 is -140 dBm */
+    if (response && mm_3gpp_parse_cesq_response (response, &rxlev, &ber, &rscp, &ecn0, &rsrq, &rsrp, NULL))
+        ims->rsrp = (rsrp <= 97) ? (gint) rsrp - 141 : 0;
+    evaluate_soon (ims);
+}
+
+static void
+control_measure (gpointer user_data)
+{
+    Ims            *ims = user_data;
+    MMPortSerialAt *port = mm_base_modem_peek_port_secondary (MM_BASE_MODEM (ims->modem));
+
+    if (ims->rsrp_asked || !port || !ims->enabled)
+        return;
+    ims->rsrp_asked = TRUE;
+    mm_base_modem_at_command_full (MM_BASE_MODEM (ims->modem), MM_IFACE_PORT_AT (port), "+CESQ", 3, FALSE, FALSE, NULL,
+                                   (GAsyncReadyCallback) cesq_ready, NULL);
+}
+
+/* For calls while the modem is disabled */
+static void
+hold_ports (Ims      *ims,
+            gboolean  hold)
+{
+    guint i;
+
+    if (hold == !!ims->ports[0])
+        return;
+    if (hold) {
+        MMPortSerialAt *ports[2] = {
+            mm_base_modem_peek_port_primary (MM_BASE_MODEM (ims->modem)),
+            mm_base_modem_peek_port_secondary (MM_BASE_MODEM (ims->modem)),
+        };
+
+        for (i = 0; i < G_N_ELEMENTS (ports); i++)
+            if (ports[i] && mm_port_serial_open (MM_PORT_SERIAL (ports[i]), NULL))
+                ims->ports[i] = g_object_ref (MM_PORT_SERIAL (ports[i]));
+        return;
+    }
+    for (i = 0; i < G_N_ELEMENTS (ims->ports); i++) {
+        if (ims->ports[i])
+            mm_port_serial_close (ims->ports[i]);
+        g_clear_object (&ims->ports[i]);
+    }
+}
+
+static void
+evaluate_wlan (Ims *ims)
+{
+    gboolean wanted = vowifi_wanted (ims);
+
+    hold_ports (ims, ims->control_on && ims->stopped);
+    if (wanted && !ims->control_on) {
+        g_autoptr(MMBaseSim) sim = NULL;
+        g_auto(Identity)     identity = { 0 };
+
+        g_object_get (ims->modem, MM_IFACE_MODEM_SIM, &sim, NULL);
+        if (load_identity (ims, sim, &identity)) {
+            ims->control_on = TRUE;
+            ims->target = MM_IMS_ACCESS_LTE;
+            mm_ims_access_control_start (ims->control, identity.imsi, identity.mcc, identity.mnc, identity.imei);
+            if (ims->wlan_state == WLAN_NONE)
+                mm_ims_wlan_mtk_eccci_set (ims->wlan, MM_IMS_WLAN_MTK_ECCCI_ALLOWED);
+        }
+    }
+    if (ims->control_on) {
+        MMImsCell cell = MM_IMS_CELL_NONE;
+
+        if (ims->enabled && !ims->stopped && ims->registered)
+            cell = (ims->home && ims->desired) ? MM_IMS_CELL_IMS : MM_IMS_CELL_VOICE;
+        mm_ims_access_control_set_cell (ims->control, cell, ims->roaming, cell == MM_IMS_CELL_IMS ? ims->rsrp : 0);
+        mm_ims_access_control_set_busy (ims->control, has_calls (ims) || others_have_calls (ims));
+        watch_calls (ims);
+    }
+    if (!wanted) {
+        ims->target = MM_IMS_ACCESS_LTE;
+        end_wlan (ims, "disabled", TRUE);
+        if (ims->control_on && ims->wlan_state == WLAN_NONE) {
+            ims->control_on = FALSE;
+            if (ims->wlan)
+                mm_ims_wlan_mtk_eccci_set (ims->wlan, MM_IMS_WLAN_MTK_ECCCI_OFF);
+            mm_ims_access_control_stop (ims->control);
+        }
+    } else if (ims->target == MM_IMS_ACCESS_LTE) {
+        if (ims->wlan_state == WLAN_PREPARING)
+            end_wlan (ims, "disabled", TRUE);
+        else if (ims->wlan_state == WLAN_RUNNING) {
+            if (volte_wanted (ims) && ims->home)
+                /* the modem would set the bearer up over WLAN */
+                mm_ims_wlan_mtk_eccci_set (ims->wlan, MM_IMS_WLAN_MTK_ECCCI_BEHIND);
+            else
+                end_wlan (ims, "disabled", TRUE);
+        }
+    } else if (ims->state == STATE_IDLE && mm_ims_channel_mtk_eccci_is_connected (ims->channel) && ims->tunnel_carries) {
+        if (ims->wlan_state == WLAN_NONE && !has_calls (ims) && !others_have_calls (ims))
+            ims->wlan_state = WLAN_PREPARING;
+        if (ims->wlan_state == WLAN_PREPARING && !has_calls (ims) && !others_have_calls (ims) &&
+            mm_ims_wlan_mtk_eccci_set (ims->wlan, MM_IMS_WLAN_MTK_ECCCI_FRONT))
+            begin_wlan_session (ims);
+        else if (ims->wlan_state == WLAN_RUNNING)
+            /* it was to go to LTE, but stays */
+            mm_ims_wlan_mtk_eccci_set (ims->wlan, MM_IMS_WLAN_MTK_ECCCI_FRONT);
+    }
 }
 
 /*****************************************************************************/
@@ -922,7 +1366,7 @@ bearer_status_changed (MMBaseBearer *bearer,
         take_down (ims, "bearer-lost", FALSE);
     else if (ims->state == STATE_ADDRESS || ims->state == STATE_RUNNING) {
         mm_obj_info (ims->modem, "IMS: the bearer is gone");
-        give_up (ims, MM_IMS_REASON_NO_NETWORK, "bearer-lost", FALSE);
+        bearer_lost (ims);
     }
 }
 
@@ -1035,29 +1479,39 @@ evaluate (Ims *ims)
         /* calls set_desired(), now or later */
         mm_iface_modem_ims_retry_desired (MM_IFACE_MODEM_IMS (ims->modem));
     }
-    if (ims->calls_watch && !has_calls (ims) && !others_have_calls (ims))
+    if (ims->calls_watch && !has_calls (ims) && !others_have_calls (ims) && !ims->control_on)
         g_clear_object (&ims->calls_watch);
 
-    wanted = ims->enabled && ims->desired && !ims->stopped;
-    if (!wanted) {
-        forget_failures (ims);
-        if (ims->state == STATE_IDLE)
-            mm_ims_channel_mtk_eccci_close (ims->channel);
-        else
-            take_down (ims, "disabled", TRUE);
-    } else {
+    if (volte_wanted (ims) || vowifi_wanted (ims)) {
         g_autoptr(GError) error = NULL;
 
         if (!mm_ims_channel_mtk_eccci_open (ims->channel, &error))
             mm_obj_warn (ims->modem, "IMS: no channel to the service: %s", error->message);
     }
+    evaluate_wlan (ims);
+    wanted = volte_wanted (ims) && ims->target == MM_IMS_ACCESS_LTE;
+    if (!wanted) {
+        forget_failures (ims);
+        if (ims->target == MM_IMS_ACCESS_WLAN && volte_wanted (ims))
+            /* without a word to the network: the registration over WLAN takes the place of this one */
+            take_down (ims, "bearer-lost", FALSE);
+        else
+            take_down (ims, "disabled", TRUE);
+        if (ims->state == STATE_IDLE && ims->wlan_state == WLAN_NONE && !vowifi_wanted (ims) && !volte_wanted (ims))
+            mm_ims_channel_mtk_eccci_close (ims->channel);
+    }
 
+    return_stop_tasks (ims);
     if (ims->state != STATE_IDLE)
         return;
-    if (wanted && !ims->retry_id && ims->home && mm_ims_channel_mtk_eccci_is_connected (ims->channel)) {
+    if (wanted && !ims->retry_id && ims->home && mm_ims_channel_mtk_eccci_is_connected (ims->channel) &&
+        (ims->wlan_state == WLAN_NONE || ims->wlan_state == WLAN_RUNNING)) {
         if (has_calls (ims) || others_have_calls (ims))
             watch_calls (ims);
-        else
+        else if (mm_ims_wlan_mtk_eccci_is (ims->wlan, MM_IMS_WLAN_MTK_ECCCI_OFF) ||
+                 mm_ims_wlan_mtk_eccci_is (ims->wlan, MM_IMS_WLAN_MTK_ECCCI_ALLOWED) ||
+                 mm_ims_wlan_mtk_eccci_is (ims->wlan, MM_IMS_WLAN_MTK_ECCCI_BEHIND))
+            /* else modem_told() comes back here */
             start (ims);
     }
     publish_waiting (ims);
@@ -1112,6 +1566,8 @@ network_changed (GObject *modem)
         ims->retry_id = g_timeout_add_seconds (RETRY_NETWORK, (GSourceFunc) retry_cb, ims);
     }
     /* not begun in the network of another provider */
+    ims->registered = mm_modem_3gpp_registration_state_is_registered (state);
+    ims->roaming = state == MM_MODEM_3GPP_REGISTRATION_STATE_ROAMING;
     if (!service || state != MM_MODEM_3GPP_REGISTRATION_STATE_HOME) {
         clear_timer (&ims->home_id);
         ims->home = FALSE;
@@ -1137,10 +1593,15 @@ channel_connected (gpointer user_data)
 
     ims->seen = TRUE;
     ims->version_differs = FALSE;
-    if (ims->state == STATE_RUNNING) {
+    if (runs (ims)) {
         /* the same generation: the service goes on with the registration it left */
         send_session (ims);
-        publish_state (ims, MM_IMS_PENDING, MM_IMS_REASON_NONE);
+        if (ims->state == STATE_RUNNING)
+            publish_state (ims, MM_IMS_PENDING, MM_IMS_REASON_NONE);
+        else {
+            ims->wlan_status.registration = MM_IMS_PENDING;
+            publish_wlan (ims, &ims->wlan_status);
+        }
     }
     evaluate_soon (ims);
 }
@@ -1151,9 +1612,16 @@ channel_disconnected (gpointer user_data)
     Ims *ims = user_data;
 
     calls_lost (ims);
+    if (ims->wlan_state == WLAN_STOPPING)
+        wlan_ended (ims);
+    else if (ims->wlan_state == WLAN_RUNNING) {
+        static const MMImsStatus unknown = { 0 };
+
+        publish_wlan (ims, &unknown);
+    }
     if (ims->state == STATE_STOPPING)
         release (ims);
-    else if (ims->desired)
+    else if (ims->desired && !over_wlan (ims))
         publish_state (ims, MM_IMS_UNKNOWN, MM_IMS_REASON_UNKNOWN);
 }
 
@@ -1163,6 +1631,7 @@ channel_version_differs (gpointer user_data)
     Ims *ims = user_data;
 
     ims->version_differs = TRUE;
+    end_wlan (ims, "disabled", FALSE);
     take_down (ims, "disabled", TRUE);
     publish_waiting (ims);
 }
@@ -1182,11 +1651,15 @@ channel_status (const MMImsStatus *status,
 {
     Ims *ims = user_data;
 
-    if (ims->state != STATE_RUNNING)
+    if (!runs (ims))
         return;
+    ims->voice = status->voice;
+    if (over_wlan (ims)) {
+        publish_wlan (ims, status);
+        return;
+    }
     if (status->registration == MM_IMS_YES)
         forget_failures (ims);
-    ims->voice = status->voice;
     publish (ims, status);
 }
 
@@ -1195,15 +1668,18 @@ channel_calls (gboolean ready,
                gpointer user_data)
 {
     Ims         *ims = user_data;
-    MMImsStatus  status = ims->status;
+    MMImsStatus  status = over_wlan (ims) ? ims->wlan_status : ims->status;
 
-    if (ims->state != STATE_RUNNING || ready == ims->calls_ready)
+    if (!runs (ims) || ready == ims->calls_ready)
         return;
     ims->calls_ready = ready;
     mm_obj_info (ims->modem, "IMS: %s", ready ? "calls can be made" : "no calls");
     if (status.registration == MM_IMS_YES) {
         status.voice = ims->voice;
-        publish (ims, &status);
+        if (over_wlan (ims))
+            publish_wlan (ims, &status);
+        else
+            publish (ims, &status);
     }
 }
 
@@ -1215,6 +1691,9 @@ channel_call (const MMImsChannelMtkEccciCall *call,
 
     if (ims->calls)
         mm_ims_calls_mtk_eccci_word (ims->calls, call);
+    /* it can be circuit switched now, in the same state */
+    if (g_str_equal (call->state, "moved"))
+        mm_iface_modem_ims_call_access_changed (MM_IFACE_MODEM_IMS (ims->modem));
 }
 
 static void
@@ -1233,6 +1712,9 @@ calls_can_dial (gpointer user_data)
 {
     Ims *ims = user_data;
 
+    if (over_wlan (ims))
+        return vowifi_wanted (ims) && ims->wlan_state == WLAN_RUNNING && ims->tunnel_carries && ims->calls_ready &&
+               ims->wlan_status.registration == MM_IMS_YES && ims->wlan_status.voice == MM_IMS_YES;
     return ims->desired && !ims->stopped && ims->state == STATE_RUNNING && ims->service && ims->calls_ready &&
            ims->status.registration == MM_IMS_YES && ims->status.voice == MM_IMS_YES;
 }
@@ -1242,6 +1724,8 @@ calls_wanted (gpointer user_data)
 {
     Ims *ims = user_data;
 
+    if (over_wlan (ims))
+        return vowifi_wanted (ims) && ims->wlan_state == WLAN_RUNNING;
     return ims->desired && !ims->stopped && ims->state == STATE_RUNNING;
 }
 
@@ -1283,15 +1767,60 @@ channel_stopped (gpointer user_data)
 {
     Ims *ims = user_data;
 
+    if (ims->wlan_state == WLAN_STOPPING)
+        wlan_ended (ims);
     if (ims->state == STATE_STOPPING)
         release (ims);
 }
 
-typedef struct {
-    GObject *modem;
-    guint64  id;
-    guint    attempt;
-} AkaContext;
+/* The card has one at a time. The second one of the same side is refused, one of the other side waits. */
+
+static const gchar *
+aka_result_string (MMMtkEccciAkaResult result)
+{
+    switch (result) {
+    case MM_MTK_ECCCI_AKA_OK:
+        return "ok";
+    case MM_MTK_ECCCI_AKA_SYNC:
+        return "sync";
+    case MM_MTK_ECCCI_AKA_MAC:
+        return "mac";
+    case MM_MTK_ECCCI_AKA_REFUSED:
+        return "refused";
+    case MM_MTK_ECCCI_AKA_NO_APP:
+        return "no-app";
+    case MM_MTK_ECCCI_AKA_LOCKED:
+        return "locked";
+    case MM_MTK_ECCCI_AKA_BUSY:
+        return "busy";
+    case MM_MTK_ECCCI_AKA_TIMEOUT:
+        return "timeout";
+    case MM_MTK_ECCCI_AKA_ERROR:
+    default:
+        return "error";
+    }
+}
+
+static void
+answer_challenge (Ims                 *ims,
+                  const Challenge     *challenge,
+                  const MMMtkEccciAka *aka)
+{
+    if (challenge->tunnel) {
+        if (ims->control_on)
+            mm_ims_access_control_answer (ims->control, challenge->id, aka_result_string (aka->result),
+                                          aka->res, aka->ck, aka->ik, aka->auts);
+    } else if (runs (ims) && ims->session == challenge->session)
+        mm_ims_channel_mtk_eccci_send_aka (ims->channel, challenge->id, aka);
+}
+
+static void
+challenge_free (Challenge *challenge)
+{
+    g_object_unref (challenge->modem);
+    explicit_bzero (challenge, sizeof (*challenge));
+    g_free (challenge);
+}
 
 static void
 card_after_error_ready (MMImsCardMtkEccci *card,
@@ -1309,22 +1838,67 @@ card_after_error_ready (MMImsCardMtkEccci *card,
     g_object_unref (modem);
 }
 
+static void ask_card (Ims *ims, Challenge *challenge);
+
 static void
 authenticate_ready (MMImsCardMtkEccci *card,
                     GAsyncResult      *res,
-                    AkaContext        *ctx)
+                    Challenge         *challenge)
 {
-    Ims           *ims = peek_ims (ctx->modem);
+    Ims           *ims = peek_ims (challenge->modem);
     MMMtkEccciAka  aka;
 
     mm_ims_card_mtk_eccci_authenticate_finish (card, res, &aka);
-    if (ims && ims->state == STATE_RUNNING && ims->attempt == ctx->attempt)
-        mm_ims_channel_mtk_eccci_send_aka (ims->channel, ctx->id, &aka);
-    if (ims && (aka.result == MM_MTK_ECCCI_AKA_TIMEOUT || aka.result == MM_MTK_ECCCI_AKA_ERROR))
-        mm_ims_card_mtk_eccci_check (card, (GAsyncReadyCallback) card_after_error_ready, g_object_ref (ctx->modem));
+    if (ims) {
+        ims->asked = NULL;
+        answer_challenge (ims, challenge, &aka);
+        if (aka.result == MM_MTK_ECCCI_AKA_TIMEOUT || aka.result == MM_MTK_ECCCI_AKA_ERROR)
+            mm_ims_card_mtk_eccci_check (card, (GAsyncReadyCallback) card_after_error_ready,
+                                         g_object_ref (challenge->modem));
+        if (ims->waiting && !ims->asked)
+            ask_card (ims, g_steal_pointer (&ims->waiting));
+    }
     explicit_bzero (&aka, sizeof (aka));
-    g_object_unref (ctx->modem);
-    g_free (ctx);
+    challenge_free (challenge);
+}
+
+static void
+ask_card (Ims       *ims,
+          Challenge *challenge)
+{
+    ims->asked = challenge;
+    mm_ims_card_mtk_eccci_authenticate (ims->card, challenge->rand, challenge->autn,
+                                        (GAsyncReadyCallback) authenticate_ready, challenge);
+}
+
+/* rand, autn: 32 hex digits each, that has been checked */
+static void
+take_challenge (Ims         *ims,
+                gboolean     tunnel,
+                guint64      id,
+                const gchar *rand,
+                const gchar *autn)
+{
+    Challenge *challenge = g_new0 (Challenge, 1);
+
+    challenge->modem = g_object_ref (G_OBJECT (ims->modem));
+    challenge->tunnel = tunnel;
+    challenge->id = id;
+    challenge->session = ims->session;
+    g_strlcpy (challenge->rand, rand, sizeof (challenge->rand));
+    g_strlcpy (challenge->autn, autn, sizeof (challenge->autn));
+    if (!ims->asked)
+        ask_card (ims, challenge);
+    else if (ims->asked->tunnel != tunnel) {
+        /* the one before is of no interest any more */
+        g_clear_pointer (&ims->waiting, challenge_free);
+        ims->waiting = challenge;
+    } else {
+        MMMtkEccciAka aka = { .result = MM_MTK_ECCCI_AKA_BUSY };
+
+        answer_challenge (ims, challenge, &aka);
+        challenge_free (challenge);
+    }
 }
 
 static void
@@ -1334,10 +1908,9 @@ channel_aka (guint64      id,
              const gchar *autn,
              gpointer     user_data)
 {
-    Ims        *ims = user_data;
-    AkaContext *ctx;
+    Ims *ims = user_data;
 
-    if (ims->state != STATE_RUNNING)
+    if (!runs (ims))
         return;
     /* the session names the USIM */
     if (!g_str_equal (app, "usim")) {
@@ -1346,12 +1919,24 @@ channel_aka (guint64      id,
         mm_ims_channel_mtk_eccci_send_aka (ims->channel, id, &aka);
         return;
     }
-    ctx = g_new0 (AkaContext, 1);
-    ctx->modem = g_object_ref (G_OBJECT (ims->modem));
-    ctx->id = id;
-    ctx->attempt = ims->attempt;
-    mm_ims_card_mtk_eccci_authenticate (ims->card, rand, autn, (GAsyncReadyCallback) authenticate_ready, ctx);
+    take_challenge (ims, FALSE, id, rand, autn);
 }
+
+static void
+control_challenge (guint64      id,
+                   const gchar *rand,
+                   const gchar *autn,
+                   gpointer     user_data)
+{
+    take_challenge (user_data, TRUE, id, rand, autn);
+}
+
+static const MMImsAccessEvents control_events = {
+    .move      = control_move,
+    .carries   = control_carries,
+    .challenge = control_challenge,
+    .measure   = control_measure,
+};
 
 static const MMImsChannelMtkEccciEvents channel_events = {
     .connected       = channel_connected,
@@ -1377,7 +1962,7 @@ ims_check_support_finish (MMIfaceModemIms  *self,
                           GError          **error)
 {
     *volte = g_task_propagate_boolean (G_TASK (res), NULL);
-    *vowifi = FALSE;
+    *vowifi = *volte && mm_ims_access_control_available ();
     return TRUE;
 }
 
@@ -1421,7 +2006,8 @@ ims_set_desired (MMIfaceModemIms     *self,
         return;
     }
     /* not if there is nothing to do for it: a wish that is in force already does not wait */
-    ims->wish_waits = (volte ? !ims->desired : ims->state != STATE_IDLE) && others_have_calls (ims);
+    ims->wish_waits = ((volte ? !ims->desired : ims->state != STATE_IDLE) ||
+                       (vowifi ? !ims->vowifi_desired : ims->wlan_state != WLAN_NONE)) && others_have_calls (ims);
     if (ims->wish_waits) {
         watch_calls (ims);
         g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_RETRY, "call on the other SIM");
@@ -1431,9 +2017,10 @@ ims_set_desired (MMIfaceModemIms     *self,
     if (volte != ims->desired)
         forget_failures (ims);
     ims->desired = volte;
+    ims->vowifi_desired = vowifi;
     evaluate (ims);
-    /* off is done when the bearer is released */
-    if (!volte && ims->state != STATE_IDLE) {
+    /* off is done when the bearer is released, and the modem told */
+    if (!is_down (ims)) {
         ims->stop_tasks = g_list_append (ims->stop_tasks, task);
         return;
     }
@@ -1452,6 +2039,7 @@ ims_enable_unsolicited_events (MMIfaceModemIms     *self,
     if (ims) {
         ims->enabled = TRUE;
         ims->stopped = FALSE;
+        ims->wlan_stopped = FALSE;
         ims->seen = FALSE;
         memset (&ims->status, 0, sizeof (ims->status));
         if (!ims->watching_network) {
@@ -1506,8 +2094,10 @@ ims_load_status_finish (MMIfaceModemIms  *self,
 {
     Ims *ims = peek_ims (self);
 
-    if (ims)
+    if (ims) {
         status[MM_IMS_ACCESS_LTE] = ims->status;
+        mm_ims_access_control_get_status (ims->control, &status[MM_IMS_ACCESS_WLAN]);
+    }
     return g_task_propagate_boolean (G_TASK (res), error);
 }
 
@@ -1523,6 +2113,37 @@ ims_load_status (MMIfaceModemIms     *self,
     g_object_unref (task);
 }
 
+typedef struct {
+    Ims             *ims;
+    MMImsCallAccess  access;
+} CallAccessContext;
+
+static void
+add_call_access (MMBaseCall        *call,
+                 CallAccessContext *ctx)
+{
+    MMCallState     state = mm_base_call_get_state (call);
+    MMImsCallAccess access = MM_IMS_CALL_CS;
+
+    if (state == MM_CALL_STATE_TERMINATED || state == MM_CALL_STATE_UNKNOWN)
+        return;
+    if (mm_ims_calls_mtk_eccci_follows_service (ctx->ims->modem, call))
+        access = over_wlan (ctx->ims) ? MM_IMS_CALL_WLAN : MM_IMS_CALL_LTE;
+    ctx->access = MAX (ctx->access, access);
+}
+
+static MMImsCallAccess
+ims_call_access (MMIfaceModemIms *self)
+{
+    g_autoptr(MMCallList) list = NULL;
+    CallAccessContext     ctx = { .ims = peek_ims (self), .access = MM_IMS_CALL_NONE };
+
+    g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &list, NULL);
+    if (ctx.ims && list)
+        mm_call_list_foreach (list, (MMCallListForeachFunc) add_call_access, &ctx);
+    return ctx.access;
+}
+
 void
 mm_ims_mtk_eccci_iface_init (MMIfaceModemImsInterface *iface)
 {
@@ -1536,6 +2157,8 @@ mm_ims_mtk_eccci_iface_init (MMIfaceModemImsInterface *iface)
     iface->disable_unsolicited_events_finish = ims_task_finish;
     iface->load_status = ims_load_status;
     iface->load_status_finish = ims_load_status_finish;
+    iface->call_access = ims_call_access;
+    iface->wlan_without_radio = TRUE;
 }
 
 /*****************************************************************************/
@@ -1557,13 +2180,19 @@ mm_ims_mtk_eccci_stop (MMBroadbandModemMtkEccci *modem,
 
     if (ims) {
         ims->stopped = TRUE;
+        /* or the card is gone */
+        ims->wlan_stopped = ims->wlan_stopped || !mm_iface_modem_ims_stays_on (MM_IFACE_MODEM_IMS (modem));
         ims->wish_waits = FALSE;
         take_down (ims, "flight-mode", TRUE);
-        if (ims->state != STATE_IDLE) {
+        if (!vowifi_wanted (ims))
+            end_wlan (ims, "flight-mode", TRUE);
+        else
+            hold_ports (ims, TRUE);
+        evaluate_soon (ims);
+        if (!is_down (ims)) {
             ims->stop_tasks = g_list_append (ims->stop_tasks, task);
             return;
         }
-        evaluate_soon (ims);
     }
     g_task_return_boolean (task, TRUE);
     g_object_unref (task);
@@ -1577,7 +2206,10 @@ mm_ims_mtk_eccci_card_gone (MMBroadbandModemMtkEccci *modem)
     if (!ims)
         return;
     ims->stopped = TRUE;
+    ims->wlan_stopped = TRUE;
+    end_wlan (ims, "sim-change", FALSE);
     take_down (ims, "sim-change", FALSE);
+    evaluate_soon (ims);
 }
 
 static void
@@ -1585,6 +2217,9 @@ valid_changed (Ims *ims)
 {
     if (!mm_base_modem_get_valid (MM_BASE_MODEM (ims->modem))) {
         ims->stopped = TRUE;
+        ims->wlan_stopped = TRUE;
+        end_wlan (ims, "modem-reset", FALSE);
+        hold_ports (ims, FALSE);
         take_down (ims, "modem-reset", FALSE);
     }
 }
@@ -1613,6 +2248,8 @@ mm_ims_mtk_eccci_setup (MMBroadbandModemMtkEccci *modem,
     mm_obj_msg (modem, "AT channel for the SIM card: %s", mm_port_get_device (MM_PORT (card)));
     ims->channel = mm_ims_channel_mtk_eccci_new (slot, modem, &channel_events, ims);
     ims->calls = mm_ims_calls_mtk_eccci_new (modem, ims->channel, &calls_events, ims);
+    ims->control = mm_ims_access_control_new (MM_IFACE_MODEM_IMS (modem), slot, &control_events, ims);
+    ims->wlan = mm_ims_wlan_mtk_eccci_new (modem, modem_told, ims);
     g_signal_connect_swapped (modem, "notify::" MM_BASE_MODEM_VALID, G_CALLBACK (valid_changed), ims);
 }
 
@@ -1633,8 +2270,12 @@ mm_ims_mtk_eccci_dispose (MMBroadbandModemMtkEccci *modem)
         mm_ims_channel_mtk_eccci_send_stop (ims->channel, "modem-reset", FALSE, 0);
         /* no events from here on */
         ims->state = STATE_IDLE;
+        ims->wlan_state = WLAN_NONE;
         ims->desired = FALSE;
+        ims->vowifi_desired = FALSE;
         mm_ims_channel_mtk_eccci_end_generation (ims->channel);
+        g_clear_pointer (&ims->control, mm_ims_access_control_free);
+        g_clear_pointer (&ims->waiting, challenge_free);
         g_clear_pointer (&ims->calls, mm_ims_calls_mtk_eccci_free);
         mm_ims_channel_mtk_eccci_free (ims->channel);
     }
@@ -1643,10 +2284,16 @@ mm_ims_mtk_eccci_dispose (MMBroadbandModemMtkEccci *modem)
     clear_timer (&ims->retry_id);
     clear_timer (&ims->evaluate_id);
     clear_timer (&ims->home_id);
+    clear_timer (&ims->wlan_timer);
+    hold_ports (ims, FALSE);
+    g_clear_pointer (&ims->wlan, mm_ims_wlan_mtk_eccci_free);
     return_stop_tasks (ims);
     g_clear_object (&ims->calls_watch);
     g_clear_object (&ims->bearer);
     g_clear_object (&ims->card);
+    g_free (ims->tunnel_dev);
+    g_free (ims->tunnel_address);
+    g_free (ims->tunnel_pcscf);
     g_free (ims);
     /* its call may have been what another one waits for */
     for (l = all; l; l = g_list_next (l))

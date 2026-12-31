@@ -11,7 +11,7 @@ The modem with two SIMs is the one of ../bearers/ims.py. New here: an AT channel
 ccmni<n> are tun devices of the type the driver of the phone has (raw IP); the other end answers router solicitations and
 carries packets to the P-CSCFs in a namespace of their own. The scenarios real_* use the real imsd and the network of its own
 test bench, with the IPsec of the kernel. In the others Service stands in for imsd, for what it never does by itself.
-The calls over IMS are in over_ims.py.
+The calls over IMS are in over_ims.py, Wi-Fi calling in over_wlan.py.
 All identities, keys and addresses are invented.
 """
 
@@ -258,12 +258,14 @@ class Network(two.Network):
 class Slot(two.Slot):
     technology, registration = 7, 1
     family = 6
+    rsrp = -90
 
     def __init__(self, tag, number, network, log):
         super().__init__(tag, number, network, log)
         self.releases = []          # state of the net device when its PDN was released
         self.legs = set()           # ids of calls over IMS that the modem has a part in
         self.change = self.shape
+        self.wlan = {}              # Wi-Fi calling as the modem was told
 
     def command(self, ch, line):
         if line == "AT+CLCC" and any(c.idx in self.legs for c in self.calls):   # as on the device
@@ -276,8 +278,16 @@ class Slot(two.Slot):
     def run(self, cmd):
         if cmd in ("+CREG?", "+CGREG?", "+CEREG?"):
             return '%s: 2,%d,"0001","0000ABCD",%d' % (cmd[:-1], self.registration, self.technology)
+        m = re.match(r'\+EIMSCFG=1,0,([01]),0,0,1$|\+EWFCP=(\d)$|\+EWIFI(EN|ASC|ADDR|SIGLVL)="wlan0",(-?\d+)?', cmd)
+        if m:
+            key = next(k for k in ("EIMSCFG", "EWFCP", "EN", "ASC", "ADDR", "SIGLVL") if k in cmd)
+            self.wlan[key] = int(m.group(1) or m.group(2) or m.group(4) or 0)
+        if self.in_front() and self.pdn("ims"):
+            self.bench.trouble.append("a bearer for IMS on LTE, and WLAN in front")
+        if cmd == "+CESQ":
+            return "+CESQ: 99,99,255,255,20,%d" % (self.rsrp + 141)
         if cmd == "+CIMI":
-            return imsi(self.number)
+            return self.bench.operator + imsi(self.number)[5:]
         if cmd == "+CRSM=176,28589,0,0,4":
             return '+CRSM: 144,0,"00000002"'
         if cmd.startswith("+CRSM=176,28599"):
@@ -287,6 +297,10 @@ class Slot(two.Slot):
             self.releases.append(device("ccmni%d" % (self.pdns[int(m.group(1))].id % 100)))
             return self.ends(self.pdns[int(m.group(1))], super().run, cmd)
         return super().run(cmd)
+
+    def in_front(self):
+        w = self.wlan
+        return w.get("EIMSCFG") == 1 and w.get("EWFCP") == 1 and w.get("EN") == 1 and w.get("ASC") == 1 and w.get("SIGLVL", -99) > -80
 
     def ends(self, p, f, *a, **kw):
         """No packet for the PDN from here on, also none another thread is about to send."""
@@ -320,13 +334,15 @@ class Slot(two.Slot):
 class Service:
     """Speaks the channel as imsd does, or wrongly."""
 
+    magic, name = "imsd-modem", "sim"
+
     def __init__(self, b, slot=1, hello=True, version=1, uid=UID):
         self.b, self.slot, self.version, self.got = b, slot, version, []
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         os.setegid(uid)
         os.seteuid(uid)
         try:
-            self.sock.connect("%s/sim%d" % (b.channel, slot))
+            self.sock.connect("%s/%s%d" % (b.channel, self.name, slot))
         except OSError as e:
             self.sock.close()
             raise Failed("connect: %s" % e) from None
@@ -352,20 +368,20 @@ class Service:
             return False
         head, *lines = data.rstrip("\n").split("\n")
         magic, version, kind, slot, generation = head.split(" ")
-        if (magic, version, slot) != ("imsd-modem", "1", str(self.slot)):
+        if (magic, version, slot) != (self.magic, "1", str(self.slot)):
             raise Failed("header: " + head)
         m = {"type": kind, "generation": int(generation), **dict(l.split("=", 1) for l in lines)}
-        self.b.log("service%d <- %s %s" % (self.slot, head, lines))
+        self.b.log("%s%d <- %s %s" % (self.name, self.slot, head, lines))
         self.got.append(m)
         self.on(m)
         return True
 
     def send(self, kind, generation, **fields):
-        self.raw("imsd-modem %d %s %d %d\n" % (self.version, kind, self.slot, generation) +
+        self.raw(self.magic + " %d %s %d %d\n" % (self.version, kind, self.slot, generation) +
                  "".join("%s=%s\n" % x for x in fields.items()))
 
     def raw(self, text):
-        self.b.log("service%d -> %s" % (self.slot, text.strip().replace("\n", " | ")))
+        self.b.log("%s%d -> %s" % (self.name, self.slot, text.strip().replace("\n", " | ")))
         try:
             self.sock.send(text.encode())
         except OSError:
@@ -399,6 +415,7 @@ class Service:
 class Bench(two.Bench):
     model, service_installed, card_channels, wish = True, True, (1, 2), (1,)
     emergency = "11F5FF21F3FF"      # EF_ECC: 115, 123
+    operator, tunnel_installed = "00101", False
 
     def __init__(self, build, name, verbose, keep):
         super().__init__(build, name, verbose, keep)
@@ -416,7 +433,7 @@ class Bench(two.Bench):
         self.use(1)
         self.cards = {n: Card(tag, n, self.log) for n in self.card_channels}
         self.wires = Wires(self.log)
-        self.change = lambda p: None
+        self.change, self.trouble = lambda p: None, []
         self.root = os.path.join(self.dir, "root")
         self.channel = self.root + "/run/imsd-modem"
         self.options = ["--test-ims-root=" + self.root]
@@ -428,7 +445,9 @@ class Bench(two.Bench):
         if self.model:
             os.makedirs(self.root + "/usr/share/tuxling/default")
             with open(self.root + "/usr/share/tuxling/default/tuxling-ims", "w") as f:
-                f.write("IMS_VOLTE=yes\n")
+                f.write("IMS_VOLTE=yes\n" + "IMS_VOWIFI=yes\n" * self.tunnel_installed)
+        if self.tunnel_installed:
+            os.mkdir(self.root + "/run/imsd-tunnel")
         if self.service_installed:
             os.mkdir(self.channel)
             os.chown(self.channel, UID, UID)
@@ -599,6 +618,7 @@ class Bench(two.Bench):
         text = self.journal().lower()
         found = [s for s in self.secrets if s.lower() in text]
         self.is_true(not found, "in the log of ModemManager: %s" % found)
+        self.is_true(not self.trouble, "%s" % self.trouble)
         self.is_true("critical" not in text, "critical: %s" % [l for l in text.splitlines() if "critical" in l][:3])
         for s in self.slots.values():
             bad = [c for c in s.commands + self.network.commands if re.search("ESIMAPP|CGLA|EAUTH|ESIMAUTH|CCHO|CCHC", c)]
@@ -757,7 +777,7 @@ def manager_stopped(b):
 
 
 def bearer_lost(b):
-    """The network takes the PDN away: another one after a while, with another generation."""
+    """The network takes the PDN away: another one, with another generation."""
     s, m = b.running()
     b.slots[1].gone("ims")
     b.wait(lambda: s.all("stop"), "stop")
@@ -765,8 +785,6 @@ def bearer_lost(b):
     b.is_true((stop["reason"], stop["network"]) == ("bearer-lost", "no"), "stop: %s" % stop)
     b.shows("no", "no-network")
     b.gone(released=False)
-    pause(5)
-    b.is_true(b.activations() == 1, "no pause before the next attempt")
     b.is_true(s.session(32, 2)["generation"] > m["generation"], "generation")
 
 
@@ -1547,7 +1565,8 @@ def real_silent_card(b):
     b.is_true(b.daemons[1].poll() is None, "imsd ended")
 
 
-SCENARIOS = load("over_ims", os.path.join(HERE, "over_ims.py")).SCENARIOS
+over_ims = load("over_ims", os.path.join(HERE, "over_ims.py"))
+SCENARIOS = {**over_ims.SCENARIOS, **load("over_wlan", os.path.join(HERE, "over_wlan.py")).SCENARIOS}
 
 
 def inside(build, name, verbose, keep):

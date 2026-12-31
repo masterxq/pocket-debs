@@ -452,13 +452,14 @@ def calls_bearer_lost(b):
     s.word(n, "dialing")
     s.word(n, "active")
     b.expect(call1="active")
+    b.slots[1].reject["ims"] = 5868
     b.slots[1].gone("ims")
     b.expect()
     s.ended(n, "network-lost")
     b.steady(2)
     told_modem(b)
     b.is_true(dialled(b) == [], "dialled")
-    b.shows("no", "no-network")
+    b.shows("no", "data-rejected")
     r = b.dial(A)       # no IMS now
     b.done(r)
     b.is_true(dialled(b) == [A], "dialled %s" % dialled(b))

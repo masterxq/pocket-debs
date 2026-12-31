@@ -64,12 +64,14 @@
  *     a call: it never asks its host for a registration (+EIMS: 0). The
  *     modem refuses the type ims without it (+CME ERROR: 5873) and has it off
  *     after each start. It cannot be read, so it is sent before every
- *     activation; without a change it does nothing. Never sent with 0,
+ *     activation; without a change it does nothing. Never sent with 0. With
+ *     Wi-Fi calling the third field is 1 (mm-ims-wlan-mtk-eccci.c),
  *   - before that AT+ECFGSET="mncmcc_whitelist","...": the modem registers
  *     only at a few operators and at those in this setting. It is kept for the
  *     SIM slot, not for the card, so it is compared with the operator of the
  *     card (AT+ECFGGET), once for each modem object, and written when it is
  *     another one,
+ *   - with Wi-Fi calling the third field is 1 (mm-ims-wlan-mtk-eccci.c),
  *   - AT+EAPNACT=1,"<apn>","ims",0,,"dnn=<apn>",,0,
  *   - the P-CSCF addresses from AT+CGCONTRDP=<aid>, given as additional items
  *     "pcscf1", "pcscf2", ... in the Ip4Config and Ip6Config properties. They
@@ -123,6 +125,7 @@
 #include "mm-base-sim.h"
 #include "mm-iface-modem.h"
 #include "mm-iface-modem-3gpp.h"
+#include "mm-ims-wlan-mtk-eccci.h"
 #include "mm-log-object.h"
 #include "mm-log.h"
 #include "mm-modem-helpers.h"
@@ -142,10 +145,6 @@
 /* waits for the packet service attach, 10 s each */
 #define IN_PROGRESS_WAIT_MS 500
 #define IN_PROGRESS_TRIES   10 /* 5 s for the modem to finish its own PDN procedure */
-/* data of the modem object: the operators for IMS its setting is known to have */
-#define IMS_OPERATORS_TAG "mtk-eccci-ims-operators"
-/* voice over LTE and IMS in the modem on; video, both over Wi-Fi and SMS over IMS off */
-#define IMS_SWITCH        "+EIMSCFG=1,0,0,0,0,1"
 #define ATTACH_WAITS_BEFORE 3
 #define ATTACH_WAITS_RETRY  6
 /* the APN table is written by another bearer */
@@ -1452,7 +1451,7 @@ attach_wait_ready (MMIfaceModem3gpp *modem,
 static void
 ims_operators_known (ConnectContext *ctx)
 {
-    g_object_set_data_full (G_OBJECT (ctx->modem), IMS_OPERATORS_TAG, g_strdup (ctx->ims_operators), g_free);
+    g_object_set_data_full (G_OBJECT (ctx->modem), MM_IMS_OPERATORS_TAG, g_strdup (ctx->ims_operators), g_free);
 }
 
 static void
@@ -1509,7 +1508,7 @@ ims_operators_check (GTask *task)
         mm_obj_warn (g_task_get_source_object (task), "the operator of the SIM card is not known: IMS may stay off in the modem");
         return FALSE;
     }
-    if (g_strcmp0 (g_object_get_data (G_OBJECT (ctx->modem), IMS_OPERATORS_TAG), ctx->ims_operators) == 0)
+    if (g_strcmp0 (g_object_get_data (G_OBJECT (ctx->modem), MM_IMS_OPERATORS_TAG), ctx->ims_operators) == 0)
         return FALSE;
     connect_at (task, "+ECFGGET=\"mncmcc_whitelist\"", 5, (GAsyncReadyCallback) ims_operators_ready);
     return TRUE;
@@ -1525,7 +1524,7 @@ ims_switch_ready (MMBaseModem  *modem,
 
     /* it may be on already; if not, the activation tells */
     if (!mm_base_modem_at_command_full_finish (modem, res, &error))
-        mm_obj_warn (self, "AT" IMS_SWITCH " failed: %s", error->message);
+        mm_obj_warn (self, "AT+EIMSCFG failed: %s", error->message);
     connect_next (task);
 }
 
@@ -1870,7 +1869,7 @@ connect_step (GTask *task)
         if (ctx->ims) {
             if (ims_operators_check (task))
                 return;
-            connect_at (task, IMS_SWITCH, 5, (GAsyncReadyCallback) ims_switch_ready);
+            connect_at (task, mm_ims_wlan_mtk_eccci_switch (ctx->modem), 5, (GAsyncReadyCallback) ims_switch_ready);
             return;
         }
         /* Keep the same bearer and its requested IP family for up to 30 s. */

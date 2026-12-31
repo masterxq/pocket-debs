@@ -196,7 +196,7 @@ class Slot(Plain):
         m = re.match(r'\+EAPNSET="([^"]*)",2,"([^"]*)"', cmd)
         if m:
             self.table[m.group(1)] = m.group(2)
-        if cmd == "+EIMSCFG=1,0,0,0,0,1":
+        if re.match(r"\+EIMSCFG=1,0,[01],0,0,1$", cmd):
             def on():
                 self.switch = True
             GLib.timeout_add(self.switch_delay, on) if self.switch_delay else on()
