@@ -644,11 +644,13 @@ static void remove_devices(Channels *channels)
 /* The checksums the IPA does. They are for the main device, so they have to be those ModemManager uses. */
 static guint32 read_offload(const char *name, guint32 v4, guint32 v5)
 {
-	g_autofree char *path = g_strdup_printf("/sys/class/net/" MAIN_DEVICE "/device/modem/%s", name);
+	g_autofree char *path = g_strdup_printf("/sys/class/net/" MAIN_DEVICE "/device/feature/%s", name);
 	g_autofree char *value = NULL;
 
-	if (!g_file_get_contents(path, &value, NULL, NULL))
+	if (!g_file_get_contents(path, &value, NULL, NULL)) {
+		g_warning("cannot read %s, the checksums of mobile data can be wrong", path);
 		return 0;
+	}
 	return g_str_has_prefix(value, "MAPv4") ? v4 : g_str_has_prefix(value, "MAPv5") ? v5 : 0;
 }
 
