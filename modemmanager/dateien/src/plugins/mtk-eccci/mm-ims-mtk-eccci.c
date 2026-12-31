@@ -42,8 +42,9 @@
  * like the others, without a bearer of the modem ("over_wlan"); the states above are
  * those of the way over LTE only. There is one generation at any time:
  *
- *   to WLAN   the tunnel is up. The bearer for IMS is released, the modem told
- *             that WLAN is in front, and then a new generation begins
+ *   to WLAN   the tunnel is up. The generation on LTE ends, the modem is told
+ *             that WLAN is in front, and a new one begins. The bearer is kept
+ *             until that is registered (KEPT); some networks end it themselves
  *   to LTE    CHECKING to ADDRESS while the one over WLAN goes on, then a new
  *             generation, and only then the tunnel is not needed any more
  *
@@ -97,6 +98,7 @@
 #define RETRY_MAX        1920
 #define RETRY_NETWORK    5    /* the network is back */
 #define RETRY_LOST       2    /* the bearer is gone, but not the network */
+#define RETRY_COMING     5    /* the same, and a tunnel is being set up */
 #define LOST_AGAIN       300
 #define SETTLE_HOME      1    /* registration and access technology are reported one after the other */
 #define MAX_PCSCF        8
@@ -108,12 +110,13 @@ typedef enum {
     STATE_CONNECTING,
     STATE_ADDRESS,
     STATE_RUNNING,
+    STATE_KEPT,     /* the bearer is there, and the registration on its way to WLAN */
     STATE_STOPPING,
     STATE_RELEASING
 } State;
 
 static const gchar *state_names[] = {
-    "idle", "checking the SIM card", "connecting", "waiting for an address", "running", "stopping", "releasing"
+    "idle", "checking the SIM card", "connecting", "waiting for an address", "running", "bearer kept", "stopping", "releasing"
 };
 
 /* The registration over WLAN */
@@ -578,6 +581,7 @@ take_down (Ims         *ims,
     case STATE_CHECKING:
     case STATE_CONNECTING:
     case STATE_ADDRESS:
+    case STATE_KEPT:
         release (ims);
         break;
     case STATE_STOPPING:
@@ -602,6 +606,21 @@ take_down (Ims         *ims,
     default:
         break;
     }
+}
+
+/* The registration goes to WLAN, without a word to the network: the one there takes the place of this one. */
+static void
+keep_bearer (Ims *ims)
+{
+    mm_obj_info (ims->modem, "IMS: ending the registration, the bearer is kept");
+    ims->attempt++;
+    watch_dedicated (ims, FALSE);
+    mm_ims_channel_mtk_eccci_send_stop (ims->channel, "bearer-lost", FALSE, 0);
+    mm_ims_channel_mtk_eccci_end_generation (ims->channel);
+    calls_lost (ims);
+    clear_netdev (ims);
+    set_state (ims, STATE_KEPT);
+    publish_waiting (ims);
 }
 
 /* This attempt has failed, or what it had is gone */
@@ -639,7 +658,8 @@ bearer_lost (Ims *ims)
     ims->lost_at = now;
     forget_failures (ims);
     ims->failed = MM_IMS_REASON_NO_NETWORK;
-    ims->retry_id = g_timeout_add_seconds (RETRY_LOST, (GSourceFunc) retry_cb, ims);
+    ims->retry_id = g_timeout_add_seconds ((ims->control_on && mm_ims_access_control_is_coming (ims->control)) ? RETRY_COMING : RETRY_LOST,
+                                           (GSourceFunc) retry_cb, ims);
     take_down (ims, "bearer-lost", FALSE);
     publish_waiting (ims);
 }
@@ -735,6 +755,13 @@ load_identity (Ims       *ims,
     g_object_get (ims->modem, MM_IFACE_MODEM_3GPP_DBUS_SKELETON, &skeleton, NULL);
     if (skeleton && all_digits (mm_gdbus_modem3gpp_get_imei (MM_GDBUS_MODEM3GPP (skeleton)), 15, 15))
         identity->imei = g_strdup (mm_gdbus_modem3gpp_get_imei (MM_GDBUS_MODEM3GPP (skeleton)));
+    else {
+        g_autoptr(MmGdbusModemSkeleton) general = NULL;
+
+        g_object_get (ims->modem, MM_IFACE_MODEM_DBUS_SKELETON, &general, NULL);
+        if (general && all_digits (mm_gdbus_modem_get_equipment_identifier (MM_GDBUS_MODEM (general)), 15, 15))
+            identity->imei = g_strdup (mm_gdbus_modem_get_equipment_identifier (MM_GDBUS_MODEM (general)));
+    }
     return TRUE;
 }
 
@@ -1034,7 +1061,7 @@ evaluate_wlan (Ims *ims)
             else
                 end_wlan (ims, "disabled", TRUE);
         }
-    } else if (ims->state == STATE_IDLE && mm_ims_channel_mtk_eccci_is_connected (ims->channel) && ims->tunnel_carries) {
+    } else if ((ims->state == STATE_IDLE || ims->state == STATE_KEPT) && mm_ims_channel_mtk_eccci_is_connected (ims->channel) && ims->tunnel_carries) {
         if (ims->wlan_state == WLAN_NONE && !has_calls (ims) && !others_have_calls (ims))
             ims->wlan_state = WLAN_PREPARING;
         if (ims->wlan_state == WLAN_PREPARING && !has_calls (ims) && !others_have_calls (ims) &&
@@ -1362,7 +1389,7 @@ bearer_status_changed (MMBaseBearer *bearer,
 
     if (!ims || bearer != ims->bearer || mm_base_bearer_get_status (bearer) != MM_BEARER_STATUS_DISCONNECTED)
         return;
-    if (ims->state == STATE_STOPPING)
+    if (ims->state == STATE_STOPPING || ims->state == STATE_KEPT)
         take_down (ims, "bearer-lost", FALSE);
     else if (ims->state == STATE_ADDRESS || ims->state == STATE_RUNNING) {
         mm_obj_info (ims->modem, "IMS: the bearer is gone");
@@ -1492,14 +1519,23 @@ evaluate (Ims *ims)
     wanted = volte_wanted (ims) && ims->target == MM_IMS_ACCESS_LTE;
     if (!wanted) {
         forget_failures (ims);
-        if (ims->target == MM_IMS_ACCESS_WLAN && volte_wanted (ims))
-            /* without a word to the network: the registration over WLAN takes the place of this one */
-            take_down (ims, "bearer-lost", FALSE);
-        else
+        if (ims->target == MM_IMS_ACCESS_WLAN && volte_wanted (ims)) {
+            if (ims->state == STATE_RUNNING) {
+                keep_bearer (ims);
+                evaluate_soon (ims);
+            } else if (ims->state != STATE_KEPT ||
+                       (ims->wlan_state == WLAN_RUNNING && ims->wlan_status.registration == MM_IMS_YES &&
+                        !has_calls (ims) && !others_have_calls (ims)))
+                take_down (ims, "bearer-lost", FALSE);
+        } else
             take_down (ims, "disabled", TRUE);
         if (ims->state == STATE_IDLE && ims->wlan_state == WLAN_NONE && !vowifi_wanted (ims) && !volte_wanted (ims))
             mm_ims_channel_mtk_eccci_close (ims->channel);
     }
+
+    /* back to LTE: a new one, the network can have given up this one without a word */
+    if (wanted && ims->state == STATE_KEPT)
+        take_down (ims, "bearer-lost", FALSE);
 
     return_stop_tasks (ims);
     if (ims->state != STATE_IDLE)
@@ -1656,6 +1692,8 @@ channel_status (const MMImsStatus *status,
     ims->voice = status->voice;
     if (over_wlan (ims)) {
         publish_wlan (ims, status);
+        if (ims->state == STATE_KEPT)
+            evaluate_soon (ims);
         return;
     }
     if (status->registration == MM_IMS_YES)

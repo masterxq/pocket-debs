@@ -74,6 +74,8 @@ void                mm_ims_access_control_set_cell (MMImsAccessControl     *self
                                                     MMImsCell               cell,
                                                     gboolean                roaming,
                                                     gint                    rsrp);
+/* A tunnel is being set up for a registration that is on LTE. Some networks take the bearer away then. */
+gboolean            mm_ims_access_control_is_coming (MMImsAccessControl    *self);
 /* A call: nothing is moved, and no tunnel begun */
 void                mm_ims_access_control_set_busy (MMImsAccessControl     *self,
                                                     gboolean                busy);

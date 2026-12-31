@@ -26,6 +26,7 @@
 #include <config.h>
 
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 #include <ModemManager.h>
@@ -37,12 +38,17 @@
 #include "mm-ims-channel.h"
 #include "mm-ims-wlan.h"
 #include "mm-log-object.h"
+#include "mm-modem-helpers.h"
 
 #define TUNNEL_DIRECTORY "/run/imsd-tunnel"
+#define BRAKE_FILE       "/run/mm-ims-wlan%u" /* survives a restart, so that a circle of them does not begin a tunnel each time */
 #define APN              "ims"
 #define SETTLE           2000  /* ms */
 #define THROTTLE         10000 /* ms */
 #define REGISTER_LIMIT   30    /* seconds without a registration over WLAN */
+#define REGISTER_FIRST   12    /* the same if there has been none yet, and LTE has IMS */
+#define REFUSED_LIMIT    1     /* the same after the network has said no */
+#define SOON             60    /* seconds; what is tried again within them is no failure yet */
 #define LEAVE_LIMIT      45    /* seconds until the plugin has left the tunnel */
 #define BAR_FIRST        1200  /* seconds an access is left alone after it has failed, doubled each time */
 #define BAR_MAX          21600
@@ -82,6 +88,11 @@ struct _MMImsAccessControl {
     gint64                    moved_at; /* 0: not yet */
     gint64                    barred_until[MM_IMS_ACCESS_N]; /* 0: not */
     guint                     bar_length[MM_IMS_ACCESS_N];
+    guint                     slot;
+    MMImsBrake                brake;
+    gboolean                  counted;  /* the loss of the present tunnel */
+    gboolean                  waits;    /* for a steady WLAN, was logged */
+    gboolean                  full;     /* too many tunnels, was logged */
     guint                     evaluate_id;
     guint                     timer_id;
     guint                     register_id;
@@ -89,11 +100,14 @@ struct _MMImsAccessControl {
     Tunnel                    tunnel;
     gboolean                  wanted;   /* as the service was told */
     MMImsReason               down;     /* why there is no tunnel */
+    gboolean                  again;    /* the service tries it once more soon, for the first time */
+    gboolean                  second;   /* no registration over the last one: another try soon, or it was that */
     gchar                    *dev;
     gchar                    *address;
     gchar                    *pcscf;
 
     MMImsStatus               status;   /* of the registration over WLAN */
+    gboolean                  registered; /* since the last move to WLAN */
 };
 
 static void evaluate_soon (MMImsAccessControl *self);
@@ -130,6 +144,12 @@ bar (MMImsAccessControl *self,
 {
     guint *length = &self->bar_length[access];
 
+    /* a tunnel that carries nothing: another one can */
+    if (access == MM_IMS_ACCESS_WLAN && !self->second && !*length) {
+        self->second = TRUE;
+        self->barred_until[access] = now_ms () + SOON * 1000;
+        return;
+    }
     *length = *length ? MIN (*length * 2, BAR_MAX) : BAR_FIRST;
     self->barred_until[access] = now_ms () + (gint64) *length * 1000;
 }
@@ -139,6 +159,71 @@ forget_bars (MMImsAccessControl *self)
 {
     memset (self->barred_until, 0, sizeof (self->barred_until));
     memset (self->bar_length, 0, sizeof (self->bar_length));
+    self->second = FALSE;
+}
+
+/*****************************************************************************/
+/* A WLAN that comes and goes */
+
+static gchar *
+brake_file (MMImsAccessControl *self)
+{
+    const gchar      *root = mm_context_get_test_ims_root ();
+    g_autofree gchar *name = g_strdup_printf (BRAKE_FILE, self->slot);
+
+    return g_strconcat (root ? root : "", name, NULL);
+}
+
+/* The card is known by a hash, it is enough to tell it from another one */
+static void
+save_brake (MMImsAccessControl *self)
+{
+    g_autofree gchar *file = brake_file (self);
+    GString          *text = g_string_new (NULL);
+    guint             i;
+
+    g_string_append_printf (text, "%u %u %" G_GINT64_FORMAT, g_str_hash (self->imsi), self->brake.losses, self->brake.last);
+    for (i = 0; i < self->brake.n_setups; i++)
+        g_string_append_printf (text, " %" G_GINT64_FORMAT, self->brake.setups[i]);
+    if (g_file_set_contents (file, text->str, text->len, NULL))
+        chmod (file, S_IRUSR | S_IWUSR);
+    g_string_free (text, TRUE);
+}
+
+static void
+load_brake (MMImsAccessControl *self)
+{
+    g_autofree gchar *file = brake_file (self);
+    g_autofree gchar *text = NULL;
+    g_auto(GStrv)     words = NULL;
+    gint64            now = now_ms ();
+    guint             i;
+
+    memset (&self->brake, 0, sizeof (self->brake));
+    self->waits = self->full = FALSE;
+    if (!g_file_get_contents (file, &text, NULL, NULL))
+        return;
+    words = g_strsplit (text, " ", -1);
+    if (g_strv_length (words) < 3 || g_ascii_strtoull (words[0], NULL, 10) != g_str_hash (self->imsi))
+        return;
+    self->brake.last = CLAMP (g_ascii_strtoll (words[2], NULL, 10), 0, now);
+    for (i = (guint) MIN (g_ascii_strtoull (words[1], NULL, 10), 100); i; i--)
+        mm_ims_brake_lost (&self->brake, self->brake.last);
+    for (i = g_strv_length (words) - 1; i >= 3; i--)
+        mm_ims_brake_setup (&self->brake, CLAMP (g_ascii_strtoll (words[i], NULL, 10), 0, now));
+}
+
+/* Whatever was on WLAN is not there any more, or never came to be */
+static void
+count_loss (MMImsAccessControl *self)
+{
+    if (self->counted)
+        return;
+    self->counted = TRUE;
+    self->waits = FALSE;
+    self->goal_since = now_ms ();
+    mm_ims_brake_lost (&self->brake, self->goal_since);
+    save_brake (self);
 }
 
 /*****************************************************************************/
@@ -162,12 +247,19 @@ mm_ims_access_control_get_status (MMImsAccessControl *self,
         status.reason = self->seen ? MM_IMS_REASON_UNKNOWN : MM_IMS_REASON_NOT_SUPPORTED;
     } else if (!mm_ims_wlan_is_there (self->wlan))
         status.reason = MM_IMS_REASON_NO_NETWORK;
-    else if (self->barred_until[MM_IMS_ACCESS_WLAN])
-        status.reason = self->status.reason;
-    else if (self->goal == MM_IMS_ACCESS_WLAN && self->wanted) {
-        if (self->down == MM_IMS_REASON_NONE)
+    else if (self->barred_until[MM_IMS_ACCESS_WLAN]) {
+        status.reason = MM_IMS_REASON_NONE;
+        if (!self->bar_length[MM_IMS_ACCESS_WLAN])
             status.registration = MM_IMS_PENDING;
-        status.reason = self->down;
+        else
+            status.reason = self->status.reason;
+    }
+    else if (self->goal == MM_IMS_ACCESS_WLAN && self->wanted) {
+        status.reason = MM_IMS_REASON_NONE;
+        if (self->down == MM_IMS_REASON_NONE || self->again)
+            status.registration = MM_IMS_PENDING;
+        else
+            status.reason = self->down;
     } else
         status.reason = MM_IMS_REASON_NONE; /* over LTE */
 
@@ -199,6 +291,8 @@ send_wish (MMImsAccessControl *self)
                             self->imsi, self->mcc, self->mnc, self->wanted ? "yes" : "no");
     if (self->imei)
         g_string_append_printf (text, "imei=%s\n", self->imei);
+    /* No address is wished, though the service would pass on the one of LTE: networks refuse a tunnel with it that they give
+     * without. It is of use only to a call that moves. */
     mm_ims_channel_send (self->channel, text);
 }
 
@@ -209,8 +303,11 @@ want_tunnel (MMImsAccessControl *self,
     if (wanted == self->wanted)
         return;
     self->wanted = wanted;
-    if (wanted)
+    if (wanted) {
         self->down = MM_IMS_REASON_NONE;
+        self->again = FALSE;
+        self->counted = FALSE;
+    }
     send_wish (self);
 }
 
@@ -235,7 +332,8 @@ watch_registration (MMImsAccessControl *self)
     if (self->access != MM_IMS_ACCESS_WLAN || self->tunnel != TUNNEL_UP || self->status.registration == MM_IMS_YES)
         clear_source (&self->register_id);
     else if (!self->register_id)
-        self->register_id = g_timeout_add_seconds (REGISTER_LIMIT, (GSourceFunc) register_limit_cb, self);
+        self->register_id = g_timeout_add_seconds ((self->cell == MM_IMS_CELL_IMS && !self->registered) ? REGISTER_FIRST : REGISTER_LIMIT,
+                                                   (GSourceFunc) register_limit_cb, self);
 }
 
 static void
@@ -278,6 +376,8 @@ move (MMImsAccessControl *self,
     if (access == MM_IMS_ACCESS_WLAN) {
         self->status.registration = MM_IMS_PENDING;
         self->status.reason = MM_IMS_REASON_NONE;
+        self->registered = FALSE;
+        clear_source (&self->register_id);
         mm_obj_info (self->modem, "Wi-Fi calling: the registration goes to WLAN");
     } else {
         self->leaving = !gone;
@@ -335,11 +435,39 @@ come_back (MMImsAccessControl *self,
     self->timer_id = g_timeout_add ((guint) CLAMP (ms, 1, G_MAXINT), (GSourceFunc) timer_cb, self);
 }
 
+/* When WLAN can be used, 0: now */
+static gint64
+brake_until (MMImsAccessControl *self,
+             gint64              now)
+{
+    gboolean alone = self->cell != MM_IMS_CELL_IMS || self->barred_until[MM_IMS_ACCESS_LTE];
+    guint    hold = mm_ims_brake_hold (&self->brake, now, alone);
+    gint64   until = hold ? self->goal_since + hold : 0;
+    gint64   full = self->tunnel == TUNNEL_DOWN ? mm_ims_brake_full (&self->brake, now, alone) : 0;
+
+    if (until > now && !self->waits)
+        mm_obj_info (self->modem, "Wi-Fi calling: WLAN was lost %u times, it has to be steady for %u s now", self->brake.losses, hold / 1000);
+    self->waits = until > now;
+    if (full && !self->full)
+        mm_obj_warn (self->modem, "Wi-Fi calling: too many tunnels within an hour, the next one in %u s", (guint) ((full - now) / 1000));
+    self->full = !!full;
+    return MAX (until, full);
+}
+
+static gboolean
+wlan_is_poor (MMImsAccessControl *self)
+{
+    gint rssi = mm_ims_wlan_get_rssi (self->wlan);
+
+    return !mm_ims_wlan_is_there (self->wlan) || (rssi && rssi < MM_IMS_WLAN_POOR);
+}
+
 static void
 evaluate (MMImsAccessControl *self)
 {
     gint64      now = now_ms ();
     gint64      due = 0;
+    gint64      brake;
     MMImsAccess goal;
 
     clear_source (&self->timer_id);
@@ -369,7 +497,20 @@ evaluate (MMImsAccessControl *self)
         /* no hurry, unless there is nothing to lose */
         if (self->moved_at && (self->access == MM_IMS_ACCESS_WLAN ? self->tunnel == TUNNEL_UP : self->cell != MM_IMS_CELL_NONE))
             due = MAX (due, self->moved_at + THROTTLE);
+        /* it has failed there */
+        if (self->access == MM_IMS_ACCESS_WLAN && self->barred_until[MM_IMS_ACCESS_WLAN])
+            due = 0;
+        if (goal == MM_IMS_ACCESS_WLAN && self->tunnel != TUNNEL_UP) {
+            brake = brake_until (self, now);
+            if (brake > now) {
+                due = MAX (due, brake);
+                if (!self->leaving)
+                    want_tunnel (self, FALSE);
+            }
+        }
     }
+    if (goal == MM_IMS_ACCESS_LTE && due <= now && self->wanted && !self->leaving && wlan_is_poor (self))
+        count_loss (self);
     if (due > now)
         come_back (self, due - now);
     else if (goal == MM_IMS_ACCESS_WLAN) {
@@ -407,8 +548,10 @@ wlan_changed (gpointer user_data)
     MMImsAccessControl *self = user_data;
 
     /* what failed in one WLAN can work in the next one */
-    if (!mm_ims_wlan_is_there (self->wlan))
+    if (!mm_ims_wlan_is_there (self->wlan)) {
         forget_bars (self);
+        mm_ims_brake_away (&self->brake, now_ms ());
+    }
     else if (self->cell == MM_IMS_CELL_IMS &&
              mm_ims_access_rules_preference (self->mcc, self->mnc, self->roaming) != MM_IMS_PREFER_WLAN)
         self->events->measure (self->user_data);
@@ -422,6 +565,8 @@ static void
 tunnel_gone (MMImsAccessControl *self,
              MMImsReason         reason)
 {
+    if ((self->tunnel == TUNNEL_UP || self->tunnel == TUNNEL_SUSPENDED) && self->wanted)
+        count_loss (self);
     self->tunnel = TUNNEL_DOWN;
     self->down = reason;
     g_clear_pointer (&self->dev, g_free);
@@ -480,6 +625,10 @@ take_tunnel (MMImsAccessControl *self,
     const gchar *state = mm_ims_message_get (m, "state");
 
     if (g_strcmp0 (state, "connecting") == 0) {
+        if (self->tunnel != TUNNEL_CONNECTING) {
+            mm_ims_brake_setup (&self->brake, now_ms ());
+            save_brake (self);
+        }
         tunnel_gone (self, self->down);
         self->tunnel = TUNNEL_CONNECTING;
     } else if (g_strcmp0 (state, "suspended") == 0) {
@@ -520,6 +669,8 @@ take_tunnel (MMImsAccessControl *self,
         self->pcscf = g_steal_pointer (&pcscf);
         self->tunnel = TUNNEL_UP;
         self->down = MM_IMS_REASON_NONE;
+        self->again = FALSE;
+        self->counted = FALSE;
         if (self->access == MM_IMS_ACCESS_WLAN) {
             if (same)
                 self->events->carries (TRUE, self->user_data);
@@ -527,11 +678,15 @@ take_tunnel (MMImsAccessControl *self,
                 move (self, MM_IMS_ACCESS_WLAN);
         }
     } else if (g_strcmp0 (state, "down") == 0) {
-        MMImsReason reason;
+        const gchar *retry = mm_ims_message_get (m, "retry");
+        guint        seconds = 0;
+        gboolean     first = self->down == MM_IMS_REASON_NONE;
+        MMImsReason  reason;
 
-        if (!parse_reason (mm_ims_message_get (m, "reason"), &reason))
+        if (!parse_reason (mm_ims_message_get (m, "reason"), &reason) || (retry && !mm_get_uint_from_str (retry, &seconds)))
             return "a wrong value in tunnel";
         tunnel_gone (self, reason);
+        self->again = first && seconds && seconds <= SOON;
     } else
         return "a wrong value in tunnel";
     evaluate_soon (self);
@@ -641,6 +796,7 @@ mm_ims_access_control_start (MMImsAccessControl *self,
     self->down = MM_IMS_REASON_NONE;
     memset (&self->status, 0, sizeof (self->status));
     forget_bars (self);
+    load_brake (self);
     mm_ims_channel_begin_generation (self->channel);
     if (!mm_ims_channel_open (self->channel, &error))
         mm_obj_warn (self->modem, "Wi-Fi calling: no channel to the tunnel service: %s", error->message);
@@ -686,6 +842,13 @@ mm_ims_access_control_set_cell (MMImsAccessControl *self,
     evaluate_soon (self);
 }
 
+gboolean
+mm_ims_access_control_is_coming (MMImsAccessControl *self)
+{
+    return is_on (self) && self->access == MM_IMS_ACCESS_LTE && !self->leaving && self->wanted &&
+           (self->tunnel == TUNNEL_CONNECTING || self->tunnel == TUNNEL_UP);
+}
+
 void
 mm_ims_access_control_set_busy (MMImsAccessControl *self,
                                 gboolean            busy)
@@ -717,6 +880,7 @@ mm_ims_access_control_failed (MMImsAccessControl *self,
         return FALSE;
     bar (self, access);
     if (access == MM_IMS_ACCESS_WLAN) {
+        count_loss (self);
         if (self->status.reason == MM_IMS_REASON_NONE || self->status.reason == MM_IMS_REASON_UNKNOWN)
             self->status.reason = MM_IMS_REASON_TIMEOUT;
     } else if (self->leaving) {
@@ -748,6 +912,13 @@ mm_ims_access_control_status (MMImsAccessControl *self,
         self->status.supported = MM_IMS_YES;
         self->barred_until[MM_IMS_ACCESS_WLAN] = 0;
         self->bar_length[MM_IMS_ACCESS_WLAN] = 0;
+        self->second = FALSE;
+        self->registered = TRUE;
+    } else if (status->registration == MM_IMS_NO && status->reason == MM_IMS_REASON_REGISTRATION_REJECTED &&
+               self->access == MM_IMS_ACCESS_WLAN && self->cell == MM_IMS_CELL_IMS) {
+        /* no use in waiting while LTE has IMS */
+        clear_source (&self->register_id);
+        self->register_id = g_timeout_add_seconds (REFUSED_LIMIT, (GSourceFunc) register_limit_cb, self);
     }
     watch_registration (self);
     publish (self);
@@ -776,6 +947,7 @@ mm_ims_access_control_new (MMIfaceModemIms          *modem,
     self->modem = modem;
     self->events = events;
     self->user_data = user_data;
+    self->slot = slot;
     self->channel = mm_ims_channel_new (&kind, slot, modem, self);
     return self;
 }

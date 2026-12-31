@@ -282,8 +282,6 @@ class Slot(two.Slot):
         if m:
             key = next(k for k in ("EIMSCFG", "EWFCP", "EN", "ASC", "ADDR", "SIGLVL") if k in cmd)
             self.wlan[key] = int(m.group(1) or m.group(2) or m.group(4) or 0)
-        if self.in_front() and self.pdn("ims"):
-            self.bench.trouble.append("a bearer for IMS on LTE, and WLAN in front")
         if cmd == "+CESQ":
             return "+CESQ: 99,99,255,255,20,%d" % (self.rsrp + 141)
         if cmd == "+CIMI":
@@ -1583,7 +1581,8 @@ def inside(build, name, verbose, keep):
         b.log("     FAILED " + error)
     finally:
         b.close()
-    print("FAILED %s: %s" % (name, error) if error else "ok     " + name, flush=True)
+    result = ": " + b.result if hasattr(b, "result") else ""
+    print("FAILED %s: %s" % (name, error) if error else "ok     " + name + result, flush=True)
     os._exit(bool(error))       # threads of the network may still wait
 
 
@@ -1606,7 +1605,8 @@ def main():
     first = list(globals()).index("session_values")
     names = a.scenario or [n for n, f in list(globals().items())[first:]
                            if n not in ("nothing", "inside", "main", "Flood") and callable(f)]
-    names = [n for n in names + (list(SCENARIOS) if not a.scenario else []) if a.imsd or not n.startswith("real_")]
+    names = [n for n in names + (list(SCENARIOS) if not a.scenario else []) if a.scenario or not getattr(SCENARIOS.get(n), "setup", {}).get("long")]
+    names = [n for n in names if a.imsd or not n.startswith("real_")]
     os.makedirs("/run/netns", exist_ok=True)
     options = [os.path.abspath(a.build), *(["--imsd", os.path.abspath(a.imsd), "--bench", os.path.abspath(a.bench)] if a.imsd else []),
                *(["-v"] if a.v else []), *(["--keep", a.keep] if a.keep else [])]

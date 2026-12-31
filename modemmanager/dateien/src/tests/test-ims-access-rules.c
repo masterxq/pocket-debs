@@ -93,6 +93,48 @@ test_cellular (void)
     g_assert_cmpint (choose (MM_IMS_PREFER_CELLULAR, LTE, -50, MM_IMS_CELL_IMS, -120), ==, WLAN);
 }
 
+#define S 1000
+
+static void
+test_brake (void)
+{
+    static const guint holds[] = { 0, 30, 60, 120, 240, 480, 600, 600 };
+    MMImsBrake         brake = { 0 };
+    gint64             now = 5000000 * (gint64) S;
+    guint              i;
+
+    g_assert_cmpuint (mm_ims_brake_hold (&brake, now, FALSE), ==, 0);
+    for (i = 0; i < G_N_ELEMENTS (holds); i++) {
+        now += 90 * S;
+        mm_ims_brake_lost (&brake, now);
+        g_assert_cmpuint (mm_ims_brake_hold (&brake, now, FALSE), ==, holds[i] * S);
+        g_assert_cmpuint (mm_ims_brake_hold (&brake, now, TRUE), ==, MIN (holds[i], 10) * S);
+    }
+    /* one is forgotten for each 10 min, but not while the WLAN goes on like that */
+    mm_ims_brake_away (&brake, now + 599 * S);
+    now += 599 * S;
+    g_assert_cmpuint (mm_ims_brake_hold (&brake, now + 599 * S, FALSE), ==, 600 * S);
+    g_assert_cmpuint (mm_ims_brake_hold (&brake, now + 1200 * S, FALSE), ==, 240 * S);
+    g_assert_cmpuint (mm_ims_brake_hold (&brake, now + 3600 * S, FALSE), ==, 0);
+}
+
+static void
+test_brake_setups (void)
+{
+    MMImsBrake brake = { 0 };
+    gint64     start = 5000000 * (gint64) S;
+    guint      i;
+
+    for (i = 0; i < 100; i++) {
+        g_assert_cmpint (mm_ims_brake_full (&brake, start + i * S, FALSE), ==,
+                         i < 12 ? 0 : start + (i - 12) * S + 3600 * S);
+        g_assert_cmpint (mm_ims_brake_full (&brake, start + i * S, TRUE), ==,
+                         i < 60 ? 0 : start + (i - 60) * S + 3600 * S);
+        mm_ims_brake_setup (&brake, start + i * S);
+    }
+    g_assert_cmpint (mm_ims_brake_full (&brake, start + 99 * S + 3600 * S, FALSE), ==, 0);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -103,6 +145,8 @@ main (int argc, char **argv)
     g_test_add_func ("/MM/ims-access-rules/prefer-wlan", test_wlan);
     g_test_add_func ("/MM/ims-access-rules/prefer-ims", test_ims);
     g_test_add_func ("/MM/ims-access-rules/prefer-cellular", test_cellular);
+    g_test_add_func ("/MM/ims-access-rules/brake", test_brake);
+    g_test_add_func ("/MM/ims-access-rules/brake-setups", test_brake_setups);
 
     return g_test_run ();
 }

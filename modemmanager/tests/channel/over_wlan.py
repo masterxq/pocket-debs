@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Wi-Fi calling: scenarios for run.py, which has the modem and the stand-in for imsd. Tunnel stands in for imsd-epdg.
 
-What counts: one registration at any time, the order of the steps at a move, no bearer for IMS on LTE while the modem has WLAN in
-front (run.py looks at that all the time), and that calls, also emergency calls, are not disturbed. The file "wlan" in the
+What counts: one registration at any time, the order of the steps at a move, no bearer for IMS on LTE once the registration over
+WLAN is there (registered() looks at that) and none given up before, and that calls, also emergency calls, are not disturbed. The file "wlan" in the
 directory of the settings is the WLAN, with its level."""
 
 import time
@@ -121,6 +121,7 @@ def registered(b, s, slot=1, seconds=5):
     if s.now.get("access") == "wlan":
         shows(b, "yes", slot=slot, voice=voice, supported="yes", seconds=seconds)
         b.shows("no", "none", slot)
+        b.wait(lambda: not b.ims_pdn(slot), "end of the bearer for IMS on LTE", 3)
     else:
         b.shows("yes", "none", slot, voice=voice, seconds=seconds)
         b.is_true(b.ims(slot)["VowifiRegistration"] != "yes", "registered twice: %s" % b.ims(slot))
@@ -166,7 +167,8 @@ def wlan_there_and_back(b):
     b.is_true(m["generation"] > lte["generation"] and "ebi" not in m, "session: %s" % m)
     b.is_true([m[k] for k in ("access", "dev", "address", "pcscf", "service", "imsi", "emergency")] ==
               ["wlan", "ims-wlan1", V6, "fd00:1::2,fd00:1::3", "yes", imsi(1), "115,123"], "session: %s" % m)
-    b.is_true(b.slots[1].in_front() and not b.ims_pdn(), "modem: %s" % b.slots[1].wlan)
+    b.is_true(b.slots[1].in_front() and b.ims_pdn(), "modem: %s" % b.slots[1].wlan)
+    b.is_true(not base.device(lte["dev"])["addresses"], "the address of LTE is still in use")
     shows(b, "pending")
     b.shows("no", "none")
     s.send("net", m["generation"], id=5)
@@ -187,7 +189,8 @@ def wlan_there_and_back(b):
     b.is_true("access" not in lte and lte["dev"].startswith("ccmni"), "session: %s" % lte)
     b.is_true(len(s.all("stop")) == 1, "a stop before the new generation: %s" % s.all("stop"))
     t.wants("no")
-    b.is_true(order[:2] == [("session", True, "yes"), ("no", True)], "order: %s" % order)
+    # sent one right after the other, over two sockets
+    b.is_true(sorted(x[0] for x in order[:2]) == ["no", "session"] and all(x[1] for x in order[:2]), "order: %s" % order)
     t.down()
     registered(b, s)
     b.wait(lambda: about_wlan(b)[-2:] == OFF[:2], "WLAN gone for the modem")
@@ -246,7 +249,10 @@ def wlan_tunnel_lost(b):
     s.session(count=3)
     b.is_true(time.monotonic() - start < 3, "%.1f s" % (time.monotonic() - start))
     registered(b, s)
-    shows(b, "no", "tunnel-lost")
+    shows(b, "pending")         # it is tried again at once
+    t.says(state="connecting")
+    t.down("epdg-unreachable", 30)
+    shows(b, "no", "epdg-unreachable")
     t.says(state="connecting")
     t.up()
     b.is_true(s.session(count=4).get("access") == "wlan" and time.monotonic() - start > 9.5, "after %.1f s" % (time.monotonic() - start))
@@ -293,7 +299,7 @@ def wlan_without_pcscf(b):
     t.wants("yes")
     t.up(pcscf="")
     t.wants("no")
-    shows(b, "no", "error")
+    shows(b, "pending")         # another tunnel can have one
     b.is_true(len(s.all("session")) == 1 and t.open, "session: %s" % s.all("session"))
 
 
@@ -318,14 +324,240 @@ def wlan_not_registered(b):
     t.wants("yes")
     t.up()
     s.session(count=2)
+    start = time.monotonic()
     s.status("no", reason="registration-rejected")
-    shows(b, "no", "registration-rejected")
-    s.session(35, count=3)
+    s.session(count=3)
+    b.is_true(time.monotonic() - start < 4, "%.1f s" % (time.monotonic() - start))
+    t.wants("no")
+    registered(b, s)
+    shows(b, "pending")         # soon once more, over another tunnel
+    pause(12)
+    b.is_true(sessions(s) == ["lte", "wlan", "lte"], "sessions: %s" % sessions(s))
+    t.wants("yes", 60)
+    t.up()
+    s.session(count=4)
+    s.status("no", reason="registration-rejected")
+    s.session(count=5)
     t.wants("no")
     registered(b, s)
     shows(b, "no", "registration-rejected")
+
+
+@scenario
+def wlan_silent_pcscf(b):
+    """Nobody answers over the tunnel: the bearer on LTE is not given up before, and the way back does not take half a minute."""
+    s, t = begin(b, -60)
+    t.wants("yes")
+    t.up()
+    s.session(count=2)
+    start = time.monotonic()
+    pause(8)
+    b.is_true(b.ims_pdn() and b.activations() == 1, "bearer given up")
+    s.session(count=3)
+    b.is_true(time.monotonic() - start < 15, "%.1f s" % (time.monotonic() - start))
+    b.is_true(b.activations() == 2, "the bearer of before, which can be dead")
+    registered(b, s)
+
+
+@scenario
+def wlan_network_ends_bearer(b):
+    """The network moves the PDN: its bearer on LTE goes by itself, before the tunnel is reported, or after. No new one."""
+    s, t = begin(b, -60)
+    t.wants("yes")
+    t.says(state="connecting")
+    pause(0.3)
+    b.slots[1].gone("ims")
+    pause(3)
+    b.is_true(b.activations() == 1 and len(s.all("session")) == 1, "a bearer while the tunnel comes")
+    t.up(address6=s.now["address"])
+    b.is_true(s.session(count=2)["access"] == "wlan", "session")
+    registered(b, s)
+    pause(8)
+    b.is_true(b.activations() == 1, "a bearer again")
+    wlan(b, None)
+    s.session(count=3)
+    t.down("tunnel-lost", 1)    # the network has moved it back
+    registered(b, s)
+    t.wants("no")
+    wlan(b, -60)
+    t.wants("yes", 15)
+    b.is_true("address6" not in t.now, "connect: %s" % t.now)
+    t.up(address6=s.now["address"])
+    s.session(count=4)
+    b.slots[1].gone("ims")
+    registered(b, s)
+    pause(3)
+    b.is_true(b.activations() == 2 and len(s.all("session")) == 4, "a bearer again")
+
+
+@scenario
+def wlan_tunnel_ends_on_the_way_back(b):
+    """The bearer on LTE comes, and with it the network ends the tunnel. No other tunnel then."""
+    s, t = on_wlan(b)
+    b.slots[1].hold = {"+EAPNACT=1"}
+    pause(8.5)
+    wlan(b, None)
+    b.wait(lambda: b.activations() == 2, "a bearer", 6)
+    t.down("tunnel-lost", 1)
+    t.wants("no")
+    b.slots[1].release()
+    m = s.session(count=3)
+    b.is_true("access" not in m, "session: %s" % m)
+    registered(b, s)
+    shows(b, "no", "no-network")
+
+
+# ---- a WLAN that comes and goes
+
+@scenario
+def wlan_brake(b):
+    """The first loss costs nothing, then it takes longer, also after a restart of ModemManager; without LTE only a little."""
+    s, t = on_wlan(b)
+    pause(8)
+    wlan(b, None)
+    s.session(count=3)
+    t.wants("no")
+    t.down()
+    registered(b, s)
+    wlan(b, -60)
+    t.wants("yes", 12)
+    wlan(b, None)               # without a tunnel yet
+    t.wants("no")
+    b.is_true("has to be steady" not in b.journal(), "log")
+    pause(3)
+    wlan(b, -60)
     pause(12)
-    b.is_true(sessions(s) == ["lte", "wlan", "lte"], "sessions: %s" % sessions(s))
+    t.wants("no")
+    b.is_true("WLAN was lost 2 times, it has to be steady for 30 s" in b.journal(), "log")
+    b.procs[1].kill()
+    b.procs[1].wait()
+    b.procs.pop()
+    b.wait(lambda: not s.open and not t.open, "channels closed")
+    b.start_manager()
+    t = Tunnel(b)
+    b.services.append(t)
+    s = b.serve()
+    s.session()
+    registered(b, s)
+    pause(12)
+    t.wants("no")
+    b.slots[1].register(0, 0)   # nothing but WLAN any more
+    t.wants("yes", 6)
+    b.before = {}
+
+
+@scenario
+def wlan_too_many_tunnels(b):
+    """Whatever the reason is: at some time it is enough."""
+    s, t = begin(b, -60)
+    t.wants("yes")
+    for i in range(12):
+        t.says(state="connecting")
+        t.down("error", 30)
+        pause(0.1)
+    t.wants("no")
+    b.is_true("too many tunnels within an hour" in b.journal(), "log")
+    shows(b, "no")
+    b.shows("yes", "none")
+
+
+class Flapping:
+    """imsd and imsd-epdg as they are, a WLAN that is there for a minute and away for a minute. Counts."""
+
+    def __init__(self, b, volte, minutes):
+        self.b, self.tunnels, self.away, self.longest, self.off = b, 0, 0, 0, None
+        self.s, self.t = begin(b, None, volte=volte)
+        self.state, self.there = "down", False
+        self.s.on, self.t.on = self.session, self.connect
+        if not volte:
+            radio(b, False)
+        start = last = time.monotonic()
+        while time.monotonic() - start < 60 * minutes:
+            there = int((time.monotonic() - start) / 60) % 2 == 0
+            if there != self.there:
+                self.there = there
+                wlan(b, -60 if there else None)
+                self.carrier()
+            pause(0.2)
+            p, now = b.ims(), time.monotonic()
+            if "yes" in (p["VolteRegistration"], p["VowifiRegistration"]):
+                self.off = None
+            else:
+                self.off = self.off or last
+                self.away += now - last
+                self.longest = max(self.longest, now - self.off)
+            last = now
+        self.s.on = self.t.on = lambda m: None
+
+    def later(self, seconds, f):
+        def run():
+            if self.t.open:
+                f()
+            return False
+        GLib.timeout_add(int(seconds * 1000), run)
+
+    def session(self, m):
+        if m["type"] == "session":
+            self.s.now = m
+            self.later(1, lambda: self.s.now is m and self.s.status("yes", until=int(time.clock_gettime(time.CLOCK_BOOTTIME) * 1000) + 600000))
+        elif m["type"] == "stop":
+            self.s.now = {"generation": 0}
+            self.s.send("stopped", m["generation"])
+
+    def connect(self, m):
+        if m["type"] == "connect":
+            self.t.now = m
+            self.carrier()
+
+    def carrier(self):
+        """What the tunnel service does with its wish and the WLAN"""
+        if self.t.now["want"] != "yes":
+            if self.state != "down":
+                self.state = "down"
+                self.t.down()
+        elif self.there and self.state == "down":
+            self.state = "connecting"
+            self.tunnels += 1
+            self.t.says(state="connecting")
+            self.later(1.2, self.up)
+        elif self.there and self.state == "suspended":
+            self.state = "up"
+            self.t.up()
+        elif not self.there and self.state == "up":
+            self.state = "suspended"
+            self.t.says(state="suspended")
+            self.later(30, self.over)
+        elif not self.there and self.state == "connecting":
+            self.over()
+
+    def up(self):
+        if self.state == "connecting" and self.there:
+            self.state = "up"
+            self.t.up()
+
+    def over(self):
+        if not self.there and self.state in ("suspended", "connecting"):
+            self.state = "down"
+            self.t.down("no-network")
+
+
+def flapping(b, volte):
+    f = Flapping(b, volte, float(os.environ.get("MINUTES", 30)))
+    b.result = "%d tunnels, %.0f s without a registration, the longest time %.0f s" % (f.tunnels, f.away, f.longest)
+    b.is_true(f.tunnels <= (12 if volte else 30), b.result)
+
+
+@setup(long=True)
+@scenario
+def wlan_flapping(b):
+    flapping(b, True)
+
+
+@setup(long=True)
+@scenario
+def wlan_flapping_alone(b):
+    """The radio is off: only the WLAN"""
+    flapping(b, False)
 
 
 @scenario

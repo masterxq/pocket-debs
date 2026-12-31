@@ -45,4 +45,33 @@ MMImsPreference mm_ims_access_rules_preference (const gchar          *mcc,
                                                 gboolean              roaming);
 MMImsAccess     mm_ims_access_rules_choose     (const MMImsSituation *now);
 
+/* A WLAN that comes and goes. Each loss of what registration or tunnel had over WLAN counts, whatever the reason, and the
+ * more there were, the longer the WLAN has to be steady before it is used again. Only the way to WLAN waits. The first loss
+ * costs nothing: who comes home does not wait. All times in ms of a clock that goes on during sleep. */
+#define MM_IMS_BRAKE_SETUPS       12 /* tunnels begun in an hour, against errors of our own */
+#define MM_IMS_BRAKE_SETUPS_ALONE 60 /* the same if LTE does not carry the registration */
+
+typedef struct {
+    guint  losses;
+    gint64 last;                              /* loss, or a WLAN that went while waiting for it */
+    guint  n_setups;
+    gint64 setups[MM_IMS_BRAKE_SETUPS_ALONE]; /* the latest one first */
+} MMImsBrake;
+
+void   mm_ims_brake_lost  (MMImsBrake *self,
+                           gint64      now);
+/* The WLAN is gone and nothing was on it */
+void   mm_ims_brake_away  (MMImsBrake *self,
+                           gint64      now);
+void   mm_ims_brake_setup (MMImsBrake *self,
+                           gint64      now);
+/* How long the WLAN has to be steady. alone: LTE does not carry the registration */
+guint  mm_ims_brake_hold  (MMImsBrake *self,
+                           gint64      now,
+                           gboolean    alone);
+/* Until when no tunnel is to be begun, 0: it can */
+gint64 mm_ims_brake_full  (MMImsBrake *self,
+                           gint64      now,
+                           gboolean    alone);
+
 #endif /* MM_IMS_ACCESS_RULES_H */

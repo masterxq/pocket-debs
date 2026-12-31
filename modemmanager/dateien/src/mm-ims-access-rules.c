@@ -1,6 +1,8 @@
 /* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 
+#include <string.h>
+
 #include "mm-ims-access-rules.h"
 
 /* Providers with another preference than the default of Android, WLAN */
@@ -66,4 +68,74 @@ mm_ims_access_rules_choose (const MMImsSituation *now)
     default:
         return MM_IMS_ACCESS_WLAN;
     }
+}
+
+/*****************************************************************************/
+
+/* Our own values, only HOLD_ALONE is one of Android: the least time between two moves in the modem */
+#define HOLD_ALONE 10000
+#define FORGET     600000 /* one loss for each such time without another one */
+#define HOUR       3600000
+
+static const guint holds[] = { 0, 0, 30000, 60000, 120000, 240000, 480000, 600000 };
+
+static void
+forget (MMImsBrake *self,
+        gint64      now)
+{
+    gint64 n = (now - self->last) / FORGET;
+
+    if (n <= 0)
+        return;
+    self->losses = (n >= self->losses) ? 0 : self->losses - (guint) n;
+    self->last += n * FORGET;
+}
+
+void
+mm_ims_brake_lost (MMImsBrake *self,
+                   gint64      now)
+{
+    forget (self, now);
+    self->losses = MIN (self->losses + 1, G_N_ELEMENTS (holds) - 1);
+    self->last = now;
+}
+
+void
+mm_ims_brake_away (MMImsBrake *self,
+                   gint64      now)
+{
+    forget (self, now);
+    self->last = now;
+}
+
+void
+mm_ims_brake_setup (MMImsBrake *self,
+                    gint64      now)
+{
+    memmove (&self->setups[1], &self->setups[0], (G_N_ELEMENTS (self->setups) - 1) * sizeof (self->setups[0]));
+    self->setups[0] = now;
+    self->n_setups = MIN (self->n_setups + 1, G_N_ELEMENTS (self->setups));
+}
+
+guint
+mm_ims_brake_hold (MMImsBrake *self,
+                   gint64      now,
+                   gboolean    alone)
+{
+    forget (self, now);
+    return alone ? MIN (holds[self->losses], HOLD_ALONE) : holds[self->losses];
+}
+
+gint64
+mm_ims_brake_full (MMImsBrake *self,
+                   gint64      now,
+                   gboolean    alone)
+{
+    guint  most = alone ? MM_IMS_BRAKE_SETUPS_ALONE : MM_IMS_BRAKE_SETUPS;
+    gint64 until;
+
+    if (self->n_setups < most)
+        return 0;
+    until = self->setups[most - 1] + HOUR;
+    return until > now ? until : 0;
 }

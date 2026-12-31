@@ -22,8 +22,8 @@
  * The WLAN is taken away once before the first use: a ModemManager that ended
  * without a word can have left it.
  *
- * With WLAN in front the modem must have no bearer for IMS on LTE: it would try
- * to move it about once a second, in vain.
+ * With WLAN in front the modem tries to move a bearer for IMS on LTE about once a
+ * second, in vain. It does no harm, but is for the way to WLAN only.
  *
  * The commands go over the channel of the messages: ATD must not wait for them.
  */
