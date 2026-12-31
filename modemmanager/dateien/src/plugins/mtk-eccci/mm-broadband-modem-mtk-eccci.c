@@ -4837,7 +4837,7 @@ voice_hangup_all (MMIfaceModemVoice   *self,
 {
     gboolean over_ims = mm_ims_calls_mtk_eccci_only_ims (MM_BROADBAND_MODEM_MTK_ECCCI (self), NULL);
 
-    /* the only one there is then */
+    /* there are no others then */
     if (mm_ims_calls_mtk_eccci_hangup_leg (MM_BROADBAND_MODEM_MTK_ECCCI (self), callback, user_data))
         return;
     if (over_ims) {

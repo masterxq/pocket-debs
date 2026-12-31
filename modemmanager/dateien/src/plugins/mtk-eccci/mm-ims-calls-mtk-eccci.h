@@ -67,7 +67,7 @@ gboolean mm_ims_calls_mtk_eccci_switch (MMBroadbandModemMtkEccci *modem,
                                         gpointer                  user_data);
 /* Hangs up all of them that only the service has, and does not wait */
 void     mm_ims_calls_mtk_eccci_hangup_all (MMBroadbandModemMtkEccci *modem);
-/* Hangs up the one the modem has a part in. FALSE: there is none. */
+/* Hangs up those the modem has a part in. FALSE: there is none. */
 gboolean mm_ims_calls_mtk_eccci_hangup_leg (MMBroadbandModemMtkEccci *modem,
                                             GAsyncReadyCallback       callback,
                                             gpointer                  user_data);

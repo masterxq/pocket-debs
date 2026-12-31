@@ -1315,13 +1315,13 @@ def calls_leg_in(b):
 
 # ---- calls the modem has a part in ("leg"): it has their context and their sound, and asks the service
 
-def offer(b, number=A, mode=20):
+def offer(b, number=A, mode=20, idx=1):
     """The service has a call from the network and gives it to the modem, which asks here first."""
     m = b.modem
-    c, before = calls.Call(1, True, number.lstrip("+"), 4), len(m.commands)
+    c, before = calls.Call(idx, True, number.lstrip("+"), 4), len(m.commands)
     m.urc('+EAIC: %d,"%s",%d,%d,7,,,0' % (c.idx, c.number, 145 if c.number else 128, mode))
     b.wait(lambda: any(x.startswith("AT+EAIC=") for x in m.commands[before:]), "an answer for the call", 2)
-    return c if "AT+EAIC=0,1,7" in m.commands[before:] else None
+    return c if "AT+EAIC=0,%d,7" % idx in m.commands[before:] else None
 
 
 def rings(b, c):
@@ -1337,6 +1337,18 @@ def leg_rings(b, s, number=A, n="call1"):
     w = s.ring(number, leg="yes")
     rings(b, c)
     b.expect(**{n: "ringing-in"})
+    return c, w
+
+
+def leg_waits(b, s, number=B, n="call2", idx=2, state="waiting"):
+    """A call beside another one."""
+    c = offer(b, number, idx=idx)
+    b.is_true(c, "the call was refused")
+    b.modem.legs.add(c.idx)
+    w = s.ring(number, leg="yes")
+    b.modem.calls.append(c)
+    b.modem.urc(b.modem.ccwa(c), b.modem.ecpi(c, 0))
+    b.wait(lambda: b.states.get(n) == state, "%s of %s" % (state, n), 2)
     return c, w
 
 
@@ -1766,6 +1778,277 @@ def leg_hold(b):
 
 
 @scenario
+def leg_second_in(b):
+    """ATA waits until the other one is held; then the two change places, and each is hung up by its id."""
+    s, n1, c1 = leg_talks(b)
+    c2, n2 = leg_waits(b, s)
+    b.is_true(offer(b, "+4930123403", idx=3) is None, "a third one was let in")
+    b.modem.commands.clear()
+    r = b.voice("HoldAndAccept")
+    i = switched(b, s, 1, from_=n1)
+    b.steady(1, call1="active", call2="waiting")
+    error(b, b.voice("HoldAndAccept"), "under way")
+    told_modem(b)
+    s.word(n1, "held")
+    finish(s, i)
+    b.wait(lambda: "ATA" in b.modem.commands, "ATA")
+    s.word(n2, "active")
+    b.done(r)
+    b.steady(1, call1="held", call2="active")
+    error(b, b.dial("+4930123403"), "two calls")
+    swap(b, s, 2, n2, n1, call1="active", call2="held")
+    b.modem.commands.clear()
+    b.done(b.call("call1", "Hangup"))
+    s.ended(n1, "local-hangup")
+    b.steady(1, call2="held")
+    r = b.voice("HoldAndAccept")
+    i = switched(b, s, 3, to=n2)
+    s.word(n2, "active")
+    finish(s, i)
+    b.done(r)
+    b.steady(1, call2="active")
+    b.done(b.call("call2", "Hangup"))
+    b.steady(1)
+    told_modem(b, "AT+CHLD=11", "AT+CHLD=12")
+    nothing_to_service(b, s)
+
+
+@scenario
+def leg_second_in_first_hung_up(b):
+    """HangupAndAccept: the same with the end of the first one."""
+    s, n1, c1 = leg_talks(b)
+    c2, n2 = leg_waits(b, s)
+    b.modem.commands.clear()
+    r = b.voice("HoldAndAccept")
+    i = switched(b, s, 1, from_=n1)
+    s.word(n1, "held")
+    finish(s, i)
+    b.wait(lambda: "ATA" in b.modem.commands, "ATA")
+    s.word(n2, "active")
+    b.done(r)
+    b.expect(call1="held", call2="active")
+    s.ended(n1, "remote-hangup")
+    b.modem.end(c1, 16, ring=False)
+    b.steady(1, call2="active")
+    c3, n3 = leg_waits(b, s, A, "call3", 1)
+    b.modem.commands.clear()
+    r = b.voice("HangupAndAccept")
+    i = switched(b, s, 2, from_=n2, end="yes")
+    b.steady(0.5, call2="active", call3="waiting")
+    told_modem(b)
+    s.ended(n2, "local-hangup")
+    b.modem.end(c2, 16, own=True, ring=False)
+    finish(s, i)
+    b.wait(lambda: "ATA" in b.modem.commands, "ATA")
+    s.word(n3, "active")
+    b.done(r)
+    b.steady(1, call3="active")
+    told_modem(b, "ATA")
+
+
+@scenario
+def leg_second_in_not_held(b):
+    """The other side does not let itself be held: the caller goes on waiting, and may get his turn later."""
+    s, n1, c1 = leg_talks(b)
+    c2, n2 = leg_waits(b, s)
+    b.modem.commands.clear()
+    r = b.voice("HoldAndAccept")
+    finish(s, switched(b, s, 1, from_=n1), False)
+    error(b, r, "could not be held")
+    b.steady(1, call1="active", call2="waiting")
+    told_modem(b)
+    r = b.voice("HoldAndAccept")
+    i = switched(b, s, 2, from_=n1)
+    # the other one hangs up meanwhile
+    s.ended(n1, "remote-hangup")
+    finish(s, i, False)
+    b.modem.end(c1, 16, ring=False)
+    b.wait(lambda: "ATA" in b.modem.commands, "ATA")
+    s.word(n2, "active")
+    b.done(r)
+    b.steady(1, call2="active")
+    told_modem(b, "ATA")
+
+
+@scenario
+def leg_second_in_gives_up(b):
+    """While the first one is being held: that one gets the sound back, and nobody is answered."""
+    s, n1, c1 = leg_talks(b)
+    c2, n2 = leg_waits(b, s)
+    b.modem.commands.clear()
+    r = b.voice("HoldAndAccept")
+    i = switched(b, s, 1, from_=n1)
+    s.ended(n2, "remote-hangup", "cs")      # nor does it wait for a circuit switched one beside the other
+    calls.Modem.gone(b.modem, c2)
+    s.word(n1, "held")
+    finish(s, i)
+    error(b, r, "has ended")
+    i = switched(b, s, 2, to=n1)
+    s.word(n1, "active")
+    finish(s, i)
+    b.steady(1, call1="active")
+    told_modem(b)
+
+
+@scenario
+def leg_second_in_refused(b):
+    """By its id, and never by a command that could end the other one."""
+    s, n1, c1 = leg_talks(b)
+    c2, n2 = leg_waits(b, s)
+    b.modem.commands.clear()
+    b.done(b.call("call2", "Hangup"))
+    s.ended(n2, "local-hangup")
+    b.steady(1, call1="active")
+    told_modem(b, "AT+CHLD=12")
+    c3, n3 = leg_waits(b, s, "+4930123403", "call3")
+    b.modem.commands.clear()
+    b.modem.fail["+CHLD=12"] = "+CME ERROR: 100"
+    r = b.call("call3", "Hangup")
+    s.told("hangup", n3)
+    s.ended(n3, "local-hangup")
+    calls.Modem.gone(b.modem, c3)
+    b.done(r)
+    b.steady(4, call1="active")
+    told_modem(b, "AT+CHLD=12")
+
+
+@scenario
+def leg_second_in_first_ends(b):
+    """Then it is a ringing call like any other."""
+    s, n1, c1 = leg_talks(b)
+    c2, n2 = leg_waits(b, s)
+    s.ended(n1, "remote-hangup")
+    b.modem.end(c1, 16, ring=False)
+    b.steady(1, call2="ringing-in")
+    b.modem.commands.clear()
+    r = b.call("call2", "Accept")
+    b.wait(lambda: "ATA" in b.modem.commands, "ATA")
+    s.word(n2, "active")
+    b.done(r)
+    b.steady(1, call2="active")
+    b.is_true(not s.all("switch"), "switch")
+
+
+@scenario
+def leg_second_out(b):
+    """The first one is held, then the modem dials; a caller has no chance beside two; HangupAll ends both by their ids."""
+    s, n1, c1 = leg_talks(b)
+    r = b.dial(B)
+    i = switched(b, s, 1, from_=n1)
+    pause(0.3)
+    b.is_true(not s.all("dial")[1:] and not dialled(b), "dialled before the first one was held")
+    s.word(n1, "held")
+    finish(s, i)
+    n2 = s.dialled(2)
+    s.word(n2, "leg")
+    b.done(r)
+    b.modem.legs.add(2)
+    b.is_true(offer(b, "+4930123403", idx=3) is None, "a third one was let in")
+    s.word(n2, "dialing")
+    s.word(n2, "ringing")
+    b.expect(call1="held", call2="ringing-out")
+    error(b, b.voice("HoldAndAccept"), "set up")
+    s.word(n2, "active")
+    b.steady(1, call1="held", call2="active")
+    b.is_true(dialled(b) == [B], "dialled %s" % dialled(b))
+    swap(b, s, 2, n2, n1, call1="active", call2="held")
+    b.modem.commands.clear()
+    b.done(b.voice("HangupAll"))
+    b.steady(1)
+    told_modem(b, "AT+CHLD=11", "AT+CHLD=12")
+    nothing_to_service(b, s)
+
+
+@scenario
+def leg_second_out_fails(b):
+    """Never circuit switched beside the other one."""
+    s, n1, c1 = leg_talks(b)
+    finish_held = lambda i: (s.word(n1, "held"), finish(s, i))
+    r = b.dial(B)
+    finish_held(switched(b, s, 1, from_=n1))
+    s.ended(s.dialled(2), "error", "cs")
+    error(b, r, "ended")
+    b.steady(1, call1="held")
+    b.is_true(not dialled(b), "dialled %s" % dialled(b))
+    r = b.dial(B)
+    n2 = s.dialled(3)
+    s.word(n2, "leg")
+    b.done(r)
+    s.word(n2, "dialing")
+    b.expect(call1="held", call3="dialing")
+    s.ended(n2, "busy", "cs")
+    b.modem.end(b.modem.calls[1], 17, ring=False)
+    b.steady(1, call1="held")
+    b.is_true(dialled(b) == [B], "dialled %s" % dialled(b))
+
+
+@scenario
+def leg_two_and_emergency(b):
+    """Both end, at once and without a command that waits, also while one of them is about to be answered."""
+    s, n1, c1 = leg_talks(b)
+    c2, n2 = leg_waits(b, s)
+    b.modem.commands.clear()
+    r = b.voice("HoldAndAccept")
+    i = switched(b, s, 1, from_=n1)
+    start = time.monotonic()
+    e = b.dial("112")
+    b.wait(lambda: dialled(b), "ATD", 1)
+    b.is_true(time.monotonic() - start < 0.3, "after %.1f s" % (time.monotonic() - start))
+    b.done(e)
+    s.told("hangup", n1)
+    s.told("hangup", n2)
+    s.word(n1, "held")
+    finish(s, i)
+    error(b, r, "ended")
+    s.ended(n1, "local-hangup")
+    s.ended(n2, "local-hangup")
+    b.steady(5, call3="dialing")
+    told_modem(b, "ATD112;")
+
+
+@scenario
+def leg_two_service_gone(b):
+    """Both are the modem's, and hung up there."""
+    s, n1, c1 = leg_talks(b)
+    c1.stat = 0
+    c2, n2 = leg_waits(b, s)
+    r = b.voice("HoldAndAccept")
+    switched(b, s, 1, from_=n1)
+    b.modem.commands.clear()
+    s.close()
+    error(b, r, "gone")
+    b.steady(3, call1="active", call2="waiting")
+    told_modem(b)
+    b.done(b.call("call2", "Hangup"))
+    b.done(b.call("call1", "Hangup"))
+    b.expect()
+    told_modem(b, "AT+CHLD=12", "AT+CHLD=11")
+
+
+@scenario
+def leg_two_moved(b):
+    """A handover takes both along."""
+    s, n1, c1 = leg_talks(b)
+    c2, n2 = leg_waits(b, s)
+    r = b.voice("HoldAndAccept")
+    i = switched(b, s, 1, from_=n1)
+    s.word(n1, "held")
+    finish(s, i)
+    b.wait(lambda: "ATA" in b.modem.commands, "ATA")
+    s.word(n2, "active")
+    b.done(r)
+    c1.stat, c2.stat = 1, 0
+    s.word(n1, "moved")
+    s.word(n2, "moved")
+    b.steady(1, call1="held", call2="active")
+    b.modem.commands.clear()
+    b.done(b.voice("HoldAndAccept"))
+    b.expect(call1="active", call2="held")
+    told_modem(b, "AT+CHLD=2")
+    b.is_true(len(s.all("switch")) == 1, "asked the service")
+
+
+@scenario
 def leg_tones(b):
     s, n, c = leg_talks(b)
     b.done(b.request(next(p for p, x in b.paths.items() if x == "call1"), MM + ".Call", "SendDtmf", GLib.Variant("(s)", ("5",))))
@@ -1775,10 +2058,15 @@ def leg_tones(b):
 
 @scenario
 def leg_alone(b):
-    """No other call beside it, on both SIM cards: neither out nor in."""
-    s, n, c = leg_talks(b)
+    """No other call beside it while it is set up, and none on the other SIM card: neither out nor in."""
+    s = line(b)
+    n, c = leg_dials(b, s, "dialing", "ringing")
+    b.expect(call1="ringing-out")
     error(b, b.dial(B), "second call")
-    b.is_true(offer(b, B, 0) is None and b.modem.commands[-1].startswith("AT+EAIC=1,"), "let in: %s" % b.modem.commands)
+    b.modem.commands.clear()
+    b.is_true(offer(b, B, 0, 2) is None and b.modem.commands[-1].startswith("AT+EAIC=1,2,"), "let in: %s" % b.modem.commands)
+    s.word(n, "active")
+    b.expect(call1="active")
     b.use(2)
     b.modem.primary = "1"
     b.modem.commands.clear()
