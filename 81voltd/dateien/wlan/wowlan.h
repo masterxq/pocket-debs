@@ -5,9 +5,10 @@
 
 #include "netlink.h"
 
-/* ESP from the other end of a tunnel; in UDP with a source port, else 0 */
+/* ESP from the other end of a tunnel; in UDP with a source port, else 0. Also who asks for the address of the phone in it. */
 typedef struct {
 	Address source;
+	Address destination;
 	guint16 source_port;
 } WakeSource;
 

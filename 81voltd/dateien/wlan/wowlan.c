@@ -3,6 +3,8 @@
 #include <errno.h>
 #include <libmnl/libmnl.h>
 #include <linux/genetlink.h>
+#include <linux/icmpv6.h>
+#include <linux/if_arp.h>
 #include <linux/if_ether.h>
 #include <linux/nl80211.h>
 #include <string.h>
@@ -11,17 +13,17 @@
 
 #define MESSAGE_SIZE 8192
 
-/* From the type of the Ethernet frame to the ports, without options in the IP header */
+/* From the type of the Ethernet frame on; without options in the IP header */
 #define PATTERN_OFFSET 12
-#define PATTERN_LENGTH_V4 (ETH_HLEN + 20 + 2 - PATTERN_OFFSET)
-#define PATTERN_LENGTH_V6 (ETH_HLEN + 40 + 2 - PATTERN_OFFSET)
-#define MAX_PATTERN PATTERN_LENGTH_V6
+#define MAX_PATTERN (ETH_HLEN + 40 + 24 - PATTERN_OFFSET)
+#define ND_NEIGHBOR_SOLICITATION 135
 #define MAX_MASK ((MAX_PATTERN + 7) / 8)
 
 struct pattern {
 	guint8 bytes[MAX_PATTERN];
 	guint8 mask[MAX_MASK];
 	guint length;
+	guint kind;		/* the byte that tells it from others with the same mask */
 };
 
 /* The disconnect trigger was not there before */
@@ -38,16 +40,18 @@ static void set_bytes(struct pattern *pattern, guint offset, const void *bytes, 
 	}
 }
 
-static void make_pattern(const WakeSource *source, struct pattern *pattern)
+/* ESP from the other end of the tunnel */
+static void make_tunnel_pattern(const WakeSource *source, struct pattern *pattern)
 {
 	const gboolean v4 = source->source.family == AF_INET;
 	const guint8 protocol = source->source_port != 0 ? IPPROTO_UDP : IPPROTO_ESP;
 	const guint16 type = htons(v4 ? ETH_P_IP : ETH_P_IPV6), port = htons(source->source_port);
 
 	memset(pattern, 0, sizeof(*pattern));
-	pattern->length = v4 ? PATTERN_LENGTH_V4 : PATTERN_LENGTH_V6;
+	pattern->length = ETH_HLEN + (v4 ? 20 : 40) + sizeof(port) - PATTERN_OFFSET;
+	pattern->kind = ETH_HLEN + (v4 ? 9 : 6) - PATTERN_OFFSET;
 	set_bytes(pattern, 12, &type, sizeof(type));
-	set_bytes(pattern, ETH_HLEN + (v4 ? 9 : 6), &protocol, 1);
+	set_bytes(pattern, pattern->kind + PATTERN_OFFSET, &protocol, 1);
 	set_bytes(pattern, ETH_HLEN + (v4 ? 12 : 8), source->source.bytes, v4 ? 4 : 16);
 	if (source->source_port != 0)
 		set_bytes(pattern, ETH_HLEN + (v4 ? 20 : 40), &port, sizeof(port));
@@ -55,7 +59,31 @@ static void make_pattern(const WakeSource *source, struct pattern *pattern)
 		pattern->length -= sizeof(port);
 }
 
-/* Ours have the same mask and protocol, whatever the address is */
+/* A question for the link layer address of the phone: the router has forgotten it, and keeps a packet of the tunnel back
+ * until somebody answers */
+static void make_neighbor_pattern(const Address *address, struct pattern *pattern)
+{
+	const gboolean v4 = address->family == AF_INET;
+	const guint16 type = htons(v4 ? ETH_P_ARP : ETH_P_IPV6), request = htons(ARPOP_REQUEST);
+	const guint8 protocol = IPPROTO_ICMPV6, solicitation = ND_NEIGHBOR_SOLICITATION;
+
+	memset(pattern, 0, sizeof(*pattern));
+	set_bytes(pattern, 12, &type, sizeof(type));
+	if (v4) {
+		pattern->length = ETH_HLEN + 28 - PATTERN_OFFSET;
+		pattern->kind = ETH_HLEN + 7 - PATTERN_OFFSET;
+		set_bytes(pattern, ETH_HLEN + 6, &request, sizeof(request));
+		set_bytes(pattern, ETH_HLEN + 24, address->bytes, 4);
+	} else {
+		pattern->length = MAX_PATTERN;
+		pattern->kind = ETH_HLEN + 40 - PATTERN_OFFSET;
+		set_bytes(pattern, ETH_HLEN + 6, &protocol, 1);
+		set_bytes(pattern, ETH_HLEN + 40, &solicitation, 1);
+		set_bytes(pattern, ETH_HLEN + 48, address->bytes, 16);
+	}
+}
+
+/* Ours have the same mask and kind, whatever the address is */
 static gboolean is_ours(const struct nlattr *attribute)
 {
 	const struct nlattr *item, *mask = NULL, *bytes = NULL, *offset = NULL;
@@ -76,16 +104,18 @@ static gboolean is_ours(const struct nlattr *attribute)
 	}
 	if (mask == NULL || bytes == NULL || offset == NULL || mnl_attr_get_u32(offset) != PATTERN_OFFSET)
 		return FALSE;
-	for (i = 0; i < 4; i++) {
+	for (i = 0; i < 6; i++) {
 		const WakeSource source = { .source.family = i & 1 ? AF_INET6 : AF_INET, .source_port = i & 2 ? 4500 : 0 };
-		const guint protocol = ETH_HLEN + (i & 1 ? 6 : 9) - PATTERN_OFFSET;
 		struct pattern ours;
 
-		make_pattern(&source, &ours);
+		if (i < 4)
+			make_tunnel_pattern(&source, &ours);
+		else
+			make_neighbor_pattern(&source.source, &ours);
 		if (mnl_attr_get_payload_len(bytes) == ours.length &&
 		    mnl_attr_get_payload_len(mask) == (ours.length + 7) / 8 &&
 		    memcmp(mnl_attr_get_payload(mask), ours.mask, (ours.length + 7) / 8) == 0 &&
-		    ((const guint8 *)mnl_attr_get_payload(bytes))[protocol] == ours.bytes[protocol])
+		    ((const guint8 *)mnl_attr_get_payload(bytes))[ours.kind] == ours.bytes[ours.kind])
 			return TRUE;
 	}
 	return FALSE;
@@ -188,7 +218,7 @@ static int set_sources(struct mnl_socket *nl, int ifindex, const WakeSource *sou
 	struct nlmsghdr *message;
 	struct reply reply = { 0 };
 	guint16 family = find_family(nl);
-	guint i, number = 0, kept = 0;
+	guint i, k, number = 0, kept = 0;
 	int result;
 
 	if (family == 0)
@@ -241,7 +271,13 @@ static int set_sources(struct mnl_socket *nl, int ifindex, const WakeSource *sou
 
 		if (list == NULL)
 			list = mnl_attr_nest_start(message, NL80211_WOWLAN_TRIG_PKT_PATTERN);
-		make_pattern(&sources[i], &pattern);
+		make_tunnel_pattern(&sources[i], &pattern);
+		put_pattern(message, ++number, &pattern);
+		for (k = 0; k < i && !address_equal(&sources[k].destination, &sources[i].destination); k++)
+			;
+		if (k < i)
+			continue;
+		make_neighbor_pattern(&sources[i].destination, &pattern);
 		put_pattern(message, ++number, &pattern);
 	}
 	if (patterns != NULL) {

@@ -230,6 +230,7 @@ static void update_wake(Channels *channels)
 		if (k < n)
 			continue;
 		sources[n].source = channel->in.source;
+		sources[n].destination = channel->in.destination;
 		sources[n++].source_port = channel->in.source_port;
 	}
 	if (channels->wake_ifindex != 0 && (n == 0 || channels->wake_ifindex != ifindex))
