@@ -1,0 +1,497 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:47:38 +0100
+Subject: [PATCH] Xfrm: SAs, policies and routes over netlink
+
+No key is in the arguments of a program. A pair is installed whole or not at all; SPIs are reserved in the
+kernel; the entries of a slot have reqids and a routing protocol of their own, so nobody else's are
+touched. A guard drops what would leave by, or come in to, the protected ports without a pair.
+---
+ interfaces/ImsdXfrm.cppm | 478 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 478 insertions(+)
+ create mode 100644 interfaces/ImsdXfrm.cppm
+
+diff --git a/interfaces/ImsdXfrm.cppm b/interfaces/ImsdXfrm.cppm
+new file mode 100644
+index 0000000..ecbc64e
+--- /dev/null
++++ b/interfaces/ImsdXfrm.cppm
+@@ -0,0 +1,478 @@
++// SPDX-License-Identifier: GPL-3.0-only
++
++/*
++ImsdXfrm — the kernel's side of a registration over netlink: the ESP states and
++policies of the SA pair, a guard on the protected ports, and the host route to
++the P-CSCF. No program is run, so no key is ever in an argument, the
++environment or a pipe; the messages that held one are overwritten.
++
++Everything here carries a mark of its own: the entries of IPsec a reqid in the
++range of the slot (ReqidBase), the routes a protocol number of the slot. What
++is taken out is found by that mark, never by address or port, and nothing is
++flushed: the entries of another slot, of a VPN or of an administrator stay.
++
++The guard is what keeps SIP from leaving in the clear. While a generation
++runs, policies of a lower rank than the pair's drop whatever leaves by or
++arrives at the protected ports of the address. With the pair in place its own
++policies come first; without one, or with half of one, nothing passes,
++whatever the daemon does and also when it has died.
++
++GLib-free, but not part of the core: it needs the kernel's headers.
++*/
++
++module;
++#include <arpa/inet.h>
++#include <errno.h>
++#include <linux/netlink.h>
++#include <linux/rtnetlink.h>
++#include <linux/xfrm.h>
++#include <net/if.h>
++#include <netinet/in.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <unistd.h>
++export module ImsdXfrm;
++import std;
++import Imsd;
++
++namespace imsd::kernel {
++
++struct Address { int family = 0; xfrm_address_t a{}; };
++
++std::optional<Address> ToAddress(std::string_view text) {
++    Address r;
++    r.family = imsd::util::Is6(text) ? AF_INET6 : AF_INET;
++    if (inet_pton(r.family, std::string(text).c_str(), &r.a) != 1) return std::nullopt;
++    return r;
++}
++
++std::string ToText(int family, const xfrm_address_t& a) {
++    char buf[INET6_ADDRSTRLEN] = {};
++    inet_ntop(family, &a, buf, sizeof buf);
++    return buf;
++}
++
++// One netlink request being put together. Overwritten when it goes, since
++// it can hold keys.
++class Request {
++public:
++    Request(int type, int flags) { nlmsghdr h{}; h.nlmsg_type = static_cast<__u16>(type); h.nlmsg_flags = static_cast<__u16>(NLM_F_REQUEST | flags); Put(&h, sizeof h); }
++    ~Request() { imsd::link::Wipe(buf_); }
++    Request(const Request&) = delete;
++    Request& operator=(const Request&) = delete;
++    template <class T> Request& Body(const T& t) { Put(&t, sizeof t); return *this; }
++    Request& Attribute(int type, const void* head, std::size_t headSize, const void* tail = nullptr, std::size_t tailSize = 0) {
++        rtattr a{static_cast<unsigned short>(sizeof(rtattr) + headSize + tailSize), static_cast<unsigned short>(type)};
++        buf_.insert(buf_.end(), reinterpret_cast<const char*>(&a), reinterpret_cast<const char*>(&a) + sizeof a);
++        const char* h = static_cast<const char*>(head);
++        buf_.insert(buf_.end(), h, h + headSize);
++        const char* t = static_cast<const char*>(tail);
++        if (tailSize) buf_.insert(buf_.end(), t, t + tailSize);
++        Pad();
++        return *this;
++    }
++    template <class T> Request& Attribute(int type, const T& t) { return Attribute(type, &t, sizeof t); }
++    std::span<char> Finish(std::uint32_t seq) {
++        nlmsghdr h;
++        memcpy(&h, buf_.data(), sizeof h);
++        h.nlmsg_len = static_cast<__u32>(buf_.size());
++        h.nlmsg_seq = seq;
++        memcpy(buf_.data(), &h, sizeof h);
++        return buf_;
++    }
++private:
++    void Put(const void* p, std::size_t n) { const char* c = static_cast<const char*>(p); buf_.insert(buf_.end(), c, c + n); Pad(); }
++    void Pad() { while (buf_.size() % 4) buf_.push_back(0); }
++    // no reallocation may leave a copy of a key behind
++    std::vector<char> buf_ = [] { std::vector<char> v; v.reserve(2048); return v; }();
++};
++
++const rtattr* FindAttribute(const char* at, std::size_t left, int type) {
++    while (left >= sizeof(rtattr)) {
++        const auto* a = reinterpret_cast<const rtattr*>(at);
++        if (a->rta_len < sizeof(rtattr) || a->rta_len > left) return nullptr;
++        if ((a->rta_type & NLA_TYPE_MASK) == type) return a;
++        const std::size_t step = std::min<std::size_t>(left, RTA_ALIGN(a->rta_len));
++        at += step; left -= step;
++    }
++    return nullptr;
++}
++
++class Socket {
++public:
++    explicit Socket(int protocol) : protocol_(protocol) {}
++    ~Socket() { if (fd_ >= 0) close(fd_); }
++    Socket(const Socket&) = delete;
++    Socket& operator=(const Socket&) = delete;
++
++    // Sends `r` and hands every answer but the last word to `each`. The
++    // error of the kernel, 0 when there was none.
++    int Run(Request& r, const std::function<void(const nlmsghdr*)>& each = {}) {
++        if (int err = Open()) return err;
++        const std::uint32_t seq = ++seq_;
++        auto msg = r.Finish(seq);
++        nlmsghdr sent;
++        memcpy(&sent, msg.data(), sizeof sent);
++        if (send(fd_, msg.data(), msg.size(), 0) != static_cast<ssize_t>(msg.size())) return Failed(errno);
++        const bool dump = (sent.nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP;
++        alignas(nlmsghdr) std::array<char, 65536> buf;
++        struct Wiper { std::array<char, 65536>& b; std::size_t used = 0; ~Wiper() { explicit_bzero(b.data(), used); } } wiper{buf};   // a dump of states has their keys
++        for (;;) {
++            ssize_t n = recv(fd_, buf.data(), buf.size(), 0);
++            if (n < 0 && errno == EINTR) continue;
++            if (n < 0) return Failed(errno);
++            wiper.used = std::max(wiper.used, static_cast<std::size_t>(n));
++            int left = static_cast<int>(n);
++            for (const auto* h = reinterpret_cast<const nlmsghdr*>(buf.data()); NLMSG_OK(h, left); h = NLMSG_NEXT(h, left)) {
++                if (h->nlmsg_seq != seq) continue;
++                if (h->nlmsg_type == NLMSG_DONE) return 0;
++                if (h->nlmsg_type == NLMSG_ERROR) return -static_cast<const nlmsgerr*>(NLMSG_DATA(h))->error;
++                if (each) each(h);
++                if (!dump && !(sent.nlmsg_flags & NLM_F_ACK)) return 0;
++            }
++        }
++    }
++private:
++    int Open() {
++        if (fd_ >= 0) return 0;
++        fd_ = socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC, protocol_);
++        if (fd_ < 0) return errno;
++        timeval tv{5, 0};
++        setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
++        int one = 1;   // an error without the request in it, which had a key
++        setsockopt(fd_, SOL_NETLINK, NETLINK_CAP_ACK, &one, sizeof one);
++        sockaddr_nl a{};
++        a.nl_family = AF_NETLINK;
++        if (bind(fd_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) return Failed(errno);
++        return 0;
++    }
++    int Failed(int err) { close(fd_); fd_ = -1; return err ? err : EIO; }
++    int protocol_, fd_ = -1;
++    std::uint32_t seq_ = 0;
++};
++
++}  // namespace imsd::kernel
++
++export namespace imsd::kernel {
++
++// The reqids of a slot: "IM", the slot, and which entry it is.
++constexpr std::uint32_t ReqidBase(int slot) { return 0x494D0000u | static_cast<std::uint32_t>(slot & 0xFF) << 8; }
++constexpr std::uint32_t ReqidClient = 1, ReqidServer = 2, ReqidGuard = 3;
++// The routing protocol of a slot's routes: numbers no one has registered.
++constexpr int RouteProtocol(int slot) { return 210 + (slot & 7); }
++constexpr std::uint32_t RouteMetric = 50;
++
++// The kernel took an entry for the pair or refused it. Not a silence of the
++// network, and no other P-CSCF mends it.
++struct Error : std::runtime_error { using std::runtime_error::runtime_error; };
++
++class Ipsec {
++public:
++    explicit Ipsec(int slot) : base_(ReqidBase(slot)), routes_(RouteProtocol(slot)) {}
++
++    // An SPI for one of our two inbound states, reserved in the kernel, so
++    // the one the network is told is free and ours. The kernel gives it up
++    // after net.core.xfrm_acq_expires (30 s) unless Install takes it.
++    std::uint32_t Reserve(const std::string& local, const std::string& pcscf, std::uint32_t which) {
++        auto l = Need(local), p = Need(pcscf);
++        xfrm_userspi_info u{};
++        u.info = Info(p, l, 0, which);
++        u.min = 0x10000;
++        u.max = 0x0FFFFFFF;
++        Request r(XFRM_MSG_ALLOCSPI, 0);
++        r.Body(u);
++        std::uint32_t spi = 0;
++        int err = xfrm_.Run(r, [&](const nlmsghdr* h) {
++            if (h->nlmsg_type == XFRM_MSG_NEWSA) spi = ntohl(static_cast<const xfrm_usersa_info*>(NLMSG_DATA(h))->id.spi);
++        });
++        if (err || !spi) throw Error(std::format("no SPI from the kernel: {}", strerror(err ? err : EPROTO)));
++        return spi;
++    }
++
++    // From here on nothing leaves by, or comes in to, the protected ports of
++    // `local` but through a pair.
++    void Guard(const std::string& local) {
++        auto l = Need(local);
++        Address any{l.family, {}};
++        for (int port : {imsd::util::PortUc, imsd::util::PortUs}) {
++            Check(Policy(l, port, any, 0, XFRM_POLICY_OUT, ReqidGuard), "the guard");
++            Check(Policy(any, 0, l, port, XFRM_POLICY_IN, ReqidGuard), "the guard");
++        }
++    }
++
++    // The pair in place of the slot's former one: whole, or nothing of it
++    // and an Error. The guard stands throughout.
++    void Install(const imsd::ipsec::SaParams& p) {
++        auto l = Need(p.local), c = Need(p.pcscf);
++        RemovePair({p.spiUc, p.spiUs});
++        try {
++            Check(State(XFRM_MSG_NEWSA, l, c, p.spiPs, ReqidClient, p), "the SA to the server port");
++            Check(State(XFRM_MSG_NEWSA, l, c, p.spiPc, ReqidServer, p), "the SA to the client port");
++            Check(State(XFRM_MSG_UPDSA, c, l, p.spiUc, ReqidClient, p), "the SA of our client port");
++            Check(State(XFRM_MSG_UPDSA, c, l, p.spiUs, ReqidServer, p), "the SA of our server port");
++            Check(Policy(l, p.portUc, c, p.portPs, XFRM_POLICY_OUT, ReqidClient), "the policy of our client port");
++            Check(Policy(c, p.portPs, l, p.portUc, XFRM_POLICY_IN, ReqidClient), "the policy of our client port");
++            Check(Policy(l, p.portUs, c, p.portPc, XFRM_POLICY_OUT, ReqidServer), "the policy of our server port");
++            Check(Policy(c, p.portPc, l, p.portUs, XFRM_POLICY_IN, ReqidServer), "the policy of our server port");
++        } catch (...) {
++            RemovePair({});
++            throw;
++        }
++    }
++
++    // Takes the slot's pair and reservations out, but for the SPIs in
++    // `keep`. How many entries went; what cannot be deleted is an Error,
++    // since a new pair beside an old one would not be what was agreed.
++    int RemovePair(const std::set<std::uint32_t>& keep = {}) { return Remove(keep, false); }
++    // Reservations of an attempt that came to nothing: the pair stays.
++    void DropReservations() { for (const auto& s : States()) if (s.auth.empty()) Delete(s); }
++    // The same and the guard: the end of a generation.
++    int RemoveAll() { return Remove({}, true); }
++
++    // The slot's pair as `ip xfrm state` and `ip xfrm policy` would print
++    // it, without the keys and with reqid 1 and 2: what the resume's readers
++    // in Imsd:Ipsec take.
++    std::string StateText() {
++        std::string out;
++        for (const auto& s : States()) {
++            if (s.auth.empty()) continue;   // a reservation
++            out += std::format("src {} dst {}\n\tproto esp spi {:#010x} reqid {} mode transport\n\tauth-trunc {} - 96\n\tenc {} -\n", ToText(s.family, s.src), ToText(s.family, s.dst), s.spi,
++                               s.reqid - base_, s.auth, s.enc);
++        }
++        return out;
++    }
++    std::string PolicyText() {
++        std::string out;
++        for (const auto& p : Policies()) {
++            if (p.reqid - base_ == ReqidGuard) continue;
++            const auto& s = p.sel;
++            out += std::format("src {}/{} dst {}/{} sport {} dport {}\n\tdir {} priority {}\n\ttmpl src {} dst {}\n\t\tproto esp reqid {} mode transport\n", ToText(s.family, s.saddr), s.prefixlen_s,
++                               ToText(s.family, s.daddr), s.prefixlen_d, ntohs(s.sport), ntohs(s.dport), p.dir == XFRM_POLICY_OUT ? "out" : "in", p.priority, ToText(s.family, s.saddr),
++                               ToText(s.family, s.daddr), p.reqid - base_);
++        }
++        return out;
++    }
++
++    // The host route to `peer`, over `dev` and from `local`, and none other
++    // of the slot's to it.
++    void Route(const std::string& peer, const std::string& dev, const std::string& local) {
++        auto d = Need(peer), l = Need(local);
++        const int ifindex = static_cast<int>(if_nametoindex(dev.c_str()));
++        if (!ifindex) throw Error(std::format("no device {}", dev));
++        const std::size_t n = d.family == AF_INET6 ? 16 : 4;
++        Request r(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE);
++        rtmsg m = RouteHead(d.family);
++        m.rtm_scope = d.family == AF_INET6 ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK;
++        m.rtm_type = RTN_UNICAST;
++        r.Body(m).Attribute(RTA_DST, &d.a, n).Attribute(RTA_OIF, ifindex).Attribute(RTA_PRIORITY, RouteMetric).Attribute(RTA_PREFSRC, &l.a, n);
++        if (int err = route_.Run(r)) throw Error(std::format("no route to the P-CSCF: {}", strerror(err)));
++    }
++    int RemoveRoutes() {
++        struct Entry { int family; std::array<char, 16> dst; int oif; std::uint32_t metric; };
++        std::vector<Entry> found;
++        for (int family : {AF_INET, AF_INET6}) {
++            Request r(RTM_GETROUTE, NLM_F_DUMP);
++            rtmsg m{};
++            m.rtm_family = static_cast<unsigned char>(family);
++            r.Body(m);
++            route_.Run(r, [&](const nlmsghdr* h) {
++                if (h->nlmsg_type != RTM_NEWROUTE) return;
++                const auto* rt = static_cast<const rtmsg*>(NLMSG_DATA(h));
++                const std::size_t n = family == AF_INET6 ? 16 : 4;
++                if (rt->rtm_protocol != routes_ || rt->rtm_table != RT_TABLE_MAIN || rt->rtm_dst_len != n * 8) return;
++                const char* at = reinterpret_cast<const char*>(rt) + NLMSG_ALIGN(sizeof *rt);
++                const std::size_t left = h->nlmsg_len - NLMSG_LENGTH(NLMSG_ALIGN(sizeof *rt));
++                const rtattr *dst = FindAttribute(at, left, RTA_DST), *oif = FindAttribute(at, left, RTA_OIF), *metric = FindAttribute(at, left, RTA_PRIORITY);
++                if (!dst || !oif || RTA_PAYLOAD(dst) < n) return;
++                Entry e{family, {}, 0, 0};
++                memcpy(e.dst.data(), RTA_DATA(dst), n);
++                memcpy(&e.oif, RTA_DATA(oif), sizeof e.oif);
++                if (metric) memcpy(&e.metric, RTA_DATA(metric), sizeof e.metric);
++                found.push_back(e);
++            });
++        }
++        int gone = 0;
++        for (const auto& e : found) {
++            Request r(RTM_DELROUTE, NLM_F_ACK);
++            rtmsg m = RouteHead(e.family);
++            m.rtm_scope = RT_SCOPE_NOWHERE;
++            r.Body(m).Attribute(RTA_DST, e.dst.data(), e.family == AF_INET6 ? 16 : 4).Attribute(RTA_OIF, e.oif);
++            if (e.metric) r.Attribute(RTA_PRIORITY, e.metric);
++            gone += route_.Run(r) == 0;
++        }
++        return gone;
++    }
++
++private:
++    struct StateEntry { int family; xfrm_address_t src, dst; std::uint32_t spi, reqid; std::string auth, enc; };
++    struct PolicyEntry { xfrm_selector sel; int dir; std::uint32_t reqid, priority; };
++
++    static Address Need(const std::string& text) {
++        auto a = ToAddress(text);
++        if (!a) throw Error("not an address");
++        return *a;
++    }
++    static void Check(int err, std::string_view what) {
++        if (!err) return;
++        // an SPI that ran out before its state came is gone from the kernel
++        throw Error(std::format("{} is not in the kernel: {}", what, err == ESRCH ? "its reservation has expired" : strerror(err)));
++    }
++    bool Own(std::uint32_t reqid) const { return reqid > base_ && reqid <= base_ + 0xFF; }
++
++    rtmsg RouteHead(int family) const {
++        rtmsg m{};
++        m.rtm_family = static_cast<unsigned char>(family);
++        m.rtm_dst_len = family == AF_INET6 ? 128 : 32;
++        m.rtm_table = RT_TABLE_MAIN;
++        m.rtm_protocol = static_cast<unsigned char>(routes_);
++        return m;
++    }
++
++    xfrm_usersa_info Info(const Address& src, const Address& dst, std::uint32_t spi, std::uint32_t which) const {
++        xfrm_usersa_info i{};
++        i.saddr = src.a;
++        i.id.daddr = dst.a;
++        i.id.spi = htonl(spi);
++        i.id.proto = IPPROTO_ESP;
++        i.family = static_cast<__u16>(dst.family);
++        i.sel.family = i.family;
++        i.mode = XFRM_MODE_TRANSPORT;
++        i.reqid = base_ + which;
++        i.replay_window = 32;
++        i.lft.soft_byte_limit = i.lft.hard_byte_limit = i.lft.soft_packet_limit = i.lft.hard_packet_limit = XFRM_INF;
++        return i;
++    }
++
++    int State(int type, const Address& src, const Address& dst, std::uint32_t spi, std::uint32_t which, const imsd::ipsec::SaParams& p) {
++        auto auth = imsd::ipsec::KernelAuth(p.alg);
++        if (!auth || !imsd::ipsec::KnownEalg(p.ealg) || p.ik.size() != 16 || p.ck.size() != 16) return EINVAL;
++        Request r(type, NLM_F_ACK | (type == XFRM_MSG_NEWSA ? NLM_F_CREATE | NLM_F_EXCL : 0));
++        r.Body(Info(src, dst, spi, which));
++        xfrm_algo_auth a{};
++        auth->copy(a.alg_name, sizeof a.alg_name - 1);
++        a.alg_key_len = static_cast<unsigned>(p.ik.size() * 8);
++        a.alg_trunc_len = 96;
++        r.Attribute(XFRMA_ALG_AUTH_TRUNC, &a, sizeof a, p.ik.data(), p.ik.size());
++        // 3DES takes CK and its first half again (TS 33.203 annex I)
++        std::array<std::uint8_t, 24> key{};
++        std::size_t n = 0;
++        std::string_view name = "ecb(cipher_null)";
++        if (p.ealg == "aes-cbc") { name = "cbc(aes)"; n = 16; }
++        else if (p.ealg == "des-ede3-cbc") { name = "cbc(des3_ede)"; n = 24; }
++        for (std::size_t i = 0; i < n; i++) key[i] = p.ck[i % 16];
++        xfrm_algo e{};
++        name.copy(e.alg_name, sizeof e.alg_name - 1);
++        e.alg_key_len = static_cast<unsigned>(n * 8);
++        r.Attribute(XFRMA_ALG_CRYPT, &e, sizeof e, key.data(), n);
++        explicit_bzero(key.data(), key.size());
++        return xfrm_.Run(r);
++    }
++
++    int Policy(const Address& src, int sport, const Address& dst, int dport, int dir, std::uint32_t which) {
++        const bool guard = which == ReqidGuard;
++        const auto bits = static_cast<__u8>(src.family == AF_INET6 ? 128 : 32);
++        xfrm_userpolicy_info p{};
++        p.sel.family = static_cast<__u16>(src.family);
++        p.sel.saddr = src.a;
++        p.sel.daddr = dst.a;
++        p.sel.prefixlen_s = guard && !sport ? 0 : bits;   // the guard's other end is anyone
++        p.sel.prefixlen_d = guard && !dport ? 0 : bits;
++        p.sel.sport = htons(static_cast<uint16_t>(sport));
++        p.sel.dport = htons(static_cast<uint16_t>(dport));
++        p.sel.sport_mask = sport ? 0xFFFF : 0;
++        p.sel.dport_mask = dport ? 0xFFFF : 0;
++        p.lft.soft_byte_limit = p.lft.hard_byte_limit = p.lft.soft_packet_limit = p.lft.hard_packet_limit = XFRM_INF;
++        p.dir = static_cast<__u8>(dir);
++        p.priority = guard ? 2000 : 1000;
++        p.action = guard ? XFRM_POLICY_BLOCK : XFRM_POLICY_ALLOW;
++        // the guard's template does nothing but carry the reqid
++        xfrm_user_tmpl t{};
++        t.id.proto = IPPROTO_ESP;
++        t.id.daddr = dst.a;
++        t.saddr = src.a;
++        t.family = p.sel.family;
++        t.reqid = base_ + which;
++        t.mode = XFRM_MODE_TRANSPORT;
++        t.aalgos = t.ealgos = t.calgos = ~0u;
++        Request r(guard ? XFRM_MSG_UPDPOLICY : XFRM_MSG_NEWPOLICY, NLM_F_ACK);
++        r.Body(p).Attribute(XFRMA_TMPL, t);
++        return xfrm_.Run(r);
++    }
++
++    std::vector<StateEntry> States() {
++        std::vector<StateEntry> out;
++        Request r(XFRM_MSG_GETSA, NLM_F_DUMP);
++        int err = xfrm_.Run(r, [&](const nlmsghdr* h) {
++            if (h->nlmsg_type != XFRM_MSG_NEWSA) return;
++            const auto* i = static_cast<const xfrm_usersa_info*>(NLMSG_DATA(h));
++            if (!Own(i->reqid) || i->id.proto != IPPROTO_ESP) return;
++            StateEntry s{i->family, i->saddr, i->id.daddr, ntohl(i->id.spi), i->reqid, {}, {}};
++            const char* at = reinterpret_cast<const char*>(i) + NLMSG_ALIGN(sizeof *i);
++            const std::size_t left = h->nlmsg_len - NLMSG_LENGTH(NLMSG_ALIGN(sizeof *i));
++            auto name = [&](int type) -> std::string {
++                const rtattr* a = FindAttribute(at, left, type);
++                if (!a || RTA_PAYLOAD(a) < 64) return {};
++                const char* n = static_cast<const char*>(RTA_DATA(a));
++                return std::string(n, strnlen(n, 64));
++            };
++            s.auth = name(XFRMA_ALG_AUTH_TRUNC);
++            s.enc = name(XFRMA_ALG_CRYPT);
++            out.push_back(std::move(s));
++        });
++        if (err) throw Error(std::format("the kernel's SAs cannot be read: {}", strerror(err)));
++        return out;
++    }
++
++    std::vector<PolicyEntry> Policies() {
++        std::vector<PolicyEntry> out;
++        Request r(XFRM_MSG_GETPOLICY, NLM_F_DUMP);
++        int err = xfrm_.Run(r, [&](const nlmsghdr* h) {
++            if (h->nlmsg_type != XFRM_MSG_NEWPOLICY) return;
++            const auto* p = static_cast<const xfrm_userpolicy_info*>(NLMSG_DATA(h));
++            const char* at = reinterpret_cast<const char*>(p) + NLMSG_ALIGN(sizeof *p);
++            const rtattr* a = FindAttribute(at, h->nlmsg_len - NLMSG_LENGTH(NLMSG_ALIGN(sizeof *p)), XFRMA_TMPL);
++            if (!a || RTA_PAYLOAD(a) < sizeof(xfrm_user_tmpl)) return;
++            xfrm_user_tmpl t;
++            memcpy(&t, RTA_DATA(a), sizeof t);
++            if (Own(t.reqid)) out.push_back({p->sel, p->dir, t.reqid, p->priority});
++        });
++        if (err) throw Error(std::format("the kernel's policies cannot be read: {}", strerror(err)));
++        return out;
++    }
++
++    static int Deleted(int err) {
++        if (err && err != ESRCH && err != ENOENT) throw Error(std::format("an entry of our own cannot be deleted: {}", strerror(err)));
++        return err == 0;
++    }
++    int Delete(const StateEntry& s) {
++        Request r(XFRM_MSG_DELSA, NLM_F_ACK);
++        xfrm_usersa_id id{};
++        id.daddr = s.dst;
++        id.spi = htonl(s.spi);
++        id.family = static_cast<__u16>(s.family);
++        id.proto = IPPROTO_ESP;
++        return Deleted(xfrm_.Run(r.Body(id)));
++    }
++
++    int Remove(const std::set<std::uint32_t>& keep, bool guard) {
++        int gone = 0;
++        for (const auto& s : States()) if (!keep.contains(s.spi)) gone += Delete(s);
++        for (const auto& p : Policies()) {
++            if (!guard && p.reqid - base_ == ReqidGuard) continue;
++            Request r(XFRM_MSG_DELPOLICY, NLM_F_ACK);
++            xfrm_userpolicy_id id{};
++            id.sel = p.sel;
++            id.dir = static_cast<__u8>(p.dir);
++            gone += Deleted(xfrm_.Run(r.Body(id)));
++        }
++        return gone;
++    }
++
++    std::uint32_t base_;
++    int routes_;
++    Socket xfrm_{NETLINK_XFRM};
++    Socket route_{NETLINK_ROUTE};
++};
++
++}  // namespace imsd::kernel

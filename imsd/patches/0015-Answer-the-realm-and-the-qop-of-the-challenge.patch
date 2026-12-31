@@ -1,0 +1,381 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 07:22:50 +0100
+Subject: [PATCH] Answer the realm and the qop of the challenge
+
+The answer to a 401 named the home domain as its realm and always carried
+qop=auth. Both are the challenge's to choose (RFC 2617 3.2.2): a network
+that names another realm, or offers no qop, refused the registration with
+403. Realm, qop and opaque are now read from the challenge, by the name of
+the parameter, and kept with the registration for its refreshes.
+---
+ implementations/main.cpp      | 39 +++++++++++++++--------
+ interfaces/Imsd-Aka.cppm      |  5 ++-
+ interfaces/Imsd-Link.cppm     | 10 ++++--
+ interfaces/Imsd-Messages.cppm | 16 +++++++---
+ interfaces/Imsd-Sip.cppm      | 60 +++++++++++++++++++++++++++++++++++
+ tests/Aka/main.cpp            |  3 ++
+ tests/Link/main.cpp           |  4 +++
+ tests/Messages/main.cpp       |  7 ++++
+ tests/Sip/main.cpp            | 21 ++++++++++++
+ 9 files changed, 142 insertions(+), 23 deletions(-)
+
+diff --git a/implementations/main.cpp b/implementations/main.cpp
+index aff3e12..1688a50 100644
+--- a/implementations/main.cpp
++++ b/implementations/main.cpp
+@@ -867,7 +867,9 @@ struct RegState {
+     // 24.229 5.1.1.4.2 a). Empty = a registration resumed from a pre-0.3.11
+     // state file; its reregistrations carry an empty digest, the pre-0.3.11
+     // shape, until the next fresh registration.
+-    std::string authNonce, authCnonce, authResponse;
++    // The realm and the opaque value are that challenge's; an empty cnonce is
++    // the answer to one without qop.
++    std::string authNonce, authCnonce, authResponse, authRealm, authOpaque;
+     // The Security-Verify this registration's protected REGISTERs, its
+     // reg-event SUBSCRIBE and its INVITEs echo: the 401's whole
+     // Security-Server list (RFC 3329 §2.3.1). Set on the fresh 200 and at
+@@ -933,10 +935,11 @@ void PersistState(const RegState& r, const std::string& route, const std::string
+         "\"spi_us\": {}, \"expiry\": {}, \"route\": \"{}\", \"ppi\": \"{}\", "
+         "\"aor\": \"{}\", \"contact_user\": \"{}\", \"transport\": \"{}\", "
+         "\"auth_nonce\": \"{}\", \"auth_cnonce\": \"{}\", \"auth_response\": \"{}\", "
++        "\"auth_realm\": \"{}\", \"auth_opaque\": \"{}\", "
+         "\"security_server\": \"{}\", \"pcscf\": \"{}\", "
+         "\"impi\": \"{}\", \"domain\": \"{}\", \"impu\": \"{}\", \"generation\": {}}}",
+         r.callid, r.ftag, r.cseq, r.spiUc, r.spiUs, r.expiry, route, ppi, aor,
+-        r.contactUser, transport, r.authNonce, r.authCnonce, r.authResponse, ss, pcscf,
++        r.contactUser, transport, r.authNonce, r.authCnonce, r.authResponse, r.authRealm, r.authOpaque, ss, pcscf,
+         r.id.impi, r.id.domain, r.id.impu, r.generation);
+     std::string path = StatePath();
+     std::error_code ec;
+@@ -963,7 +966,7 @@ void DumpRaw(std::string_view name, std::string_view msg) {
+ }
+ 
+ struct PersistedState {
+-    std::optional<std::string> callid, ftag, route, ppi, aor, contactUser, transport, authNonce, authCnonce, authResponse, securityServer, pcscf, impi, domain, impu;
++    std::optional<std::string> callid, ftag, route, ppi, aor, contactUser, transport, authNonce, authCnonce, authResponse, authRealm, authOpaque, securityServer, pcscf, impi, domain, impu;
+     std::optional<long> cseq, spiUc, spiUs, expiry, generation;
+ };
+ std::optional<PersistedState> LoadState() {
+@@ -984,6 +987,8 @@ std::optional<PersistedState> LoadState() {
+     ps.authNonce = QuotedAfter(s, "\"auth_nonce\": \"");       // the three absent in pre-0.3.11 files
+     ps.authCnonce = QuotedAfter(s, "\"auth_cnonce\": \"");
+     ps.authResponse = QuotedAfter(s, "\"auth_response\": \"");
++    ps.authRealm = QuotedAfter(s, "\"auth_realm\": \"");      // absent in older files: the home domain
++    ps.authOpaque = QuotedAfter(s, "\"auth_opaque\": \"");
+     ps.securityServer = QuotedAfter(s, "\"security_server\": \"");   // absent in pre-0.3.12 files
+     ps.pcscf = QuotedAfter(s, "\"pcscf\": \"");   // absent in pre-1.0.0 files
+     ps.impi = QuotedAfter(s, "\"impi\": \"");     // the three absent in pre-1.2.3 files
+@@ -3087,6 +3092,7 @@ private:
+         reg_.expiry = ps->expiry.value_or(0);
+         reg_.securityServer = ss_;
+         reg_.authNonce = ps->authNonce.value_or(""); reg_.authCnonce = ps->authCnonce.value_or(""); reg_.authResponse = ps->authResponse.value_or("");
++        reg_.authRealm = ps->authRealm.value_or(""); reg_.authOpaque = ps->authOpaque.value_or("");
+         if (reg_.authNonce.empty()) Log("state file holds no challenge answer (pre-0.3.11): the refresh carries an empty digest");
+         auto [okMsg, used] = Reregister(reg_.callid, reg_.ftag, reg_.cseq + 1);
+         reg_.cseq = used;
+@@ -3203,7 +3209,7 @@ private:
+         std::string auth;
+         std::uint32_t spiUc = 0, spiUs = 0;
+         std::string resp;
+-        std::optional<std::string> nonceB64;
++        std::optional<imsd::sip::Challenge> challenge;
+         std::optional<imsd::ipsec::SecurityServer> ss;
+         std::string alg, ealg;
+         imsd::link::AkaReply aka;
+@@ -3219,9 +3225,10 @@ private:
+             if (st1 && *st1 >= 300) throw RefusedError(what, *st1, imsd::sip::RetryAfter(resp).value_or(0));
+             throw std::runtime_error(what);
+         }
+-        nonceB64 = QuotedAfter(resp, "nonce=\"");
+-        if (!nonceB64) throw std::runtime_error("no nonce in 401");
+-        auto raw = imsd::util::FromBase64(*nonceB64);
++        challenge = imsd::sip::ParseChallenge(resp);
++        if (!challenge) throw std::runtime_error("no usable Digest challenge in 401");
++        if (!challenge->answerable) throw ThrottledError("the challenge offers no qop imsd has");
++        auto raw = imsd::util::FromBase64(challenge->nonce);
+         if (!raw || raw->size() < 32) throw std::runtime_error("bad nonce");
+         std::vector<std::uint8_t> rand16(raw->begin(), raw->begin() + 16);
+         std::vector<std::uint8_t> autn16(raw->begin() + 16, raw->begin() + 32);
+@@ -3262,7 +3269,7 @@ private:
+         // only a synchronisation failure comes back from there
+         if (!auth.empty()) { reason_ = "sim-rejected"; throw RefusedError("the card finds the second challenge out of sequence as well", 0, 0); }
+         Log("AKA: out of sequence; the network gets the card's AUTS");
+-        auth = imsd::link::AuthAuts(ctx_.id, *nonceB64, rng_.Token(16), aka.auts);
++        auth = imsd::link::AuthAuts(ctx_.id, challenge->nonce, challenge->qop ? rng_.Token(16) : std::string(), aka.auts, challenge->realm, challenge->opaque);
+         cseq++;
+         }
+         const std::uint32_t spiPs = *ss->Carrier().spiPs, spiPc = *ss->Carrier().spiPc;
+@@ -3323,14 +3330,18 @@ private:
+         }
+         Log(std::format("protected leg over {}", TransportName(transport_)));
+ 
+-        std::string cnonce = rng_.Token(16);
+-        std::string response = imsd::aka::DigestAkav1(*nonceB64, res, cnonce, ctx_.id.regUri, ctx_.id.impi, ctx_.id.domain);
+-        std::string digest = imsd::msg::AuthAka(ctx_, *nonceB64, cnonce, response);
++        // Realm, qop and opaque as the challenge has them: O2 (262-03) names a
++        // realm that is not the home domain and offers no qop, and refuses an
++        // answer made with the home domain and qop=auth (403).
++        const std::string cnonce = challenge->qop ? rng_.Token(16) : std::string();
++        const std::string& realm = challenge->realm.empty() ? ctx_.id.domain : challenge->realm;
++        std::string response = imsd::aka::DigestAkav1(challenge->nonce, res, cnonce, ctx_.id.regUri, ctx_.id.impi, realm, "00000001", challenge->qop ? "auth" : "");
++        std::string digest = imsd::msg::AuthAka(ctx_, challenge->nonce, cnonce, response, realm, challenge->opaque);
+         std::string reg2 = imsd::msg::BuildRegisterProtected(ctx_, callidReg, ftag, rng_.Token(16), static_cast<int>(++cseq), spiUc, spiUs, digest);
+         CheckLink();
+         inFlight_ = reg_;
+         inFlight_->callid = callidReg; inFlight_->ftag = ftag; inFlight_->cseq = cseq;
+-        inFlight_->authNonce = *nonceB64; inFlight_->authCnonce = cnonce; inFlight_->authResponse = response;
++        inFlight_->authNonce = challenge->nonce; inFlight_->authCnonce = cnonce; inFlight_->authResponse = response; inFlight_->authRealm = realm; inFlight_->authOpaque = challenge->opaque;
+         if (!sip_.Send(reg2)) throw std::runtime_error("send protected REGISTER failed");
+         std::string ok = AwaitFinal(callidReg, cseq, "protected REGISTER");
+         inFlight_.reset();
+@@ -3344,7 +3355,7 @@ private:
+         reg_.contactUser = contactUser;
+         reg_.id = ctx_.id;
+         reg_.spiUc = spiUc; reg_.spiUs = spiUs;
+-        reg_.authNonce = *nonceB64; reg_.authCnonce = cnonce; reg_.authResponse = response;
++        reg_.authNonce = challenge->nonce; reg_.authCnonce = cnonce; reg_.authResponse = response; reg_.authRealm = realm; reg_.authOpaque = challenge->opaque;
+         reg_.securityServer = ss_;
+         reg_.expiry = imsd::sip::GrantedExpires(ok).value_or(0);
+         DumpRaw("imsd-register-200.raw", ok);
+@@ -3484,7 +3495,7 @@ private:
+     // `expires` 0: the deregistration.
+     std::pair<std::string, long> Reregister(const std::string& callid, const std::string& ftag, long cseq, long expires = 600000, double seconds = 12.0) {
+         std::string auth = reg_.authNonce.empty() ? imsd::msg::AuthEmpty(ctx_)
+-                                                  : imsd::msg::AuthAka(ctx_, reg_.authNonce, reg_.authCnonce, reg_.authResponse);
++                                                  : imsd::msg::AuthAka(ctx_, reg_.authNonce, reg_.authCnonce, reg_.authResponse, reg_.authRealm, reg_.authOpaque);
+         std::uint32_t spiUc = 0, spiUs = 0;
+         do spiUc = rng_.UInt(0x10000, 0xFFFFFFF); while (spiUc == reg_.spiUc || spiUc == reg_.spiUs);
+         do spiUs = rng_.UInt(0x10000, 0xFFFFFFF); while (spiUs == reg_.spiUc || spiUs == reg_.spiUs || spiUs == spiUc);
+diff --git a/interfaces/Imsd-Aka.cppm b/interfaces/Imsd-Aka.cppm
+index 935e736..96bf9e5 100644
+--- a/interfaces/Imsd-Aka.cppm
++++ b/interfaces/Imsd-Aka.cppm
+@@ -67,7 +67,9 @@ export namespace imsd::aka {
+ 
+     // AKAv1-MD5 digest-response (RFC 3310 §3.2): HA1 = MD5(IMPI:realm:RES)
+     // where RES is the *binary* AKA result, HA2 = MD5(method:uri), and the
+-    // response = MD5(HA1:nonce:nc:cnonce:qop:HA2). realm is the home domain.
++    // response = MD5(HA1:nonce:nc:cnonce:qop:HA2), or MD5(HA1:nonce:HA2)
++    // with an empty qop, for a challenge that offers none (RFC 2617
++    // 3.2.2.1). realm is the challenge's.
+     std::string DigestAkav1(std::string_view nonce,
+                             std::span<const std::uint8_t> res,
+                             std::string_view cnonce, std::string_view uri,
+@@ -83,6 +85,7 @@ export namespace imsd::aka {
+         h1.Update(res);
+         std::string ha1 = imsd::util::ToHex(h1.Digest());
+         std::string ha2 = imsd::util::Md5::HexDigest(std::format("{}:{}", method, uri));
++        if (qop.empty()) return imsd::util::Md5::HexDigest(std::format("{}:{}:{}", ha1, nonce, ha2));
+         return imsd::util::Md5::HexDigest(std::format("{}:{}:{}:{}:{}:{}", ha1, nonce, nc, cnonce, qop, ha2));
+     }
+ 
+diff --git a/interfaces/Imsd-Link.cppm b/interfaces/Imsd-Link.cppm
+index f65ea33..f61ecf0 100644
+--- a/interfaces/Imsd-Link.cppm
++++ b/interfaces/Imsd-Link.cppm
+@@ -418,8 +418,12 @@ export namespace imsd::link {
+     // The Authorization of the REGISTER that answers a challenge the card
+     // found out of sequence (RFC 3310 3.4): the challenge's nonce, the card's
+     // AUTS, and a digest made with an empty password.
+-    std::string AuthAuts(const imsd::aka::Identity& id, std::string_view nonce, std::string_view cnonce, std::span<const std::uint8_t> auts) {
+-        return std::format("Authorization: Digest username=\"{}\", realm=\"{}\", uri=\"{}\", nonce=\"{}\", qop=auth, nc=00000001, cnonce=\"{}\", response=\"{}\", algorithm=AKAv1-MD5, auts=\"{}\"",
+-                           id.impi, id.domain, id.regUri, nonce, cnonce, imsd::aka::DigestAkav1(nonce, {}, cnonce, id.regUri, id.impi, id.domain), ToBase64(auts));
++    // `realm`, `opaque` and an empty `cnonce` as in imsd::msg::AuthAka.
++    std::string AuthAuts(const imsd::aka::Identity& id, std::string_view nonce, std::string_view cnonce, std::span<const std::uint8_t> auts, std::string_view realm = {}, std::string_view opaque = {}) {
++        if (realm.empty()) realm = id.domain;
++        return std::format("Authorization: Digest username=\"{}\", realm=\"{}\", uri=\"{}\", nonce=\"{}\", {}response=\"{}\", algorithm=AKAv1-MD5, auts=\"{}\"{}",
++                           id.impi, realm, id.regUri, nonce, cnonce.empty() ? std::string() : std::format("qop=auth, nc=00000001, cnonce=\"{}\", ", cnonce),
++                           imsd::aka::DigestAkav1(nonce, {}, cnonce, id.regUri, id.impi, realm, "00000001", cnonce.empty() ? "" : "auth"), ToBase64(auts),
++                           opaque.empty() ? std::string() : std::format(", opaque=\"{}\"", opaque));
+     }
+ }
+diff --git a/interfaces/Imsd-Messages.cppm b/interfaces/Imsd-Messages.cppm
+index 9d29a9c..175ac62 100644
+--- a/interfaces/Imsd-Messages.cppm
++++ b/interfaces/Imsd-Messages.cppm
+@@ -136,13 +136,19 @@ export namespace imsd::msg {
+         return std::format("Authorization: Digest username=\"{}\", realm=\"{}\", uri=\"{}\", " "nonce=\"\", response=\"\"", c.id.impi, c.id.domain, c.id.regUri);
+     }
+ 
+-    // Authorization line with a computed AKAv1-MD5 response.
+-    inline std::string AuthAka(const Context& c, std::string_view nonce, std::string_view cnonce, std::string_view response) {
++    // Authorization line with a computed AKAv1-MD5 response. The realm and
++    // the opaque value are the challenge's: a network may name another realm
++    // than the home domain. An empty realm is the home domain, that of a
++    // registration resumed from an older state file. An empty cnonce is the
++    // answer to a challenge without qop, which then carries neither qop nor
++    // nc nor cnonce (RFC 2617 3.2.2).
++    inline std::string AuthAka(const Context& c, std::string_view nonce, std::string_view cnonce, std::string_view response, std::string_view realm = {}, std::string_view opaque = {}) {
+         return std::format(
+             "Authorization: Digest username=\"{}\", realm=\"{}\", uri=\"{}\", "
+-            "nonce=\"{}\", qop=auth, nc=00000001, cnonce=\"{}\", response=\"{}\", "
+-            "algorithm=AKAv1-MD5",
+-            c.id.impi, c.id.domain, c.id.regUri, nonce, cnonce, response);
++            "nonce=\"{}\", {}response=\"{}\", algorithm=AKAv1-MD5{}",
++            c.id.impi, realm.empty() ? std::string_view(c.id.domain) : realm, c.id.regUri, nonce,
++            cnonce.empty() ? std::string() : std::format("qop=auth, nc=00000001, cnonce=\"{}\", ", cnonce), response,
++            opaque.empty() ? std::string() : std::format(", opaque=\"{}\"", opaque));
+     }
+ 
+     // REGISTER Contact media-feature tags. The MMTEL ICSI declares the
+diff --git a/interfaces/Imsd-Sip.cppm b/interfaces/Imsd-Sip.cppm
+index 45e9c9a..409921a 100644
+--- a/interfaces/Imsd-Sip.cppm
++++ b/interfaces/Imsd-Sip.cppm
+@@ -183,6 +183,66 @@ export namespace imsd::sip {
+         return out;
+     }
+ 
++    // What an answer to a Digest challenge takes from it (RFC 2617 3.2.1).
++    struct Challenge {
++        std::string nonce, realm;
++        std::string opaque;      // empty: none given, none returned
++        bool qop = false;        // it offers "auth"
++        bool answerable = true;  // false: it offers protection qualities without "auth"
++    };
++
++    // The WWW-Authenticate of a 401. nullopt without the Digest scheme, a
++    // nonce or a realm, or with an escape or a control character in what
++    // the answer repeats.
++    std::optional<Challenge> ParseChallenge(std::string_view msg) {
++        const auto value = Header(msg, "WWW-Authenticate");
++        if (!value) return std::nullopt;
++        std::string_view v = *value;
++        if (!IEqualsPrefix(v, "Digest") || v.size() < 7 || (v[6] != ' ' && v[6] != '\t')) return std::nullopt;
++        v.remove_prefix(7);
++        Challenge c;
++        bool realm = false;
++        while (true) {
++            v.remove_prefix(std::min(v.find_first_not_of(" \t,"), v.size()));
++            if (v.empty()) break;
++            const std::size_t eq = v.find('=');
++            if (eq == std::string_view::npos) return std::nullopt;
++            const std::string_view name = Trim(v.substr(0, eq));
++            v.remove_prefix(eq + 1);
++            v.remove_prefix(std::min(v.find_first_not_of(" \t"), v.size()));
++            std::string_view given;
++            if (v.starts_with('"')) {
++                const std::size_t end = v.find('"', 1);
++                if (end == std::string_view::npos) return std::nullopt;
++                given = v.substr(1, end - 1);
++                v.remove_prefix(end + 1);
++            } else {
++                given = v.substr(0, v.find(','));
++                v.remove_prefix(given.size());
++                given = Trim(given);
++            }
++            for (char ch : given)
++                if (ch == '\\' || static_cast<unsigned char>(ch) < 0x20 || ch == 0x7f) return std::nullopt;
++            auto is = [&](std::string_view n) { return name.size() == n.size() && IEqualsPrefix(name, n); };
++            if (is("nonce")) c.nonce = given;
++            else if (is("realm")) { c.realm = given; realm = true; }
++            else if (is("opaque")) c.opaque = given;
++            else if (is("qop") && !given.empty()) {
++                c.qop = false;
++                for (std::string_view rest = given;;) {
++                    const std::size_t comma = rest.find(',');
++                    const std::string_view one = Trim(rest.substr(0, comma));
++                    if (one.size() == 4 && IEqualsPrefix(one, "auth")) c.qop = true;
++                    if (comma == std::string_view::npos) break;
++                    rest.remove_prefix(comma + 1);
++                }
++                c.answerable = c.qop;
++            }
++        }
++        if (c.nonce.empty() || !realm) return std::nullopt;
++        return c;
++    }
++
+     // Every `name:` header value, in order.
+     std::vector<std::string_view> Headers(std::string_view msg, std::string_view name) {
+         std::vector<std::string_view> out;
+diff --git a/tests/Aka/main.cpp b/tests/Aka/main.cpp
+index f75c92c..6f4954c 100644
+--- a/tests/Aka/main.cpp
++++ b/tests/Aka/main.cpp
+@@ -119,6 +119,9 @@ int main() {
+         std::array<std::uint8_t, 8> res{0xa1,0xb2,0xc3,0xd4,0xe5,0xf6,0x07,0x18};
+         std::string d = DigestAkav1("abc123nonce==", res, "cnonce0123456789", "sip:ims.mnc001.mcc001.3gppnetwork.org", "001010123456789@ims.mnc001.mcc001.3gppnetwork.org", "ims.mnc001.mcc001.3gppnetwork.org");
+         Check(d == "09fd8f8f7ef716c029666a7c6df1db1e", "AKAv1-MD5 digest matches pinned vector");
++        // a challenge without qop, of a realm that is not the home domain (vector from Python's hashlib)
++        d = DigestAkav1("abc123nonce==", res, "", "sip:ims.mnc001.mcc001.3gppnetwork.org", "001010123456789@ims.mnc001.mcc001.3gppnetwork.org", "other.example.net", "00000001", "");
++        Check(d == "64b86453c25f649768b0fa2152c7728c", "AKAv1-MD5 digest without qop");
+     }
+ 
+     // ---- identity assembly
+diff --git a/tests/Link/main.cpp b/tests/Link/main.cpp
+index d30b94f..9672e8d 100644
+--- a/tests/Link/main.cpp
++++ b/tests/Link/main.cpp
+@@ -111,6 +111,10 @@ int main() {
+         const std::string ha1 = Md5::HexDigest(std::format("{}:{}:", id.impi, id.domain)), ha2 = Md5::HexDigest(std::format("REGISTER:{}", id.regUri));
+         Check(line.contains(std::format("response=\"{}\"", Md5::HexDigest(std::format("{}:bm9uY2U=:00000001:c0:auth:{}", ha1, ha2)))), "auts: the response");
+         Check(line.ends_with("auts=\"AQIDBAUGBwgJCgsMDQ4=\"") && line.contains("nonce=\"bm9uY2U=\""), "auts: the parameter");
++        const std::string bare = AuthAuts(id, "bm9uY2U=", "", bytes, "epc.example.net", "O");
++        const std::string other = Md5::HexDigest(std::format("{}:epc.example.net:", id.impi));
++        Check(bare.contains(std::format("response=\"{}\"", Md5::HexDigest(std::format("{}:bm9uY2U=:{}", other, ha2)))) && bare.contains("realm=\"epc.example.net\"") && bare.contains("opaque=\"O\"") && !bare.contains("qop") &&
++              !bare.contains("cnonce") && !bare.contains("nc="), "auts: a challenge of another realm without qop");
+         Check(ToBase64({}) == "" && ToBase64(std::vector<std::uint8_t>{'a'}) == "YQ==" && ToBase64(std::vector<std::uint8_t>{'a', 'b'}) == "YWI=", "base64");
+         imsd::msg::Context c;
+         c.id = id; c.local = "2001:db8::17";
+diff --git a/tests/Messages/main.cpp b/tests/Messages/main.cpp
+index ef308c1..fbf93c8 100644
+--- a/tests/Messages/main.cpp
++++ b/tests/Messages/main.cpp
+@@ -208,6 +208,13 @@ int main() {
+            Reg2, "protected REGISTER");
+     }
+ 
++    // ---- the answer to a challenge of another realm, without qop, with opaque
++    {
++        const std::string id = "username=\"001010123456789@ims.mnc001.mcc001.3gppnetwork.org\"", uri = "uri=\"sip:ims.mnc001.mcc001.3gppnetwork.org\"";
++        Eq(AuthAka(c, "N", "", "R", "epc.example.net"), std::format("Authorization: Digest {}, realm=\"epc.example.net\", {}, nonce=\"N\", response=\"R\", algorithm=AKAv1-MD5", id, uri), "an answer without qop");
++        Eq(AuthAka(c, "N", "C", "R", "epc.example.net", "O"), std::format("Authorization: Digest {}, realm=\"epc.example.net\", {}, nonce=\"N\", qop=auth, nc=00000001, cnonce=\"C\", response=\"R\", algorithm=AKAv1-MD5, opaque=\"O\"", id, uri), "an answer with qop and opaque");
++    }
++
+     // ---- a reregistration (the keepalive refresh, a resume): the last
+     // challenge answer verbatim, new SPIs and a new client port in
+     // Security-Client, the server port unchanged (TS 24.229 5.1.1.4.2,
+diff --git a/tests/Sip/main.cpp b/tests/Sip/main.cpp
+index 3b1e579..a23b019 100644
+--- a/tests/Sip/main.cpp
++++ b/tests/Sip/main.cpp
+@@ -45,6 +45,26 @@ namespace {
+ }
+ 
+ int main() {
++    // ---- the challenge of a 401 (RFC 2617 3.2.1)
++    {
++        auto of = [](std::string_view value) { return ParseChallenge(std::format("SIP/2.0 401 Unauthorized\r\nWWW-Authenticate: {}\r\nContent-Length: 0\r\n\r\n", value)); };
++        auto c = of("Digest algorithm=AKAv1-MD5,realm=\"epc.example.net\",nonce=\"bm9uY2U=\"");
++        Check(c && c->realm == "epc.example.net" && c->nonce == "bm9uY2U=" && !c->qop && c->answerable && c->opaque.empty(), "a challenge without qop");
++        c = of("digest  Realm = \"a, b\" , NONCE=\"n=\", qop=\"auth-int, auth\", opaque=\"o,p=\", stale=FALSE");
++        Check(c && c->realm == "a, b" && c->nonce == "n=" && c->qop && c->answerable && c->opaque == "o,p=", "commas within quotes, any case, a list of qop");
++        c = of("Digest realm=\"r\", nonce=\"n\", qop=auth");
++        Check(c && c->qop, "qop as a token");
++        c = of("Digest realm=\"r\", nonce=\"n\", qop=\"auth-int\"");
++        Check(c && !c->qop && !c->answerable, "only a qop imsd does not have");
++        c = of("Digest realm=\"r\", nonce=\"n\", qop=\"\"");
++        Check(c && !c->qop && c->answerable, "an empty qop is none");
++        c = of("Digest realm=\"nonce=x\", cnonce=\"no\", nonce=\"yes\"");
++        Check(c && c->nonce == "yes", "a parameter is found by its whole name, not within a value");
++        Check(!of("Basic realm=\"r\", nonce=\"n\"") && !of("Digest realm=\"r\"") && !of("Digest nonce=\"n\"") && !of("Digest realm=\"r, nonce=\"n") && !of("Digest") &&
++              !of("Digest realm=\"r\\\"\", nonce=\"n\"") && !of("Digest realm=\"r\", nonce=\"n\", junk") && !of("Digestrealm=\"r\", nonce=\"n\""), "no usable challenge");
++        Check(!ParseChallenge("SIP/2.0 401 Unauthorized\r\n\r\nWWW-Authenticate: Digest realm=\"r\", nonce=\"n\"\r\n"), "not from the body");
++    }
++
+     // ---- Status
+     Check(Status(Resp200) == 200, "Status parses 200");
+     Check(Status("SIP/2.0 183 Session Progress\r\n\r\n") == 183, "Status parses 183");
+@@ -395,6 +415,7 @@ int main() {
+         auto m = fb.TryExtract();
+         Check(m == unfolded401 + body, "the stream framer hands a message out with its header section unfolded and its body as it came");
+         Check(m && Header(*m, "WWW-Authenticate") == "Digest realm=\"ims.example\", nonce=\"bm9uY2U=\", algorithm=AKAv1-MD5, qop=\"auth\"", "a folded WWW-Authenticate is read whole");
++        Check(m && ParseChallenge(*m) && ParseChallenge(*m)->nonce == "bm9uY2U=" && ParseChallenge(*m)->qop, "the challenge of the unfolded message");
+         Check(m && ResponseOf(*m, "f1@host", "1 REGISTER"), "a CSeq folded between its number and its method is the transaction's");
+         Check(fb.TryExtract() == Resp200 && !fb.TryExtract().has_value(), "a folded Content-Length frames the body: the next message starts after it");
+         fb.Append(folded401 + body.substr(0, 3));
+-- 
+2.53.0
+

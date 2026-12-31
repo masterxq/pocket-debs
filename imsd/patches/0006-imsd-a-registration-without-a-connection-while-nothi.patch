@@ -1,0 +1,589 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:56:55 +0100
+Subject: [PATCH] imsd: a registration without a connection while nothing is
+ sent
+
+A P-CSCF that closes idle flows after 300 s made imsd reconnect and
+register every 311 s: a phone that sleeps was woken each time, for 10 s
+and more. The registration does not hang on the client flow. Requests of
+the network's come over a connection of its own to the protected server
+port, and the phone opens one when it has something to send (TS 33.203
+7.1).
+
+imsd now closes an idle flow itself, 2 s after the last message
+(FLOW_LINGER), so that the network's close does not wake the phone
+either, and with it idle connections the network opened. The refresh, the
+subscription's renewal, a call and a text open a flow first. The
+network's own close of an idle flow is no longer a reason to register; a
+reset still is.
+
+The refresh runs 600 s before the granted lifetime ends instead of every
+30 min (TS 24.229 5.1.1.4.1), and takes a renewal of the reg-event
+subscription along that is near.
+
+The sockets are not handed to the media process any more: it kept a
+closed flow in the kernel, and the next connect from the port failed.
+---
+ AGENTS.md                |  21 +++--
+ README.md                |   3 +-
+ implementations/main.cpp | 191 ++++++++++++++++++++++++++++++++-------
+ 3 files changed, 174 insertions(+), 41 deletions(-)
+
+diff --git a/AGENTS.md b/AGENTS.md
+index 88cada0..9978e2c 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -1690,9 +1690,10 @@ The daemon's own bring-up (`BringUp()` in `main.cpp`):
+    with `ip xfrm`, the protected REGISTER over the negotiated transport
+    (§10.1, `SIP_TRANSPORT`), `REGISTERED (fresh)`. Then the reg-event
+    SUBSCRIBE (§7.4).
+-5. A keepalive re-REGISTER refresh at half the granted lifetime (of
+-   3600 s where none was granted), within
+-   120–1800 s (`REFRESH_INTERVAL`), only while idle; the time runs
++5. A keepalive re-REGISTER refresh 600 s before the granted lifetime
++   (3600 s where none was granted) ends, at half of one of 1200 s or less
++   (TS 24.229 5.1.1.4.1), within
++   120–7200 s (`REFRESH_INTERVAL`), only while idle; the time runs
+    through a suspend, and a sleeping phone is woken for it where imsd
+    has its wake alarm (§7.10).
+    Besides it an idle
+@@ -1711,8 +1712,16 @@ The daemon's own bring-up (`BringUp()` in `main.cpp`):
+    nothing on, it keeps that P-CSCF from dropping the flow, and it draws
+    the reset of a P-CSCF that has lost the flow. On the phone it also
+    kept the connection tracker's entry for the P-CSCF's ESP, which the
+-   firewall's rule for ESP makes needless (§13). Without the ping: a
+-   close by the network is answered, outside a call, with a reconnect
++   firewall's rule for ESP makes needless (§13). Without the ping no flow
++   is kept: imsd closes an idle one `FLOW_LINGER` seconds after the last
++   message on it (`client flow idle: closed`), and the registration
++   stands. A request of the network's comes over a connection the P-CSCF
++   opens to the protected server port, one of imsd's (the refresh, the
++   subscription, an INVITE, a MESSAGE) opens a flow first. The network's
++   own close is taken the same way (`the P-CSCF closed the client flow`),
++   where a P-CSCF that ends idle flows after 300 s had each close answered
++   with a reconnect and a refresh, for ever. A
++   reset of the flow is answered, outside a call, with a reconnect
+    and a refresh (`client flow dead; reconnecting`, §7.4); the reconnect's
+    first connect can be refused, the closed flow's socket still in the
+    kernel's table (`connect failed; retry in 10s (TIME_WAIT?)`: a user's
+@@ -1793,7 +1802,7 @@ over, then tries again (`bring-up deferred: …`). A registered daemon whose
+ address leaves the netdev with no PDN address there to move to also exits
+ (`engine fatal: … is no longer on qmapmux0.0 — exiting for systemd
+ restart`) — not at once: the loss is
+-noticed at the next recovery step, the refresh (every 1800 s on KPN's
++noticed at the next recovery step, the refresh (until 1.2.7 every 1800 s on KPN's
+ 7200 s grant), whose
+ re-REGISTER gets no reply and whose reconnect cannot bind the address (dev
+ phone 2026-10-02, the ims bearer disconnected under a registered daemon:
+diff --git a/README.md b/README.md
+index 719e043..893ff63 100644
+--- a/README.md
++++ b/README.md
+@@ -102,7 +102,8 @@ Configuration is environment variables in `/etc/imsd.env`, none are required.
+ | `STATE_FILE` | `/var/lib/imsd/imsreg.state` (root) / `$XDG_STATE_HOME/imsd/imsreg.state` | persisted registration context for warm resume |
+ | `HOLDS_FILE` | `/run/imsd.holds` (root) / `$XDG_RUNTIME_DIR/imsd.holds` (`/tmp/imsd.holds` without a runtime dir) | the waits the network imposed (a `Retry-After`, the refusal schedule), where that schedule stands whether the old registration is gone (`old_gone`) and the refusal count (`refusals`: a resume refused without a Retry-After at a start with no fresh target is one, the restart's the second), kept across a restart of imsd for the PDN they were set on — not across a reboot; `/dev/null` switches the file off (only a regular file is ever removed; anything else is emptied). `imsd-handover.sh` honours it too |
+ | `RESUME` | `auto` | `0` forces a fresh registration (ignores a warm SA) where there is a fresh target; with none the untried pair is removed and the bring-up ends as AGENTS §7.2 (the daemon's own bring-up) step 1 says |
+-| `REFRESH_INTERVAL` | *(auto)* | keepalive re-REGISTER period in s; default = half the granted expiry, clamped to [120, 1800] |
++| `REFRESH_INTERVAL` | *(auto)* | keepalive re-REGISTER period in s; default = 600 s before the granted expiry ends, half of an expiry of 1200 s or less (TS 24.229 5.1.1.4.1), clamped to [120, 7200] |
++| `FLOW_LINGER` | `2` | whole seconds after the last message on an idle TCP flow until imsd closes it, and the connections the P-CSCF opened. The registration stands without one: the network's requests come over a connection of its own to the protected server port, and imsd opens one for the refresh, a call or a text. `0` leaves the close to the network, whose packet then wakes a sleeping phone; no effect with `CRLF_KEEPALIVE` |
+ | `CRLF_KEEPALIVE` | `0` | whole seconds between CRLF keepalives (RFC 5626 §4.4.1) on an idle TCP flow to the P-CSCF; `0` or an empty value sends none (until 1.2.3 imsd sent one every 30 s; AGENTS.md §13 has what that costs a phone). For a network that drops a flow it hears nothing on (AGENTS.md §7.2, the daemon's bring-up, step 5). Any other value that is no whole number of seconds is reported in the journal and sends none |
+ | `EALG` | `aes-cbc,null` | the ESP ciphers offered, in order: a comma-separated list of `aes-cbc`, `null` (no encryption) and `des-ede3-cbc`; a name imsd cannot install is ignored with a journal line. From the 401's `Security-Server` list imsd selects the `ipsec-3gpp` mechanism the P-CSCF put the SPIs on when it is the only such entry and one of the offer, else the mechanism of the offer with the highest preference (the `q` of RFC 3329 §2.3.1), and takes the SPIs/ports from the entry carrying them (some cores list every mechanism they support and put the SPIs on the one they applied); when no entry matches, the P-CSCF's SPI-carrying entry is taken as listed (`hmac-md5-96`, an absent `ealg` = null) where imsd can install it, and the journal says so. The offer is logged at bring-up beside the SIP transport, the line, the selection and the SA parameters at every fresh registration |
+ | `SIP_TRANSPORT` | `auto` | transport of the protected leg (the second REGISTER and everything after it): `tcp`, `udp`, or `auto` = TCP, falling back to a fresh registration over UDP when the P-CSCF leaves two TCP connects unanswered — but only on a phone that has never registered over TCP: once the state file records a TCP registration, a silent connect is treated as an outage, not a policy (delete the file or set `udp` to override, e.g. after a SIM change). The challenge (first REGISTER) is always UDP. Over UDP a REGISTER or INVITE larger than ~1.2 KB leaves as IPv6 fragments at the ims PDN's 1280-byte MTU (the journal says so once per flow); there are no SIP retransmission timers over UDP yet, so a lost datagram costs a timeout. The SAs, the listener and the firewall rule cover both transports |
+diff --git a/implementations/main.cpp b/implementations/main.cpp
+index bda5bfc..1ac0b79 100644
+--- a/implementations/main.cpp
++++ b/implementations/main.cpp
+@@ -38,6 +38,7 @@ its subscriber set on the main thread too.
+ #include <ifaddrs.h>
+ #include <limits.h>
+ #include <netinet/in.h>
++#include <netinet/tcp.h>
+ #include <poll.h>
+ #include <pthread.h>
+ #include <pwd.h>
+@@ -310,6 +311,15 @@ const std::string& BadRequestSecret() {
+     return secret;
+ }
+ 
++// The recovery policy runs on the same clock: a hold in the process and
++// its copy in the file age alike, through a suspend as the network's
++// timers do.
++double Boot() {
++    timespec ts{};
++    clock_gettime(CLOCK_BOOTTIME, &ts);
++    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) / 1e9;
++}
++
+ class SipFlow {
+ public:
+     // TCP: connect up to `tries` times (12-s timeout each, 10 s apart). An
+@@ -333,7 +343,7 @@ public:
+         int fam = Is6(local) ? AF_INET6 : AF_INET;
+         if (tick) tick();
+         if (t == Transport::Udp) {
+-            int fd = socket(fam, SOCK_DGRAM, 0);
++            int fd = socket(fam, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+             if (fd < 0) return SocketFailed();
+             if (!OnBearer(fd)) { close(fd); return SocketFailed(); }
+             int one = 1;
+@@ -348,13 +358,13 @@ public:
+                 Log(std::format("UDP connect: {}", std::strerror(errno)));
+                 close(fd); lastConnectLocal_ = true; return false;
+             }
+-            fd_ = fd; alive_ = true; fb_ = {}; sizeWarned_ = false;
++            fd_ = fd; alive_ = true; peerClosed_ = false; used_ = Boot(); fb_ = {}; sizeWarned_ = false;
+             return true;
+         }
+         int silent = 0;
+         for (int attempt = 0; attempt < tries; attempt++) {
+             if (tick && attempt > 0) tick();
+-            int fd = socket(fam, SOCK_STREAM, 0);
++            int fd = socket(fam, SOCK_STREAM | SOCK_CLOEXEC, 0);
+             if (fd < 0) return SocketFailed();
+             if (!OnBearer(fd)) { close(fd); return SocketFailed(); }
+             int one = 1;
+@@ -386,7 +396,7 @@ public:
+             }
+             if (connected) {
+                 fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+-                fd_ = fd; alive_ = true; fb_ = {}; sizeWarned_ = false;
++                fd_ = fd; alive_ = true; peerClosed_ = false; used_ = Boot(); fb_ = {}; sizeWarned_ = false;
+                 return true;
+             }
+             close(fd);
+@@ -460,6 +470,7 @@ public:
+             if (w <= 0) { alive_ = false; return false; }
+             off += static_cast<std::size_t>(w);
+         }
++        used_ = Boot();
+         return true;
+     }
+     void SendKeepalive() {
+@@ -504,7 +515,26 @@ public:
+     Transport CurrentTransport() const { return transport_; }
+     // What was read and not yet dispatched goes with the flow: nothing
+     // read from it can be answered once it is closed.
+-    void Close() { if (fd_ >= 0) { close(fd_); fd_ = -1; } alive_ = false; fb_ = {}; }
++    void Close() { if (fd_ >= 0) { close(fd_); fd_ = -1; } alive_ = false; peerClosed_ = false; fb_ = {}; }
++    // Close of an idle flow: a FIN, and nothing of the connection stays
++    // once the peer has acknowledged it. The minute of TIME_WAIT would
++    // refuse a connect from the same port (EADDRNOTAVAIL), and the next one
++    // can be a user's call seconds later.
++    void Release() {
++        if (fd_ >= 0 && transport_ == Transport::Tcp) { int none = -1; setsockopt(fd_, IPPROTO_TCP, TCP_LINGER2, &none, sizeof none); }
++        Close();
++    }
++    // Whether the peer has closed the connection in order (a FIN, no reset)
++    // and all it sent before is read.
++    bool EndedByPeer() {
++        if (fd_ < 0 || transport_ != Transport::Tcp) return false;
++        char c;
++        if (alive_ && recv(fd_, &c, 1, MSG_PEEK | MSG_DONTWAIT) == 0) { alive_ = false; peerClosed_ = true; }
++        return peerClosed_;
++    }
++    bool Readable() const { pollfd p{fd_, POLLIN, 0}; return fd_ >= 0 && poll(&p, 1, 0) > 0; }
++    // When the flow was opened or last carried something, on the boot clock.
++    double LastUsed() const { return used_; }
+     // Close without the FIN's exchange: the kernel drops the connection at
+     // once (after the peer's FIN with a reset in our FIN's place; where a
+     // reset or its own giving up has ended it, it sends nothing), so the
+@@ -554,13 +584,16 @@ private:
+         // EOF/RST is not a timeout: mark the flow dead so the engine's
+         // reconnect path notices within one loop turn instead of at the
+         // next (possibly 30-min-away) keepalive refresh.
+-        if (n <= 0) { alive_ = false; return false; }
++        if (n <= 0) { alive_ = false; peerClosed_ = n == 0; return false; }
++        used_ = Boot();
+         fb_.Append(std::string_view(buf, static_cast<std::size_t>(n)));
+         return true;
+     }
+     int fd_ = -1;
+     bool alive_ = false;
+     bool lastConnectLocal_ = false;
++    bool peerClosed_ = false;
++    double used_ = 0;
+     Transport transport_ = Transport::Tcp;
+     bool sizeWarned_ = false;
+     imsd::sip::FrameBuffer fb_;
+@@ -586,7 +619,7 @@ public:
+     void Open(const std::string& local) {
+         int fam = Is6(local) ? AF_INET6 : AF_INET;
+         for (int port : {PortUc, PortUs}) {
+-            int ls = socket(fam, SOCK_STREAM, 0);
++            int ls = socket(fam, SOCK_STREAM | SOCK_CLOEXEC, 0);
+             if (ls >= 0 && !OnBearer(ls)) { close(ls); ls = -1; }
+             if (ls >= 0) {
+                 int one = 1;
+@@ -600,7 +633,7 @@ public:
+                     listeners_.push_back(ls);
+                 } else { close(ls); }
+             }
+-            int us = socket(fam, SOCK_DGRAM, 0);
++            int us = socket(fam, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+             if (us >= 0 && !OnBearer(us)) { close(us); us = -1; }
+             if (us >= 0) {
+                 int one = 1;
+@@ -621,10 +654,11 @@ public:
+         for (int ls : listeners_) {
+             for (;;) {
+                 sockaddr_storage peer{}; socklen_t pl = sizeof peer;
+-                int c = accept(ls, reinterpret_cast<sockaddr*>(&peer), &pl);
++                int c = accept4(ls, reinterpret_cast<sockaddr*>(&peer), &pl, SOCK_CLOEXEC);
+                 if (c < 0) break;
+                 fcntl(c, F_SETFL, O_NONBLOCK);
+                 conns_.push_back({c, {}, PortOf(NameOf(c)), peer});
++                used_ = Boot();
+             }
+         }
+         for (int us : udp_) {
+@@ -714,6 +748,7 @@ public:
+                     if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) eof = true;
+                     break;
+                 }
++                used_ = Boot();
+                 it->fb.Append(std::string_view(buf, static_cast<std::size_t>(n)));
+             }
+             while (auto m = it->fb.TryExtract()) {
+@@ -746,6 +781,14 @@ public:
+         for (const auto& c : conns_) to.push_back({c.fd, POLLIN, 0});
+     }
+ 
++    // When a connection of the network's was accepted or last brought
++    // something, on the boot clock; 0 while none is held.
++    double LastUsed() const { return conns_.empty() ? 0 : used_; }
++    void CloseConnections() {
++        for (auto& c : conns_) close(c.fd);
++        conns_.clear();
++    }
++
+     // `abort`: with a reset instead of the FIN's exchange (SipFlow::Abort),
+     // where the SAs that would carry the exchange are about to go.
+     void CloseAll(bool abort = false) {
+@@ -795,6 +838,7 @@ private:
+     std::function<bool(const sockaddr_storage&, const sockaddr_storage&)> insideSa_;
+     bool saidOutside_ = false;
+     bool saidClosed_ = false;
++    double used_ = 0;
+     int udpUc_ = -1, udpUs_ = -1;
+     std::vector<int> listeners_, udp_;
+     std::vector<Conn> conns_;
+@@ -1018,15 +1062,6 @@ std::string BootId() {
+     return id;
+ }
+ 
+-// The recovery policy runs on the same clock: a hold in the process and
+-// its copy in the file age alike, through a suspend as the network's
+-// timers do.
+-double Boot() {
+-    timespec ts{};
+-    clock_gettime(CLOCK_BOOTTIME, &ts);
+-    return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) / 1e9;
+-}
+-
+ std::string HoldsPath() {
+     if (const char* o = std::getenv("HOLDS_FILE")) return o;
+     return std::format("{}/imsd.holds", StateDir());
+@@ -1541,6 +1576,10 @@ public:
+         // imsd's negotiates them, and a ping can wake a suspended phone
+         // afterwards (AGENTS.md §13). An empty value is as none; any other
+         // that is no whole number of seconds is reported and sends none.
++        if (std::string v = EnvOr("FLOW_LINGER", ""); !v.empty()) {
++            if (auto s = imsd::util::WholeSeconds(v)) flowLinger_ = *s;
++            else Log(std::format("FLOW_LINGER={} is not a whole number of seconds; {} s", v, flowLinger_));
++        }
+         if (std::string v = EnvOr("CRLF_KEEPALIVE", ""); !v.empty()) {
+             if (auto s = imsd::util::WholeSeconds(v)) crlfKeepalive_ = *s;
+             else Log(std::format("CRLF_KEEPALIVE={} is not a whole number of seconds; no CRLF keepalive", v));
+@@ -1714,6 +1753,8 @@ private:
+             // on the loop's clock, whether or not another MESSAGE ever comes
+             for (const auto& d : reassembler_.Purge(Mono(), SmsReassemblyMaxAge))
+                 Log(std::format("sms: a concatenated text from {} (set {}, {} of {} segments held) dropped after {} min: the rest never came", d.from, d.ref, d.held, d.total, static_cast<int>(SmsReassemblyMaxAge / 60)));
++            if (!call_) NoteFlowEnd();
++            CloseIdle();
+             MaybeRefresh();
+             MaybeReconnect();
+             MaybeResubscribe();
+@@ -1790,19 +1831,79 @@ private:
+         auto steady = [&](double t) { boot(now + (t - mono)); };
+         if (call_ || smsOut_) boot(now + 0.3);   // their waits, the media leg and the wake alarm's hold
+         if (!call_ && !reg_.callid.empty()) {
+-            if (sip_.Alive()) boot(lastRefresh_ + RefreshInterval());
++            if (sip_.Alive() || parked_) boot(lastRefresh_ + RefreshInterval());
+             else if (portPs_ != 0 && !waitService_) boot(recovery_.Next(now).at);
+         }
+-        if (!call_ && registered_ && sip_.Alive()) {
++        if (!call_ && registered_ && (sip_.Alive() || parked_)) {
+             if (!subCallid_.empty() && !subPending_ && subRenewAt_ > 0) boot(subRenewAt_);
+             if (subRetryAt_ > 0) steady(subRetryAt_);
+         }
+         if (subPending_) steady(subSentAt_ + 32.1);
+         if (crlfKeepalive_ > 0 && !call_ && sip_.Alive()) steady(lastKa_ + static_cast<double>(crlfKeepalive_) + 0.1);
++        if (const double close = IdleCloseAt(); close > 0) boot(close);
+         if (smsOverIp_) boot(now + 60);   // a concatenated text's age
+         return at;
+     }
+ 
++    // ---- the flow while nothing is sent -----------------------------------
++    // A registration does not need a connection: requests of the network
++    // come over one of its own to the protected server port, and the phone
++    // opens one when it has something to send (TS 33.203 7.1). An idle one
++    // only costs: the P-CSCF ends it in its own time (after 300 s on one
++    // network), and that packet wakes a sleeping phone. So the daemon closes
++    // it itself, FLOW_LINGER seconds after the last word on it, while the
++    // phone is still awake from that exchange, and the connections the
++    // network opened with it. `parked_`: the registration stands without a
++    // client flow. The refresh, a request of ours or a call opens one.
++    double IdleCloseAt() const {
++        if (flowLinger_ <= 0 || crlfKeepalive_ > 0 || !registered_ || call_ || smsOut_ || !smsPending_.empty() || subPending_) return 0;
++        const double flow = sip_.Alive() && transport_ == Transport::Tcp ? sip_.LastUsed() : 0;
++        const double last = std::max(flow, server_.LastUsed());
++        return last > 0 ? last + static_cast<double>(flowLinger_) : 0;
++    }
++    void CloseIdle() {
++        const double at = IdleCloseAt();
++        if (at == 0 || Boot() < at || sip_.Readable()) return;
++        server_.CloseConnections();
++        if (!sip_.Alive() || transport_ != Transport::Tcp) return;
++        sip_.Release();
++        parked_ = true;
++        Log(std::format("client flow idle: closed; the registration stands, the next refresh in {:.0f} s", lastRefresh_ + RefreshInterval() - Boot()));
++    }
++    // The network's own close of an idle flow says nothing of the
++    // registration either; a reset does (MaybeReconnect).
++    void NoteFlowEnd() {
++        if (!registered_ || parked_ || !sip_.EndedByPeer()) return;
++        sip_.Abort();   // the next connect can follow in the same breath
++        parked_ = true;
++        Log("the P-CSCF closed the client flow: the registration stands, the next request opens one");
++    }
++    // One connect; where it fails the registration is no longer taken as
++    // standing without a flow, and the recovery takes it up.
++    bool OpenFlow() {
++        if (!parked_) return false;
++        parked_ = false;
++        bool ok = false;
++        for (int i = 0; i < 3 && !ok; i++) {
++            // the FIN of a flow closed this moment is not acknowledged yet
++            if (i > 0) poll(nullptr, 0, 300);
++            ok = sip_.Connect(local_, PortUc, pcscf_, portPs_, transport_, /*tries=*/1, 0, call_ || smsOut_ ? holdAlarm_ : netAlarm_);
++            if (!ok && !sip_.LastConnectLocal()) break;
++        }
++        if (ok) recovery_.OnNetworkAnswered();
++        return ok;
++    }
++    // A request of ours, on a new flow where there is none and none is
++    // needed otherwise. An INVITE without an answer has a rule of its own
++    // for a flow that ended under it (MaybeResendInvite).
++    bool SendFlow(const std::string& text) {
++        if (!(call_ && call_->Unanswered())) {
++            NoteFlowEnd();
++            if (parked_ && !OpenFlow()) return false;
++        }
++        return sip_.Send(text);
++    }
++
+     // No registration without packet service: its first REGISTER could not
+     // be answered.
+     void WaitForService() {
+@@ -1822,6 +1923,7 @@ private:
+         CloseFlowAfterWait();
+         saPaths_ = {};
+         portPs_ = 0;
++        parked_ = false;
+         try { kernel_.RemovePair(); }
+         catch (const std::exception& e) { Log(e.what()); }
+     }
+@@ -1871,7 +1973,7 @@ private:
+         if (reg_.callid.empty() || portPs_ == 0) return;
+         if (!OnLink(dev_, local_)) { Log("not deregistered: the address has left the bearer"); return; }
+         try {
+-            if (!sip_.Alive() && !sip_.Connect(local_, PortUc, pcscf_, portPs_, transport_, 1, 0, netAlarm_)) { Log("not deregistered: no flow to the P-CSCF"); return; }
++            if (!sip_.Alive() && !OpenFlow() && !sip_.Connect(local_, PortUc, pcscf_, portPs_, transport_, 1, 0, netAlarm_)) { Log("not deregistered: no flow to the P-CSCF"); return; }
+             Reregister(reg_.callid, reg_.ftag, reg_.cseq + 1, 0);
+             Log("deregistered");
+         } catch (const std::exception& e) {
+@@ -1891,6 +1993,7 @@ private:
+         link_.Report(st);
+     }
+     void Down(std::string_view reason) {
++        parked_ = false;
+         reason_ = reason;
+         if (registered_) { registered_ = false; EmitStatus(true); }
+         else Report();
+@@ -1984,6 +2087,8 @@ private:
+     imsd::host::ModemLink& link_;
+     imsd::kernel::Ipsec kernel_;
+     std::string pcscf_, dev_, outDir_, local_, mediaBin_;
++    long flowLinger_ = 2;                  // FLOW_LINGER=: seconds after the last word on an idle TCP flow until the daemon closes it (CloseIdle); 0: never
++    bool parked_ = false;                  // the registration stands without a client flow
+     long crlfKeepalive_ = 0;               // CRLF_KEEPALIVE=: seconds between pings on the idle TCP flow; 0: none
+     std::vector<std::string> ealgOffer_;   // the ESP ciphers offered, in order
+     // The P-CSCF the next fresh registration begins with, and the network's
+@@ -2030,6 +2135,7 @@ private:
+     bool subPending_ = false;      // SUBSCRIBE sent, no final yet
+     double subSentAt_ = 0;
+     double subRetryAt_ = 0;        // a failed/ended subscription is renewed at this time (0: none due)
++    double subEarlyAt_ = 0;        // from then on the renewal goes with a refresh that runs anyway
+     double subRenewAt_ = 0;        // the live subscription is subscribed anew at this time on the boot clock, ahead of its granted expiry (0: none)
+     double subRetryDelay_ = 60;    // 60 s doubling to 10 min between failed SUBSCRIBEs
+     int portPs_ = 0;          // P-CSCF protected server port (reconnect target)
+@@ -2090,12 +2196,13 @@ private:
+         return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+     }
+ 
+-    // The refresh's interval: half the granted lifetime (of 3600 s where none
+-    // was granted), within 120-1800 s (REFRESH_INTERVAL= sets it).
++    // The refresh's interval (TS 24.229 5.1.1.4.1): 600 s before the granted
++    // lifetime ends (3600 s where none was granted), half of one of 1200 s
++    // or less, and within 120-7200 s (REFRESH_INTERVAL= sets it).
+     double RefreshInterval() const {
+         if (const char* o = std::getenv("REFRESH_INTERVAL")) return std::atof(o);
+         long exp = reg_.expiry ? reg_.expiry : 3600;
+-        return std::max(120.0, std::min(exp * 0.5, 1800.0));
++        return std::clamp(exp > 1200 ? exp - 600.0 : exp * 0.5, 120.0, 7200.0);
+     }
+ 
+     // The wake alarm. The registration's lifetime runs at the network while
+@@ -2166,12 +2273,14 @@ private:
+         Log(at > 0 && ahead >= 2 ? std::format("wake trace: {} ({:.0f} s ahead)", s, ahead) : std::format("wake trace: {}", s));
+     }
+     double WakeDue() const {
+-        bool recovering = portPs_ != 0 && !reg_.callid.empty() && !waitService_;   // MaybeReconnect's own condition
++        bool recovering = portPs_ != 0 && !reg_.callid.empty() && !waitService_ && !parked_;   // MaybeReconnect's own condition
+         bool renewal = registered_ && !subCallid_.empty() && !subPending_;   // MaybeResubscribe's own, with the live flow
+         double now = Boot();
+-        double at = imsd::engine::WakeAt(now, call_.has_value() || smsOut_.has_value(), !reg_.callid.empty() && sip_.Alive(),
++        double at = imsd::engine::WakeAt(now, call_.has_value() || smsOut_.has_value(), !reg_.callid.empty() && (sip_.Alive() || parked_),
+                                          lastRefresh_ + RefreshInterval(), renewal ? subRenewAt_ : 0,
+                                          recovering, recovering ? recovery_.WakeTime(now) : 0);
++        // a sleep that began before the idle flow is closed would end at the network's close
++        if (const double close = IdleCloseAt(); close > 0) at = at > 0 ? std::min(at, close) : close;
+         return at > 0 && at < now + WakeHold ? now + WakeHold : at;
+     }
+     // A step of the registration that exchanges with the network: the
+@@ -2986,8 +3095,14 @@ private:
+     // ---- keepalive refresh (only while idle) ------------------------------
+     void MaybeRefresh() {
+         if (call_ || reg_.callid.empty()) return;
+-        if (!sip_.Alive()) return;   // MaybeReconnect owns dead-flow recovery
++        if (!sip_.Alive() && !parked_) return;   // MaybeReconnect owns dead-flow recovery
+         if (Boot() - lastRefresh_ < RefreshInterval()) return;
++        if (parked_) {
++            // a connect and the re-REGISTER, which is MaybeReconnect's step
++            Log("the refresh is due: opening a client flow");
++            parked_ = false;
++            return;
++        }
+         Step step(*this);
+         try {
+             RefreshPani();
+@@ -3029,7 +3144,7 @@ private:
+     // the thresholds and the pacing (a dead PDN must not turn this into a
+     // hot loop; a carrier that refuses fresh SAs must not be hammered).
+     void MaybeReconnect() {
+-        if (call_ || sip_.Alive() || portPs_ == 0 || reg_.callid.empty() || waitService_) return;
++        if (call_ || sip_.Alive() || parked_ || portPs_ == 0 || reg_.callid.empty() || waitService_) return;
+         auto plan = recovery_.Next(Boot());
+         if (plan.at > Boot()) return;
+         if (plan.step == imsd::engine::RegRecovery::Step::Fresh) FreshRecover();
+@@ -3120,7 +3235,7 @@ private:
+     void ReconnectCycle() {
+         using F = imsd::engine::RegRecovery::Failure;
+         if (NoService("the reconnect")) return;
+-        Log("client flow dead; reconnecting");
++        if (!registered_ || Boot() - lastRefresh_ < RefreshInterval()) Log("client flow dead; reconnecting");
+         Step step(*this);
+         sip_.Close();
+         if (!sip_.Connect(local_, PortUc, pcscf_, portPs_, transport_, /*tries=*/2, 0, netAlarm_)) {
+@@ -3298,6 +3413,7 @@ private:
+     // subscription.
+     void OnRegistered() {
+         recovery_.OnSuccess();
++        parked_ = false;
+         closeFlowWhenIdle_ = false;   // this registration's flow stands, whatever a verdict said of the one before
+         KeepHolds();
+         bool was = registered_;
+@@ -3305,6 +3421,8 @@ private:
+         reason_.clear();
+         lastRefresh_ = Boot(); lastKa_ = Mono();
+         EmitStatus(!was);
++        // a renewal that is not far off goes with this step instead of waking the phone for itself
++        if (!subCallid_.empty() && !subPending_ && subRenewAt_ > 0 && lastRefresh_ >= subEarlyAt_) subRenewAt_ = lastRefresh_;
+         // a refresh or a reconnect opens no subscription dialog while imsd
+         // holds one for the registration or has a retry scheduled; a fresh
+         // registration (or a start) has none yet, and a fresh attempt drops
+@@ -3324,7 +3442,7 @@ private:
+         subRetryAt_ = 0; subRenewAt_ = 0;
+         subCallid_ = std::format("{}@{}", rng_.Token(16), local_);
+         std::string sub = imsd::msg::BuildSubscribeReg(ctx_, subCallid_, rng_.Token(8), rng_.Token(16));
+-        if (sip_.Send(sub)) { Log("reg-event SUBSCRIBE sent"); subPending_ = true; subSentAt_ = Mono(); }
++        if (SendFlow(sub)) { Log("reg-event SUBSCRIBE sent"); subPending_ = true; subSentAt_ = Mono(); }
+         else { Log("reg-event SUBSCRIBE send failed"); subCallid_.clear(); ScheduleResubscribe(0); }
+     }
+ 
+@@ -3367,17 +3485,19 @@ private:
+             subPending_ = false; subCallid_.clear();
+             ScheduleResubscribe(0);
+         }
+-        if (call_ || !registered_ || !sip_.Alive()) return;
++        if (call_ || !registered_ || (!sip_.Alive() && !parked_)) return;
+         if (!subCallid_.empty() && !subPending_ && subRenewAt_ > 0 && Boot() >= subRenewAt_) {
+             // the granted lifetime is running out: a new dialog (the S-CSCF
+             // closes the previous one — KPN with noresource), on the same
+             // registration
+             Log("reg-event: the subscription nears its expiry; subscribing anew");
+             subCallid_.clear(); subRenewAt_ = 0;
++            Step step(*this);
+             SubscribeRegEvent();
+             return;
+         }
+         if (subRetryAt_ == 0 || Mono() < subRetryAt_) return;
++        Step step(*this);
+         SubscribeRegEvent();
+     }
+ 
+@@ -3387,6 +3507,7 @@ private:
+     void ArmSubscriptionRenewal(long expires) {
+         double ahead = expires > 1200 ? expires - 600.0 : expires / 2.0;
+         subRenewAt_ = Boot() + std::max(ahead, 30.0);
++        subEarlyAt_ = Boot() + ahead * 0.75;
+         Log(std::format("reg-event: subscription granted {} s; renewed in {:.0f} s", expires, subRenewAt_ - Boot()));
+     }
+ 
+@@ -3497,6 +3618,8 @@ private:
+             // The shot's REGISTER wait dispatches
+             // requests, so an incoming call may have arrived under it: the
+             // same rule again.
++            NoteFlowEnd();
++            OpenFlow();   // where the registration stands without one, no REGISTER goes first
+             if (!sip_.Alive()) {
+                 recovery_.OnDial(); MaybeReconnect();
+                 if (!ClearForDial(c, emergency)) return;
+@@ -3553,7 +3676,7 @@ private:
+     // held for a recovery step, and the sender hears why. A queued message
+     // starts when the one before it ends, without this check.
+     void QueueSms(const Cmd& c) {
+-        if (!registered_ || !sip_.Alive()) {
++        if (!registered_ || (!sip_.Alive() && !parked_)) {
+             PostSmsState(c.uni, imsd::engine::SmsStateFailed, registered_ ? "the flow to the P-CSCF is down" : "imsd is not registered");
+             return;
+         }
+@@ -3621,7 +3744,7 @@ private:
+         for (const auto& a : actions) {
+             switch (a.type) {
+                 case T::SendClient:
+-                    if (!sip_.Send(a.text)) {
++                    if (!SendFlow(a.text)) {
+                         if (smsOut_ && imsd::sip::Header(a.text, "Call-ID") == smsOut_->CallId()) inFlightFailed = true;
+                         else Log("sms: delivery report not sent: the flow to the P-CSCF is down");
+                     }
+@@ -3854,7 +3977,7 @@ private:
+                     // the outgoing INVITE is the one request a field log could
+                     // never show (DUMP_SIP dumped inbound messages only)
+                     if (a.text.starts_with("INVITE ")) DumpRaw("imsd-invite-out.raw", a.text);
+-                    if (!sip_.Send(a.text)) { sendOk = false; Log("client send failed"); }
++                    if (!SendFlow(a.text)) { sendOk = false; Log("client send failed"); }
+                     break;
+                 case T::SendResponse:
+                     if (callReply_) callReply_(a.text);

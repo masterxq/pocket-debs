@@ -1,0 +1,298 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 13:25:24 +0100
+Subject: [PATCH] epdg: a service for each SIM slot, access=wlan for a
+ registration over the tunnel
+
+The owner of the modem gives a session over the tunnel like one over LTE and
+says access=wlan: P-Access-Network-Info names the WLAN, and the owner of the
+media path hears that there is no bearer in the modem.
+---
+ implementations/epdg.cpp                      | 13 +++--
+ interfaces/Imsd-Link.cppm                     | 15 +++++-
+ interfaces/Imsd-Media.cppm                    |  7 ++-
+ interfaces/ImsdHost.cppm                      | 10 +++-
+ .../tuxling/imsd-epdg.networkmanager.conf     |  4 ++
+ packaging/tuxling/imsd-epdg@.service          | 49 +++++++++++++++++++
+ packaging/tuxling/imsd.tmpfiles               |  2 +
+ tests/Link/main.cpp                           |  8 +++
+ 8 files changed, 96 insertions(+), 12 deletions(-)
+ create mode 100644 packaging/tuxling/imsd-epdg.networkmanager.conf
+ create mode 100644 packaging/tuxling/imsd-epdg@.service
+
+diff --git a/implementations/epdg.cpp b/implementations/epdg.cpp
+index 7542c04..1b3d061 100644
+--- a/implementations/epdg.cpp
++++ b/implementations/epdg.cpp
+@@ -9,18 +9,18 @@ device, and the two channels:
+   imsd (Imsd:Link has the form, the magic word is imsd-tunnel):
+     owner -> tunnel   hello
+                       connect     imsi mcc mnc [imei] apn want=yes|no
+-                                  [address4 address6]: begins a generation, or
++                                  [address address6]: begins a generation, or
+                                   changes the wish of the running one
+                       aka-result  as to imsd
+                       disconnect  reason
+     tunnel -> owner   hello
+                       aka         as from imsd
+                       tunnel      state=connecting|up|suspended|down
+-                                  up: dev [address4] [address6] pcscf mtu epdg
++                                  up: dev [address] [address6] pcscf mtu epdg
+                                   down: reason retry (seconds; 0: not before
+                                   something changes)
+ - /run/imsd-tunnel/sim<slot>, offered here: who connects hears the same tunnel
+-  messages, the last one at once, and may send `request want=yes|no [address4
++  messages, the last one at once, and may send `request want=yes|no [address
+   address6]`. For a part of a phone whose modem orders its tunnel by itself.
+   The tunnel is wanted while either side wants it.
+ 
+@@ -461,7 +461,7 @@ private:
+     void SayUp() {
+         const auto& t = session_->tunnel;
+         auto m = Message("tunnel").Add("state", "up").Add("dev", device_.Name());
+-        if (!t.address4.empty()) m.Add("address4", t.address4);
++        if (!t.address4.empty()) m.Add("address", t.address4);
+         if (!t.address6.empty()) m.Add("address6", t.address6);
+         std::string list;
+         for (const std::string& p : t.pcscf) list += (list.empty() ? "" : ",") + p;
+@@ -505,6 +505,7 @@ private:
+         Down(reason, wait);
+     }
+     void Down(std::string_view reason, std::int64_t retry) {
++        up_ = false;
+         device_.Drop();
+         Say(Message("tunnel").Add("state", "down").Add("reason", reason).Add("retry", std::to_string(retry)));
+     }
+@@ -513,7 +514,6 @@ private:
+         candidates_.clear();
+         retry_ = holdUntil_ = cardBy_ = 0;
+         if (session_) { session_->Close(Now()); for (const auto& d : session_->send) Put(d.data, d.encapsulated); session_.reset(); }
+-        up_ = false;
+         socket_ = File();
+         SetAlarm();
+         Down(reason, 0);
+@@ -548,7 +548,6 @@ private:
+             if (session_->Move({local_, peer_.text, localPort_}, now)) { if (held) SayUp(); Settle(now); return; }
+             // a new tunnel that asks for the same addresses
+             session_.reset();
+-            up_ = false;
+             Down("tunnel-lost", 1);
+             retry_ = now + 1;
+             return;
+@@ -666,7 +665,7 @@ private:
+     }
+     // Addresses the IMS bearer had on the other access, for the network to keep.
+     void Keep(const link::Message& m) {
+-        const std::string a4 = m.Get("address4"), a6 = m.Get("address6");
++        const std::string a4 = m.Get("address"), a6 = m.Get("address6");
+         in6_addr b;
+         if (!a4.empty() && inet_pton(AF_INET, a4.c_str(), &b) == 1) keep4_ = a4;
+         if (!a6.empty() && inet_pton(AF_INET6, a6.c_str(), &b) == 1) keep6_ = a6;
+diff --git a/interfaces/Imsd-Link.cppm b/interfaces/Imsd-Link.cppm
+index ddfaefe..ee4dc31 100644
+--- a/interfaces/Imsd-Link.cppm
++++ b/interfaces/Imsd-Link.cppm
+@@ -30,7 +30,7 @@ number (milliseconds of CLOCK_BOOTTIME at its begin). Before the first it is 0.
+                   session     imsi mcc mnc [imei] app [impi domain impu] dev
+                               address pcscf [emergency] + the keys of net
+                   net         id service [access plmn tac cell]
+-                              [ebi voice-ebi]
++                              [ebi voice-ebi] | id service access=wlan [node]
+                   aka-result  id result [res ck ik | auts]
+                   stop        reason network limit
+ 
+@@ -40,6 +40,11 @@ stays what it was where a later `net` has none; `voice-ebi` that of the
+ dedicated bearer the network has set up for voice, absent while there is none.
+ Only a media path in the modem needs them.
+ 
++access=wlan: the bearer is the tunnel to the operator's ePDG (implementations/
++epdg.cpp) and `dev` its device; `node` is the access point's address, 12
++hexadecimal digits. It holds for the generation, so a change of the access is
++a new one, and there is never a registration over both.
++
+ Calls are an extension, so that both sides can be replaced one after the
+ other. A side that has it says calls=1 in its hello; its messages go out only
+ after both hellos named it, and a side that does not know the key passes over
+@@ -214,6 +219,7 @@ export namespace imsd::link {
+         bool service = false;
+         std::string pani;
+         int ebi = 0, voiceEbi = 0;   // 0: not said, there is none
++        bool wlan = false;           // over the tunnel to the ePDG
+     };
+ 
+     std::optional<Net> ParseNet(const Message& m) {
+@@ -233,6 +239,13 @@ export namespace imsd::link {
+             if (!n || (*n && (*n < 5 || *n > 15))) return std::nullopt;
+             *to = *n;
+         }
++        if (m.Get("access") == "wlan") {
++            const std::string node = m.Get("node");
++            if (!node.empty() && !detail::Hex(node, 12, 12)) return std::nullopt;
++            n.wlan = true;
++            n.pani = node.empty() ? "IEEE-802.11" : std::format("IEEE-802.11;i-wlan-node-id={}", node);
++            return n;
++        }
+         if (!m.Find("cell")) return n;
+         std::string access = m.Get("access"), plmn = m.Get("plmn"), tac = m.Get("tac"), cell = m.Get("cell");
+         auto hex = [](std::string_view s) { return s.find_first_not_of("0123456789abcdefABCDEF") == std::string_view::npos; };
+diff --git a/interfaces/Imsd-Media.cppm b/interfaces/Imsd-Media.cppm
+index d5dc76c..b80d649 100644
+--- a/interfaces/Imsd-Media.cppm
++++ b/interfaces/Imsd-Media.cppm
+@@ -13,7 +13,7 @@ that it is ready, there are no calls over IMS: incoming ones are refused with
+ 
+   imsd -> owner   hello
+                   session     dev address pcscf imsi mnc-length [ebi]
+-                              [emergency]
++                              [emergency] [access=wlan]
+                   registered  state=yes|no [pcscf]
+                   bearer      ebi voice-ebi
+                   prepare     call direction=in|out [number]
+@@ -46,7 +46,9 @@ with the length of its MNC, the P-CSCF (that of `registered` is the one in
+ use), the EPS bearer identities of the bearer for IMS and of the one for voice
+ (5 to 15; `bearer` comes whenever one of them changes, 0: there is none), and
+ the emergency numbers of card and network, comma separated, which it must never
+-make over IMS. Nothing of this is to be logged.
++make over IMS. With access=wlan the bearer is a tunnel of the phone itself, of which
++the modem knows nothing: RTP goes through sockets bound to `address`, and there
++are no bearer identities. Nothing of this is to be logged.
+ 
+ `prepare` comes before anything of a call goes out over SIP. The answer is
+ `bound`: the modem has a context for the call, or none is needed; or `refused`.
+@@ -118,6 +120,7 @@ export namespace imsd::media {
+     Message SessionMessage(const imsd::link::Session& s, std::int64_t generation, const imsd::link::Net& net, std::span<const std::string> emergency) {
+         Message m{"session", s.slot, generation, {}};
+         m.Add("dev", s.dev).Add("address", s.address).Add("pcscf", s.pcscf.empty() ? "" : s.pcscf.front()).Add("imsi", s.derived.imsi).Add("mnc-length", std::to_string(s.mncLength));
++        if (net.wlan) m.Add("access", "wlan");
+         if (net.ebi) m.Add("ebi", std::to_string(net.ebi));
+         std::string all;
+         for (const std::string& n : emergency) all += std::format("{}{}", all.empty() ? "" : ",", n);
+diff --git a/interfaces/ImsdHost.cppm b/interfaces/ImsdHost.cppm
+index 644f45d..6a00ac0 100644
+--- a/interfaces/ImsdHost.cppm
++++ b/interfaces/ImsdHost.cppm
+@@ -321,7 +321,7 @@ private:
+         // a stop can overtake the start of the generation it ends
+         if (next_ && m.generation == next_->generation) {
+             if (m.type == "stop") { next_.reset(); Stopped(m.generation); }
+-            else if (m.type == "net") { if (auto net = imsd::link::ParseNet(m)) { if (!net->ebi) net->ebi = next_->net.ebi; next_->net = *net; } }
++            else if (m.type == "net") { if (auto net = imsd::link::ParseNet(m)) { Inherit(*net, next_->net); next_->net = *net; } }
+             return true;
+         }
+         if (!generation_ || m.generation != generation_) return true;   // another generation's: dropped
+@@ -335,7 +335,7 @@ private:
+         } else if (m.type == "net") {
+             auto net = imsd::link::ParseNet(m);
+             if (!net) { Fail("a net message with a wrong value"); return false; }
+-            if (!net->ebi) net->ebi = net_.ebi;
++            Inherit(*net, net_);
+             net_ = *net;
+             if (net->id) netId_ = net->id;
+         } else if (m.type == "aka-result") {
+@@ -350,6 +350,12 @@ private:
+         return true;
+     }
+ 
++    // What stands for the whole generation and need not be said again.
++    static void Inherit(imsd::link::Net& to, const imsd::link::Net& from) {
++        if (!to.ebi) to.ebi = from.ebi;
++        if (from.wlan && !to.wlan) { to.wlan = true; to.pani = from.pani; }
++    }
++
+     const int slot_;
+     const std::string directory_, path_;
+     const uid_t owner_;
+diff --git a/packaging/tuxling/imsd-epdg.networkmanager.conf b/packaging/tuxling/imsd-epdg.networkmanager.conf
+new file mode 100644
+index 0000000..e5dd56d
+--- /dev/null
++++ b/packaging/tuxling/imsd-epdg.networkmanager.conf
+@@ -0,0 +1,4 @@
++# The device of the tunnel to the operator's ePDG has its addresses and routes from imsd-epdg.
++[device-ims-wlan]
++match-device=interface-name:ims-wlan*
++managed=0
+diff --git a/packaging/tuxling/imsd-epdg@.service b/packaging/tuxling/imsd-epdg@.service
+new file mode 100644
+index 0000000..0ce248c
+--- /dev/null
++++ b/packaging/tuxling/imsd-epdg@.service
+@@ -0,0 +1,49 @@
++# SPDX-License-Identifier: GPL-3.0-only
++# The tunnel to the operator's ePDG for the SIM in a slot (implementations/epdg.cpp). Like imsd it waits for the channel of the
++# modem's owner; without an order it has no socket, no device and no timer.
++[Unit]
++Description=ePDG tunnel over WLAN of the SIM in slot %i
++Documentation=https://forgejo.catcrafts.net/Catcrafts/imsd
++
++[Service]
++Type=simple
++ExecStart=/usr/libexec/imsd-epdg --slot %i
++Restart=on-failure
++RestartSec=5
++TimeoutStopSec=5
++
++User=imsd
++Group=imsd
++AmbientCapabilities=CAP_NET_ADMIN CAP_WAKE_ALARM
++CapabilityBoundingSet=CAP_NET_ADMIN CAP_WAKE_ALARM
++NoNewPrivileges=yes
++UMask=0077
++# no key and no identity in a core file
++LimitCORE=0
++# shared by the slots, so it is made by systemd-tmpfiles: its socket for listeners, and until when a refusal counts
++ReadWritePaths=/run/imsd-tunnel
++
++ProtectSystem=strict
++ProtectHome=yes
++PrivateTmp=yes
++DevicePolicy=closed
++DeviceAllow=/dev/net/tun rw
++ProtectProc=invisible
++ProtectKernelTunables=yes
++ProtectKernelModules=yes
++ProtectKernelLogs=yes
++ProtectControlGroups=yes
++ProtectHostname=yes
++# not ProtectClock: it takes CAP_WAKE_ALARM away
++RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
++RestrictNamespaces=yes
++RestrictRealtime=yes
++RestrictSUIDSGID=yes
++LockPersonality=yes
++MemoryDenyWriteExecute=yes
++SystemCallArchitectures=native
++SystemCallFilter=@system-service
++SystemCallErrorNumber=EPERM
++
++[Install]
++WantedBy=multi-user.target
+diff --git a/packaging/tuxling/imsd.tmpfiles b/packaging/tuxling/imsd.tmpfiles
+index f34deb5..c2ea52d 100644
+--- a/packaging/tuxling/imsd.tmpfiles
++++ b/packaging/tuxling/imsd.tmpfiles
+@@ -1,3 +1,5 @@
+ # SPDX-License-Identifier: GPL-3.0-only
+ # Where the modem's owner offers the channel: only root puts a socket there, only imsd finds it.
+ d /run/imsd-modem 2750 root imsd -
++# The tunnel over WLAN: where it tells a listener of the group imsd its state.
++d /run/imsd-tunnel 0750 imsd imsd -
+diff --git a/tests/Link/main.cpp b/tests/Link/main.cpp
+index 78bb2df..439c44b 100644
+--- a/tests/Link/main.cpp
++++ b/tests/Link/main.cpp
+@@ -36,6 +36,14 @@ std::optional<Session> With(std::string_view key, std::string_view line) {
+ }
+ 
+ int main() {
++    // over the tunnel to the ePDG
++    {
++        auto net = [](std::string_view more) { return ParseNet(*Read(std::format("imsd-modem 1 net 1 5\nid=0\nservice=yes\naccess=wlan\n{}", more))); };
++        Check(net("") && net("")->wlan && net("")->pani == "IEEE-802.11", "WLAN without the access point");
++        Check(net("node=02005e10aabb\n") && net("node=02005e10aabb\n")->pani == "IEEE-802.11;i-wlan-node-id=02005e10aabb", "WLAN with the access point");
++        Check(!net("node=02005e10aa\n") && !net("node=02:00:5e:10:aa\n"), "an access point that is none");
++        Check(!With("cell", "")->net.wlan, "LTE is not WLAN");
++    }
+     // framing
+     Check(Read("imsd-modem 1 hello 2 0\n").has_value(), "hello");
+     Check(ErrorOf("imsd-modem 2 hello 2 0\n") == ParseError::OtherVersion, "another version");
