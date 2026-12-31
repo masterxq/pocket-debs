@@ -29,18 +29,26 @@
  *
  *   from the service  calls       ready=yes|no
  *                     call        call state [leg] [number] [reason retry]
+ *                     done        id ok=yes|no
  *   to the service    dial        call number
  *                     accept      call
  *                     hangup      call [reason=busy|other-way]
+ *                     switch      id [from] [to] end=yes|no
+ *                     dtmf        id call digits
  *
  *   state  leg       ATD is to be given to the modem now
  *          dialing   the INVITE goes out next
  *          ringing
  *          incoming  leg=yes: the modem reports this call, too
- *          active    for an incoming call before its 200 OK goes out
+ *          active    for an incoming call before its 200 OK goes out; also
+ *                    when it is off hold again
+ *          held
  *          moved     goes on circuit switched
  *          ended     retry=cs: the network has no such call, it can be made
  *                    circuit switched
+ *
+ * switch holds the call "from", or ends it, and only then answers or resumes
+ * the call "to". The words about both come before its "done".
  *
  * What cannot be taken back is announced before it is done. So these words
  * count until the last one, also after the end of the generation, and are
@@ -427,7 +435,7 @@ static const gchar *
 take_call (MMImsChannelMtkEccci *self,
            const Message        *m)
 {
-    static const gchar *states[] = { "leg", "dialing", "ringing", "incoming", "active", "moved", "ended", NULL };
+    static const gchar *states[] = { "leg", "dialing", "ringing", "incoming", "active", "held", "moved", "ended", NULL };
     const gchar              *leg = field (m, "leg");
     const gchar              *retry = field (m, "retry");
     MMImsChannelMtkEccciCall  call = {
@@ -517,6 +525,13 @@ take_message (MMImsChannelMtkEccci *self,
             self->events->calls (g_str_equal (ready, "yes"), self->user_data);
     } else if (self->has_calls && g_str_equal (m->type, "call")) {
         return take_call (self, m);
+    } else if (self->has_calls && g_str_equal (m->type, "done")) {
+        const gchar *ok = field (m, "ok");
+
+        if (!parse_number (field (m, "id"), &id) || !id || !ok || (!g_str_equal (ok, "yes") && !g_str_equal (ok, "no")))
+            return "a wrong value in done";
+        if (current)
+            self->events->done ((guint64) id, g_str_equal (ok, "yes"), self->user_data);
     } else
         return "a message of an unknown type";
     return NULL;
@@ -848,6 +863,42 @@ mm_ims_channel_mtk_eccci_hangup (MMImsChannelMtkEccci *self,
                                  const gchar          *reason)
 {
     send_call (self, "hangup", name, "reason", reason);
+}
+
+void
+mm_ims_channel_mtk_eccci_switch (MMImsChannelMtkEccci *self,
+                                 guint64               id,
+                                 const gchar          *from,
+                                 const gchar          *to,
+                                 gboolean              end)
+{
+    GString *text;
+
+    if (!mm_ims_channel_mtk_eccci_is_connected (self) || !self->has_calls || !self->generation)
+        return;
+    text = message_new (self, "switch", self->generation);
+    g_string_append_printf (text, "id=%" G_GUINT64_FORMAT "\n", id);
+    if (from)
+        g_string_append_printf (text, "from=%s\n", from);
+    if (to)
+        g_string_append_printf (text, "to=%s\n", to);
+    g_string_append_printf (text, "end=%s\n", end ? "yes" : "no");
+    send_text (self, self->fd, text);
+}
+
+void
+mm_ims_channel_mtk_eccci_dtmf (MMImsChannelMtkEccci *self,
+                               guint64               id,
+                               const gchar          *name,
+                               const gchar          *digits)
+{
+    GString *text;
+
+    if (!mm_ims_channel_mtk_eccci_is_connected (self) || !self->has_calls || !self->generation)
+        return;
+    text = message_new (self, "dtmf", self->generation);
+    g_string_append_printf (text, "id=%" G_GUINT64_FORMAT "\ncall=%s\ndigits=%s\n", id, name, digits);
+    send_text (self, self->fd, text);
 }
 
 void

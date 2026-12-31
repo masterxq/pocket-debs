@@ -1012,6 +1012,17 @@ channel_call (const MMImsChannelMtkEccciCall *call,
         mm_ims_calls_mtk_eccci_word (ims->calls, call);
 }
 
+static void
+channel_done (guint64  id,
+              gboolean ok,
+              gpointer user_data)
+{
+    Ims *ims = user_data;
+
+    if (ims->calls)
+        mm_ims_calls_mtk_eccci_done (ims->calls, id, ok);
+}
+
 static gboolean
 calls_can_dial (gpointer user_data)
 {
@@ -1126,6 +1137,7 @@ static const MMImsChannelMtkEccciEvents channel_events = {
     .stopped         = channel_stopped,
     .calls           = channel_calls,
     .call            = channel_call,
+    .done            = channel_done,
 };
 
 /*****************************************************************************/

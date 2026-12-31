@@ -61,6 +61,10 @@ typedef struct {
     /* the last ones can come right before disconnected() */
     void (* call)            (const MMImsChannelMtkEccciCall *call,
                               gpointer                        user_data);
+    /* of a switch or dtmf */
+    void (* done)            (guint64            id,
+                              gboolean           ok,
+                              gpointer           user_data);
 } MMImsChannelMtkEccciEvents;
 
 /* Whether the service is installed: its account and the directory for the sockets */
@@ -110,6 +114,17 @@ void mm_ims_channel_mtk_eccci_accept           (MMImsChannelMtkEccci            
 void mm_ims_channel_mtk_eccci_hangup           (MMImsChannelMtkEccci              *self,
                                                 const gchar                       *name,
                                                 const gchar                       *reason);
+/* Holds one call, or ends it, and then answers or resumes another. Either name can be NULL. done() follows. */
+void mm_ims_channel_mtk_eccci_switch           (MMImsChannelMtkEccci              *self,
+                                                guint64                            id,
+                                                const gchar                       *from,
+                                                const gchar                       *to,
+                                                gboolean                           end);
+/* digits: 0-9 * # A-D. done() follows. */
+void mm_ims_channel_mtk_eccci_dtmf             (MMImsChannelMtkEccci              *self,
+                                                guint64                            id,
+                                                const gchar                       *name,
+                                                const gchar                       *digits);
 /* Closes the connection: the service does nothing any more for what it has not announced, and ends its calls */
 void mm_ims_channel_mtk_eccci_drop             (MMImsChannelMtkEccci              *self);
 

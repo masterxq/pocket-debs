@@ -129,6 +129,7 @@ def calls_out(b):
     b.steady(1)
     sequence(b, "dialing", "ringing-out", "active", "terminated")
     told_modem(b)
+    b.is_true(b.modem.commands.count("AT+CEN?") == 1, "asked for the emergency numbers: %s" % b.modem.commands)
     b.is_true("terminated -> " not in " ".join(b.events) and b.events[-1].endswith("(terminated)"), "reason: %s" % b.events[-1])
 
 
@@ -485,10 +486,8 @@ def calls_no_service(b):
 def calls_emergency(b):
     """Never over IMS, also with a call there and without a word of the service; the modem gets it at once."""
     s = line(b)
-    b.modem.urc("+CEN1: 1,262")
-    b.modem.urc('+CEN2: 1,"15500"', "+CEN2: 2,15600")
-    pause(0.2)
-    for i, n in enumerate(("112", "115500", "123", "15500", "15600", "+112", "1-1-2", "#31#112"), 1):
+    b.modem.emergency = [(1, "15500"), (2, "15600"), (4, "15700")]
+    for i, n in enumerate(("112", "115500", "123", "15500", "15700", "15600", "+112", "1-1-2", "#31#112"), 1):
         b.modem.commands.clear()
         b.done(b.dial(n))
         b.is_true(len(dialled(b)) == 1, "%s: dialled %s" % (n, dialled(b)))
@@ -499,14 +498,77 @@ def calls_emergency(b):
     n = s.dialled()
     s.word(n, "dialing")
     s.word(n, "active")
-    b.expect(call9="active")
+    b.expect(call10="active")
     b.modem.commands.clear()
     start = time.monotonic()
     b.done(b.dial("112"))
     b.is_true(dialled(b) == ["112"] and time.monotonic() - start < 1, "dialled %s after %.1f s" % (dialled(b), time.monotonic() - start))
     s.told("hangup", n)
-    b.steady(call10="dialing")      # and closes the channel, since the service says nothing
+    b.steady(call11="dialing")      # and closes the channel, since the service says nothing
     b.is_true(not s.open, "the service was not told")
+
+
+@scenario
+def calls_emergency_numbers_unknown(b):
+    """The network's numbers count when they are needed: a list that changed, one written with single line ends, and
+    without an answer the call is the modem's."""
+    s = line(b)
+    b.modem.urc("+CEN1:1,262,02")
+    b.modem.urc("+CEN2:1,15500")
+    b.modem.emergency = [(1, "15600")]
+    for i, number in enumerate((A, "15500"), 1):
+        b.dial(number)
+        n = s.dialled(i)
+        r = b.call("call%d" % i, "Hangup")
+        s.told("hangup", n)
+        s.ended(n, "local-hangup")
+        b.done(r)
+    b.done(b.dial("15600"))
+    b.is_true(dialled(b) == ["15600"], "dialled %s" % dialled(b))
+    b.modem.end(b.modem.calls[0], 16)
+    b.expect()
+    b.modem.commands.clear()
+    b.modem.fail["+CEN?"] = "+CEN1:1,262,02\r\n+CEN2:1,15700\r\n+CEN2:1,15800\r\n\r\nOK"
+    b.done(b.dial("15700"))
+    b.modem.end(b.modem.calls[0], 16)
+    b.expect()
+    b.done(b.dial("15800"))
+    b.modem.end(b.modem.calls[0], 16)
+    b.expect()
+    b.is_true(dialled(b) == ["15700", "15800"], "dialled %s" % dialled(b))
+    b.modem.commands.clear()
+    b.modem.fail["+CEN?"] = "ERROR"
+    b.done(b.dial(A))
+    b.modem.end(b.modem.calls[0], 16)
+    b.expect()
+    del b.modem.fail["+CEN?"]
+    b.modem.hold.add("+CEN?")
+    start = time.monotonic()
+    b.done(b.dial(A), 5)
+    b.is_true(2.5 < time.monotonic() - start < 4.5, "after %.1f s" % (time.monotonic() - start))
+    b.is_true(dialled(b) == [A, A] and len(s.all("dial")) == 2, "dialled %s" % dialled(b))
+
+
+@scenario
+def calls_ends_before_it_is_dialled(b):
+    """Hung up, or the service gone, while the modem is asked."""
+    s = line(b)
+    b.modem.hold.add("+CEN?")
+    r = b.dial(A)
+    b.wait(lambda: "AT+CEN?" in b.modem.commands, "the question")
+    b.done(b.call("call1", "Hangup"))
+    b.modem.release()
+    b.steady(1)
+    b.is_true(not s.all("dial") and not dialled(b) and s.open, "dialled")
+    b.modem.hold.add("+CEN?")
+    r = b.dial(A)
+    pause(0.2)
+    s.close()
+    pause(0.2)
+    b.modem.release()
+    b.done(r)
+    b.steady(call2="dialing")
+    b.is_true(dialled(b) == [A], "dialled %s" % dialled(b))
 
 
 calls_emergency.setup = {"emergency": "115500" "21F3FF"}
@@ -575,8 +637,8 @@ def calls_malformed(b):
 
 
 @scenario
-def calls_one_at_a_time(b):
-    """No second call beside one over IMS, whichever way and SIM."""
+def calls_one_way_at_a_time(b):
+    """No call at the modem beside one over IMS and the other way round, on both SIM cards."""
     s = line(b)
     n = s.ring()
     b.expect(call1="ringing-in")
@@ -584,11 +646,13 @@ def calls_one_at_a_time(b):
     s.told("accept", n)
     s.word(n, "active")
     b.done(r)
-    s.told("hangup", s.ring(B), reason="busy")
     b.is_true(not announce(b, B), "a call at the modem was let in")
+    for number in ("22", "*31#030123401"):      # not for IMS, and the modem would dial them beside the call
+        error(b, b.dial(number), "second call")
+    s.ready(False)
     error(b, b.dial(B), "second call")
     b.steady(call1="active")
-    error(b, b.voice("HoldAndAccept"), "IMS")
+    s.ready()
     b.done(b.voice("HangupAll"))
     s.told("hangup", n)
     s.ended(n, "local-hangup")
@@ -596,14 +660,14 @@ def calls_one_at_a_time(b):
     told_modem(b, "AT+EAIC=1,1,1")
     # a call at the modem
     c = announce(b, A)
-    b.expect(call3="ringing-in")
+    b.expect(call5="ringing-in")
     s.told("hangup", s.ring(B), reason="busy")
     b.modem.end(c, 16)
     b.expect()
     b.use(2)
     c = announce_other(b)
     s.told("hangup", s.ring(B), reason="busy")
-    b.steady(1, call4="ringing-in")
+    b.steady(1, call6="ringing-in")
 
 
 def announce_other(b):
@@ -614,8 +678,438 @@ def announce_other(b):
     pause(0.1)
     m.ring(c)
     m.urc(m.ecpi(c, 0))
-    b.expect(call4="ringing-in")
+    b.expect(call6="ringing-in")
     return c
+
+
+# ---- the other SIM card
+
+@scenario
+def calls_other_sim(b):
+    """In a call over IMS: nothing comes in or goes out at the modem by the other SIM card, but an emergency call."""
+    s, n = talking(b)
+    b.use(2)
+    b.modem.primary = "1"
+    b.modem.commands.clear()
+    b.is_true(not announce(b, B), "a call on the other SIM card was let in")
+    error(b, b.dial(B), "other SIM")
+    b.steady(call1="active")
+    told_modem(b, "AT+EAIC=1,1,1")
+    b.modem.commands.clear()
+    r = b.dial("112")
+    b.done(r)
+    b.is_true(dialled(b) == ["112"], "dialled %s" % dialled(b))
+    s.told("hangup", n)
+    s.ended(n, "local-hangup")
+    b.steady(1, call3="dialing")
+
+
+@scenario
+def calls_other_sim_after(b):
+    """... and before and after it everything does, also while a caller is expected to come another way."""
+    s = line(b)
+    n = s.ring()
+    b.expect(call1="ringing-in")
+    s.ended(n, "media-failed", "cs")
+    b.use(2)
+    b.modem.primary = "1"
+    c = announce(b, B)
+    b.is_true(c, "refused")
+    b.expect(call1="ringing-in", call2="ringing-in")
+    b.modem.end(c, 16)
+    b.expect(call1="ringing-in")
+    b.expect(14)
+    b.done(b.dial(B))
+    b.is_true(dialled(b) == [B], "dialled %s" % dialled(b))
+    # a call goes out there: here ATD, as without IMS
+    b.use(1)
+    b.modem.commands.clear()
+    b.done(b.dial(A))
+    b.is_true(dialled(b) == [A] and not s.all("dial"), "dialled %s" % dialled(b))
+
+
+# ---- two calls: what tests/calls has for the modem
+
+def talking(b):
+    s = line(b)
+    n = s.ring()
+    b.expect(call1="ringing-in")
+    r = b.call("call1", "Accept")
+    s.told("accept", n)
+    s.word(n, "active")
+    b.done(r)
+    b.expect(call1="active")
+    return s, n
+
+
+def waiting(b, second=B):
+    s, n1 = talking(b)
+    n2 = s.ring(second)
+    b.expect(call1="active", call2="waiting")
+    return s, n1, n2
+
+
+def switched(b, s, count, **fields):
+    """The last command for two calls."""
+    b.wait(lambda: len(s.all("switch")) >= count, "switch %d" % count, 3)
+    m = s.all("switch")[-1]
+    got = {k: m.get(k) for k in ("from", "to", "end")}
+    want = dict({"from": None, "to": None, "end": "no"}, **{k.rstrip("_"): v for k, v in fields.items()})
+    b.is_true(len(s.all("switch")) == count and got == want, "switch %s, expected %s" % (got, want))
+    return m["id"]
+
+
+def finish(s, i, ok=True):
+    s.send("done", s.now["generation"], id=i, ok="yes" if ok else "no")
+
+
+def swap(b, s, count, one, other, **now):
+    """HoldAndAccept: the sound goes from one to the other."""
+    r = b.voice("HoldAndAccept")
+    i = switched(b, s, count, from_=one, **({"to": other} if other else {}))
+    s.word(one, "held")
+    if other:
+        s.word(other, "active")
+    pause(0.1)
+    b.is_true(not r, "did not wait for the service")
+    finish(s, i)
+    b.done(r)
+    b.steady(**now)
+
+
+@scenario
+def calls_two_hold_and_swap(b):
+    s, n1, n2 = waiting(b)
+    swap(b, s, 1, n1, n2, call1="held", call2="active")
+    b.steady(6.5, call1="held", call2="active")
+    swap(b, s, 2, n2, n1, call1="active", call2="held")
+    swap(b, s, 3, n1, n2, call1="held", call2="active")
+    r = b.call("call2", "Hangup")
+    s.told("hangup", n2)
+    s.ended(n2, "local-hangup")
+    b.done(r)
+    b.steady(call1="held")
+    r = b.voice("HoldAndAccept")
+    i = switched(b, s, 4, to=n1)
+    s.word(n1, "active")
+    finish(s, i)
+    b.done(r)
+    b.steady(call1="active")
+    told_modem(b)
+    b.is_true(sum(" added" in e for e in b.events) == 2, "events %s" % b.events)
+
+
+@scenario
+def calls_hold_alone(b):
+    s, n = talking(b)
+    swap(b, s, 1, n, None, call1="held")
+    r = b.call("call1", "Hangup")
+    s.told("hangup", n)
+    s.ended(n, "local-hangup")
+    b.done(r)
+    b.steady()
+
+
+@scenario
+def calls_two_hangup_and_accept(b):
+    s, n1, n2 = waiting(b)
+    r = b.voice("HangupAndAccept")
+    i = switched(b, s, 1, from_=n1, to=n2, end="yes")
+    s.ended(n1, "local-hangup")
+    pause(0.3)
+    b.expect(call2="waiting")
+    s.word(n2, "active")
+    finish(s, i)
+    b.done(r)
+    b.steady(call2="active")
+    b.is_true(not any("call2" in e and "ringing-in" in e for e in b.events), "it rang in between: %s" % b.events)
+    told_modem(b)
+
+
+@scenario
+def calls_two_hangup_all(b):
+    s, n1, n2 = waiting(b)
+    b.done(b.voice("HangupAll"))
+    for n in (n1, n2):
+        s.told("hangup", n)
+        s.ended(n, "local-hangup")
+    b.steady()
+    b.is_true(s.open, "channel closed")
+    told_modem(b)
+
+
+@scenario
+def calls_two_reject(b):
+    s, n1, n2 = waiting(b)
+    r = b.call("call2", "Hangup")
+    s.told("hangup", n2)
+    s.ended(n2, "local-hangup")
+    b.done(r)
+    b.steady(call1="active")
+
+
+@scenario
+def calls_two_accept_twice(b):
+    s, n1, n2 = waiting(b)
+    r = b.voice("HoldAndAccept")
+    i = switched(b, s, 1, from_=n1, to=n2)
+    for again in (b.voice("HoldAndAccept"), b.voice("HangupAndAccept")):
+        error(b, again, "under way")
+    s.word(n1, "held")
+    s.word(n2, "active")
+    finish(s, i)
+    b.done(r)
+    b.steady(call1="held", call2="active")
+    switched(b, s, 1, from_=n1, to=n2)
+
+
+@scenario
+def calls_two_accept_after_first_ended(b):
+    """The first call is over there, the word about it still under way; and then none is left to hold."""
+    s, n1, n2 = waiting(b)
+    r = b.voice("HoldAndAccept")
+    i = switched(b, s, 1, from_=n1, to=n2)
+    s.ended(n1, "remote-hangup")
+    s.word(n2, "active")
+    finish(s, i)
+    b.done(r)
+    b.steady(call2="active")
+
+
+@scenario
+def calls_two_and_a_third(b):
+    s, n1, n2 = waiting(b)
+    swap(b, s, 1, n1, n2, call1="held", call2="active")
+    n3 = s.ring(A)
+    b.expect(call1="held", call2="active", call3="waiting")
+    error(b, b.voice("HoldAndAccept"), "held call already")
+    error(b, b.call("call3", "Accept"), "not ringing")      # as for the modem's: with the commands for two calls only
+    error(b, b.dial(A), "second call")
+    b.steady(call1="held", call2="active", call3="waiting")
+    r = b.voice("HangupAndAccept")
+    i = switched(b, s, 2, from_=n2, to=n3, end="yes")
+    s.ended(n2, "local-hangup")
+    s.word(n3, "active")
+    finish(s, i)
+    b.done(r)
+    b.steady(call1="held", call3="active")
+    error(b, b.dial(A), "two calls")
+    b.steady(call1="held", call3="active")
+
+
+@scenario
+def calls_two_first_ends(b):
+    s, n1, n2 = waiting(b)
+    s.ended(n1, "remote-hangup")
+    b.steady(call2="ringing-in")
+    r = b.call("call2", "Accept")
+    s.told("accept", n2)
+    s.word(n2, "active")
+    b.done(r)
+    b.steady(call2="active")
+    b.is_true(not s.all("switch"), "switch")
+
+
+@scenario
+def calls_two_active_ends_while_held(b):
+    """One held, one waiting: the waiting one still waits, and is accepted without touching the held one."""
+    s, n1, n2 = waiting(b)
+    swap(b, s, 1, n1, n2, call1="held", call2="active")
+    n3 = s.ring(A)
+    b.expect(call1="held", call2="active", call3="waiting")
+    s.ended(n2, "remote-hangup")
+    b.steady(call1="held", call3="waiting")
+    r = b.voice("HoldAndAccept")
+    s.told("accept", n3)
+    s.word(n3, "active")
+    b.done(r)
+    b.steady(call1="held", call3="active")
+    s.ended(n1, "remote-hangup")
+    b.steady(call3="active")
+
+
+@scenario
+def calls_two_caller_gone_before_accept(b):
+    """The second caller hangs up meanwhile: the first call is active, as the service left it."""
+    s, n1, n2 = waiting(b)
+    r = b.voice("HoldAndAccept")
+    i = switched(b, s, 1, from_=n1, to=n2)
+    s.word(n1, "held")
+    s.ended(n2, "remote-hangup")
+    s.word(n1, "active")
+    finish(s, i, False)
+    error(b, r, "ended")
+    b.steady(call1="active")
+
+
+@scenario
+def calls_two_hold_refused(b):
+    s, n1, n2 = waiting(b)
+    r = b.voice("HoldAndAccept")
+    finish(s, switched(b, s, 1, from_=n1, to=n2), False)
+    error(b, r, "could not be held")
+    b.steady(call1="active", call2="waiting")
+    r = b.dial(A)
+    error(b, r, "second call")
+    b.steady(call1="active", call2="waiting")
+
+
+@scenario
+def calls_two_retry(b):
+    """No other way beside a call: the network would ring at a modem that does not know of the first one."""
+    s, n1, n2 = waiting(b)
+    s.ended(n2, "media-failed", "cs")
+    b.steady(call1="active")
+    b.is_true(not announce(b, B), "let in")
+
+
+@scenario
+def calls_two_service_gone(b):
+    """... or silent."""
+    s, n1, n2 = waiting(b)
+    r = b.voice("HoldAndAccept")
+    switched(b, s, 1, from_=n1, to=n2)
+    s.close()
+    error(b, r, "gone|ended")
+    b.expect(call2="ringing-in")        # it comes the other way now, if the caller waits
+    b.is_true(announce(b, B), "refused")
+    b.steady(call2="ringing-in")
+
+
+@scenario
+def calls_two_silent_service(b):
+    s, n1 = talking(b)
+    r = b.voice("HoldAndAccept")
+    switched(b, s, 1, from_=n1)
+    start = time.monotonic()
+    b.wait(lambda: r, "answer", 24)
+    b.is_true(r[0] != "ok" and time.monotonic() - start > 18 and not s.open, "answer %s" % r)
+    b.expect()
+
+
+@scenario
+def calls_second_out(b):
+    """The active call is held first, then the second one is dialled."""
+    s, n1 = talking(b)
+    r = b.dial(B)
+    i = switched(b, s, 1, from_=n1)
+    pause(0.3)
+    b.is_true(not s.all("dial"), "dialled before the first one was held")
+    error(b, b.dial(A), "second call")
+    s.word(n1, "held")
+    finish(s, i)
+    n = s.dialled()
+    s.word(n, "dialing")
+    b.done(r)
+    b.expect(call1="held", call2="dialing")
+    s.told("hangup", s.ring(A), reason="busy")      # not while the outgoing one is open
+    error(b, b.voice("HoldAndAccept"), "set up")
+    s.word(n, "ringing")
+    s.word(n, "active")
+    b.steady(call1="held", call2="active")
+    swap(b, s, 2, n, n1, call1="active", call2="held")
+    b.is_true(not dialled(b), "ATD")
+
+
+@scenario
+def calls_second_out_fails(b):
+    """Never by the modem while there is a call over IMS, whatever the reason."""
+    s, n1 = talking(b)
+    # the hold
+    r = b.dial(B)
+    finish(s, switched(b, s, 1, from_=n1), False)
+    error(b, r, "ended")
+    b.steady(call1="active")
+    # the call itself, before and after the first word
+    r = b.dial(B)
+    i = switched(b, s, 2, from_=n1)
+    s.word(n1, "held")
+    finish(s, i)
+    s.ended(s.dialled(), "error", "cs")
+    error(b, r, "ended")
+    b.steady(call1="held")
+    r = b.dial(B)       # nothing to hold any more
+    n = s.dialled(2)
+    s.word(n, "dialing")
+    b.done(r)
+    s.ended(n, "unreachable", "cs")
+    b.steady(call1="held")
+    # the modem has no answer to the question for the emergency numbers
+    b.modem.fail["+CEN?"] = "ERROR"
+    error(b, b.dial(B), "ended")
+    b.steady(call1="held")
+    b.is_true(not dialled(b) and len(s.all("switch")) == 2 and len(s.all("dial")) == 2, "dialled %s, %s" % (dialled(b), s.got))
+
+
+@scenario
+def calls_second_out_first_ends(b):
+    """The first caller hangs up while being held: the second call goes on; and hung up here before it was dialled."""
+    s, n1 = talking(b)
+    r = b.dial(B)
+    i = switched(b, s, 1, from_=n1)
+    s.ended(n1, "remote-hangup")
+    finish(s, i, False)
+    n = s.dialled()
+    s.word(n, "dialing")
+    b.done(r)
+    s.word(n, "active")
+    b.steady(call2="active")
+    b.dial(A)
+    i = switched(b, s, 2, from_=n)
+    b.done(b.call("call3", "Hangup"))
+    s.word(n, "held")
+    finish(s, i)
+    b.steady(call2="held")
+    b.is_true(len(s.all("dial")) == 1 and s.open, "dialled")
+
+
+@scenario
+def calls_second_out_emergency(b):
+    """Every call over IMS ends for it, also when only the network knows the number."""
+    s, n1 = talking(b)
+    b.modem.emergency = [(1, "15600")]
+    r = b.dial("15600")
+    i = switched(b, s, 1, from_=n1)
+    s.word(n1, "held")
+    finish(s, i)
+    b.done(r)
+    b.is_true(dialled(b) == ["15600"] and not s.all("dial"), "dialled %s" % dialled(b))
+    s.told("hangup", n1)
+    s.ended(n1, "local-hangup")
+    b.steady(1, call2="dialing")
+
+
+@scenario
+def calls_tones(b):
+    s, n = talking(b)
+    path = next(p for p, x in b.paths.items() if x == "call1")
+
+    def tones(digits):
+        return b.request(path, MM + ".Call", "SendDtmf", GLib.Variant("(s)", (digits,)))
+
+    r = tones("1")
+    s.told("dtmf", n, digits="1")
+    pause(0.3)
+    b.is_true(not r, "did not wait for the service")
+    finish(s, s.all("dtmf")[-1]["id"])
+    b.done(r)
+    one, two = tones("*#0a"), tones("9")
+    s.told("dtmf", n, digits="*#0A")
+    s.told("dtmf", n, digits="9")
+    finish(s, s.all("dtmf")[-1]["id"], False)
+    error(b, two, "not sent")
+    finish(s, s.all("dtmf")[-2]["id"])
+    b.done(one)
+    for wrong in ("", "1x", "1\nid=7", "1" * 33):
+        error(b, tones(wrong), "(?i)tones|argument")
+    b.is_true(len(s.all("dtmf")) == 3 and s.open, "sent: %s" % s.all("dtmf"))
+    r = tones("5")
+    s.told("dtmf", n, digits="5")
+    s.ended(n, "remote-hangup")
+    s.close()
+    error(b, r, "not sent")
+    b.expect()
+    told_modem(b)
 
 
 @scenario
@@ -708,7 +1202,7 @@ def calls_modem_gone_while_it_rings(b):
 
 @scenario
 def calls_client_forgets(b):
-    """Tones are refused, and the call goes on; a deleted object ends it."""
+    """A deleted object ends the call."""
     s = line(b)
     n = s.ring()
     b.expect(call1="ringing-in")
@@ -717,8 +1211,6 @@ def calls_client_forgets(b):
     s.word(n, "active")
     b.done(r)
     path = next(p for p, x in b.paths.items() if x == "call1")
-    error(b, b.request(path, MM + ".Call", "SendDtmf", GLib.Variant("(s)", ("1",))), "tones")
-    b.steady(1, call1="active")
     b.done(b.request(b.path, MM + ".Modem.Voice", "DeleteCall", GLib.Variant("(o)", (path,))))
     s.told("hangup", n)
     s.ended(n, "local-hangup")
@@ -1038,3 +1530,138 @@ def real_calls_modem_refuses(b):
     b.steady(call1="dialing")
     b.shows("yes", "none", voice="yes")
     w.silent("INVITE")
+
+
+@scenario
+def real_calls_silent_network(b):
+    """No answer to the INVITE: circuit switched after 5 s, one object, and a late answer makes no second call."""
+    w = real_line(b)
+    r = b.dial(A)
+    inv, start = w.until("INVITE"), time.monotonic()
+    b.done(r)
+    b.wait(lambda: dialled(b), "ATD", 8)
+    b.is_true(4 < time.monotonic() - start < 6.5, "after %.1f s" % (time.monotonic() - start))
+    b.steady(1, call1="dialing")
+    b.modem.connect(b.modem.calls[0])
+    b.expect(call1="active")
+    w.answer(inv, 200, sdp=True)
+    w.until("ACK")
+    w.answer(w.until("BYE"), 200)
+    b.steady(call1="active")
+    sequence(b, "dialing", "active")
+    told_modem(b, "ATD%s;" % A)
+
+
+def answered(b, w):
+    """call1, dialled."""
+    b.dial(A)
+    w.answer(w.until("INVITE"), 200, sdp=True)
+    w.until("ACK")
+    b.expect(call1="active")
+
+
+def change(w, direction, code=200):
+    """The network's answer when one side is held or resumed."""
+    inv = w.until("INVITE")
+    w.b.is_true("a=%s\r" % direction in inv and "tag=" in base.bench.header(inv, "To"), "not %s in the call: %s" % (direction, inv))
+    w.answer(inv, code, sdp=code < 300)
+    w.until("ACK")
+
+
+@scenario
+def real_calls_two(b):
+    """Hold and accept, swap, tones, end one, resume the other; never two with the sound."""
+    w = real_line(b)
+    answered(b, w)
+    w.invite()
+    b.is_true("call-waiting" in w.until("SIP/2.0 180"), "the caller is not told that the call waits")
+    b.expect(call1="active", call2="waiting")
+    r = b.voice("HoldAndAccept")
+    change(w, "sendonly")
+    to = base.bench.header(w.until("SIP/2.0 200"), "To")
+    w.request("ACK", to)
+    b.done(r)
+    b.steady(call1="held", call2="active")
+    r = b.voice("HoldAndAccept")
+    change(w, "sendonly")
+    change(w, "sendrecv")
+    b.done(r)
+    b.steady(call1="active", call2="held")
+    path = next(p for p, x in b.paths.items() if x == "call1")
+    b.done(b.request(path, MM + ".Call", "SendDtmf", GLib.Variant("(s)", ("12#",))))
+    b.is_true(b.media.all("dtmf")[-1]["digits"] == "12#", "tones: %s" % b.media.got)
+    r = b.call("call1", "Hangup")
+    w.answer(w.until("BYE"), 200)
+    b.done(r)
+    b.steady(call2="held")
+    r = b.voice("HoldAndAccept")
+    change(w, "sendrecv")
+    b.done(r)
+    b.steady(call2="active")
+    w.request("BYE", to, n=2)
+    w.until("SIP/2.0 200")
+    b.expect()
+    told_modem(b)
+
+
+@scenario
+def real_calls_two_hangup_and_accept(b):
+    w = real_line(b)
+    answered(b, w)
+    w.invite()
+    w.until("SIP/2.0 180")
+    b.expect(call1="active", call2="waiting")
+    r = b.voice("HangupAndAccept")
+    w.answer(w.until("BYE"), 200)
+    w.request("ACK", base.bench.header(w.until("SIP/2.0 200"), "To"))
+    b.done(r)
+    b.steady(call2="active")
+
+
+@scenario
+def real_calls_two_hold_refused(b):
+    w = real_line(b)
+    answered(b, w)
+    w.invite()
+    w.until("SIP/2.0 180")
+    b.expect(call1="active", call2="waiting")
+    r = b.voice("HoldAndAccept")
+    change(w, "sendonly", 488)
+    error(b, r, "held")
+    b.steady(call1="active", call2="waiting")
+    w.request("CANCEL")
+    w.until("SIP/2.0 487")
+    b.steady(call1="active")
+
+
+@scenario
+def real_calls_second_out(b):
+    w = real_line(b)
+    answered(b, w)
+    r = b.dial(B)
+    change(w, "sendonly")
+    inv = w.until("INVITE")
+    b.is_true("tag=" not in base.bench.header(inv, "To") and B[1:] in inv.split("\r")[0], "INVITE: %s" % inv)
+    b.done(r)
+    w.answer(inv, 180)
+    b.steady(call1="held", call2="ringing-out")
+    w.answer(inv, 200, sdp=True)
+    w.until("ACK")
+    b.steady(call1="held", call2="active")
+    r = b.dial(A)
+    error(b, r, "two calls")
+    b.done(b.voice("HangupAll"))
+    for _ in range(2):
+        w.answer(w.until("BYE"), 200)
+    b.expect()
+    # refused by the network: not at the modem while the first one is there (at once: an idle connection is closed)
+    b.dial(A)
+    w.answer(w.until("INVITE"), 200, sdp=True)
+    w.until("ACK")
+    b.expect(call4="active")
+    b.dial(B)
+    change(w, "sendonly")
+    w.answer(w.until("INVITE"), 503)
+    w.until("ACK")
+    b.steady(call4="held")
+    told_modem(b)

@@ -47,6 +47,7 @@ REPLIES = [
     (r"\+CPMS=.*", "+CPMS: 0,20,0,20,0,20"),
     (r"\+CCWA=1,2", "+CCWA: 0, 1\r\n\r\n+CCWA: 0, 2\r\n\r\n+CCWA: 0, 4"),     # with the blanks of the device
     (r"\+CLCC", lambda m: m.clcc()),
+    (r"\+CEN\?", lambda m: "\r\n\r\n".join(["+CEN1:1,262,02"] + ["+CEN2:%d,%s" % x for x in m.emergency]) if m.emergency else "+CEN1:0"),
 ]
 
 
@@ -66,6 +67,7 @@ class Modem:
         self.progress = True    # +ECPI reports
         self.hold = set()       # command prefixes whose reply is held back until release()
         self.held = []
+        self.emergency = []     # numbers of the network: category, number
         self.fail = {}          # command -> error instead of the reply
         self.conns = {}
         self.primary = None     # ModemManager picks the command channel itself: the one that gets AT+CLCC

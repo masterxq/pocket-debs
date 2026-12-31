@@ -32,6 +32,10 @@ void                mm_ims_calls_mtk_eccci_free (MMImsCallsMtkEccci             
 /* A word of the service about a call */
 void mm_ims_calls_mtk_eccci_word (MMImsCallsMtkEccci             *self,
                                   const MMImsChannelMtkEccciCall *word);
+/* The service is through with a switch or with tones */
+void mm_ims_calls_mtk_eccci_done (MMImsCallsMtkEccci *self,
+                                  guint64             id,
+                                  gboolean            ok);
 /* The service, its generation or the bearer is gone */
 void mm_ims_calls_mtk_eccci_lost (MMImsCallsMtkEccci *self);
 
@@ -46,6 +50,17 @@ gboolean mm_ims_calls_mtk_eccci_accept (MMBroadbandModemMtkEccci *modem,
                                         gpointer                  user_data);
 gboolean mm_ims_calls_mtk_eccci_hangup (MMBroadbandModemMtkEccci *modem,
                                         MMBaseCall               *call,
+                                        GAsyncReadyCallback       callback,
+                                        gpointer                  user_data);
+gboolean mm_ims_calls_mtk_eccci_dtmf   (MMBroadbandModemMtkEccci *modem,
+                                        MMBaseCall               *call,
+                                        const gchar              *digits,
+                                        GAsyncReadyCallback       callback,
+                                        gpointer                  user_data);
+/* The commands of the Voice interface: hold the active call, or end it, and go on with the other one. FALSE: there is
+ * no call over IMS. */
+gboolean mm_ims_calls_mtk_eccci_switch (MMBroadbandModemMtkEccci *modem,
+                                        gboolean                  hangup,
                                         GAsyncReadyCallback       callback,
                                         gpointer                  user_data);
 /* Hangs up all of them, and does not wait */

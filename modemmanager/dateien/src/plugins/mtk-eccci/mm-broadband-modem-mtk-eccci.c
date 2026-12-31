@@ -116,9 +116,10 @@
  * for the AT reply, and leave other (e.g. signal quality) indicators alone. */
 #define IGNORED_URC_REGEX "\\r\\n\\+(?:EVOCD|ESPEECH|ECIPH):[^\\r\\n]*\\r\\n" \
                           "|(?:^|(?<=\\r\\n))\\+CIEV:[ \\t]*5[ \\t]*,[ \\t]*[01][ \\t]*\\r\\n"
-/* Emergency numbers of the network: +CEN1: begins a list, +CEN2: <category>,<number> for each. Only reported when the
- * modem was told to (AT+CEN=1), which this plugin does not. */
-#define CEN_REGEX "\\r\\n\\+CEN([12]):([^\\r\\n]*)\\r\\n"
+/* Emergency numbers of the network: +CEN1: begins a list, +CEN2: <category>,<number> for each. The modem
+ * keeps the list and prints it for AT+CEN?; with AT+CEN=1, which this plugin does not send, at every change too. The line
+ * end is left: the next line may need it as its beginning. */
+#define CEN_REGEX "\\r\\n\\+CEN([12]):([^\\r\\n]*)(?=\\r\\n)"
 /* Call progress: +ECPI: <id>,<type>,<rest> (see "Call progress" below) */
 #define ECPI_REGEX "\\r\\n\\+ECPI:\\s*(\\d+)\\s*,\\s*(\\d+)\\s*(?:,([^\\r\\n]*))?\\r\\n"
 /* Incoming call waiting for approval: +EAIC: <id>,<rest> (see "Incoming call approval" below) */
@@ -1478,12 +1479,8 @@ call_send_dtmf (MMBaseCall          *self,
     g_autoptr(MMBaseModem) modem = NULL;
 
     g_object_get (self, MM_BASE_CALL_MODEM, &modem, NULL);
-    if (mm_ims_calls_mtk_eccci_only_ims (MM_BROADBAND_MODEM_MTK_ECCCI (modem), self)) {
-        g_task_report_new_error (self, callback, user_data, call_send_dtmf, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED,
-                                 "no tones in a call over IMS yet");
-        return;
-    }
-    MM_BASE_CALL_CLASS (mm_call_mtk_eccci_parent_class)->send_dtmf (self, dtmf, callback, user_data);
+    if (!mm_ims_calls_mtk_eccci_dtmf (MM_BROADBAND_MODEM_MTK_ECCCI (modem), self, dtmf, callback, user_data))
+        MM_BASE_CALL_CLASS (mm_call_mtk_eccci_parent_class)->send_dtmf (self, dtmf, callback, user_data);
 }
 
 static void
@@ -4695,6 +4692,17 @@ call_command_checked (MMIfaceModemVoice *_self,
 }
 
 static void
+call_command_ims_ready (GObject      *source,
+                        GAsyncResult *res,
+                        GTask        *task)
+{
+    GError *error = NULL;
+
+    g_task_propagate_boolean (G_TASK (res), &error);
+    call_command_done (task, error);
+}
+
+static void
 call_command (MMIfaceModemVoice   *_self,
               gboolean             hangup,
               GAsyncReadyCallback  callback,
@@ -4706,12 +4714,6 @@ call_command (MMIfaceModemVoice   *_self,
     GTask                    *task;
 
     task = g_task_new (self, NULL, callback, user_data);
-    if (mm_ims_calls_mtk_eccci_only_ims (self, NULL)) {
-        /* the modem would do it without the call it does not know */
-        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_UNSUPPORTED, "not with a call over IMS yet");
-        g_object_unref (task);
-        return;
-    }
     if (self->priv->call_command_busy) {
         g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_IN_PROGRESS,
                                  "another command for the calls is under way");
@@ -4719,6 +4721,9 @@ call_command (MMIfaceModemVoice   *_self,
         return;
     }
     self->priv->call_command_busy = TRUE;
+    /* the modem would do it without the call it does not know */
+    if (mm_ims_calls_mtk_eccci_switch (self, hangup, (GAsyncReadyCallback) call_command_ims_ready, task))
+        return;
     call_counts (self, &n);
     ctx = g_new0 (CallCommand, 1);
     ctx->hangup = hangup;
