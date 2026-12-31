@@ -1,0 +1,1078 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 02:51:19 +0100
+Subject: [PATCH] CallMachine: the session timer, in both directions
+
+imsd asked for a session interval and promised to refresh it, and never did: a network could end a call after 30 minutes. Now
+the call keeps to RFC 4028. Where the refresh is ours it goes out after half the interval, as an UPDATE without a description,
+or as a re-INVITE with the one that stands where the far side has no UPDATE; the media path and the owner of the modem hear
+nothing of either. A refusal is asked about again (422 with the interval it names, 491 after RFC 3261's time), and only no
+answer, 408 or 481 end the call. Where the refresh is the far side's and does not come, imsd hangs up as section 10 has it. A
+far side without the extension is neither refreshed nor hung up on.
+
+A re-INVITE of the far side in an answered call gets the codec in use, and the same answer when it repeats itself; one
+without a description gets an offer.
+---
+ implementations/main.cpp      |  34 ++-
+ interfaces/Imsd-Engine.cppm   | 398 +++++++++++++++++++++++++++++-----
+ interfaces/Imsd-Messages.cppm |   3 +-
+ interfaces/Imsd-Sip.cppm      |  43 ++++
+ tests/Engine/main.cpp         | 276 ++++++++++++++++++++++-
+ tests/Sip/main.cpp            |  10 +
+ 6 files changed, 706 insertions(+), 58 deletions(-)
+
+diff --git a/implementations/main.cpp b/implementations/main.cpp
+index e6b822c..7f7b4d4 100644
+--- a/implementations/main.cpp
++++ b/implementations/main.cpp
+@@ -358,7 +358,7 @@ public:
+                 Log(std::format("UDP connect: {}", std::strerror(errno)));
+                 close(fd); lastConnectLocal_ = true; return false;
+             }
+-            fd_ = fd; alive_ = true; peerClosed_ = false; used_ = Boot(); fb_ = {}; sizeWarned_ = false;
++            fd_ = fd; alive_ = true; number_++; peerClosed_ = false; used_ = Boot(); fb_ = {}; sizeWarned_ = false;
+             return true;
+         }
+         int silent = 0;
+@@ -396,7 +396,7 @@ public:
+             }
+             if (connected) {
+                 fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+-                fd_ = fd; alive_ = true; peerClosed_ = false; used_ = Boot(); fb_ = {}; sizeWarned_ = false;
++                fd_ = fd; alive_ = true; number_++; peerClosed_ = false; used_ = Boot(); fb_ = {}; sizeWarned_ = false;
+                 return true;
+             }
+             close(fd);
+@@ -513,6 +513,7 @@ public:
+     int Fd() const { return fd_; }
+     bool Alive() const { return fd_ >= 0 && alive_; }
+     Transport CurrentTransport() const { return transport_; }
++    int Number() const { return number_; }   // counts the connects that stood
+     // What was read and not yet dispatched goes with the flow: nothing
+     // read from it can be answered once it is closed.
+     void Close() { if (fd_ >= 0) { close(fd_); fd_ = -1; } alive_ = false; peerClosed_ = false; fb_ = {}; }
+@@ -591,6 +592,7 @@ private:
+     }
+     int fd_ = -1;
+     bool alive_ = false;
++    int number_ = 0;
+     bool lastConnectLocal_ = false;
+     bool peerClosed_ = false;
+     double used_ = 0;
+@@ -1768,6 +1770,7 @@ private:
+             MaybeResendInvite();
+             if (crlfKeepalive_ > 0 && !call_ && sip_.Alive() && Mono() - lastKa_ > crlfKeepalive_) { sip_.SendKeepalive(); lastKa_ = Mono(); }
+             ReapMedia();
++            ForEachTalk([this] { ServeSession(); });
+             ForEachTalk([this] {
+                 if (t_->changing && t_->changeAt > 0 && Mono() > t_->changeAt) OnChangeTime();
+                 if (t_->binding && Mono() > t_->deadline) {
+@@ -2248,9 +2251,27 @@ private:
+         // the far side may still answer: it is told when it does (OnChanged)
+         t_->changing = false;
+         t_->changeAt = 0;
++        call_->ForgetHold();
+         Log(std::format("call {}: no answer to the {}", call_->Uni(), t_->hold ? "hold" : "resume"));
+     }
+ 
++    // The session timer of an answered call (CallMachine::OnTime), which
++    // needs a flow of its own accord where a call has none any more.
++    void ServeSession() {
++        const auto actions = call_->OnTime(Boot(), sip_.Alive() ? sip_.Number() : 0);
++        if (actions.empty()) return;
++        if (std::ranges::any_of(actions, [](const auto& a) { return a.type == imsd::engine::Action::Type::SendClient; }) && !sip_.Alive()) {
++            NoteFlowEnd();
++            if (parked_) OpenFlow(FlowWait);
++            else if (portPs_ != 0 && recovery_.Reconnectable()) {
++                sip_.Abort();
++                sip_.Connect(local_, PortUc, pcscf_, portPs_, transport_, /*tries=*/1, 0, holdAlarm_, FlowWait);
++            }
++        }
++        Execute(actions);
++        MaybeDropCall();
++    }
++
+     // One wish of the owner of the modem with up to two calls: `from` is
+     // held or ended, then `to` is answered or resumed. Where `to` has gone
+     // meanwhile `from` comes back.
+@@ -2407,6 +2428,10 @@ private:
+             Select(t);
+             Execute(call_->OnInviteResponse(msg));
+             MaybeDropCall();
++        } else if (t && cseq.ends_with("UPDATE")) {
++            Select(t);
++            Execute(call_->OnUpdateResponse(msg));
++            MaybeDropCall();
+         } else if (!OnGivenResponse(msg) && !OnSmsResponse(msg, *st)) {
+             OnSubscribeResponse(msg, *st);
+         }
+@@ -4361,6 +4386,11 @@ private:
+             if (reply_) reply_(imsd::msg::BuildInviteResponse(ctx_, msg, 486, "Busy Here", rng_.Token(10)));
+             return;
+         }
++        if (auto refusal = imsd::engine::RefuseShortSession(ctx_, msg, rng_.Token(10))) {
++            Log("incoming INVITE with a session interval that is too short: 422");
++            if (reply_) reply_(*refusal);
++            return;
++        }
+         if (media_) {
+             NewCall(ctx_, rng_, std::format("n{}", ++CallSeq), imsd::engine::IncomingInvite{msg}, FreePort(), media_->Codecs());
+             t_->reply = reply_;
+diff --git a/interfaces/Imsd-Engine.cppm b/interfaces/Imsd-Engine.cppm
+index 18f83a8..e584e12 100644
+--- a/interfaces/Imsd-Engine.cppm
++++ b/interfaces/Imsd-Engine.cppm
+@@ -21,7 +21,9 @@ the other way), an INVITE refused 422 sent again with the Min-SE the 422
+ names (RFC 4028 7.3, 7.4), the terminating (UAS) side: 100/180 on an inbound INVITE,
+ 200-with-answer on Accept, 486 reject, the remote-CANCEL 200+487 pair — and
+ DTMF, which reaches the media leg only on an active call whose SDP
+-negotiated telephone-event, as the tones a keypad has —
++negotiated telephone-event, as the tones a keypad has — and the session
++timer (RFC 4028): who keeps the call's session up, the refresh that never
++touches the media, the end where the far side is gone (OnTime) —
+ unit-testable against recorded network dialogs with no I/O (tests/Engine).
+ 
+ State/reason strings are the frozen D-Bus vocabulary the dialer maps on
+@@ -46,6 +48,13 @@ words) and the ids (RunToken, SentSmsId, ReceivedSmsId), and the received-messag
+ (FormatStoredSms/ParseStoredSms) and order (StoredSmsBefore). Pure std C++.
+ */
+ 
++// How long a second of a session interval lasts (RFC 4028). Only the build
++// of tests/Bench for short cases sets it; a package has no such switch.
++module;
++#ifndef IMSD_SESSION_SECOND
++#define IMSD_SESSION_SECOND 1.0
++#endif
++
+ export module Imsd:Engine;
+ import std;
+ import :Util;
+@@ -449,6 +458,18 @@ export namespace imsd::engine {
+     // (CallMachine::OnInviteResponse). RFC 4028 sets no number: this is
+     // imsd's bound for a path that names a larger minimum every time.
+     inline constexpr int MinSeAgainMax = 3;
++    // The session timer (RFC 4028), in seconds of a session interval, which
++    // last SessionSecond. No interval is shorter than SessionLeast (4, 5).
++    // Half of one is over when it is refreshed (7.2). The side that does not
++    // refresh hangs up SessionMargin before the end, or a third of the
++    // interval where that is less (10). A refresh without any answer is over
++    // after RefreshLimit (TS 24.229 table 7.8: timer F), or when that margin
++    // begins, but never before RefreshLeast. One refused is asked for again
++    // where that can help, RefreshTries times in all.
++    inline constexpr double SessionSecond = IMSD_SESSION_SECOND;
++    inline constexpr int SessionLeast = 90;
++    inline constexpr double SessionMargin = 32, RefreshLimit = 128, RefreshLeast = 10;
++    inline constexpr int RefreshTries = 3;
+     // How long an unanswered incoming call may ring before we 480 it — a
+     // safety net behind the network's own CANCEL, so generous.
+     inline constexpr double IncomingRingTimeout = 120.0;
+@@ -467,6 +488,15 @@ export namespace imsd::engine {
+         return code == 380 || code == 403 || code == 408 || code == 420 || code == 421 || code == 488 || (code >= 500 && code < 600) || code == 606;
+     }
+ 
++    // The answer to a request that asks for a session interval no session
++    // may have (RFC 4028 5, 9), from a side that can ask again with another.
++    std::optional<std::string> RefuseShortSession(const imsd::msg::Context& c, std::string_view request, std::string_view toTag) {
++        const auto s = imsd::sip::SessionExpires(request);
++        if (!s || s->seconds >= SessionLeast || !imsd::sip::Lists(request, "Supported", "timer")) return std::nullopt;
++        const std::array<std::string, 1> extra = {std::format("Min-SE: {}", SessionLeast)};
++        return imsd::msg::BuildResponse(c, request, 422, "Session Interval Too Small", toTag, extra);
++    }
++
+     class CallMachine {
+     public:
+         // `emergency`: the shell classified the dialled string as an
+@@ -502,6 +532,7 @@ export namespace imsd::engine {
+             for (std::size_t i = rr.size(); i-- > 0;)
+                 d_.recordRoute.emplace_back(rr[i]);
+             answerSdp_ = std::string(imsd::sip::Body(invite_));   // the caller's offer
++            NoteAllow(invite_);
+             nextCseq_ = 0;                   // our first in-dialog request gets CSeq 1
+         }
+ 
+@@ -538,29 +569,107 @@ export namespace imsd::engine {
+         // us, too. The answer comes as Action::Changed. Nothing where the
+         // call is not in a state for it.
+         bool Held() const { return held_; }
+-        bool CanChange() const { return state_ == CallState::Active && started_ && (!change_ || change_->done); }
++        bool CanChange() const { return state_ == CallState::Active && started_ && (!change_ || change_->done || change_->refresh); }
++        // Not asked for any longer: only where it still waits for a refresh.
++        void ForgetHold() { holdDue_.reset(); }
+         std::vector<Action> Hold(bool on) {
+             std::vector<Action> a;
+             if (!CanChange()) return a;
++            if (change_ && !change_->done) {
++                holdDue_ = on;
++                a.push_back(LogAct(std::format("call {}: {} after the refresh that is under way", uni_, on ? "hold" : "resume")));
++                return a;
++            }
++            holdDue_.reset();
+             nextCseq_++;
+-            change_ = Change{nextCseq_, rng_.Token(20), on, false};
+             const bool ours = direction_ == Direction::Outgoing;   // the formats' numbers: our offer's
+             const int rate = imsd::sdp::CodecRate(started_->codec);
+             imsd::sdp::AnswerSpec spec;
+-            spec.local = ctx_.local;
+-            spec.rtpPort = rtpPort_;
+-            spec.sessionId = sessionId_;
+-            spec.version = ++sdpVersion_;
+             spec.payloadType = ours ? imsd::sdp::OfferedPt(started_->codec) : started_->payloadType;
+             spec.octetAlign = ours || started_->octetAlign;
+             spec.codec = started_->codec;
+             spec.dtmfPt = !started_->dtmfPt ? std::nullopt : std::optional<int>(ours ? imsd::sdp::OfferedTelephoneEventPt(rate) : *started_->dtmfPt);
+-            const std::string sdp = imsd::sdp::WithDirection(imsd::sdp::BuildAnswer(spec), on ? (theyHold_ ? "inactive" : "sendonly") : (theyHold_ ? "recvonly" : "sendrecv"));
+-            const std::array<std::string, 4> extra = {
+-                std::format("Contact: <sip:{}@{}>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"", imsd::msg::ContactUser(ctx_), imsd::util::HostPort(ctx_.local, ctx_.portUs)),
+-                "Allow: INVITE, ACK, BYE, CANCEL, OPTIONS, PRACK, UPDATE, MESSAGE, REFER", "Supported: 100rel, timer",
+-                std::format("Session-Expires: {}", d_.sessionExpires)};
+-            a.push_back(Send(imsd::msg::BuildInDialog(ctx_, d_, "INVITE", change_->cseq, change_->branch, extra, sdp, "application/sdp")));
++            change_ = Change{nextCseq_, rng_.Token(20), on, false};
++            change_->sdp = Described(std::move(spec), on ? (theyHold_ ? "inactive" : "sendonly") : (theyHold_ ? "recvonly" : "sendrecv"));
++            a.push_back(Send(imsd::msg::BuildInDialog(ctx_, d_, "INVITE", change_->cseq, change_->branch, InDialogHeaders(), change_->sdp, "application/sdp")));
++            return a;
++        }
++
++        // The session timer. The shell calls it at every turn of its loop
++        // with its clock, one that runs on while the phone sleeps, and with
++        // the number of the client flow, another after each connect (0: there
++        // is none). The refresh is an UPDATE without a description where the
++        // far side knows it (RFC 4028 7.4), else a re-INVITE with the
++        // description that stands, word for word: neither changes the media.
++        std::vector<Action> OnTime(double now, int flow) {
++            std::vector<Action> a;
++            if (state_ != CallState::Active || !session_) return a;
++            Session& s = *session_;
++            if (s.end == 0) {
++                s.end = now + s.seconds * SessionSecond;
++                s.ask = now + s.seconds * SessionSecond / 2;
++            }
++            const double margin = s.end - std::min(SessionMargin, s.seconds / 3.0) * SessionSecond;
++            if (!s.ours) {
++                if (now >= margin) Append(a, Release(std::format("the far side has not refreshed the session of {} s", s.seconds)));
++                return a;
++            }
++            if (refresh_) {
++                Refresh& r = *refresh_;
++                if (r.since == 0) {
++                    r.since = now;
++                    r.next = now + r.pause;
++                }
++                if (r.flow < 0) r.flow = flow;
++                if (now >= std::max(std::min(r.since + RefreshLimit * SessionSecond, margin), r.since + RefreshLeast * SessionSecond)) {
++                    Append(a, Release("no answer to the session refresh"));
++                } else if (!r.heard && now >= r.next && (flow == 0 || flow != r.flow || ctx_.transport == "UDP")) {
++                    // the same request again: the flow it went out on is gone, or nothing repeats it on its own (RFC 3261 17.1.2.2)
++                    r.pause = std::min(r.pause * 2, 16.0);
++                    r.next = now + r.pause;
++                    r.flow = -1;
++                    a.push_back(Send(r.text));
++                }
++                return a;
++            }
++            if (retry_) {
++                // soon where that is the way, else in the middle of what is left
++                s.ask = retry_->soon ? now + retry_->seconds : now + std::max({retry_->seconds, (s.end - now) / 2, RefreshLeast * SessionSecond});
++                retry_.reset();
++            }
++            if (refusals_ >= RefreshTries || now < s.ask) return a;
++            const bool update = theyUpdate_ && !noUpdate_;
++            if (!update && ((change_ && !change_->done) || !started_)) return a;
++            nextCseq_++;
++            Refresh r{nextCseq_};
++            const std::string branch = rng_.Token(20);
++            if (update) r.text = imsd::msg::BuildInDialog(ctx_, d_, "UPDATE", r.cseq, branch, InDialogHeaders());
++            else {
++                change_ = Change{r.cseq, branch, held_, false};
++                change_->refresh = true;
++                change_->sdp = localSdp_.contains("\r\na=curr:") ? Described(SpecOf(*started_), DirectionNow()) : localSdp_;
++                r.text = imsd::msg::BuildInDialog(ctx_, d_, "INVITE", r.cseq, branch, InDialogHeaders(), change_->sdp, "application/sdp");
++            }
++            a.push_back(LogAct(std::format("call {}: refreshing the session with {}", uni_, update ? "an UPDATE" : "a re-INVITE")));
++            a.push_back(Send(r.text));
++            refresh_ = std::move(r);
++            return a;
++        }
++
++        // A response to an UPDATE of ours (the shell has matched the Call-ID
++        // and the method).
++        std::vector<Action> OnUpdateResponse(std::string_view msg) {
++            std::vector<Action> a;
++            if (!refresh_ || !imsd::sip::ResponseOf(msg, d_.callid, std::format("{} UPDATE", refresh_->cseq))) return a;
++            const int code = imsd::sip::Status(msg).value_or(0);
++            refresh_->heard = true;
++            if (code < 200 || state_ != CallState::Active) return a;
++            refresh_.reset();
++            if (code < 300) {
++                if (auto ct = imsd::sip::Header(msg, "Contact")) d_.remoteTarget = AngleUri(*ct);
++                NoteAllow(msg);
++                Append(a, SessionGranted(msg));
++            } else Append(a, RefreshRefused(code, msg, true));
+             return a;
+         }
+         // How the last INVITE of an outgoing call ended (0: no final), and
+@@ -582,9 +691,9 @@ export namespace imsd::engine {
+             offer.sessionId = sessionId_ = sdpVersion_ = rng_.UInt(1000000, 9999999);
+             offer.precond = precond_;
+             offer.codecs = codecs_;
+-            std::string sdp = imsd::sdp::BuildOffer(offer);
++            localSdp_ = imsd::sdp::BuildOffer(offer);
+             std::vector<Action> a;
+-            inviteOut_ = imsd::msg::BuildInvite(ctx_, d_, sdp, precond_);
++            inviteOut_ = imsd::msg::BuildInvite(ctx_, d_, localSdp_, precond_);
+             a.push_back(Send(inviteOut_));
+             a.push_back(Deadline(inModem_ ? FirstResponseLimit : InviteTimeout));
+             return a;
+@@ -695,18 +804,7 @@ export namespace imsd::engine {
+             spec.codec = leg.codec;
+             spec.dtmfPt = leg.dtmfPt;
+             localSdp_ = imsd::sdp::BuildAnswer(spec);
+-            // session timers: echo the caller's Session-Expires; with no
+-            // refresher stated, make the caller (uac) the refresher — its
+-            // re-INVITE/UPDATE refreshes get 200d by OnRequest.
+-            std::vector<std::string> extra;
+-            if (auto se = imsd::sip::Header(invite_, "Session-Expires")) {
+-                std::string v(*se);
+-                if (!v.contains("refresher=")) v += ";refresher=uac";
+-                extra.push_back(std::format("Session-Expires: {}", v));
+-                extra.push_back("Require: timer");
+-                int seconds = 0;
+-                if (auto [end, error] = std::from_chars(v.data(), v.data() + v.size(), seconds); error == std::errc() && seconds >= 90) d_.sessionExpires = seconds;
+-            }
++            const std::vector<std::string> extra = AnswerSession(invite_);
+             if (inModem_) localSdp_ = imsd::sdp::WithDirection(std::move(localSdp_), imsd::sdp::AnswerDirection(leg.details.direction));
+             // a modem's media are there when the caller hears of the answer
+             if (inModem_) a.push_back(StartMediaAct(leg));
+@@ -714,6 +812,7 @@ export namespace imsd::engine {
+             if (!inModem_) a.push_back(StartMediaAct(leg));
+             state_ = CallState::Active;
+             a.push_back(StateAct("accepted"));
++            a.push_back(SessionLog());
+             return a;
+         }
+ 
+@@ -790,6 +889,7 @@ export namespace imsd::engine {
+                 else a.push_back(StartMediaAct(leg));
+                 state_ = CallState::Active;
+                 a.push_back(StateAct("accepted"));
++                Append(a, SessionGranted(msg));
+                 return a;
+             }
+             // non-2xx final
+@@ -827,16 +927,27 @@ export namespace imsd::engine {
+         std::vector<Action> OnRequest(std::string_view msg) {
+             std::vector<Action> a;
+             std::string_view method = Method(msg);
+-            if (method == "ACK")
+-                return a;   // ACK is never responded to (RFC 3261 17.1.1.2)
+             std::string_view body = imsd::sip::Body(msg);
+-            if ((method == "INVITE" || method == "UPDATE") && change_ && !change_->done) {
++            const bool audio = body.contains("m=audio");
++            if (method == "ACK") {
++                // never responded to (RFC 3261 17.1.1.2); with a description
++                // it answers the one our 200 had offered
++                if (std::exchange(offered_, false) && audio && state_ == CallState::Active && TakeTheirs(body)) Append(a, MediaInModemNow());
++                return a;
++            }
++            if ((method == "INVITE" || (method == "UPDATE" && audio)) && change_ && !change_->done) {
+                 // two at once: RFC 3261 14.2, RFC 3311 5.2
+                 a.push_back(Respond(imsd::msg::BuildResponse(ctx_, msg, 491, "Request Pending", d_.itag)));
+                 return a;
+             }
+-            if (body.contains("m=audio")) answerSdp_ = std::string(body);
+-            if (body.contains("m=audio") && state_ == CallState::Active) theyHold_ = !Receives(ParseAnswer().details.direction);
++            if ((method == "INVITE" || method == "UPDATE") && state_ == CallState::Active) {
++                if (auto refusal = RefuseShortSession(ctx_, msg, d_.itag)) {
++                    a.push_back(Respond(std::move(*refusal)));
++                    return a;
++                }
++                if (inModem_) return OnTheirChange(msg, method == "INVITE", audio);
++            }
++            if (audio) answerSdp_ = std::string(body);
+             if (direction_ == Direction::Incoming && state_ == CallState::Incoming) {
+                 if (method == "CANCEL") {
+                     // the caller gave up: 200 the CANCEL transaction, 487 the
+@@ -878,17 +989,10 @@ export namespace imsd::engine {
+                 if (inModem_ && body.contains("m=audio")) {
+                     // hold and resume by the other side come this way
+                     const std::string theirs = ParseAnswer().details.direction;
+-                    if (ans) ans = imsd::sdp::WithDirection(std::move(*ans), !held_ ? imsd::sdp::AnswerDirection(theirs) : Receives(theirs) ? "sendonly" : "inactive");
+-                    if (direction_ == Direction::Outgoing || state_ == CallState::Active) Append(a, MediaInModemNow());
++                    if (ans) ans = imsd::sdp::WithDirection(std::move(*ans), imsd::sdp::AnswerDirection(theirs));
++                    if (direction_ == Direction::Outgoing) Append(a, MediaInModemNow());
+                 }
+-                std::vector<std::string> extra;
+-                if (auto se = imsd::sip::Header(msg, "Session-Expires")) {
+-                    std::string v(*se);
+-                    if (!v.contains("refresher=")) v += ";refresher=uac";
+-                    extra.push_back(std::format("Session-Expires: {}", v));
+-                    extra.push_back("Require: timer");
+-                }
+-                a.push_back(Respond(imsd::msg::BuildResponse200(ctx_, msg, ans ? std::optional<std::string_view>(*ans) : std::nullopt, extra)));
++                a.push_back(Respond(imsd::msg::BuildResponse200(ctx_, msg, ans ? std::optional<std::string_view>(*ans) : std::nullopt, AnswerSession(msg))));
+             } else if (method == "BYE") {
+                 a.push_back(Respond(imsd::msg::BuildResponse200(ctx_, msg)));
+                 Append(a, Finish("remote-hangup", WithReason("remote BYE", msg)));
+@@ -1039,7 +1143,7 @@ export namespace imsd::engine {
+         std::string reason_ = "outgoing";
+         std::string invite_;    // incoming only: the inbound INVITE verbatim
+         std::string last180_;   // incoming only: our provisional, for retransmits
+-        std::string localSdp_;  // incoming only: the SDP answer we sent
++        std::string localSdp_;  // our description that stands, as it was sent
+         imsd::msg::Dialog d_;
+         int nextCseq_ = 2;
+         bool cancelled_ = false;
+@@ -1065,8 +1169,173 @@ export namespace imsd::engine {
+         bool alerted_ = false;
+         bool cancelDue_ = false;       // GiveUp: a CANCEL is owed at the first provisional
+         // Hold(): the re-INVITE under way or answered last
+-        struct Change { int cseq; std::string branch; bool hold; bool done; bool again = false; };
++        // or a refresh, which leaves everything as it is.
++        struct Change {
++            int cseq;
++            std::string branch;
++            bool hold;
++            bool done;
++            bool refresh = false;
++            std::string sdp = {};
++        };
+         std::optional<Change> change_;
++        std::optional<bool> holdDue_;  // asked for while a refresh was under way
++        int changeMinSe_ = 0;          // changes asked for again for a 422
++        bool offered_ = false;         // a 200 of ours has an offer: the ACK brings the answer
++
++        // The session (RFC 4028): none where nobody asked for one. `end` and
++        // `ask` are on the shell's clock, 0 until OnTime has seen it.
++        struct Session { int seconds; bool ours; double end = 0, ask = 0; };
++        std::optional<Session> session_;
++        struct Refresh { int cseq; std::string text = {}; double since = 0, next = 0, pause = 2; int flow = -1; bool heard = false; };
++        std::optional<Refresh> refresh_;
++        struct Again { bool soon; double seconds; };
++        std::optional<Again> retry_;   // a refresh was refused
++        int refusals_ = 0, refreshMinSe_ = 0;
++        bool theyUpdate_ = false;      // the far side's last Allow has UPDATE
++        bool noUpdate_ = false;        // and it refused one all the same
++
++        void NoteAllow(std::string_view msg) {
++            if (imsd::sip::Header(msg, "Allow")) theyUpdate_ = imsd::sip::Lists(msg, "Allow", "UPDATE");
++        }
++        void SetSession(int seconds, bool ours) {
++            session_ = Session{seconds, ours};
++            d_.sessionExpires = std::max(seconds, SessionLeast);
++            refusals_ = refreshMinSe_ = 0;
++            retry_.reset();
++            refresh_.reset();   // one still under way is not needed any more
++        }
++        Action SessionLog() const {
++            return Action{Action::Type::Log, !session_ ? std::format("call {}: no session timer", uni_) : std::format("call {}: session of {} s, refreshed {}", uni_, session_->seconds, session_->ours ? "here" : "by the far side")};
++        }
++        // A 2xx to an INVITE or an UPDATE of ours: without a Session-Expires
++        // the session has no end (RFC 4028 7.2).
++        std::vector<Action> SessionGranted(std::string_view msg) {
++            const std::optional<Session> before = session_;
++            if (const auto s = imsd::sip::SessionExpires(msg)) SetSession(s->seconds, s->refresher != "uas");
++            else {
++                session_.reset();
++                refresh_.reset();
++            }
++            if (before && session_ && before->seconds == session_->seconds && before->ours == session_->ours) return {};
++            return {SessionLog()};
++        }
++        // What our 2xx to the far side's INVITE or UPDATE says of the session
++        // (RFC 4028 9, table 2): its interval, and the refresher it named;
++        // where it named none the one there was, else the far side if it has
++        // the extension and we if not.
++        std::vector<std::string> AnswerSession(std::string_view msg) {
++            const bool theirs = imsd::sip::Lists(msg, "Supported", "timer") || imsd::sip::Lists(msg, "Require", "timer");
++            if (const auto least = imsd::sip::MinSe(msg)) d_.minSe = std::max(d_.minSe, *least);
++            auto s = imsd::sip::SessionExpires(msg);
++            if (!s) {
++                // refreshing goes on where it is ours, which does no harm; nobody is hung up on
++                if (session_ && !theirs && !session_->ours) session_.reset();
++                if (!session_ || !theirs) return {};
++                s = imsd::sip::SessionInterval{session_->seconds, ""};
++            }
++            if (s->refresher.empty()) s->refresher = !theirs || (session_ && session_->ours) ? "uas" : "uac";
++            SetSession(s->seconds, s->refresher == "uas");
++            std::vector<std::string> extra = {std::format("Session-Expires: {};refresher={}", s->seconds, s->refresher)};
++            if (theirs || s->refresher == "uac") extra.push_back("Require: timer");
++            return extra;
++        }
++        // Of a request of ours within the dialog that refreshes the session.
++        std::vector<std::string> InDialogHeaders() const {
++            std::vector<std::string> l = {
++                std::format("Contact: <sip:{}@{}>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"", imsd::msg::ContactUser(ctx_), imsd::util::HostPort(ctx_.local, ctx_.portUs)),
++                "Allow: INVITE, ACK, BYE, CANCEL, OPTIONS, PRACK, UPDATE, MESSAGE, REFER", "Supported: 100rel, timer",
++                std::format("Session-Expires: {};refresher={}", std::max(d_.sessionExpires, d_.minSe), session_ && !session_->ours ? "uas" : "uac")};
++            if (d_.minSe > SessionLeast) l.push_back(std::format("Min-SE: {}", d_.minSe));
++            return l;
++        }
++        std::vector<Action> Release(std::string_view why) {
++            std::vector<Action> a;
++            nextCseq_++;
++            a.push_back(Send(imsd::msg::BuildInDialog(ctx_, d_, "BYE", nextCseq_, rng_.Token(20))));
++            Append(a, Finish("remote-hangup", std::format("{}; BYE sent", why)));
++            return a;
++        }
++        // RFC 3261 14.1: when to ask again after a 491.
++        double GlareWait() { return (direction_ == Direction::Outgoing ? 2.1 : 0.0) + static_cast<double>(rng_.UInt(0, 190)) / 100; }
++        // RFC 4028 10: only a far side that has no such call, or none that
++        // answers, ends it. Every other refusal is asked about again.
++        std::vector<Action> RefreshRefused(int code, std::string_view msg, bool update) {
++            if (code == 408 || code == 481) return Release(std::format("the far side has no such call (session refresh: {})", code));
++            const auto least = imsd::sip::MinSe(msg);
++            if (code == 422 && least && *least > d_.minSe && refreshMinSe_ < MinSeAgainMax) {
++                d_.minSe = *least;
++                refreshMinSe_++;
++                retry_ = Again{true, 0};
++            } else if (code == 491) retry_ = Again{true, GlareWait()};
++            else if (update && (code == 405 || code == 501)) {
++                noUpdate_ = true;
++                retry_ = Again{true, 0};
++            } else {
++                refusals_++;
++                retry_ = Again{false, static_cast<double>(imsd::sip::RetryAfter(msg).value_or(0))};
++            }
++            return {LogAct(std::format("call {}: session refresh refused: {}{}", uni_, code, refusals_ >= RefreshTries ? "; not asked for again" : ""))};
++        }
++
++        // A description of ours, which differs from the one that stands in
++        // more than its version or is that one (RFC 3264 8).
++        std::string Described(imsd::sdp::AnswerSpec spec, std::string_view direction) {
++            spec.local = ctx_.local;
++            spec.rtpPort = rtpPort_;
++            spec.sessionId = sessionId_;
++            spec.version = sdpVersion_ + 1;
++            std::string sdp = imsd::sdp::WithDirection(imsd::sdp::BuildAnswer(spec), direction);
++            auto rest = [](std::string_view s) { return s.substr(std::min(s.find("\r\ns="), s.size())); };
++            if (rest(sdp) == rest(localSdp_)) return localSdp_;
++            sdpVersion_++;
++            return sdp;
++        }
++        static imsd::sdp::AnswerSpec SpecOf(const MediaLeg& leg) {
++            imsd::sdp::AnswerSpec spec;
++            spec.payloadType = leg.payloadType;
++            spec.octetAlign = leg.octetAlign;
++            spec.codec = leg.codec;
++            spec.dtmfPt = leg.dtmfPt;
++            return spec;
++        }
++        std::string_view DirectionNow() const { return held_ ? (theyHold_ ? "inactive" : "sendonly") : theyHold_ ? "recvonly" : "sendrecv"; }
++        // The far side's description in an answered call; false, and nothing
++        // changes, where the modem has no format of it.
++        bool TakeTheirs(std::string_view sdp) {
++            std::string before = std::exchange(answerSdp_, std::string(sdp));
++            const MediaLeg leg = ParseAnswer();
++            if (!leg.Valid() || leg.codec.empty()) {
++                answerSdp_ = std::move(before);
++                return false;
++            }
++            theyHold_ = !Receives(leg.details.direction);
++            return true;
++        }
++        // A re-INVITE or an UPDATE of the far side in an answered call: its
++        // hold, or a refresh. One that repeats its description gets ours as
++        // it stands, and the media path hears nothing.
++        std::vector<Action> OnTheirChange(std::string_view msg, bool invite, bool audio) {
++            std::vector<Action> a;
++            NoteAllow(msg);
++            std::optional<std::string> ours;
++            if (audio) {
++                if (!TakeTheirs(imsd::sip::Body(msg))) {
++                    a.push_back(Respond(imsd::msg::BuildResponse(ctx_, msg, 488, "Not Acceptable Here", d_.itag)));
++                    return a;
++                }
++                ours = Described(SpecOf(ParseAnswer()), DirectionNow());
++                Append(a, MediaInModemNow());
++            } else if (invite) {
++                // our offer: as it stands, but open for one who had us on hold
++                ours = theyHold_ && started_ ? Described(SpecOf(*started_), held_ ? "sendonly" : "sendrecv") : localSdp_;
++                offered_ = true;
++            }
++            if (ours) localSdp_ = *ours;
++            if (auto ct = imsd::sip::Header(msg, "Contact")) d_.remoteTarget = AngleUri(*ct);
++            a.push_back(Respond(imsd::msg::BuildResponse200(ctx_, msg, ours ? std::optional<std::string_view>(*ours) : std::nullopt, AnswerSession(msg))));
++            return a;
++        }
+         bool held_ = false;
+         bool theyHold_ = false;        // the far side's last description takes no voice from us
+         std::uint64_t sessionId_ = 0, sdpVersion_ = 0;   // of our descriptions (RFC 3264 8)
+@@ -1076,6 +1345,7 @@ export namespace imsd::engine {
+         std::vector<Action> OnChangeResponse(std::string_view msg) {
+             std::vector<Action> a;
+             const int code = imsd::sip::Status(msg).value_or(0);
++            if (refresh_ && refresh_->cseq == change_->cseq) refresh_->heard = true;
+             if (code < 200) return a;
+             imsd::msg::Dialog d = d_;
+             d.invCseq = change_->cseq;
+@@ -1085,14 +1355,20 @@ export namespace imsd::engine {
+                 if (change_->done || state_ != CallState::Active) return a;
+                 change_->done = true;
+                 if (auto ct = imsd::sip::Header(msg, "Contact")) d_.remoteTarget = AngleUri(*ct);
+-                const bool wereInactive = change_->hold && theyHold_;
++                const bool wereInactive = change_->sdp.contains("\r\na=inactive\r\n");   // the answer cannot say more
++                const bool before = theyHold_;
+                 held_ = change_->hold;
+-                if (std::string_view body = imsd::sip::Body(msg); body.contains("m=audio")) {
+-                    answerSdp_ = std::string(body);
+-                    if (!wereInactive) theyHold_ = !Receives(ParseAnswer().details.direction);
++                localSdp_ = change_->sdp;
++                changeMinSe_ = 0;
++                NoteAllow(msg);
++                if (std::string_view body = imsd::sip::Body(msg); inModem_ && body.contains("m=audio")) {
++                    TakeTheirs(body);
++                    if (wereInactive) theyHold_ = before;
+                 }
+-                Append(a, MediaInModemNow());
+-                a.push_back(ChangedAct("ok"));
++                if (inModem_) Append(a, MediaInModemNow());
++                Append(a, SessionGranted(msg));
++                if (change_->refresh) AfterRefresh(a);
++                else a.push_back(ChangedAct("ok"));
+                 return a;
+             }
+             d.ruri = d_.remoteTarget.value_or(d_.ruri);
+@@ -1100,20 +1376,37 @@ export namespace imsd::engine {
+             a.push_back(Send(imsd::msg::BuildAckNon2xx(ctx_, d, to, imsd::msg::DialogRoute(ctx_, d_))));
+             if (change_->done || state_ != CallState::Active) return a;
+             change_->done = true;
++            if (change_->refresh) {
++                refresh_.reset();
++                Append(a, RefreshRefused(code, msg, false));
++                AfterRefresh(a);
++                return a;
++            }
+             if (code == 481 || code == 408) {
+-                Append(a, Finish("remote-hangup", std::format("the far side has no such call (re-INVITE: {})", code)));   // RFC 3261 14.1
++                Append(a, Release(std::format("the far side has no such call (re-INVITE: {})", code)));   // RFC 3261 12.2.1.2
++                return a;
++            }
++            if (const auto least = imsd::sip::MinSe(msg); code == 422 && least && *least > d_.minSe && changeMinSe_ < MinSeAgainMax) {
++                d_.minSe = *least;
++                changeMinSe_++;
++                Append(a, Hold(change_->hold));
+                 return a;
+             }
+             // both sides asked at once: once more, after RFC 3261 14.1's time
+             if (code == 491) {
+                 a.push_back(ChangedAct("again"));
+-                a.back().seconds = (direction_ == Direction::Outgoing ? 2.1 : 0.0) + static_cast<double>(rng_.UInt(0, 190)) / 100;
++                a.back().seconds = GlareWait();
+                 return a;
+             }
+             a.push_back(LogAct(std::format("call {}: {} refused: {}", uni_, change_->hold ? "hold" : "resume", code)));
+             a.push_back(ChangedAct("failed"));
+             return a;
+         }
++        // The re-INVITE of a refresh is through: a hold that waited for it.
++        void AfterRefresh(std::vector<Action>& a) {
++            refresh_.reset();
++            if (holdDue_) Append(a, Hold(*holdDue_));
++        }
+         Action ChangedAct(std::string_view how) {
+             Action a{Action::Type::Changed};
+             a.state = std::string(how);
+@@ -1240,6 +1533,7 @@ export namespace imsd::engine {
+                     d_.recordRoute.emplace_back(v);
+             }
+             if (auto ct = imsd::sip::Header(msg, "Contact")) d_.remoteTarget = AngleUri(*ct);
++            NoteAllow(msg);
+             std::string_view body = imsd::sip::Body(msg);
+             if (body.contains("m=audio")) answerSdp_ = std::string(body);
+         }
+diff --git a/interfaces/Imsd-Messages.cppm b/interfaces/Imsd-Messages.cppm
+index a5cda01..9d29a9c 100644
+--- a/interfaces/Imsd-Messages.cppm
++++ b/interfaces/Imsd-Messages.cppm
+@@ -603,7 +603,7 @@ export namespace imsd::msg {
+     // outside a call but an INVITE (an OPTIONS, a NOTIFY, a method it does
+     // not handle) keep BuildResponse200's hop-by-hop shape, as before,
+     // unless the request is cut short: BuildBadRequest's 400 has this one.
+-    std::string BuildResponse(const Context& c, std::string_view request, int code, std::string_view text, std::string_view toTag) {
++    std::string BuildResponse(const Context& c, std::string_view request, int code, std::string_view text, std::string_view toTag, std::span<const std::string> extra = {}) {
+         std::vector<std::string> l = {std::format("SIP/2.0 {} {}", code, text)};
+         for (auto v : imsd::sip::Headers(request, "Via")) l.push_back(std::format("Via: {}", v));
+         if (auto f = imsd::sip::Header(request, "From")) l.push_back(std::format("From: {}", *f));
+@@ -613,6 +613,7 @@ export namespace imsd::msg {
+         }
+         if (auto ci = imsd::sip::Header(request, "Call-ID")) l.push_back(std::format("Call-ID: {}", *ci));
+         if (auto cs = imsd::sip::Header(request, "CSeq")) l.push_back(std::format("CSeq: {}", *cs));
++        for (const std::string& e : extra) l.push_back(e);
+         detail::AccessInfo(l, c, request, code);
+         l.push_back("Content-Length: 0");
+         return std::format("{}\r\n", detail::Join(l));
+diff --git a/interfaces/Imsd-Sip.cppm b/interfaces/Imsd-Sip.cppm
+index 18ca65f..45e9c9a 100644
+--- a/interfaces/Imsd-Sip.cppm
++++ b/interfaces/Imsd-Sip.cppm
+@@ -260,6 +260,49 @@ export namespace imsd::sip {
+         return static_cast<int>(*n);
+     }
+ 
++    // Whether one of a message's `name` headers lists `token`, among others
++    // that commas part (Supported, Require, Allow).
++    bool Lists(std::string_view msg, std::string_view name, std::string_view token) {
++        for (std::string_view v : Headers(msg, name)) {
++            while (true) {
++                const std::size_t comma = v.find(',');
++                const std::string_view one = Trim(v.substr(0, comma));
++                if (one.size() == token.size() && IEqualsPrefix(one, token)) return true;
++                if (comma == std::string_view::npos) break;
++                v.remove_prefix(comma + 1);
++            }
++        }
++        return false;
++    }
++
++    // Session-Expires (RFC 4028 4): the interval in seconds and who keeps
++    // the session up, "uac", "uas" or empty where it does not say. nullopt
++    // when it is absent or names no interval of one to nine digits.
++    struct SessionInterval {
++        int seconds = 0;
++        std::string refresher;
++        bool operator==(const SessionInterval&) const = default;
++    };
++    std::optional<SessionInterval> SessionExpires(std::string_view msg) {
++        auto v = Header(msg, "Session-Expires");
++        if (!v) return std::nullopt;
++        const auto n = LeadingDigits(*v);
++        if (!n || *n < 1 || *n > 999'999'999) return std::nullopt;
++        SessionInterval s{static_cast<int>(*n), ""};
++        std::string_view rest = *v;
++        while (true) {
++            const std::size_t semi = rest.find(';');
++            if (semi == std::string_view::npos) return s;
++            rest.remove_prefix(semi + 1);
++            const std::string_view p = rest.substr(0, rest.find(';'));
++            const std::size_t eq = p.find('=');
++            if (eq == std::string_view::npos || Trim(p.substr(0, eq)).size() != 9 || !IEqualsPrefix(Trim(p.substr(0, eq)), "refresher")) continue;
++            const std::string_view who = Trim(p.substr(eq + 1));
++            for (std::string_view w : {"uac", "uas"})
++                if (who.size() == 3 && IEqualsPrefix(who, w)) s.refresher = std::string(w);
++        }
++    }
++
+     // A refused final for the journal: its status line, then the headers
+     // that say who refused and for how long — Retry-After (RFC 3261 20.33),
+     // Warning (20.43: the node's own words), Reason (RFC 3326), Server
+diff --git a/tests/Engine/main.cpp b/tests/Engine/main.cpp
+index dd88a08..4f78aa2 100644
+--- a/tests/Engine/main.cpp
++++ b/tests/Engine/main.cpp
+@@ -596,7 +596,7 @@ int main() {
+         auto mtDtmf = m.OnDtmf("9");
+         const Action* mtDt = Find(mtDtmf, Action::Type::SendDtmf);
+         Check(mtDt && mtDt->text == "9", "incoming, accepted: the tones go to the leg");
+-        Check(ok && ok->text.contains("Session-Expires: 1800;refresher=uac\r\n"), "200 echoes Session-Expires, caller refreshes");
++        Check(ok && ok->text.contains("Session-Expires: 1800;refresher=uas\r\n") && !ok->text.contains("Require: timer"), "200 echoes Session-Expires; a caller that does not name the extension is not asked to refresh");
+         Check(ok && ok->text.contains("Contact: <sip:001010123456789@"), "200 carries our Contact");
+         // the 180 and 200 carry the SAME To tag (one dialog)
+         if (ringing && ok) {
+@@ -877,7 +877,7 @@ int main() {
+         auto aa = m.OnAccept();
+         const Action* ok = Responded(aa, "SIP/2.0 200 OK");
+         const Action* media = Find(aa, Action::Type::StartMedia);
+-        Check(ok && ok->text.contains("Session-Expires: 1800;refresher=uac\r\n") && media && media->media.remotePort == 27864 && m.State() == CallState::Active, "compact INVITE: the 200 echoes the `x:` session timer, the offer is answered");
++        Check(ok && ok->text.contains("Session-Expires: 1800;refresher=uas\r\n") && media && media->media.remotePort == 27864 && m.State() == CallState::Active, "compact INVITE: the 200 echoes the `x:` session timer, the offer is answered");
+         // a refresh whose Session-Expires comes as `x:`
+         const std::string upd = Compact(std::format(
+             "UPDATE sip:me SIP/2.0\r\nVia: SIP/2.0/UDP [x]:1;branch=z9hG4bKu2\r\n"
+@@ -1114,7 +1114,277 @@ int main() {
+         Check(!m.Held() && told(back, "ok") && on && !on->media.held && Has(m.OnDtmf("1"), Action::Type::SendDtmf), "resume: 200, the sound and the tones are back");
+         a = m.Hold(true);
+         auto gone = m.OnInviteResponse(to(Sent(a, "INVITE "), 481));
+-        Check(m.Terminated() && Sent(gone, "ACK ") && !Sent(gone, "BYE "), "hold: 481: the call is over");
++        Check(m.Terminated() && Sent(gone, "ACK ") && Sent(gone, "BYE "), "hold: 481: the call is over, with a BYE");
++    }
++
++    // ---- the session timer (RFC 4028): who refreshes, when and with what,
++    //      every answer to it, and the media path, which hears nothing
++    {
++        // An answered call. `ours`: we dialled; `more`: header lines of the
++        // far side's INVITE or 200; `update`: it takes an UPDATE.
++        struct Call {
++            imsd::util::Rng rng{91};
++            CallMachine m;
++            std::vector<Action> up;
++            int cseq = 1;
++            static std::string Sdp(std::string_view direction) { return std::format("{}m=audio 6004 RTP/AVP 97 98\r\na=rtpmap:97 AMR-WB/16000/1\r\na=fmtp:97 octet-align=1\r\na=rtpmap:98 telephone-event/16000\r\na={}\r\n", SdpHead, direction); }
++            static std::string With(std::string msg, std::string_view more) { return msg.insert(msg.find("\r\nCall-ID:") + 2, more); }
++            Call(const Context& c, bool ours, std::string_view more, bool update)
++                : m(ours ? CallMachine(c, rng, "m1", "+4930555", 50004, false) : CallMachine(c, rng, "n1", IncomingInvite{MtInvite(more)}, 50004)) {
++                m.MediaInModem();
++                const std::string allow = update ? "Allow: INVITE, ACK, BYE,UPDATE\r\n" : "Allow: INVITE, ACK, BYE\r\n";
++                if (ours) {
++                    (void)m.Start();
++                    up = m.OnInviteResponse(With(R200Sdp(m.CallId(), Sdp("sendrecv")), std::string(more) + allow));
++                }
++            }
++            std::string To(const Action* sent, int code, std::string_view more = "", std::string_view direction = "") const {
++                const std::string sdp = direction.empty() ? "" : Sdp(direction);
++                return std::format("SIP/2.0 {} X\r\nVia: SIP/2.0/TCP [2001:db8::db43]:45061;branch=z9hG4bKx\r\nFrom: <sip:me@ims>;tag=it\r\nTo: <sip:1233@ims>;tag=remote7\r\nCall-ID: {}\r\nCSeq: {}\r\n{}Content-Length: {}\r\n\r\n{}",
++                                   code, *imsd::sip::Header(sent->text, "Call-ID"), *imsd::sip::Header(sent->text, "CSeq"), more, sdp.size(), sdp);
++            }
++            std::string Theirs(std::string_view method, std::string_view more = "", std::string_view direction = "") {
++                const std::string sdp = direction.empty() ? "" : Sdp(direction);
++                return std::format("{} sip:x SIP/2.0\r\nVia: SIP/2.0/TCP [2001:db8::9];branch=z9hG4bKh{}\r\nFrom: <sip:1233@ims>;tag=remote7\r\nTo: <sip:me@ims>;tag=it\r\nCall-ID: {}\r\nCSeq: {} {}\r\n{}Content-Length: {}\r\n\r\n{}",
++                                   method, ++cseq, m.CallId(), cseq, method, more, sdp.size(), sdp);
++            }
++        };
++        const std::string Ours = "Session-Expires: 1800;refresher=uac\r\nRequire: timer\r\n", Far = "Session-Expires: 1800;refresher=uas\r\n";
++        auto has = [](const Action* x, std::string_view line) { return x && x->text.contains(std::format("\r\n{}\r\n", line)); };
++        auto body = [](const Action* x) { return x ? std::string(imsd::sip::Body(x->text)) : std::string("none"); };
++
++        // ours, with an UPDATE
++        {
++            Call x(c, true, Ours, true);
++            Check(Logged(x.up, "session of 1800 s, refreshed here") != nullptr, "session: the 200 makes us refresh");
++            Check(x.m.OnTime(1000, 1).empty() && x.m.OnTime(1899, 1).empty(), "session: nothing before half the interval");
++            auto a = x.m.OnTime(1900.5, 1);
++            const Action* u = Sent(a, "UPDATE ");
++            Check(u && has(u, "Session-Expires: 1800;refresher=uac") && has(u, "Supported: 100rel, timer") && has(u, "Content-Length: 0") && !u->text.contains("Min-SE") && u->text.contains("Contact: <sip:"), "session: an UPDATE without a description at half of it");
++            Check(x.m.OnTime(1901, 1).empty() && x.m.OnTime(1990, 1).empty(), "session: asked once");
++            Check(x.m.CanChange(), "session: an UPDATE is no obstacle to a hold");
++            auto ok = x.m.OnUpdateResponse(x.To(u, 200, Ours));
++            Check(ok.empty() && x.m.State() == CallState::Active, "session: refreshed: no word to anyone");
++            Check(x.m.OnUpdateResponse(x.To(u, 481)).empty(), "session: a second answer changes nothing");
++            Check(x.m.OnTime(2000, 1).empty() && x.m.OnTime(2899, 1).empty() && Sent(x.m.OnTime(2901, 1), "UPDATE "), "session: the next one half an interval after the answer");
++        }
++        // ours, with a re-INVITE that says what was said before
++        for (bool held : {false, true}) {
++            Call x(c, true, Ours, false);
++            std::string before;
++            if (held) {
++                auto h = x.m.Hold(true);
++                before = body(Sent(h, "INVITE "));
++                (void)x.m.OnInviteResponse(x.To(Sent(h, "INVITE "), 200, Ours, "recvonly"));
++            }
++            (void)x.m.OnTime(1000, 1);
++            auto a = x.m.OnTime(1901, 1);
++            const Action* i = Sent(a, "INVITE ");
++            Check(i && !Sent(a, "UPDATE ") && has(i, "Session-Expires: 1800;refresher=uac") && (!held || body(i) == before) && body(i).contains(held ? "a=sendonly\r\n" : "a=sendrecv\r\n") && body(i).contains(" 50004 "), "session: a re-INVITE with the same description, on hold as well");
++            Check(Responded(x.m.OnRequest(x.Theirs("INVITE", "", "sendrecv")), "SIP/2.0 491 "), "session: a re-INVITE of the far side at the same time gets 491");
++            auto ok = x.m.OnInviteResponse(x.To(i, 200, Ours, held ? "recvonly" : "sendrecv"));
++            Check(Sent(ok, "ACK ") && ok.size() == 1 && x.m.Held() == held && x.m.CanChange(), "session: its 200 gets an ACK, the media path and the owner hear nothing");
++            Check(!Sent(x.m.OnTime(2800, 1), "INVITE ") && Sent(x.m.OnTime(3701, 1), "INVITE "), "session: and again after half an interval");
++        }
++        // the user holds while the re-INVITE is under way
++        for (int code : {200, 500}) {
++            Call x(c, true, Ours, false);
++            (void)x.m.OnTime(1000, 1);
++            auto a = x.m.OnTime(1901, 1);
++            auto wait = x.m.Hold(true);
++            Check(x.m.CanChange() && !wait.empty() && !Sent(wait, "INVITE "), "session: a hold waits for the refresh");
++            auto ok = x.m.OnInviteResponse(x.To(Sent(a, "INVITE "), code, code == 200 ? Ours : "", code == 200 ? "sendrecv" : ""));
++            const Action* h = Sent(ok, "INVITE ");
++            Check(Sent(ok, "ACK ") && h && body(h).contains("a=sendonly"), std::format("session: and goes out after its {}", code));
++            Check(Has(x.m.OnInviteResponse(x.To(h, 200, Ours, "recvonly")), Action::Type::Changed) && x.m.Held(), "session: … and is told as any other");
++            (void)x.m.OnTime(2000, 1);
++            auto again = x.m.OnTime(2901, 1);
++            (void)x.m.Hold(false);
++            x.m.ForgetHold();
++            Check(!Sent(x.m.OnInviteResponse(x.To(Sent(again, "INVITE "), 200, Ours, "recvonly")), "INVITE ") && x.m.Held(), "session: a wish that was given up is not sent");
++        }
++        // a hold under way: no second re-INVITE, but an UPDATE
++        for (bool update : {false, true}) {
++            Call x(c, true, Ours, update);
++            (void)x.m.OnTime(1000, 1);
++            auto h = x.m.Hold(true);
++            Check(x.m.OnTime(1901, 1).empty() != update, "session: due during a hold");
++            Check(Responded(x.m.OnRequest(x.Theirs("UPDATE", Far + "Supported: timer\r\n")), "SIP/2.0 200 "), "session: an UPDATE without a description is answered during a hold");
++            (void)x.m.OnInviteResponse(x.To(Sent(h, "INVITE "), 200, Ours, "recvonly"));
++            Check(x.m.OnTime(1902, 1).empty() && Sent(x.m.OnTime(2803, 1), update ? "UPDATE " : "INVITE "), "session: the hold was a refresh, too");
++        }
++        // refused
++        {
++            Call x(c, true, Ours, true);
++            (void)x.m.OnTime(1000, 1);
++            auto a = x.m.OnTime(1901, 1);
++            (void)x.m.OnUpdateResponse(x.To(Sent(a, "UPDATE "), 422, "Min-SE: 2400\r\n"));
++            auto b = x.m.OnTime(1901.3, 1);
++            Check(has(Sent(b, "UPDATE "), "Session-Expires: 2400;refresher=uac") && has(Sent(b, "UPDATE "), "Min-SE: 2400"), "session: 422: at once with the minimum it names");
++            (void)x.m.OnUpdateResponse(x.To(Sent(b, "UPDATE "), 200, "Session-Expires: 2400;refresher=uac\r\n"));
++            (void)x.m.OnTime(1902, 1);
++            Check(x.m.OnTime(3100, 1).empty() && has(Sent(x.m.OnTime(3103, 1), "UPDATE "), "Min-SE: 2400"), "session: the new interval counts, and the minimum stays");
++        }
++        {
++            Call x(c, true, Ours, true);
++            (void)x.m.OnTime(1000, 1);
++            double t = 1901;
++            for (int i = 1; i <= 4; i++) {
++                auto a = x.m.OnTime(t += 0.3, 1);
++                Check((Sent(a, "UPDATE ") != nullptr) == (i <= 4), "session: 422 again and again");
++                (void)x.m.OnUpdateResponse(x.To(Sent(a, "UPDATE "), 422, std::format("Min-SE: {}\r\n", 2000 * i)));
++            }
++            Check(x.m.OnTime(t + 0.3, 1).empty() && x.m.State() == CallState::Active, "session: the fourth 422 is a refusal like others");
++        }
++        {
++            Call x(c, true, Ours, true);
++            (void)x.m.OnTime(1000, 1);
++            auto a = x.m.OnTime(1901, 1);
++            (void)x.m.OnUpdateResponse(x.To(Sent(a, "UPDATE "), 491));
++            Check(x.m.OnTime(1901.3, 1).empty() && x.m.OnTime(1903.3, 1).empty() && Sent(x.m.OnTime(1905.4, 1), "UPDATE "), "session: 491: again after 2.1 to 4 s where the Call-ID is ours");
++        }
++        {
++            Call x(c, true, Ours, true);
++            (void)x.m.OnTime(1000, 1);
++            auto a = x.m.OnTime(1901, 1);
++            (void)x.m.OnUpdateResponse(x.To(Sent(a, "UPDATE "), 405, "Allow: INVITE, UPDATE\r\n"));
++            Check(Sent(x.m.OnTime(1901.3, 1), "INVITE "), "session: 405: a re-INVITE, whatever it allows");
++        }
++        {
++            Call x(c, true, Ours, true);
++            (void)x.m.OnTime(1000, 1);
++            auto a = x.m.OnTime(1901, 1);
++            for (int i = 0; i < 3; i++) {
++                const double at = i == 0 ? 1901 : i == 1 ? 2350.6 : 2575.4;
++                if (i) {
++                    Check(x.m.OnTime(at - 2, 1).empty(), "session: a refusal: not at once again");
++                    a = x.m.OnTime(at, 1);
++                }
++                Check(Sent(a, "UPDATE ") != nullptr, "session: in the middle of what is left");
++                (void)x.m.OnUpdateResponse(x.To(Sent(a, "UPDATE "), 503));
++                (void)x.m.OnTime(at + 0.1, 1);
++            }
++            Check(x.m.OnTime(2799, 1).empty() && x.m.OnTime(5000, 1).empty() && x.m.State() == CallState::Active, "session: refused three times: no more, and the call goes on");
++        }
++        for (int code : {408, 481})
++            for (bool update : {true, false}) {
++                Call x(c, true, Ours, update);
++                (void)x.m.OnTime(1000, 1);
++                auto a = x.m.OnTime(1901, 1);
++                auto end = update ? x.m.OnUpdateResponse(x.To(Sent(a, "UPDATE "), code)) : x.m.OnInviteResponse(x.To(Sent(a, "INVITE "), code));
++                Check(Sent(end, "BYE ") && x.m.Terminated() && Find(end, Action::Type::State)->reason == "remote-hangup", std::format("session: {}: BYE", code));
++            }
++        // no answer: again over a new flow, and the end after 128 s
++        {
++            Call x(c, true, Ours, true);
++            (void)x.m.OnTime(1000, 1);
++            const std::string first = Sent(x.m.OnTime(1901, 1), "UPDATE ")->text;
++            Check(x.m.OnTime(1901.3, 1).empty() && x.m.OnTime(1910, 1).empty(), "session: a standing flow repeats by itself");
++            auto again = x.m.OnTime(1911, 2);
++            Check(Sent(again, "UPDATE ") && Sent(again, "UPDATE ")->text == first, "session: the same request over the next flow");
++            Check(x.m.OnTime(1911.3, 2).empty() && x.m.OnTime(1920, 2).empty(), "session: once for each");
++            Check(Sent(x.m.OnTime(1921, 0), "UPDATE ") != nullptr && x.m.OnTime(1921.3, 0).empty(), "session: and where there is none");
++            Check(!Sent(x.m.OnTime(2028, 0), "BYE ") && Sent(x.m.OnTime(2029.5, 1), "BYE ") && x.m.Terminated(), "session: no answer for 128 s: BYE");
++        }
++        {
++            // a short interval leaves less
++            Call x(c, true, "Session-Expires: 90;refresher=uac\r\n", true);
++            (void)x.m.OnTime(1000, 1);
++            Check(Sent(x.m.OnTime(1045.1, 1), "UPDATE ") && x.m.OnTime(1045.3, 1).empty() && x.m.OnTime(1059, 1).empty() && Sent(x.m.OnTime(1060.1, 1), "BYE "), "session: of 90 s: BYE a third before its end");
++        }
++        // the far side refreshes
++        for (bool ours : {true, false}) {
++            Call x(c, ours, ours ? Far : std::string("Supported: timer\r\n"), true);
++            if (!ours) {
++                (void)x.m.OnInvite();
++                auto up = x.m.OnAccept();
++                Check(has(Responded(up, "SIP/2.0 200 "), "Session-Expires: 1800;refresher=uac") && has(Responded(up, "SIP/2.0 200 "), "Require: timer") && Logged(up, "refreshed by the far side"), "session: a caller with the extension refreshes");
++            }
++            (void)x.m.OnTime(1000, 1);
++            Check(x.m.OnTime(2767, 1).empty(), "session: theirs: nothing of us");
++            auto ok = x.m.OnRequest(x.Theirs("UPDATE", "Session-Expires: 1800;refresher=uac\r\nSupported: timer\r\n"));
++            Check(ok.size() == 1 && has(Responded(ok, "SIP/2.0 200 "), "Session-Expires: 1800;refresher=uac") && has(Responded(ok, "SIP/2.0 200 "), "Require: timer") && has(Responded(ok, "SIP/2.0 200 "), "Content-Length: 0"), "session: its UPDATE gets a 200 without a description, and nobody hears of it");
++            (void)x.m.OnTime(2767, 1);
++            Check(x.m.OnTime(4534, 1).empty(), "session: which counts from there");
++            auto end = x.m.OnTime(4535.5, 1);
++            Check(Sent(end, "BYE ") && x.m.Terminated() && Logged(end, "the far side has not refreshed the session of 1800 s; BYE sent"), "session: no refresh: BYE 32 s before the end");
++        }
++        {
++            // their re-INVITE as a refresh: the same description twice gets the same answer twice
++            Call x(c, true, Far, true);
++            auto one = x.m.OnRequest(x.Theirs("INVITE", "Session-Expires: 1800;refresher=uac\r\nSupported: timer\r\n", "sendrecv"));
++            auto two = x.m.OnRequest(x.Theirs("INVITE", "Session-Expires: 1800;refresher=uac\r\nSupported: timer\r\n", "sendrecv"));
++            Check(one.size() == 1 && two.size() == 1 && body(Responded(one, "SIP/2.0 200 ")) == body(Responded(two, "SIP/2.0 200 ")) && body(Responded(one, "SIP/2.0 200 ")).contains("RTP/AVP 97 98\r\n"), "session: a re-INVITE that repeats itself: the answer does, too, with the codec in use, and the media path hears nothing");
++            auto offer = x.m.OnRequest(x.Theirs("INVITE", "Session-Expires: 1800;refresher=uac\r\nSupported: timer\r\n"));
++            Check(offer.size() == 1 && body(Responded(offer, "SIP/2.0 200 ")) == body(Responded(two, "SIP/2.0 200 ")), "session: one without a description gets ours");
++            Check(x.m.OnRequest(x.Theirs("ACK", "", "sendrecv")).empty(), "session: the answer in its ACK changes nothing");
++            (void)x.m.OnRequest(x.Theirs("INVITE", ""));
++            const Action* told = nullptr;
++            auto held = x.m.OnRequest(x.Theirs("ACK", "", "sendonly"));
++            told = Find(held, Action::Type::StartMedia);
++            Check(told && told->media.details.direction == "sendonly", "a hold that comes in the ACK is told");
++            auto open = x.m.OnRequest(x.Theirs("INVITE", ""));
++            Check(body(Responded(open, "SIP/2.0 200 ")).contains("a=sendrecv\r\n"), "our offer to one who holds us lets it resume");
++            std::string foreign = x.Theirs("INVITE", "", "sendrecv");
++            for (std::string_view from : {"AMR-WB/16000/1"}) foreign.replace(foreign.find(from), from.size(), "PCMA/8000/1   ");
++            auto bad = x.m.OnRequest(foreign);
++            Check(Responded(bad, "SIP/2.0 488 ") && bad.size() == 1 && x.m.State() == CallState::Active, "a description without a codec of the modem: 488, and all stays");
++        }
++        // who refreshes changes with a refresh
++        {
++            Call x(c, true, Ours, true);
++            (void)x.m.OnTime(1000, 1);
++            auto ok = x.m.OnRequest(x.Theirs("UPDATE", "Session-Expires: 1200\r\nSupported: timer\r\n"));
++            Check(has(Responded(ok, "SIP/2.0 200 "), "Session-Expires: 1200;refresher=uas"), "session: no refresher named: it stays ours");
++            (void)x.m.OnTime(1100, 1);
++            Check(x.m.OnTime(1699, 1).empty(), "session: counted from their refresh");
++            (void)x.m.OnRequest(x.Theirs("UPDATE", "Session-Expires: 1200;refresher=uac\r\nSupported: timer\r\n"));
++            (void)x.m.OnTime(1700, 1);
++            Check(x.m.OnTime(2867, 1).empty() && Sent(x.m.OnTime(2868.5, 1), "BYE "), "session: taken over by the far side");
++        }
++        {
++            // a request without the header: we go on, where it was theirs nobody is hung up on
++            Call x(c, true, Ours, true), y(c, true, Far, true);
++            (void)x.m.OnTime(1000, 1);
++            (void)y.m.OnTime(1000, 1);
++            for (Call* k : {&x, &y}) Check(!Responded(k->m.OnRequest(k->Theirs("UPDATE")), "SIP/2.0 200 ")->text.contains("Session-Expires"), "session: none asked for, none named");
++            Check(Sent(x.m.OnTime(1901, 1), "UPDATE ") && y.m.OnTime(9000, 1).empty() && y.m.State() == CallState::Active, "session: … refreshed on, and not ended");
++            Call z(c, true, Ours, true);
++            auto ok = z.m.OnRequest(z.Theirs("UPDATE", "Supported: 100rel , timer\r\n"));
++            Check(has(Responded(ok, "SIP/2.0 200 "), "Session-Expires: 1800;refresher=uas"), "session: a far side with the extension is told of the one that runs");
++        }
++        // none at all
++        {
++            Call x(c, true, "", true);
++            Check(Logged(x.up, "no session timer") && x.m.OnTime(1000, 1).empty() && x.m.OnTime(9000, 1).empty() && x.m.State() == CallState::Active, "session: a far side without the extension: no refresh, no end");
++            Call y(c, true, Ours, true);
++            (void)y.m.OnTime(1000, 1);
++            auto a = y.m.OnTime(1901, 1);
++            (void)y.m.OnUpdateResponse(y.To(Sent(a, "UPDATE "), 200));
++            Check(y.m.OnTime(1902, 1).empty() && y.m.OnTime(9000, 1).empty(), "session: a 200 without the header ends the timer");
++        }
++        // an interval nobody may ask for
++        {
++            Call x(c, true, Far, true);
++            auto no = x.m.OnRequest(x.Theirs("UPDATE", "Session-Expires: 60\r\nSupported: timer\r\n"));
++            Check(has(Responded(no, "SIP/2.0 422 "), "Min-SE: 90") && no.size() == 1, "session: 60 s: 422 with our minimum");
++            Check(Responded(x.m.OnRequest(x.Theirs("UPDATE", "Session-Expires: 60\r\n")), "SIP/2.0 200 "), "session: … but not to one that could not read it");
++            auto invite = RefuseShortSession(c, MtInvite("Supported: timer\r\n"), "t1");
++            std::string brief = MtInvite("Supported: timer\r\n");
++            brief.replace(brief.find("Expires: 1800"), 13, "Expires: 60");
++            auto refused = RefuseShortSession(c, brief, "t1");
++            Check(!invite && refused && refused->starts_with("SIP/2.0 422 ") && refused->contains(";tag=t1\r\n") && refused->contains("\r\nMin-SE: 90\r\n"), "session: the same for an INVITE");
++        }
++        // a hold on a session that is theirs, and one refused for its interval
++        {
++            Call x(c, true, Far, true);
++            auto h = x.m.Hold(true);
++            Check(has(Sent(h, "INVITE "), "Session-Expires: 1800;refresher=uas"), "session: a hold leaves the refreshing where it is");
++            auto again = x.m.OnInviteResponse(x.To(Sent(h, "INVITE "), 422, "Min-SE: 3600\r\n"));
++            const Action* i = Sent(again, "INVITE ");
++            Check(Sent(again, "ACK ") && has(i, "Min-SE: 3600") && has(i, "Session-Expires: 3600;refresher=uas") && body(i).contains("a=sendonly") && !Has(again, Action::Type::Changed), "session: a hold refused 422 is asked for again");
++            Check(Has(x.m.OnInviteResponse(x.To(i, 200, Far, "recvonly")), Action::Type::Changed), "session: … and told once");
++        }
+     }
+ 
+     // ---- given up: whatever the network says later makes no call
+diff --git a/tests/Sip/main.cpp b/tests/Sip/main.cpp
+index 4d3784a..3b1e579 100644
+--- a/tests/Sip/main.cpp
++++ b/tests/Sip/main.cpp
+@@ -408,6 +408,16 @@ int main() {
+         Check(CutShortRequest("MESSAGE sip:a@example.net SIP/2.0\r\nVia: SIP/2.0/UDP\r\n [2001:db8::2]:6000\r\nContent-Length:\r\n\t9\r\n\r\nhello") == "MESSAGE sip:a@example.net SIP/2.0\r\nVia: SIP/2.0/UDP [2001:db8::2]:6000\r\nContent-Length: 9\r\n\r\n", "a request cut short of a folded Content-Length: its header section unfolded, for the 400");
+     }
+ 
++    // ---- SessionExpires and Lists
++    {
++        auto se = [](std::string_view value) { return SessionExpires(std::format("INVITE x SIP/2.0\r\nx: {}\r\nContent-Length: 0\r\n\r\n", value)); };
++        Check(se("1800") == SessionInterval{1800, ""} && se("90;refresher=uac") == SessionInterval{90, "uac"} && se("090 ; x=1 ; Refresher = UAS") == SessionInterval{90, "uas"}, "the interval and who refreshes");
++        Check(se("90;refresher=me") == SessionInterval{90, ""} && se("90;refresherx=uac") == SessionInterval{90, ""} && se("90;refresher") == SessionInterval{90, ""}, "a refresher that is none");
++        Check(!se("soon") && !se("0") && !se("9999999999") && !SessionExpires("BYE x SIP/2.0\r\nMin-SE: 90\r\n\r\n"), "no interval");
++        const std::string_view msg = "INVITE x SIP/2.0\r\nk: 100rel,TIMER\r\nAllow: INVITE\r\nAllow: BYE , UPDATE\r\n\r\n";
++        Check(Lists(msg, "Supported", "timer") && Lists(msg, "Allow", "UPDATE") && !Lists(msg, "Supported", "time") && !Lists(msg, "Require", "timer") && !Lists(msg, "Allow", "PRACK"), "a token among others, over several lines");
++    }
++
+     // ---- MinSe (the smallest session interval a 422 names, RFC 4028 5, 6)
+     {
+         auto r422 = [](std::string_view line) {

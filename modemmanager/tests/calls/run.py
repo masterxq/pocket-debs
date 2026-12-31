@@ -47,6 +47,7 @@ REPLIES = [
     (r"\+CPMS=.*", "+CPMS: 0,20,0,20,0,20"),
     (r"\+CCWA=1,2", "+CCWA: 0, 1\r\n\r\n+CCWA: 0, 2\r\n\r\n+CCWA: 0, 4"),     # with the blanks of the device
     (r"\+CLCC", lambda m: m.clcc()),
+    (r"\+CEN\?", lambda m: "\r\n\r\n".join(["+CEN1:1,262,02"] + ["+CEN2:%d,%s" % x for x in m.emergency]) if m.emergency else "+CEN1:0"),
 ]
 
 
@@ -66,6 +67,7 @@ class Modem:
         self.progress = True    # +ECPI reports
         self.hold = set()       # command prefixes whose reply is held back until release()
         self.held = []
+        self.emergency = []     # numbers of the network: category, number
         self.fail = {}          # command -> error instead of the reply
         self.conns = {}
         self.primary = None     # ModemManager picks the command channel itself: the one that gets AT+CLCC
@@ -249,6 +251,7 @@ class Failed(Exception):
 
 class Bench:
     device_id = "mtk-eccci-sim2"    # the SIM without the data role: no net ports
+    system_policy = False           # the bus has the policy of the package, and lets other users in
 
     def __init__(self, build, name, verbose, keep):
         self.dir = tempfile.mkdtemp(prefix="mm-calls-")
@@ -262,7 +265,8 @@ class Bench:
         conf = os.path.join(self.dir, "bus.conf")
         with open(conf, "w") as f:
             f.write('<busconfig><type>session</type><listen>unix:dir=%s</listen><policy context="default">'
-                    '<allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/></policy></busconfig>' % self.dir)
+                    '<allow send_destination="*"/><allow receive_sender="*"/><allow own="*"/><allow user="*"/></policy>%s</busconfig>' % (self.dir, "<include>%s</include>" % os.path.realpath(
+                        self.build + "/../src/data/org.freedesktop.ModemManager1.conf.polkit") if self.system_policy else ""))
         self.procs.append(subprocess.Popen(["dbus-daemon", "--config-file", conf, "--nofork", "--print-address=1"],
                                            stdout=subprocess.PIPE, text=True))
         address = self.procs[0].stdout.readline().strip()

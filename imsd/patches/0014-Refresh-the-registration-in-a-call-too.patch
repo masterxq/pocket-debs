@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 02:57:14 +0100
+Subject: [PATCH] Refresh the registration in a call, too
+
+The refresh waited for the end of a call. A call that outlasts the
+registration, an hour on some networks, would have lost it and could be
+released with it. The refresh now goes out in an answered call that is not
+being changed, waits 2.5 s at most, and leaves the call alone when it is
+refused or not answered.
+---
+ README.md                |  1 +
+ implementations/main.cpp | 86 ++++++++++++++++++++++++++++------------
+ 2 files changed, 61 insertions(+), 26 deletions(-)
+
+diff --git a/README.md b/README.md
+index d19db6f..0474f4c 100644
+--- a/README.md
++++ b/README.md
+@@ -32,6 +32,7 @@ the owner of that media path offers a second channel in `/run/imsd-media` (`IMSD
+ `interfaces/Imsd-Media.cppm`. Without it, or with a modem's owner that has no calls in its channel, incoming calls are refused
+ with 480 and none are made. Emergency numbers always go back to the modem's owner. A call the network does not
+ answer to within 5 s goes back as well. Of two calls one is on hold, if the owner of the media path can carry two.
++Long calls are kept with RFC 4028's session timer, and the registration is refreshed in a call as well.
+ 
+ What follows about `qmicli`, `mmcli`, `ip`, `ims-pdn-up.sh`, `imsd-pcscf` and the
+ variables `PCSCF*`, `DEV`, `LOCAL`, `IMSI`, `MCC` and `MNC` is about upstream.
+diff --git a/implementations/main.cpp b/implementations/main.cpp
+index ad35fe4..aff3e12 100644
+--- a/implementations/main.cpp
++++ b/implementations/main.cpp
+@@ -2271,17 +2271,49 @@ private:
+     void ServeSession() {
+         const auto actions = call_->OnTime(Boot(), sip_.Alive() ? sip_.Number() : 0);
+         if (actions.empty()) return;
+-        if (std::ranges::any_of(actions, [](const auto& a) { return a.type == imsd::engine::Action::Type::SendClient; }) && !sip_.Alive()) {
+-            NoteFlowEnd();
+-            if (parked_) OpenFlow(FlowWait);
+-            else if (portPs_ != 0 && recovery_.Reconnectable()) {
+-                sip_.Abort();
+-                sip_.Connect(local_, PortUc, pcscf_, portPs_, transport_, /*tries=*/1, 0, holdAlarm_, FlowWait);
+-            }
+-        }
++        if (std::ranges::any_of(actions, [](const auto& a) { return a.type == imsd::engine::Action::Type::SendClient; })) FlowInCall();
+         Execute(actions);
+         MaybeDropCall();
+     }
++    bool FlowInCall() {
++        NoteFlowEnd();
++        if (sip_.Alive()) return true;
++        if (parked_) return OpenFlow(FlowWait);
++        if (portPs_ == 0 || !recovery_.Reconnectable()) return false;
++        sip_.Abort();
++        return sip_.Connect(local_, PortUc, pcscf_, portPs_, transport_, /*tries=*/1, 0, holdAlarm_, FlowWait);
++    }
++
++    // A registration that runs out takes its calls with it, so its refresh
++    // does not wait for the end of a call. It waits for one that is being
++    // set up or held, and no longer for the network than a wish of the user
++    // can: a try that fails is made again a minute later, or after the call,
++    // where the recovery can take it up. A refusal (the network wants a new
++    // authentication, which only a registration without calls can give) is
++    // final until then.
++    void RefreshInCall() {
++        if (Boot() < std::max(lastRefresh_ + RefreshInterval(), callRefreshAt_) || !registered_ || switch_) return;
++        if (std::ranges::any_of(talks_, [](const Talk& t) { return t.call->State() != imsd::engine::CallState::Active || t.changing; })) return;
++        callRefreshAt_ = Boot() + 60;
++        if (!FlowInCall()) return Log("the refresh is due in a call: no flow");
++        Step step(*this);
++        try {
++            RefreshPani();
++            auto [msg, used] = Reregister(reg_.callid, reg_.ftag, reg_.cseq + 1, 600000, 2.5);
++            reg_.cseq = used;
++            if (auto e = imsd::sip::GrantedExpires(msg)) reg_.expiry = *e;
++            PersistState(reg_, route_, ppi_, ctx_.aor, ctx_.transport, pcscf_);
++            Log(std::format("re-REGISTER in a call ok (cseq {})", used));
++            OnRegistered();
++            callRefreshAt_ = 0;
++        } catch (const RefusedError& e) {
++            callRefreshAt_ = std::numeric_limits<double>::infinity();
++            Log(std::format("re-REGISTER in a call failed: {}; after the call", e.what()));
++        } catch (const std::exception& e) {
++            Log(std::format("re-REGISTER in a call failed: {}; again in 60 s", e.what()));
++        }
++    }
++    double callRefreshAt_ = 0;   // no try in a call before this
+ 
+     // One wish of the owner of the modem with up to two calls: `from` is
+     // held or ended, then `to` is answered or resumed. Where `to` has gone
+@@ -2433,20 +2465,20 @@ private:
+     void OnFlowMessage(const std::string& msg) {
+         auto st = imsd::sip::Status(msg);
+         if (!st) { reply_ = [this](const std::string& r) { sip_.Send(r); }; DispatchRequest(msg); return; }
+-        std::string cseq(imsd::sip::Header(msg, "CSeq").value_or(""));
+-        std::string callid(imsd::sip::Header(msg, "Call-ID").value_or(""));
+-        if (Talk* const t = FindDialog(callid); t && cseq.ends_with("INVITE")) {
+-            Select(t);
+-            Execute(call_->OnInviteResponse(msg));
+-            MaybeDropCall();
+-        } else if (t && cseq.ends_with("UPDATE")) {
+-            Select(t);
+-            Execute(call_->OnUpdateResponse(msg));
+-            MaybeDropCall();
+-        } else if (!OnGivenResponse(msg) && !OnSmsResponse(msg, *st)) {
++        if (!OnCallResponse(msg) && !OnGivenResponse(msg) && !OnSmsResponse(msg, *st)) {
+             OnSubscribeResponse(msg, *st);
+         }
+     }
++    bool OnCallResponse(const std::string& msg) {
++        const auto cseq = imsd::sip::Header(msg, "CSeq").value_or("");
++        Talk* const t = FindDialog(std::string(imsd::sip::Header(msg, "Call-ID").value_or("")));
++        const bool invite = cseq.ends_with("INVITE");
++        if (!t || (!invite && !cseq.ends_with("UPDATE"))) return false;
++        Select(t);
++        Execute(invite ? call_->OnInviteResponse(msg) : call_->OnUpdateResponse(msg));
++        MaybeDropCall();
++        return true;
++    }
+ 
+     // A bring-up the network deferred (a fresh-SA throttle) or refused: wait
+     // it out here, in process, on the recovery policy's schedule, then try
+@@ -3349,9 +3381,9 @@ private:
+     // wait going; a response to our reg-event SUBSCRIBE or to one of our MESSAGEs is handled as the
+     // run loop handles it, any other transaction's is ignored. Throws
+     // when nothing answers or the flow dies under a dispatched request.
+-    std::string AwaitFinal(const std::string& callid, long cseq, std::string_view what) {
++    std::string AwaitFinal(const std::string& callid, long cseq, std::string_view what, double seconds = 12.0) {
+         std::string want = std::format("{} REGISTER", cseq);
+-        double deadline = Mono() + 12.0;
++        double deadline = Mono() + seconds;
+         for (;;) {
+             double left = deadline - Mono();
+             // the alarm is set anew before every second of the wait (Step)
+@@ -3365,7 +3397,7 @@ private:
+                 continue;
+             }
+             if (!imsd::sip::ResponseOf(*m, callid, want)) {
+-                if (!OnGivenResponse(*m) && !OnSubscribeResponse(*m, *st) && !OnSmsResponse(*m, *st)) Log(std::format("ignoring a response to another transaction while awaiting the {} reply", what));
++                if (!OnCallResponse(*m) && !OnGivenResponse(*m) && !OnSubscribeResponse(*m, *st) && !OnSmsResponse(*m, *st)) Log(std::format("ignoring a response to another transaction while awaiting the {} reply", what));
+                 continue;
+             }
+             recovery_.OnNetworkAnswered();   // a response to our REGISTER, whatever it says: the network is in reach
+@@ -3450,7 +3482,7 @@ private:
+     // 0.3.9, 2026-10-08 under 0.3.10) while the fresh registrations that
+     // followed were accepted; KPN accepted both shapes without a challenge.
+     // `expires` 0: the deregistration.
+-    std::pair<std::string, long> Reregister(const std::string& callid, const std::string& ftag, long cseq, long expires = 600000) {
++    std::pair<std::string, long> Reregister(const std::string& callid, const std::string& ftag, long cseq, long expires = 600000, double seconds = 12.0) {
+         std::string auth = reg_.authNonce.empty() ? imsd::msg::AuthEmpty(ctx_)
+                                                   : imsd::msg::AuthAka(ctx_, reg_.authNonce, reg_.authCnonce, reg_.authResponse);
+         std::uint32_t spiUc = 0, spiUs = 0;
+@@ -3468,7 +3500,7 @@ private:
+         // too: the state file has the number before the answer is waited for.
+         reg_.cseq = cseq;
+         PersistState(reg_, route_, ppi_, ctx_.aor, ctx_.transport, pcscf_);
+-        std::string m = AwaitFinal(callid, cseq, "re-REGISTER");
++        std::string m = AwaitFinal(callid, cseq, "re-REGISTER", seconds);
+         auto st = imsd::sip::Status(m);
+         if (st == 200) return {m, cseq};
+         DumpRaw("imsd-register-fail.raw", m);
+@@ -3550,9 +3582,11 @@ private:
+         }
+     }
+ 
+-    // ---- keepalive refresh (only while idle) ------------------------------
++    // ---- keepalive refresh (in a call: RefreshInCall) ---------------------
+     void MaybeRefresh() {
+-        if (call_ || reg_.callid.empty()) return;
++        if (reg_.callid.empty()) return;
++        if (call_) return RefreshInCall();
++        callRefreshAt_ = 0;
+         if (!sip_.Alive() && !parked_) return;   // MaybeReconnect owns dead-flow recovery
+         if (!doubt_ && Boot() - lastRefresh_ < RefreshInterval()) return;
+         if (parked_) {

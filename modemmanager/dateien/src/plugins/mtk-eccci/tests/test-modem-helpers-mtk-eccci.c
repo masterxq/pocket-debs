@@ -216,6 +216,161 @@ test_cireg (void)
     }
 }
 
+#define RES8  "0001020304050607"
+#define KEY_C "101112131415161718191A1B1C1D1E1F"
+#define KEY_I "202122232425262728292a2b2c2d2e2f"
+#define AUTS  "3031323334353637383940414243"
+
+static void
+test_cgla (void)
+{
+    /* the number of digits is put in front */
+    static const struct {
+        const gchar         *data;
+        MMMtkEccciAkaResult  result;
+        const gchar         *res;
+        guint                more;
+    } t[] = {
+        { "DB08" RES8 "10" KEY_C "10" KEY_I "9000",                   MM_MTK_ECCCI_AKA_OK, RES8, 0 },
+        { "db04AABBCCDD10" KEY_C "10" KEY_I "0800112233445566779000", MM_MTK_ECCCI_AKA_OK, "AABBCCDD", 0 },
+        { "DB08" RES8 "10" KEY_C "10" KEY_I "9112",                   MM_MTK_ECCCI_AKA_OK, RES8, 0 },
+        { "DC0E" AUTS "9000",                                         MM_MTK_ECCCI_AKA_SYNC, NULL, 0 },
+        { "9862",                                                     MM_MTK_ECCCI_AKA_MAC, NULL, 0 },
+        { "6985",                                                     MM_MTK_ECCCI_AKA_REFUSED, NULL, 0 },
+        { "6a82",                                                     MM_MTK_ECCCI_AKA_REFUSED, NULL, 0 },
+        { "6135",                                                     MM_MTK_ECCCI_AKA_ERROR, NULL, 0x35 },
+        /* wrong lengths, incomplete, something else */
+        { "DB08" RES8 "10" KEY_C "102021229000",                      MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "DB08" RES8 "10" KEY_C "10202122232425262728292a2b2c2d9000", MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "DB08" RES8 "0F" KEY_C "10" KEY_I "9000",                   MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "DB03AABBCC10" KEY_C "10" KEY_I "9000",                     MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "DB11" RES8 RES8 "00" "10" KEY_C "10" KEY_I "9000",         MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "DC0D" AUTS "9000",                                         MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "DB08" RES8 "10" KEY_C "x" KEY_I "9000",                    MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "DB9000",                                                   MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "9000",                                                     MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+        { "",                                                         MM_MTK_ECCCI_AKA_ERROR, NULL, 0 },
+    };
+    static const gchar *other[] = {
+        "", "+CGLA:", "+CGLA: 4", "+CGLA: 4,", "+CGLA: 4,\"", "+CGLA: 4,\"9862", "+CGLA: 4,9862", "+CGLA: 6,\"9862\"",
+        "+CGLA: ,\"9862\"", "+CGLA: -4,\"9862\"", "+ESIMAPP: 1,0",
+    };
+    MMMtkEccciAka aka;
+    guint         more;
+    guint         i;
+
+    for (i = 0; i < G_N_ELEMENTS (t); i++) {
+        g_autofree gchar *response = g_strdup_printf ("%s+CGLA: %u,\"%s\"", i % 2 ? "\r\n" : "", (guint) strlen (t[i].data), t[i].data);
+
+        mm_mtk_eccci_parse_cgla_response (response, &aka, &more);
+        g_assert_cmpint (aka.result, ==, t[i].result);
+        g_assert_cmpuint (more, ==, t[i].more);
+        g_assert_cmpstr (aka.res, ==, t[i].res ? t[i].res : "");
+        g_assert_cmpstr (aka.ck, ==, t[i].res ? KEY_C : "");
+        g_assert_cmpstr (aka.ik, ==, t[i].res ? KEY_I : "");
+        g_assert_cmpstr (aka.auts, ==, t[i].result == MM_MTK_ECCCI_AKA_SYNC ? AUTS : "");
+    }
+    for (i = 0; i < G_N_ELEMENTS (other); i++) {
+        mm_mtk_eccci_parse_cgla_response (other[i], &aka, &more);
+        g_assert_cmpint (aka.result, ==, MM_MTK_ECCCI_AKA_ERROR);
+        g_assert_cmpuint (more, ==, 0);
+    }
+    g_assert (mm_mtk_eccci_is_hex ("09afAF", 6));
+    g_assert (!mm_mtk_eccci_is_hex ("09afAF", 5));
+    g_assert (!mm_mtk_eccci_is_hex ("09afAF", 7));
+    g_assert (!mm_mtk_eccci_is_hex ("09afAg", 6));
+}
+
+static void
+test_bearer_identity (void)
+{
+    static const struct {
+        const gchar *response;
+        guint        ebi;
+    } pdn[] = {
+        { "+CGCONTRDP: 1,5,\"ims\"", 5 },
+        { "+CGCONTRDP: 1,15,\"ims\"", 15 },
+        /* the first line that has one; not that of another PDN */
+        { "+CGCONTRDP: 2,7,\"ims\"\r\n+CGCONTRDP: 1,,\"ims\"\r\n+CGCONTRDP: 1,6,\"ims\"", 6 },
+        { "+CGCONTRDP: 1,4,\"ims\"", 0 },
+        { "+CGCONTRDP: 1,16,\"ims\"", 0 },
+        { "+CGCONTRDP: 1,0,\"ims\"", 0 },
+        { "+CGCONTRDP: 1,\"\",\"ims\"", 0 },
+        { "+CGCONTRDP: 1", 0 },
+        { "", 0 },
+    };
+    static const struct {
+        const gchar *response;
+        guint        cid; /* asked for */
+        guint        found;
+        guint        ebi;
+    } dedicated[] = {
+        { "+CGSCONTRDP: 11,1,7,0", 11, 11, 7 },
+        { "+CGSCONTRDP: 11,1,7", 0, 11, 7 },
+        { "\r\n+CGSCONTRDP: 10,2,6,0\r\n+CGSCONTRDP: 11,1,7,0\r\n+CGSCONTRDP: 12,1,8,0\r\n", 0, 11, 7 },
+        { "+CGSCONTRDP: 11,1,7,0\r\n+CGSCONTRDP: 12,1,8,0", 12, 12, 8 },
+        { "+CGSCONTRDP: 11,2,7,0", 0, 0, 0 },
+        { "+CGSCONTRDP: 11,1,7,0", 12, 0, 0 },
+        { "+CGSCONTRDP: 11,1,4,0\r\n+CGSCONTRDP: 12,1,16,0", 0, 0, 0 },
+        { "+CGSCONTRDP: 11,1", 0, 0, 0 },
+        { "+CGCONTRDP: 11,1,7,0", 0, 0, 0 },
+        { "", 0, 0, 0 },
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (pdn); i++) {
+        g_autoptr(MMMtkEccciPdnDetails) d = mm_mtk_eccci_pdn_details_new (pdn[i].response, 1);
+
+        g_assert_cmpuint (d->ebi, ==, pdn[i].ebi);
+    }
+    for (i = 0; i < G_N_ELEMENTS (dedicated); i++) {
+        guint cid = dedicated[i].cid;
+        guint ebi = 0;
+
+        g_assert_cmpint (mm_mtk_eccci_parse_dedicated_bearer (dedicated[i].response, 1, &cid, &ebi), ==, !!dedicated[i].ebi);
+        g_assert_cmpuint (cid, ==, dedicated[i].ebi ? dedicated[i].found : dedicated[i].cid);
+        g_assert_cmpuint (ebi, ==, dedicated[i].ebi);
+    }
+}
+
+static void
+test_ims_operators (void)
+{
+    static const struct {
+        const gchar *operator;
+        const gchar *value;
+    } t[] = {
+        { "26223", "112233262" },
+        { "26203", "112033262" },
+        { "00101", "112013001" },
+        { "310260", "1132603310" },
+        { "310004", "1130043310" },
+        { "2622", NULL }, { "2622345", NULL }, { "26x23", NULL }, { "", NULL }, { NULL, NULL }
+    };
+    static const struct {
+        const gchar *response;
+        const gchar *value;
+        gboolean     set;
+    } r[] = {
+        { "+ECFGGET:\"mncmcc_whitelist\",\"112233262\"\r\n",      "112233262",  TRUE },
+        { "\r\n+ECFGGET: \"mncmcc_whitelist\", \"1132603310\"", "1132603310", TRUE },
+        { "+ECFGGET:\"mncmcc_whitelist\",\"\"",                  "112233262",  FALSE },
+        { "+ECFGGET:\"mncmcc_whitelist\",\"1122332620\"",        "112233262",  FALSE },
+        { "+ECFGGET:\"operator_code\",\"112233262\"",            "112233262",  FALSE },
+        { "",                                                    "112233262",  FALSE },
+        { NULL,                                                  "112233262",  FALSE }
+    };
+    guint i;
+
+    for (i = 0; i < G_N_ELEMENTS (t); i++) {
+        g_autofree gchar *value = mm_mtk_eccci_ims_operators (t[i].operator);
+
+        g_assert_cmpstr (value, ==, t[i].value);
+    }
+    for (i = 0; i < G_N_ELEMENTS (r); i++)
+        g_assert_cmpint (mm_mtk_eccci_ims_operators_are_set (r[i].response, r[i].value), ==, r[i].set);
+}
+
 int main (int argc, char **argv)
 {
     setlocale (LC_ALL, "");
@@ -223,10 +378,13 @@ int main (int argc, char **argv)
 
     g_test_add_func ("/MM/mtk-eccci/address", test_address);
     g_test_add_func ("/MM/mtk-eccci/cgcontrdp", test_details);
+    g_test_add_func ("/MM/mtk-eccci/bearer-identity", test_bearer_identity);
     g_test_add_func ("/MM/mtk-eccci/apn", test_apn);
     g_test_add_func ("/MM/mtk-eccci/same-pdn", test_same_pdn);
     g_test_add_func ("/MM/mtk-eccci/eif", test_eif);
+    g_test_add_func ("/MM/mtk-eccci/ims-operators", test_ims_operators);
     g_test_add_func ("/MM/mtk-eccci/cireg", test_cireg);
+    g_test_add_func ("/MM/mtk-eccci/cgla", test_cgla);
 
     return g_test_run ();
 }
