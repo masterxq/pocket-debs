@@ -19,6 +19,7 @@ path_skeleton = custom_target('path.skel.h',
   output : 'path.skel.h')
 
 executable('81voltd-wlan',
+  'awake.c',
   'channels.c',
   'dsd.c',
   'main.c',

@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <glib-unix.h>
 #include <linux/if_link.h>
 #include <linux/udp.h>
 #include <bpf/bpf.h>
@@ -10,6 +11,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "awake.h"
 #include "channels.h"
 #include "netlink.h"
 #include "path-bpf.h"
@@ -154,6 +156,9 @@ struct channels {
 	guint watch_id;
 	guint check_id;
 	char *reserved_ports;		/* before, NULL if not changed */
+	struct ring_buffer *news;	/* packets out of the tunnels */
+	guint news_id;
+	Awake *awake;
 	int wake_ifindex;		/* the WLAN device that wakes for the tunnels, 0: none */
 };
 
@@ -347,8 +352,8 @@ static gboolean set_up_tunnel_device(struct channel *channel, const EspState *in
 	if (bpf_map__update_elem(channels->path->maps.peers, &modem, sizeof(modem), &tunnel, sizeof(tunnel), 0) < 0 ||
 	    bpf_map__update_elem(channels->path->maps.peers, &tunnel, sizeof(tunnel), &modem, sizeof(modem), 0) < 0)
 		return FALSE;
-	channel->tunnel_in = attach(channels->path->progs.tunnel, tunnel);
-	channel->tunnel_out = attach(channels->path->progs.tunnel, modem);
+	channel->tunnel_in = attach(channels->path->progs.out_of_tunnel, tunnel);
+	channel->tunnel_out = attach(channels->path->progs.into_tunnel, modem);
 	return channel->tunnel_in != NULL && channel->tunnel_out != NULL;
 }
 
@@ -846,6 +851,19 @@ static int print_libbpf(enum libbpf_print_level level, const char *format, va_li
 	return 0;
 }
 
+/* The phone would be asleep again before the modem reports the call the packet is for */
+static int on_news(void *context, void *data, size_t size)
+{
+	awake_hold(((Channels *)context)->awake);
+	return 0;
+}
+
+static gboolean read_news(int fd, GIOCondition condition, gpointer data)
+{
+	ring_buffer__consume(((Channels *)data)->news);
+	return G_SOURCE_CONTINUE;
+}
+
 Channels *channels_new(guint32 node, QmiServices *services, ChannelsReady ready, gpointer data)
 {
 	Channels *channels = g_new0(Channels, 1);
@@ -876,6 +894,14 @@ Channels *channels_new(guint32 node, QmiServices *services, ChannelsReady ready,
 		channels_free(channels);
 		return NULL;
 	}
+	channels->awake = awake_new();
+	channels->news = ring_buffer__new(bpf_map__fd(channels->path->maps.news), on_news, channels, NULL);
+	if (channels->news == NULL) {
+		g_warning("cannot watch the tunnels: %s", g_strerror(errno));
+		channels_free(channels);
+		return NULL;
+	}
+	channels->news_id = g_unix_fd_add(ring_buffer__epoll_fd(channels->news), G_IO_IN, read_news, channels);
 	channels->wda = qmi_client_new(node, qmi_services_get(services, QMI_SERVICE_WDA), NULL, NULL);
 	channels->watch_id = netlink_watch_links(on_link_gone, channels);
 	if (channels->wda == NULL || channels->watch_id == 0) {
@@ -898,6 +924,10 @@ void channels_free(Channels *channels)
 		g_source_remove(channels->watch_id);
 	if (channels->check_id != 0)
 		g_source_remove(channels->check_id);
+	if (channels->news_id != 0)
+		g_source_remove(channels->news_id);
+	ring_buffer__free(channels->news);
+	awake_free(channels->awake);
 	qmi_client_free(channels->wda);
 	for (i = 0; i < N_CHANNELS; i++) {
 		for (c = 0; c < G_N_ELEMENTS(channels->channels[i].connections); c++)

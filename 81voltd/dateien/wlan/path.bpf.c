@@ -63,6 +63,14 @@ __u32 wlan_ifindex;
 __u32 wlan_ipv4;
 __u32 wlan_ipv6[4];
 
+/* Tells the service that something has come through a tunnel, but not for each packet of a call */
+#define NEWS_INTERVAL_NSECS 2000000000ULL
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 4096);
+} news SEC(".maps");
+__u64 last_news;
+
 /* Largest TCP segments through a tunnel, for IPv6; IPv4 has 20 bytes more */
 __u32 tunnel_mss = 1220;
 
@@ -265,9 +273,7 @@ static __always_inline void limit_mss(struct __sk_buff *skb, const struct packet
 	bpf_skb_store_bytes(skb, offset + sizeof(struct tcphdr) + 2, &limit, sizeof(limit), 0);
 }
 
-/* On both ends of a tunnel */
-SEC("tcx/ingress")
-int tunnel(struct __sk_buff *skb)
+static __always_inline int pass_on(struct __sk_buff *skb)
 {
 	__u32 device = skb->ifindex;
 	struct packet p = {};
@@ -282,6 +288,24 @@ int tunnel(struct __sk_buff *skb)
 		return TCX_DROP;
 	limit_mss(skb, &p);
 	return bpf_redirect(*peer, 0);
+}
+
+/* On the device of the modem */
+SEC("tcx/ingress")
+int into_tunnel(struct __sk_buff *skb)
+{
+	return pass_on(skb);
+}
+
+/* On the XFRM interface */
+SEC("tcx/ingress")
+int out_of_tunnel(struct __sk_buff *skb)
+{
+	__u64 now = bpf_ktime_get_boot_ns();	/* goes on in the system sleep */
+
+	if (now - last_news >= NEWS_INTERVAL_NSECS && !bpf_ringbuf_output(&news, &now, sizeof(now), 0))
+		last_news = now;
+	return pass_on(skb);
 }
 
 char LICENSE[] SEC("license") = "GPL";

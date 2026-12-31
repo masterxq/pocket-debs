@@ -10,6 +10,7 @@ All keys and addresses are made up.
 """
 import json
 import os
+import select
 import signal
 import struct
 import subprocess
@@ -106,6 +107,38 @@ class Manager:
         self.signal("InterfacesRemoved", GLib.Variant("(oas)", (path, [IMS])))
 
 
+class Logind:
+    """The inhibitors of the service"""
+
+    XML = """<node><interface name="org.freedesktop.login1.Manager"><method name="Inhibit"><arg type="s" direction="in"/>
+    <arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="h" direction="out"/>
+    </method></interface></node>"""
+
+    def __init__(self, bus):
+        self.asked, self.held = [], []
+        bus.register_object("/org/freedesktop/login1", Gio.DBusNodeInfo.new_for_xml(self.XML).interfaces[0], self.call, None, None)
+        bus.call_sync("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "RequestName",
+                      GLib.Variant("(su)", ("org.freedesktop.login1", 0)), None, 0, -1, None)
+
+    def call(self, _c, _s, _p, _i, _m, arguments, invocation):
+        what, who, _why, mode = arguments.unpack()
+        ours, theirs = os.pipe()
+        if who == "81voltd-wlan":
+            self.asked.append((what, mode))
+            self.held.append(ours)
+        fds = Gio.UnixFDList.new()
+        fds.append(theirs)
+        os.close(theirs)
+        invocation.return_value_with_unix_fd_list(GLib.Variant("(h)", (0,)), fds)
+
+    def is_held(self):
+        """The other end of a pipe that is closed hangs up"""
+        poll = select.poll()
+        for fd in self.held:
+            poll.register(fd, 0)
+        return len(poll.poll(0)) < len(self.held)
+
+
 class Bench:
     def __init__(self, program):
         self.program, self.service = program, None
@@ -158,6 +191,7 @@ class Bench:
         wait(lambda: "100 (connected)" in sh("nmcli -g GENERAL.STATE dev show %s" % self.wlan, False), "no WLAN", 60)
         self.modem = Modem()
         self.manager = Manager()
+        self.logind = Logind(self.manager.bus)
 
     def start(self):
         # with the rights the unit leaves it
@@ -178,7 +212,7 @@ class Bench:
                  if x["ifname"].startswith(("r_rmnet", "ims-wlan"))]
         found += ["state"] * sh("ip xfrm state").count("proto esp") + ["policy"] * sh("ip xfrm policy").count("dir ")
         found += ["rule"] * sh("ip -6 rule").count("ims-wlan")
-        found += [p["name"] for p in json.loads(sh("bpftool -j prog")) if p.get("name") in ("modem_to_wlan", "wlan_to_modem", "tunnel")]
+        found += [p["name"] for p in json.loads(sh("bpftool -j prog")) if p.get("name") in ("modem_to_wlan", "wlan_to_modem", "into_tunnel", "out_of_tunnel")]
         with open(RESERVED) as f:
             found += ["ports"] if "32000" in f.read() else []
         return found
@@ -367,6 +401,24 @@ def test_tunnel_in_udp(b):
     expect(count(before) == count(sh("ip -s xfrm state list src %s" % PHONE4)), "a link local packet in the tunnel")
 
 
+def test_keeps_awake(b):
+    """After a packet out of the tunnel, not after one into it"""
+    wait(lambda: not b.logind.is_held(), "the phone never sleeps again", 13)
+    ap("ip route add blackhole 10.79.0.0/24")
+    b.logind.asked.clear()
+    b.modem.send(MUX + 1, udp(INNER4, 40000, "10.79.0.1", 5060, b"nobody answers"))
+    time.sleep(0.5)
+    expect(not b.logind.asked, "awake for a packet of its own")
+    expect(check_inside(b), "nothing through the tunnel")
+    wait(b.logind.is_held, "not kept awake", 2)
+    time.sleep(6)
+    expect(check_inside(b), "nothing through the tunnel")
+    time.sleep(6)
+    expect(b.logind.is_held(), "not longer awake for another packet")
+    expect(b.logind.asked == [("sleep", "block")], "asked for %s" % b.logind.asked)
+    wait(lambda: not b.logind.is_held(), "the phone never sleeps again", 6)
+
+
 def test_segment_size(b):
     for inner, server, limit in ((INNER6, SERVER6, 1220), (INNER4, SERVER4, 1240)):
         match = lambda p: p.protocol == TCP and p.dport == 40001 and p.source == server
@@ -398,7 +450,7 @@ def test_devices_removed(b):
     b.modem.multiplexed = False
     b.modem.requests.clear()
     sh("ip link del r_rmnet_data3")
-    wait(lambda: not b.traces() or b.traces().count("wlan_to_modem") == 1 and len(b.traces()) <= 4, "not taken down", 3)
+    wait(lambda: not b.traces() or b.traces().count("wlan_to_modem") == 1 and len(b.traces()) <= 5, "not taken down", 3)
     b.modem.multiplexed = True
     b.modem.wait_request(DSD, 0x20)
     wait(lambda: len([x for x in b.traces() if x.startswith("r_rmnet")]) == 9, "devices not back")
