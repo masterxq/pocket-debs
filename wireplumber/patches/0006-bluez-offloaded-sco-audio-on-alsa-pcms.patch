@@ -1,0 +1,175 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 21:30:00 +0100
+Subject: [PATCH] bluez: offloaded SCO audio directly on ALSA PCMs, link up
+ while its nodes run
+Description:
+ The hook that sets bluetoothOffloadActive looked for nodes named
+ "*.bluez_*put*" with a device. The nodes of the loopback with a device have
+ no prefix, so the SCO link was never set up. Match the profile of the node
+ instead, and keep the link while any SCO node of the device runs: the end of
+ the playback does not take it away from the recording.
+ .
+ Add bluez5.hw-offload-sco-sink-pcm and bluez5.hw-offload-sco-source-pcm.
+ With them the nodes of the headset are directly on the ALSA PCMs that lead
+ to the Bluetooth chip, at the rate of the codec, instead of behind a
+ loopback that goes to the default device.
+Forwarded: no
+License: MIT (as the patched files)
+Last-Update: 2026-12-28
+---
+ .../bluetooth.conf                            |  6 ++
+ .../monitors/bluez/create-offload-node.lua    | 91 +++++++++++++++++--
+ 2 files changed, 87 insertions(+), 10 deletions(-)
+
+diff --git a/src/config/wireplumber.conf.d.examples/bluetooth.conf b/src/config/wireplumber.conf.d.examples/bluetooth.conf
+index ae91ba43..62fc55e7 100644
+--- a/src/config/wireplumber.conf.d.examples/bluetooth.conf
++++ b/src/config/wireplumber.conf.d.examples/bluetooth.conf
+@@ -59,6 +59,12 @@ monitor.bluez.properties = {
+   ## tests/examples/bt-pinephone.lua for an example.
+   # bluez5.hw-offload-sco = false
+ 
++  ## The ALSA PCMs that carry the offloaded SCO audio of the headset. With them
++  ## the nodes of the headset are directly on the PCMs, without a loopback; the
++  ## rate is the one of the codec, 8000 for CVSD and 16000 otherwise.
++  # bluez5.hw-offload-sco-sink-pcm = "hw:0,7"
++  # bluez5.hw-offload-sco-source-pcm = "hw:0,8"
++
+   ## Properties for the A2DP codec configuration
+   # bluez5.default.rate = 48000
+   # bluez5.default.channels = 2
+diff --git a/src/scripts/monitors/bluez/create-offload-node.lua b/src/scripts/monitors/bluez/create-offload-node.lua
+index d9d36801..d6802e06 100644
+--- a/src/scripts/monitors/bluez/create-offload-node.lua
++++ b/src/scripts/monitors/bluez/create-offload-node.lua
+@@ -10,6 +10,46 @@ log = Log.open_topic ("s-monitors-bluez")
+ config = {}
+ config.properties = Conf.get_section_as_properties ("monitor.bluez.properties")
+ 
++-- ALSA PCM that carries the offloaded SCO audio in the direction of the factory
++function getOffloadScoPcm (factory)
++  return config.properties [factory:find ("sink") and
++      "bluez5.hw-offload-sco-sink-pcm" or "bluez5.hw-offload-sco-source-pcm"]
++end
++
++-- Node of the BT device directly on the ALSA PCM. The rate is the one of the
++-- codec on the air, the BT chip does not resample.
++function createOffloadScoPcmNode (parent, id, factory, pcm, properties, on_ready)
++  local is_sink = factory:find ("sink") ~= nil
++
++  properties ["factory.name"] = is_sink and "api.alsa.pcm.sink" or
++      "api.alsa.pcm.source"
++  properties ["api.alsa.path"] = pcm
++  properties ["api.alsa.pcm.stream"] = is_sink and "playback" or "capture"
++  properties ["audio.rate"] =
++      properties ["api.bluez5.codec"] == "cvsd" and 8000 or 16000
++  properties ["audio.format"] = "S16LE"
++  properties ["audio.channels"] = 1
++  properties ["audio.position"] = "[ MONO ]"
++  properties ["media.class"] = "Audio/Sink"
++  if not is_sink then
++    -- the loopback source of the device is in front of it
++    properties ["media.class"] = "Audio/Source/Internal"
++    properties ["bluez5.loopback"] = false
++  end
++
++  local node = Node ("adapter", properties)
++  if node == nil then
++    on_ready ("could not create the node")
++    return
++  end
++  node:activate (Features.ALL, function (n, e)
++    if e == nil then
++      parent:store_managed_object (id, n)
++    end
++    on_ready (e)
++  end)
++end
++
+ function createOffloadScoNode(parent, id, type, factory, properties)
+   local dev_props = parent.properties
+ 
+@@ -109,6 +149,24 @@ AsyncEventHook {
+           return
+         end
+ 
++        -- The PCM of the offloaded audio is known: no loopback needed
++        local pcm = getOffloadScoPcm (factory)
++        if pcm then
++          createOffloadScoPcmNode (parent, id, factory, pcm, properties,
++              function (e)
++            if e then
++              transition:return_error ("Failed to create Offload SCO node " ..
++                  node_name .. " on " .. pcm .. ": " .. tostring (e))
++            else
++              log:info (parent, "Created Offload node " .. node_name ..
++                  " on " .. pcm)
++              transition:advance ()
++            end
++            event:stop_processing ()
++          end)
++          return
++        end
++
+         -- Create the offload SCO loopback nodes module
+         if not createOffloadScoNode(parent, id, type, factory, properties) then
+           transition:return_error (
+@@ -136,32 +194,45 @@ function setOffloadActive(device, value)
+   device:set_params("Props", pod)
+ end
+ 
+--- Set Offload active hook
++-- Set Offload active hook: the SCO link is up while one of the SCO nodes of the
++-- device runs
+ SimpleEventHook {
+   name = "monitor/bluez/set-offload-active",
+   interests = {
+     EventInterest {
+       Constraint { "event.type", "=", "node-state-changed" },
+-      Constraint { "node.name", "#", "*.bluez_*put*" },
++      Constraint { "api.bluez5.profile", "#", "headset-head-unit*" },
+       Constraint { "device.id", "+" },
+     },
+   },
+   execute = function(event)
++    if not config.properties:get_boolean ("bluez5.hw-offload-sco") then
++      return
++    end
++
+     local source = event:get_source ()
+     local devices_om = source:call ("get-object-manager", "device")
+-    local node = event:get_subject ()
+-    local device_id = node.properties:get_int ("device.id")
++    local nodes_om = source:call ("get-object-manager", "node")
++    local subject = event:get_subject ()
++    local device_id = subject.properties ["device.id"]
+     local new_state = event:get_properties ()["event.subject.new-state"]
++    local active = new_state == "running"
++
++    for n in nodes_om:iterate {
++      Constraint { "device.id", "=", device_id },
++      Constraint { "api.bluez5.profile", "#", "headset-head-unit*" },
++    } do
++      if n ["bound-id"] ~= subject ["bound-id"] and n.state == "running" then
++        active = true
++      end
++    end
+ 
+     for d in devices_om:iterate {
+       type = "device",
+-      Constraint { "object.id", "=", device_id}
++      Constraint { "bound-id", "=", tonumber (device_id), type = "gobject" }
+     } do
+-      if new_state == "running" then
+-        setOffloadActive (d, true)
+-      else
+-        setOffloadActive (d, false)
+-      end
++      log:info (d, "offload " .. (active and "active" or "inactive"))
++      setOffloadActive (d, active)
+     end
+   end
+ }:register ()
+-- 
+2.53.0
+
