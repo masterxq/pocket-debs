@@ -470,6 +470,7 @@ class Flapping:
         self.b, self.tunnels, self.away, self.longest, self.off = b, 0, 0, 0, None
         self.s, self.t = begin(b, None, volte=volte)
         self.state, self.there = "down", False
+        self.t.now = self.t.all("connect")[-1]
         self.s.on, self.t.on = self.session, self.connect
         if not volte:
             radio(b, False)
