@@ -911,6 +911,28 @@ def two_caller_gone_before_accept(b):
     b.steady(call1="active")
 
 
+def two_started_during_list(b):
+    """A call is started after AT+CLCC was sent, the answer without it is read after that."""
+    m = b.modem
+    held(b)
+    m.hold.add("+CLCC")
+    b.wait(lambda: m.held, "call list asked")
+    r = b.dial(B)
+    b.expect(call1="held", call2="dialing")
+    m.release()
+    b.steady(call1="held", call2="dialing")
+    if r != ["ok"]:
+        raise Failed("start: %s" % r)
+
+
+def two_from_the_number_to_call(b):
+    """Someone calls while a call to the same number is created and not started: two calls."""
+    path = b.dbus(b.path, MM + ".Modem.Voice", "CreateCall", GLib.Variant("(a{sv})", ({"number": GLib.Variant("s", "+" + A)},)))[0]
+    b.name_of(path)
+    b.modem.call_in(A)
+    b.steady(call1="unknown", call2="ringing-in")
+
+
 def two_outdated_list(b, together=False):
     """AT+CLCC was answered before the second call, the answer is read after its progress report."""
     m = b.modem
@@ -959,7 +981,7 @@ def two_created_during_list(b):
     b.wait(lambda: r, "answer")
 
 
-LATER = {"two_created_during_list": "open: it is ended as missing in the list, \"Call not possible\" for who calls back at once"}
+LATER = {}
 
 
 def run_one(build, name, verbose, keep):

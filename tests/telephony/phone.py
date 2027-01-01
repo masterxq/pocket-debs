@@ -272,9 +272,6 @@ class Phone(calls.Bench):
         if ended:
             raise Failed("ended: %s" % ended)
         if again:
-            # ModemManager compares its calls with the modem after an end, and takes a call that is created meanwhile for
-            # ended: two_created_during_list in modemmanager/tests/calls
-            pause(0.7)
             c = self.dial(B)
             self.answered(c)
             pause(1.1)
