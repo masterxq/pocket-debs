@@ -67,6 +67,12 @@
 
 /*****************************************************************************/
 
+typedef enum {
+    REINIT_NONE,
+    REINIT_WAITS, /* for the end of the calls */
+    REINIT_RUNS,
+} Reinit;
+
 typedef struct {
     QmiDevice *device;
     QmiClient *pdc;
@@ -88,8 +94,10 @@ typedef struct {
     /* the active modem configuration is the one for the network of the SIM card */
     gboolean network_config;
 
-    /* waits for the end of a call on the other SIM */
+    /* the wish waits for the end of the calls */
     gboolean waiting;
+    /* a new modem configuration is active, but the modem object not yet made anew */
+    Reinit   reinit;
 } Private;
 
 static GQuark private_quark;
@@ -473,6 +481,7 @@ typedef struct {
     MMPortQmi  *port;
     QmiDevice  *device;
     QmiMessage *request;
+    guint32     token;
     gulong      indication_id;
     guint       timeout_id;
 } PdcContext;
@@ -528,6 +537,7 @@ pdc_indication_cb (QmiDevice  *device,
     GError     *error = NULL;
     gsize       offset = 0;
     gsize       init_offset;
+    guint32     token;
     guint16     result = 0;
 
     priv = get_private (g_task_get_source_object (task));
@@ -536,6 +546,13 @@ pdc_indication_cb (QmiDevice  *device,
         qmi_message_get_client_id (message) != qmi_client_get_cid (priv->pdc) ||
         qmi_message_get_message_id (message) != qmi_message_get_message_id (ctx->request))
         return;
+
+    /* A late answer to an earlier request */
+    init_offset = qmi_message_tlv_read_init (message, PDC_TLV_TOKEN, NULL, NULL);
+    if (init_offset && qmi_message_tlv_read_guint32 (message, init_offset, &offset, QMI_ENDIAN_LITTLE, &token, NULL) &&
+        token != ctx->token)
+        return;
+    offset = 0;
 
     pdc_context_stop (ctx);
     init_offset = qmi_message_tlv_read_init (message, PDC_IND_TLV_RESULT, NULL, &error);
@@ -605,7 +622,8 @@ pdc_request (gpointer             self,
     ctx->request = request;
     g_task_set_task_data (task, ctx, (GDestroyNotify) pdc_context_free);
 
-    write_u32 (request, PDC_TLV_TOKEN, ++priv->token);
+    ctx->token = ++priv->token;
+    write_u32 (request, PDC_TLV_TOKEN, ctx->token);
     ctx->indication_id = g_signal_connect (ctx->device, QMI_DEVICE_SIGNAL_INDICATION, G_CALLBACK (pdc_indication_cb), task);
     ctx->timeout_id = g_timeout_add_seconds (PDC_TIMEOUT_SECS, (GSourceFunc) pdc_timeout_cb, task);
     mm_port_qmi_command (ctx->port, request, PDC_TIMEOUT_SECS, NULL, (GAsyncReadyCallback) pdc_reply_ready, g_object_ref (task));
@@ -654,7 +672,10 @@ write_type_and_identifier (QmiMessage *message,
 }
 
 /*****************************************************************************/
-/* Calls on the other SIM: a new configuration may disturb the radio */
+/* Calls on either SIM: a change ends the ones of this SIM and may disturb the radio for the other one. They may begin at any
+ * time, so this is checked right before each change. */
+
+static void reinit_when_possible (gpointer self);
 
 static void
 call_is_running (MMBaseCall *call,
@@ -667,70 +688,112 @@ call_is_running (MMBaseCall *call,
         *running = TRUE;
 }
 
-static MMCallList *
-get_sibling_calls (gpointer  self,
-                   gboolean *running)
+/* The call lists of this modem object and of the one for the other SIM, as far as they exist */
+static gboolean
+get_calls (gpointer    self,
+           MMCallList *calls[2])
 {
     MMBroadbandModemQmiQcomSoc *sibling;
-    MMCallList                 *calls = NULL;
+    gboolean                    running = FALSE;
+    guint                       i;
 
-    *running = FALSE;
+    calls[0] = calls[1] = NULL;
+    g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &calls[0], NULL);
     sibling = mm_broadband_modem_qmi_qcom_soc_peek_sibling (MM_BROADBAND_MODEM_QMI_QCOM_SOC (self));
     if (sibling)
-        g_object_get (sibling, MM_IFACE_MODEM_VOICE_CALL_LIST, &calls, NULL);
-    if (calls)
-        mm_call_list_foreach (calls, (MMCallListForeachFunc) call_is_running, running);
-    return calls;
+        g_object_get (sibling, MM_IFACE_MODEM_VOICE_CALL_LIST, &calls[1], NULL);
+    for (i = 0; i < 2; i++) {
+        if (calls[i])
+            mm_call_list_foreach (calls[i], (MMCallListForeachFunc) call_is_running, &running);
+    }
+    return running;
+}
+
+static gboolean
+reinit_idle_cb (gpointer self)
+{
+    if (get_private (self)->reinit == REINIT_WAITS && mm_base_modem_get_valid (MM_BASE_MODEM (self)))
+        reinit_when_possible (self);
+    return G_SOURCE_REMOVE;
 }
 
 static void
-sibling_calls_changed (gpointer self)
+calls_changed (gpointer self)
 {
-    g_autoptr(MMCallList) calls = NULL;
-    Private              *priv;
-    gboolean              running;
+    MMCallList *calls[2];
+    Private    *priv;
+    gboolean    running;
 
     priv = get_private (self);
-    calls = get_sibling_calls (self, &running);
-    if (!priv->waiting || running)
+    running = get_calls (self, calls);
+    g_clear_object (&calls[0]);
+    g_clear_object (&calls[1]);
+    if (running)
         return;
-    priv->waiting = FALSE;
-    mm_iface_modem_ims_retry_desired (MM_IFACE_MODEM_IMS (self));
+    /* Not inside the signal of the call that ended */
+    if (priv->reinit == REINIT_WAITS)
+        g_idle_add_full (G_PRIORITY_DEFAULT_IDLE, reinit_idle_cb, g_object_ref (self), g_object_unref);
+    if (priv->waiting) {
+        priv->waiting = FALSE;
+        mm_iface_modem_ims_retry_desired (MM_IFACE_MODEM_IMS (self));
+    }
 }
 
 static void
-sibling_call_watch (MMBaseCall *call,
-                    gpointer    self)
+call_watch (MMBaseCall *call,
+            gpointer    self)
 {
-    g_signal_handlers_disconnect_by_func (call, sibling_calls_changed, self);
-    g_signal_connect_object (call, "state-changed", G_CALLBACK (sibling_calls_changed), self,
+    g_signal_handlers_disconnect_by_func (call, calls_changed, self);
+    g_signal_connect_object (call, "state-changed", G_CALLBACK (calls_changed), self,
                              G_CONNECT_SWAPPED | G_CONNECT_AFTER);
 }
 
 static void
-sibling_call_added (MMCallList  *calls,
-                    const gchar *path,
-                    gpointer     self)
+call_added (MMCallList  *calls,
+            const gchar *path,
+            gpointer     self)
 {
-    if (get_private (self)->waiting)
-        sibling_call_watch (mm_call_list_get_call (calls, path), self);
+    Private *priv;
+
+    priv = get_private (self);
+    if (priv->waiting || priv->reinit == REINIT_WAITS)
+        call_watch (mm_call_list_get_call (calls, path), self);
 }
 
+/* FALSE if there is no call. Otherwise calls_changed() goes on after the last one. */
 static gboolean
-wait_for_sibling_calls (gpointer self)
+watch_calls (gpointer self)
 {
-    g_autoptr(MMCallList) calls = NULL;
-    gboolean              running;
+    MMCallList *calls[2];
+    gboolean    running;
+    guint       i;
 
-    calls = get_sibling_calls (self, &running);
-    if (!running)
+    running = get_calls (self, calls);
+    for (i = 0; i < 2; i++) {
+        if (running && calls[i]) {
+            mm_call_list_foreach (calls[i], (MMCallListForeachFunc) call_watch, self);
+            g_signal_handlers_disconnect_by_func (calls[i], call_added, self);
+            g_signal_handlers_disconnect_by_func (calls[i], calls_changed, self);
+            g_signal_connect_object (calls[i], MM_CALL_ADDED, G_CALLBACK (call_added), self, 0);
+            g_signal_connect_object (calls[i], MM_CALL_DELETED, G_CALLBACK (calls_changed), self, G_CONNECT_SWAPPED);
+        }
+        g_clear_object (&calls[i]);
+    }
+    return running;
+}
+
+/* Ends the task if there is a call: the wish is put into force after it */
+static gboolean
+retry_after_calls (GTask *task)
+{
+    gpointer self;
+
+    self = g_task_get_source_object (task);
+    if (!watch_calls (self))
         return FALSE;
-
     get_private (self)->waiting = TRUE;
-    mm_call_list_foreach (calls, (MMCallListForeachFunc) sibling_call_watch, self);
-    g_signal_handlers_disconnect_by_data (calls, self);
-    g_signal_connect_object (calls, MM_CALL_ADDED, G_CALLBACK (sibling_call_added), self, 0);
-    g_signal_connect_object (calls, MM_CALL_DELETED, G_CALLBACK (sibling_calls_changed), self, G_CONNECT_SWAPPED);
+    g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_RETRY, "there is a call");
+    g_object_unref (task);
     return TRUE;
 }
 
@@ -758,6 +821,7 @@ typedef enum {
     APPLY_STEP_SELECT,
     APPLY_STEP_ACTIVATE,
     APPLY_STEP_VERIFY,
+    APPLY_STEP_VERIFY_NAME,
     APPLY_STEP_LOAD_NEW_ATTACH,
     APPLY_STEP_SET_ATTACH,
     APPLY_STEP_IMS_PROFILE,
@@ -1075,9 +1139,35 @@ get_active_ready (gpointer      self,
             g_object_unref (task);
             return;
         }
-        ctx->changed = TRUE;
-        mm_obj_msg (self, "modem configuration '%s' active, was '%s'", ctx->wanted, ctx->active ? ctx->active : "none");
     }
+    apply_next (task);
+}
+
+static void
+new_name_ready (gpointer      self,
+                GAsyncResult *res,
+                GTask        *task)
+{
+    g_autoptr(QmiMessage)  indication = NULL;
+    g_autoptr(GError)      error = NULL;
+    g_autofree gchar      *name = NULL;
+    ApplyContext          *ctx;
+
+    ctx = g_task_get_task_data (task);
+    indication = pdc_request_finish (self, res, &error);
+    if (!indication)
+        mm_obj_warn (self, "couldn't read the name of the new modem configuration: %s", error->message);
+    else {
+        name = read_name (indication);
+        if (g_strcmp0 (name, ctx->wanted)) {
+            g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED,
+                                     "the modem has the configuration '%s' now instead of '%s'", name ? name : "", ctx->wanted);
+            g_object_unref (task);
+            return;
+        }
+    }
+    ctx->changed = TRUE;
+    mm_obj_msg (self, "modem configuration '%s' active, was '%s'", ctx->wanted, ctx->active ? ctx->active : "none");
     apply_next (task);
 }
 
@@ -1169,11 +1259,8 @@ apply_step (GTask *task)
             apply_step (task);
             return;
         }
-        if (wait_for_sibling_calls (self)) {
-            g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_RETRY, "call on the other SIM");
-            g_object_unref (task);
+        if (retry_after_calls (task))
             return;
-        }
         ctx->step++;
         /* fall through */
 
@@ -1204,6 +1291,8 @@ apply_step (GTask *task)
         return;
 
     case APPLY_STEP_SELECT:
+        if (retry_after_calls (task))
+            return;
         request = mm_port_qmi_message_new (priv->pdc, PDC_SET_SELECTED);
         write_type_and_identifier (request, g_ptr_array_index (ctx->ids, ctx->ids_i));
         write_u32 (request, PDC_SET_SELECTED_TLV_SUBS, get_subscription_index (self));
@@ -1211,6 +1300,8 @@ apply_step (GTask *task)
         return;
 
     case APPLY_STEP_ACTIVATE:
+        if (retry_after_calls (task))
+            return;
         request = mm_port_qmi_message_new (priv->pdc, PDC_ACTIVATE);
         write_u32 (request, PDC_TLV_TYPE, PDC_TYPE_SOFTWARE);
         write_u32 (request, PDC_ACTIVATE_TLV_SUBS, get_subscription_index (self));
@@ -1219,6 +1310,10 @@ apply_step (GTask *task)
 
     case APPLY_STEP_VERIFY:
         get_active (self, task);
+        return;
+
+    case APPLY_STEP_VERIFY_NAME:
+        get_info (self, ctx->active_id, (GAsyncReadyCallback) new_name_ready, task);
         return;
 
     case APPLY_STEP_SET_ATTACH: {
@@ -1331,7 +1426,7 @@ setup_apply_ready (gpointer      self,
     gboolean  changed = FALSE;
     GError   *error = NULL;
 
-    /* With a call on the other SIM it is done later, by set_desired() */
+    /* With a call it is done later, by set_desired() */
     if (!apply_finish (self, res, &changed, &error) && !g_error_matches (error, MM_CORE_ERROR, MM_CORE_ERROR_RETRY))
         g_task_return_error (task, error);
     else if (error) {
@@ -1465,6 +1560,42 @@ reinit (MMBaseModem *self)
     g_object_ref (self);
 }
 
+/* The new configuration is active, but the modem object can only be made anew without a call */
+static void
+reinit_when_possible (gpointer self)
+{
+    Private *priv;
+
+    priv = get_private (self);
+    if (watch_calls (self)) {
+        if (priv->reinit != REINIT_WAITS)
+            mm_obj_msg (self, "the modem starts anew with this configuration after the call");
+        priv->reinit = REINIT_WAITS;
+        return;
+    }
+    priv->reinit = REINIT_RUNS;
+    reinit (MM_BASE_MODEM (self));
+}
+
+/* Ends the task if the modem object is to be made anew: the new one puts the wish into force */
+static gboolean
+return_for_reinit (GTask *task)
+{
+    switch (get_private (g_task_get_source_object (task))->reinit) {
+    case REINIT_WAITS:
+        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_RETRY, "there is a call");
+        break;
+    case REINIT_RUNS:
+        g_task_return_boolean (task, TRUE);
+        break;
+    case REINIT_NONE:
+    default:
+        return FALSE;
+    }
+    g_object_unref (task);
+    return TRUE;
+}
+
 static gboolean
 set_desired_finish (MMIfaceModemIms  *self,
                     GAsyncResult     *res,
@@ -1594,7 +1725,9 @@ get_services_enabled_ready (MMPortQmi    *port,
     guint32                   preference = 0;
     guint8                    voice = 0;
     guint8                    wifi = 0;
-    gboolean                  change = FALSE;
+    gboolean                  change_voice = FALSE;
+    gboolean                  change_wifi = FALSE;
+    gboolean                  change_preference = FALSE;
 
     self = g_task_get_source_object (task);
     wish = g_task_get_task_data (task);
@@ -1622,25 +1755,29 @@ get_services_enabled_ready (MMPortQmi    *port,
     if (model_offers_wifi_calling (self) &&
         (read_u8 (reply, IMS_GET_SERVICES_TLV_WIFI, &wifi) ? wifi != wish->vowifi : wish->vowifi)) {
         write_u8 (request, IMS_SET_SERVICES_TLV_WIFI, wish->vowifi);
-        mm_obj_msg (self, "Wi-Fi calling switched %s in the modem", wish->vowifi ? "on" : "off");
-        change = TRUE;
+        change_wifi = TRUE;
     }
     if (wish->vowifi &&
         (!read_u32 (reply, IMS_GET_SERVICES_TLV_PREFERENCE, &preference) || preference != wanted_preference)) {
         write_u32 (request, IMS_SET_SERVICES_TLV_PREFERENCE, wanted_preference);
-        change = TRUE;
+        change_preference = TRUE;
     }
     /* Other configurations are left alone */
     if (get_private (self)->network_config &&
         read_u8 (reply, IMS_GET_SERVICES_TLV_VOICE, &voice) && voice != wish->volte) {
         write_u8 (request, IMS_SET_SERVICES_TLV_VOICE, wish->volte);
-        mm_obj_msg (self, "voice over LTE switched %s in the modem", wish->volte ? "on" : "off");
-        change = TRUE;
+        change_voice = TRUE;
     }
-    if (!change) {
+    if (!change_voice && !change_wifi && !change_preference) {
         open_data_path (task);
         return;
     }
+    if (retry_after_calls (task))
+        return;
+    if (change_wifi)
+        mm_obj_msg (self, "Wi-Fi calling switched %s in the modem", wish->vowifi ? "on" : "off");
+    if (change_voice)
+        mm_obj_msg (self, "voice over LTE switched %s in the modem", wish->volte ? "on" : "off");
     mm_port_qmi_command (port, request, IMS_TIMEOUT_SECS, NULL, (GAsyncReadyCallback) set_services_ready, task);
 }
 
@@ -1658,12 +1795,14 @@ set_desired_apply_ready (gpointer      self,
         g_object_unref (task);
         return;
     }
-    /* The rest is done when the modem object is there again */
-    if (changed || !get_private (self)->ims) {
+    if (changed) {
+        reinit_when_possible (self);
+        return_for_reinit (task);
+        return;
+    }
+    if (!get_private (self)->ims) {
         g_task_return_boolean (task, TRUE);
         g_object_unref (task);
-        if (changed)
-            reinit (MM_BASE_MODEM (self));
         return;
     }
     request = mm_port_qmi_message_new (get_private (self)->ims, IMS_GET_SERVICES);
@@ -1688,6 +1827,8 @@ set_desired (MMIfaceModemIms     *self,
     wish->vowifi = vowifi;
     g_task_set_task_data (task, wish, g_free);
 
+    if (return_for_reinit (task))
+        return;
     imsi = dup_imsi (self);
     apply (self, imsi, volte, vowifi, (GAsyncReadyCallback) set_desired_apply_ready, task);
 }
