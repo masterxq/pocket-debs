@@ -1,18 +1,21 @@
-From 356bf7887f9d1c35cec97e9b2193789a5169f99a Mon Sep 17 00:00:00 2001
+From b23aacd669865415419fdffd810d57806681a35c Mon Sep 17 00:00:00 2001
 From: masterxq <masterxq@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 19:23:22 +0100
 Subject: [PATCH] Keep the route to the P-CSCF
 
-It goes when the bearer's device is set down or its address leaves for a
-moment, seen after calls over 2G. Nothing set it again: no flow could be
-opened, and the network's own connections for incoming calls stayed without
-an answer. The kernel's word on it is listened to now, and the route is
-looked after before each connect as well.
+Two cards of one provider can have the same P-CSCF. To the kernel their two
+routes were one: the card that registered last took the place of the other,
+which could open no flow then and answer no connection of the network, so
+calls that came in were lost. Each slot has a metric of its own now.
+
+A route also goes when the device is set down or the address leaves it for a
+moment, and nothing set it again. The kernel's word on it is listened to
+now, and the route is looked after before each connect as well.
 ---
- implementations/main.cpp | 26 +++++++++++++++---
- interfaces/ImsdXfrm.cppm | 59 +++++++++++++++++++++++++++++++++-------
- tests/Bench/bench.py     | 30 ++++++++++++++++++++
- 3 files changed, 101 insertions(+), 14 deletions(-)
+ implementations/main.cpp | 26 +++++++++--
+ interfaces/ImsdXfrm.cppm | 72 ++++++++++++++++++++++++-----
+ tests/Bench/bench.py     | 97 +++++++++++++++++++++++++++++++++++++---
+ 3 files changed, 172 insertions(+), 23 deletions(-)
 
 diff --git a/implementations/main.cpp b/implementations/main.cpp
 index bade672..3160254 100644
@@ -97,10 +100,32 @@ index bade672..3160254 100644
              if (sip_.LastConnectLocal()) {
                  Down("no-network");
 diff --git a/interfaces/ImsdXfrm.cppm b/interfaces/ImsdXfrm.cppm
-index 4576007..4e36b00 100644
+index 4576007..633f495 100644
 --- a/interfaces/ImsdXfrm.cppm
 +++ b/interfaces/ImsdXfrm.cppm
-@@ -269,17 +269,11 @@ public:
+@@ -173,7 +173,11 @@ constexpr std::uint32_t ReqidBase(int slot) { return 0x494D0000u | static_cast<s
+ constexpr std::uint32_t ReqidClient = 1, ReqidServer = 2, ReqidGuard = 3;
+ // The routing protocol of a slot's routes: numbers no one has registered.
+ constexpr int RouteProtocol(int slot) { return 210 + (slot & 7); }
+-constexpr std::uint32_t RouteMetric = 50;
++// To the kernel two routes to one address are the same where the metric is,
++// whatever the device: one would take the place of the other. Two cards of a
++// provider can have the same P-CSCF. Which one a socket takes is settled by
++// its device (SO_BINDTODEVICE).
++constexpr std::uint32_t RouteMetric(int slot) { return 50 + static_cast<std::uint32_t>(slot & 7); }
+ 
+ // The kernel took an entry for the pair or refused it. Not a silence of the
+ // network, and no other P-CSCF mends it.
+@@ -181,7 +185,7 @@ struct Error : std::runtime_error { using std::runtime_error::runtime_error; };
+ 
+ class Ipsec {
+ public:
+-    explicit Ipsec(int slot) : base_(ReqidBase(slot)), routes_(RouteProtocol(slot)) {}
++    explicit Ipsec(int slot) : base_(ReqidBase(slot)), routes_(RouteProtocol(slot)), metric_(RouteMetric(slot)) {}
+ 
+     // An SPI for one of our two inbound states, reserved in the kernel, so
+     // the one the network is told is free and ours. The kernel gives it up
+@@ -269,16 +273,14 @@ public:
      // The host route to `peer`, over `dev` and from `local`, and none other
      // of the slot's to it.
      void Route(const std::string& peer, const std::string& dev, const std::string& local) {
@@ -115,14 +140,17 @@ index 4576007..4e36b00 100644
 -        r.Body(m).Attribute(RTA_DST, &d.a, n).Attribute(RTA_OIF, ifindex).Attribute(RTA_PRIORITY, RouteMetric).Attribute(RTA_PREFSRC, &l.a, n);
 -        if (int err = route_.Run(r)) throw Error(std::format("no route to the P-CSCF: {}", strerror(err)));
 +        if (int err = SetRoute(peer, dev, local, NLM_F_REPLACE)) throw Error(std::format("no route to the P-CSCF: {}", strerror(err)));
-     }
++    }
 +    // The same where it may have gone with the device or its address.
 +    // True: it was gone, and is there again.
-+    bool RouteAgain(const std::string& peer, const std::string& dev, const std::string& local) { return SetRoute(peer, dev, local, NLM_F_EXCL) == 0; }
++    bool RouteAgain(const std::string& peer, const std::string& dev, const std::string& local) {
++        const int err = SetRoute(peer, dev, local, NLM_F_EXCL);
++        if (err && err != EEXIST) throw Error(strerror(err));
++        return !err;
+     }
      int RemoveRoutes() {
          struct Entry { int family; std::array<char, 16> dst; int oif; std::uint32_t metric; };
-         std::vector<Entry> found;
-@@ -317,6 +311,18 @@ public:
+@@ -317,6 +319,18 @@ public:
      }
  
  private:
@@ -135,13 +163,18 @@ index 4576007..4e36b00 100644
 +        rtmsg m = RouteHead(d.family);
 +        m.rtm_scope = d.family == AF_INET6 ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK;
 +        m.rtm_type = RTN_UNICAST;
-+        r.Body(m).Attribute(RTA_DST, &d.a, n).Attribute(RTA_OIF, ifindex).Attribute(RTA_PRIORITY, RouteMetric).Attribute(RTA_PREFSRC, &l.a, n);
++        r.Body(m).Attribute(RTA_DST, &d.a, n).Attribute(RTA_OIF, ifindex).Attribute(RTA_PRIORITY, metric_).Attribute(RTA_PREFSRC, &l.a, n);
 +        return route_.Run(r);
 +    }
      struct StateEntry { int family; xfrm_address_t src, dst; std::uint32_t spi, reqid; std::string auth, enc; };
      struct PolicyEntry { xfrm_selector sel; int dir; std::uint32_t reqid, priority; };
  
-@@ -487,6 +493,39 @@ private:
+@@ -483,10 +497,44 @@ private:
+ 
+     std::uint32_t base_;
+     int routes_;
++    std::uint32_t metric_;
+     Socket xfrm_{NETLINK_XFRM};
      Socket route_{NETLINK_ROUTE};
  };
  
@@ -182,10 +215,71 @@ index 4576007..4e36b00 100644
  // process reads and writes, with the addresses the gateway gave. What the
  // phone sends from one of them goes there by a rule and a table of its own;
 diff --git a/tests/Bench/bench.py b/tests/Bench/bench.py
-index 2e58b0b..827d638 100755
+index 2e58b0b..47b5cc8 100755
 --- a/tests/Bench/bench.py
 +++ b/tests/Bench/bench.py
-@@ -2172,6 +2172,36 @@ def idle_flow():
+@@ -16,7 +16,7 @@ daemon sends is seen twice: as messages, and as packets on the wire. After every
+ the first, unprotected REGISTER may have left in the clear, and nothing at all by the other interface, which has the default
+ route. The journal is searched for identities, addresses and keys. Exit status 0: every check passed.
+ """
+-import base64, hashlib, os, re, select, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
++import base64, copy, hashlib, os, re, select, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
+ 
+ UE, UE2 = "fd00:1::1", "fd00:1::11"
+ PCSCF = ["fd00:1::2", "fd00:1::3", "fd00:1::4"]
+@@ -172,6 +172,7 @@ class Network:
+ 
+     def __init__(self, addresses=PCSCF, ealg="aes-cbc", ue=UE):
+         self.ealg, self.ue, self.udp, self.tcp = ealg, ue, {}, {}
++        self.spis, self.alone = (1111, 2222), True     # of this end; the only phone here
+         for a in addresses:
+             fam = socket.AF_INET6 if ":" in a else socket.AF_INET
+             with inside("net"):
+@@ -193,12 +194,13 @@ class Network:
+         """The network's end of the pair the REGISTER offered."""
+         offer = header(reg, "Security-Client")
+         ue, ps = self.ue, at
+-        sh("ip", "xfrm", "state", "flush", ns="net")
+-        sh("ip", "xfrm", "policy", "flush", ns="net")
++        if self.alone:
++            sh("ip", "xfrm", "state", "flush", ns="net")
++            sh("ip", "xfrm", "policy", "flush", ns="net")
+         enc = ["enc", "cbc(aes)", "0x" + CK.hex()] if self.ealg == "aes-cbc" else ["enc", "cipher_null", ""]
+         bits = 128 if ":" in ue else 32
+-        for src, dst, spi, sport, dport, way in ((ue, ps, 2222, PORT_UC, PORT_PS, "in"), (ps, ue, param(offer, "spi-c"), PORT_PS, PORT_UC, "out"),
+-                                                 (ps, ue, param(offer, "spi-s"), PORT_PC, PORT_US, "out"), (ue, ps, 1111, PORT_US, PORT_PC, "in")):
++        for src, dst, spi, sport, dport, way in ((ue, ps, self.spis[1], PORT_UC, PORT_PS, "in"), (ps, ue, param(offer, "spi-c"), PORT_PS, PORT_UC, "out"),
++                                                 (ps, ue, param(offer, "spi-s"), PORT_PC, PORT_US, "out"), (ue, ps, self.spis[0], PORT_US, PORT_PC, "in")):
+             reqid = "1" if PORT_PS in (sport, dport) else "2"
+             sh("ip", "xfrm", "state", "add", "src", src, "dst", dst, "proto", "esp", "spi", str(spi), "reqid", reqid, "mode", "transport", "auth-trunc", "hmac(sha1)",
+                "0x" + IK.hex(), "96", *enc, ns="net")
+@@ -214,7 +216,7 @@ class Network:
+         domain = self.realm or param(header(reg, "Authorization"), "realm")
+         self.udp[at].sendto(answer(reg, 401, "Unauthorized", [
+             f'WWW-Authenticate: Digest realm="{domain}", nonce="{self.nonce}", algorithm=AKAv1-MD5{self.offers}',
+-            f"Security-Server: ipsec-3gpp;q=0.5;prot=esp;mod=trans;spi-c=1111;spi-s=2222;port-c={PORT_PC};port-s={PORT_PS};alg=hmac-sha-1-96;ealg={self.ealg}"]).encode(), peer)
++            f"Security-Server: ipsec-3gpp;q=0.5;prot=esp;mod=trans;spi-c={self.spis[0]};spi-s={self.spis[1]};port-c={PORT_PC};port-s={PORT_PS};alg=hmac-sha-1-96;ealg={self.ealg}"]).encode(), peer)
+ 
+     def accept(self, at, timeout=8.0):
+         self.tcp[at].settimeout(timeout)
+@@ -510,6 +512,7 @@ class Phone:
+         self.session, self.env, self.daemon, self.log = session, env, None, f"{self.dir}/log"
+         self.owner = Owner(self.channel) if owner else None
+         self.network = self.media = None
++        self.slot = 1
+ 
+     def start(self, caps="+net_admin,+wake_alarm"):
+         env = {"PATH": "/nonexistent", "IMSD_CHANNEL_DIR": self.channel, "IMSD_MEDIA_DIR": f"{self.dir}/modem", "RUNTIME_DIRECTORY": self.state, "HOME": "/nonexistent", "FLOW_LINGER": "0", **self.env}   # most cases talk on one flow
+@@ -520,7 +523,7 @@ class Phone:
+             os.chmod(f"{self.dir}/media", 0o755)
+         else:
+             who = ["/usr/bin/setpriv", f"--reuid={UID}", f"--regid={UID}", "--clear-groups", "--no-new-privs", f"--inh-caps=-all,{caps}", f"--ambient-caps=-all,{caps}", f"--bounding-set=-all,{caps}"]
+-        self.daemon = subprocess.Popen(["/usr/sbin/ip", "netns", "exec", "ue", *who, self.binary, *(["--session"] if self.session else ["--slot", "1"])], env=env,
++        self.daemon = subprocess.Popen(["/usr/sbin/ip", "netns", "exec", "ue", *who, self.binary, *(["--session"] if self.session else ["--slot", str(self.slot)])], env=env,
+                                        stdout=open(self.log, "a"), stderr=subprocess.STDOUT)
+         return self
+ 
+@@ -2172,6 +2175,86 @@ def idle_flow():
      p.finish()
  
  
@@ -217,6 +311,56 @@ index 2e58b0b..827d638 100755
 +        time.sleep(2)
 +        check("the daemon sleeps", p.turns() - turns <= 2, p.turns() - turns)
 +        p.finish()
++
++
++@case
++def two_cards_one_pcscf():
++    """two cards of one provider with the same P-CSCF: each keeps its own way to it, also when the other one ends"""
++    p = Phone(FLOW_LINGER="1")
++    _, reg, flow, at = p.ready()
++    subscribed(p, flow, reg)
++    check("the idle flow is closed", flow.ended(5) is not None)
++    own = p.routes()
++    third = "fd00:1::13"
++    sh("ip", "-n", "ue", "link", "add", "ims1", "type", "veth", "peer", "name", "net1", "netns", "net")
++    for ns, dev, addresses in (("ue", "ims1", [third]), ("net", "net1", PCSCF)):
++        for a in addresses:
++            sh("ip", "-n", ns, "addr", "add", a + "/128", "dev", dev, "nodad")
++        sh("ip", "-n", ns, "link", "set", dev, "up")
++    sh("ip", "-n", "net", "route", "replace", third, "dev", "net1")
++    other = copy.copy(p)
++    other.slot, other.state, other.log, other.owner = 2, f"{p.dir}/state2", f"{p.dir}/log2", Owner(p.channel, slot=2)
++    os.mkdir(other.state)
++    os.chown(other.state, UID, UID)
++    p.network.ue, p.network.spis, p.network.alone = third, (3333, 4444), False
++    other.start()
++    wait(lambda: other.owner.conn and other.owner.got)
++    other.owner.session(address=third, dev="ims1", pcscf=[at])
++    _, reg2, flow2, at2 = p.network.register()
++    check("the second one is registered, with the same P-CSCF", other.owner.status("yes") is not None and at2 == at)
++    subscribed(other, flow2, reg2)
++    flow2.ended(5)
++    check("the first one has its route", p.routes() == own, p.routes())
++    for name, ue, r in (("first", UE, reg), ("second", third, reg2)):
++        p.network.ue = ue
++        try:
++            net = p.network.call(at, r, "mt-" + name)
++            check(f"a call to the {name} is answered", bool(net.until("SIP/2.0 480", 3)))
++            net.ended(5)
++        except OSError as e:
++            check(f"a call to the {name} is answered", False, e)
++        time.sleep(0.3)
++        sh("ip", "netns", "exec", "net", "ss", "-K", "sport", "=", str(PORT_PC), ok=False)     # its port is free for the next one
++    other.daemon.send_signal(signal.SIGTERM)
++    flow2 = p.network.accept(at, 5)
++    last = flow2.recv(3) if flow2 else ""
++    if last:
++        flow2.send(answer(last, 200, "OK"))
++    check("the second one ends", bool(last) and other.daemon.wait(8) == 0)
++    check("the first one still has its route", p.routes() == own, p.routes())
++    other.owner.close()
++    sh("ip", "-n", "ue", "link", "del", "ims1")
++    p.finish()
 +
 +
  @case
