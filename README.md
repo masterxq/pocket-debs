@@ -217,6 +217,24 @@ submodule (the header of the workflow shows the call); `bau.yml` adds the publis
   closed pull requests and deleted branches and on `main` the results of active packages whose key is no longer
   current, and all `ccache-<source>` artifacts but the newest of this repository per package.
 
+### Telephony tests
+
+    tests/telephony/run.py                       # everything, what counts before a merge
+    tests/telephony/run.py phone calls           # single suites; --near plasma-dialer: the ones a package is in
+    tests/telephony/run.py --with pipewire=main~3 hfp    # with the recipe of another commit
+
+One command for the programs that take part in a call: ModemManager, NetworkManager, imsd, lisbon-ims and q6voiced are
+built from their recipes and run against simulated modems, networks and sound cards; the suites `phone`, `dialer` and
+`hfp` take the finished packages of Plasma Dialer, PipeWire, WirePlumber and callaudiod, put them into one system and make up
+only the modem, the card, the headset and the shell. Each program is also killed and restarted there, at rest and in
+every stage of a call. The suites need Docker; they run in containers without a network and touch nothing of the
+computer. Builds are kept in `out/telephony`.
+
+"later" is a test that waits for a patch the recipe does not have yet, "known" an error that is open: both are
+shown and do not fail the run. In CI every pull request that changes one of these packages runs all suites, next to the
+package builds (`bau.yml`, result: the check `telephony`); what is published from `main` does not wait for them.
+Not covered: the modem itself and its network, real sound, system sleep.
+
 ### Following Debian
 
 `.github/workflows/nachziehen.yml` runs twice a week (and on request). For every active package whose Debian version
