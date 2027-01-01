@@ -345,6 +345,10 @@ class Test:
             if name in self.processes:
                 self.expect(name + " runs", self.processes[name].poll(), None)
         self.expect("running calls deleted", self.deleted_running, [])
+        for name in "modem-daemon", "kde-telephony-daemon":
+            if os.path.exists(self.path(name + ".log")):
+                with open(self.path(name + ".log"), errors="replace") as log:
+                    self.expect("numbers in the log of " + name, [line for line in log if A[3:] in line or B[3:] in line], [])
 
     def expect_failure(self, *wanted):
         """(number, reason): what the daemon says, and what the user sees while the dialer is not in front"""
