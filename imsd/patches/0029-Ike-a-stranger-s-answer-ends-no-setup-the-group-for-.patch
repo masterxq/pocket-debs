@@ -1,0 +1,311 @@
+From 97f338ef320c815a80ca3301bb407fd72a25b494 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 21:01:38 +0100
+Subject: [PATCH] Ike: a stranger's answer ends no setup, the group for new
+ keys is the gateway's
+
+The first answer of a gateway is not protected. One that did not fit what
+was asked, or a refusal, ended the setup, and the calls over WLAN with it
+for 20 minutes and more: anyone on the way can send that. What does not fit
+is dropped now, and a refusal counts when no other answer has come by the
+time the message would be repeated. It has a reason of its own, Unproven.
+
+When the gateway wants another group for new keys of the tunnel, group 14
+was taken whatever it asked for, and again at once after every refusal,
+without an end. Take the group it names, and once each time new keys are
+due.
+---
+ interfaces/ImsdIke.cppm |  61 +++++++++++------
+ tests/Ike/main.cpp      | 145 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 186 insertions(+), 20 deletions(-)
+
+diff --git a/interfaces/ImsdIke.cppm b/interfaces/ImsdIke.cppm
+index 4cf9b94..5cd6c21 100644
+--- a/interfaces/ImsdIke.cppm
++++ b/interfaces/ImsdIke.cppm
+@@ -82,8 +82,9 @@ struct Config {
+ 
+ enum class State { Idle, Connecting, Up, Down };
+ 
+-// Why it is Down, in the words of the contract for IMS on the phone.
+-enum class Why { None, Unreachable, Rejected, NotProvisioned, Card, Certificate, Lost, Protocol, Closed, Reauthenticate };
++// Why it is Down, in the words of the contract for IMS on the phone. Unproven:
++// refused in the first exchange, which anyone on the way could have written.
++enum class Why { None, Unreachable, Rejected, NotProvisioned, Card, Certificate, Lost, Protocol, Closed, Reauthenticate, Unproven };
+ 
+ struct Tunnel {
+     std::string address4, address6;
+@@ -798,6 +799,7 @@ private:
+ 
+     void SendInit(unsigned group, std::int64_t now) {
+         using namespace detail;
++        refusal_ = 0;
+         dh_ = std::make_unique<Exchange_>(group);
+         ni_ = Random(32);
+         Proposal p{1, 1, {}, {{ENCR, AesCbc, 256}, {ENCR, AesCbc, 128}, {PRF, PrfSha256, 0}, {PRF, PrfSha1, 0}, {INTEG, HmacSha256, 0}, {INTEG, HmacSha1, 0}}};
+@@ -857,6 +859,7 @@ private:
+         SendAuth(ps, now);
+     }
+     void Repeat(std::int64_t now) {
++        if (refusal_) { code = refusal_; End(Why::Unproven, now); return; }
+         if (request_->tries >= (state == State::Up ? TriesUp : TriesSetup)) {
+             log_("the gateway does not answer");
+             const bool up = state == State::Up;
+@@ -883,8 +886,13 @@ private:
+             // not protected: what does not fit is dropped, never an end
+             if (!response || !request_ || request_->exchange != INIT || !std::ranges::equal(spiI, ike_.spiI) || (flags & 8)) return;
+             std::vector<Part> ps;
+-            try { ps = Unchain(next, m.subspan(28)); } catch (const Fail&) { return; }
+-            TakeInit(m, spiR, ps, now);
++            std::optional<FirstAnswer> a;
++            try {
++                ps = Unchain(next, m.subspan(28));
++                for (const auto& [t, b] : ps) if (t == N) ReadNote(b);
++                if (Find(ps, SA) && !(a = ReadInit(ps))) return;
++            } catch (const Fail&) { return; }
++            TakeInit(m, spiR, ps, a, now);
+             return;
+         }
+         Sa* sa = nullptr;
+@@ -937,33 +945,40 @@ private:
+         return Unchain(fragmentFirst_, whole);
+     }
+ 
+-    void TakeInit(View m, View spiR, const std::vector<detail::Part>& ps, std::int64_t now) {
++    struct FirstAnswer { detail::Suite suite; Secret shared; Bytes nonce; };
++    // Nothing when it does not fit what was asked.
++    std::optional<FirstAnswer> ReadInit(const std::vector<detail::Part>& ps) const {
+         using namespace detail;
+-        if (!Find(ps, SA)) {
++        const Bytes *ke = Find(ps, KE), *nonce = Find(ps, Nonce);
++        const auto offers = ReadSa(*Find(ps, SA));
++        if (!ke || !nonce || nonce->size() < 16 || offers.size() != 1) return std::nullopt;
++        const auto chosen = Choose(offers[0], true);
++        if (!chosen || chosen->first.group != dh_->Group() || chosen->second.size() != offers[0].items.size()) return std::nullopt;
++        return FirstAnswer{chosen->first, dh_->Shared(*ke), *nonce};
++    }
++    void TakeInit(View m, View spiR, const std::vector<detail::Part>& ps, const std::optional<FirstAnswer>& a, std::int64_t now) {
++        using namespace detail;
++        if (!a) {
+             if (++initTurns_ > 4) return;
+             if (auto c = FindNote(ps, Cookie); c && c->data.size() <= 64) { cookie_ = c->data; SendInit(dh_->Group(), now); return; }
+             if (auto k = FindNote(ps, InvalidKe); k && k->data.size() == 2) {
+                 const unsigned g = static_cast<unsigned>(k->data[0] << 8 | k->data[1]);
+                 if (g >= 14 && g <= 16 && g != dh_->Group()) { SendInit(g, now); return; }
+             }
+-            code = FindError(ps);
+-            if (!code) return;
+-            log_(std::format("the gateway refuses before any identity: {}", code));
+-            End(Why::Rejected, now);
++            // Not protected either (RFC 7296 2.21.1): another answer may come until the message would be repeated
++            const unsigned error = FindError(ps);
++            if (error && !refusal_) log_(std::format("the gateway refuses before any identity: {}", error));
++            if (error) refusal_ = error;
+             return;
+         }
+-        const Bytes *ke = Find(ps, KE), *nonce = Find(ps, Nonce);
+-        const auto offers = ReadSa(*Find(ps, SA));
+-        if (!ke || !nonce || nonce->size() < 16 || offers.size() != 1) return;
+-        const auto chosen = Choose(offers[0], true);
+-        if (!chosen || chosen->first.group != dh_->Group() || chosen->second.size() != offers[0].items.size()) Bad("the gateway chose what was not offered");
++        refusal_ = 0;
+         ike_.spiR.assign(spiR.begin(), spiR.end());
+-        ike_.suite = chosen->first;
+-        nr_ = *nonce;
++        ike_.suite = a->suite;
++        nr_ = a->nonce;
+         initIn_.assign(m.begin(), m.end());
+         Bytes both = ni_;
+         both.insert(both.end(), nr_.begin(), nr_.end());
+-        Derive(ike_, Hmac(Hash(ike_.suite.prf), both, {dh_->Shared(*ke)}), ni_, nr_);
++        Derive(ike_, Hmac(Hash(ike_.suite.prf), both, {a->shared}), ni_, nr_);
+         dh_.reset();
+         request_.reset();
+         const auto seen = FindNote(ps, NatDestination);
+@@ -1058,7 +1073,12 @@ private:
+         case Purpose::RekeyChild: {
+             const auto dh = std::move(dh_);
+             const Bytes *sa = Find(ps, SA), *nonce = Find(ps, Nonce), *ke = Find(ps, KE);
+-            if (error == InvalidKe) { childGroup_ = 14; child_.back().rekeyAt = now; break; }
++            // the group the gateway wants, at once; but only once for each time new keys are due
++            if (const auto k = FindNote(ps, InvalidKe); k && k->data.size() == 2 && !regrouped_) {
++                const unsigned g = static_cast<unsigned>(k->data[0] << 8 | k->data[1]);
++                if (g >= 14 && g <= 16 && g != childGroup_) { childGroup_ = g; regrouped_ = true; child_.back().rekeyAt = now; break; }
++            }
++            regrouped_ = false;
+             if (error || !sa || !nonce) { log_(std::format("the rekeying of the tunnel is put off: {}", error)); child_.back().rekeyAt = now + Within(60'000); if (error != TemporaryFailure && ++refusals_ > 3) End(Why::Lost, now); break; }
+             const auto offers = ReadSa(*sa);
+             const auto c = offers.size() == 1 && offers[0].spi.size() == 4 ? Choose(offers[0], false) : std::nullopt;
+@@ -1378,7 +1398,8 @@ private:
+     unsigned fragmentFirst_ = 0;
+     std::vector<std::optional<Bytes>> fragments_;
+     int initTurns_ = 0, refusals_ = 0;
+-    unsigned childGroup_ = 0;
++    unsigned childGroup_ = 0, refusal_ = 0;
++    bool regrouped_ = false;
+     bool deviceAsked_ = false, proven_ = false, sentAuth_ = false, waitsForCard_ = false, cardFailed_ = false, mobike_ = false, moveDue_ = false, gatewayEnds_ = false, dropOld_ = false;
+     std::int64_t unanswered_ = 0, reauthAt_ = 0;
+ };
+diff --git a/tests/Ike/main.cpp b/tests/Ike/main.cpp
+index 6764748..79f0008 100644
+--- a/tests/Ike/main.cpp
++++ b/tests/Ike/main.cpp
+@@ -28,6 +28,84 @@ const std::string Identity = "0001010000000001@nai.epc.mnc001.mcc001.3gppnetwork
+ const std::string Request = "010700441701000001050000404142434445464748494a4b4c4d4e4f02050000505152535455565758595a5b5c5d5e5f0b050000fe7240aba2e03c2f3617ff0f6a8ffc25";
+ const std::string Response = "02070028170100000303004001020304050607080b050000ca0f6f094f31876c854d7ce16c2669fe";
+ const std::string Msk = "3c01504ac55edb75ea9d31ff7f72fde6ac41ed4d89c05033351bcec5b43ad647891b61c090f80ddbc106ec04238029237fb113d25975b2e39e99e97b62d27666";
++
++// The gateway's side, as far as these tests need it: no certificate, the card's proof has to do.
++class Gateway {
++public:
++    explicit Gateway(const ike::Bytes& first) : initI(first), spiI(first.begin(), first.begin() + 8) {
++        const auto ps = d::Unchain(first[16], ike::View(first).subspan(28));
++        ni = *d::Find(ps, d::Nonce);
++        const auto chosen = d::Choose(d::ReadSa(*d::Find(ps, d::SA))[0], true);
++        d::Exchange_ dh(14);
++        initR = Plain({d::MakeSa({1, 1, {}, chosen->second}), dh.Payload(), {d::Nonce, nr}});
++        ike::Bytes both = ni, seed;
++        both.insert(both.end(), nr.begin(), nr.end());
++        seed = both;
++        seed.insert(seed.end(), spiI.begin(), spiI.end());
++        seed.insert(seed.end(), spiR.begin(), spiR.end());
++        const ike::Secret k = d::Plus(d::Hash(d::PrfSha256), d::Hmac(d::Hash(d::PrfSha256), both, {dh.Shared(*d::Find(ps, d::KE))}), seed, 7 * 32);
++        std::size_t at = 32;
++        for (ike::Secret* s : {&ai, &ar, &ei, &er, &pi, &pr}) *s = d::Part_(k, at, 32);
++    }
++    // An answer to the first message that carries no key.
++    ike::Bytes Plain(const std::vector<d::Part>& ps) const {
++        const ike::Bytes body = d::Chain(ps);
++        d::Writer w;
++        w.Put(spiI).Put(spiR).U8(ps[0].first).U8(0x20).U8(d::INIT).U8(0x20).U32(0).U32(static_cast<std::uint32_t>(28 + body.size())).Put(body);
++        return w.b;
++    }
++    std::vector<d::Part> Read(ike::View m) {
++        m = m.subspan(4);
++        exchange = m[18];
++        id = static_cast<std::uint32_t>(m[22] << 8 | m[23]);
++        ike::Bytes plain = d::Cbc(false, ei, m.subspan(32, 16), m.subspan(48, m.size() - 48 - 16));
++        plain.resize(plain.size() - plain.back() - 1u);
++        return d::Unchain(m[28], plain);
++    }
++    // The answer to what was read last.
++    ike::Bytes Answer(const std::vector<d::Part>& ps) const {
++        ike::Bytes plain = d::Chain(ps);
++        const std::size_t pad = 15 - plain.size() % 16;
++        plain.resize(plain.size() + pad);
++        plain.push_back(static_cast<std::uint8_t>(pad));
++        const ike::Bytes iv(16), cipher = d::Cbc(true, er, iv, plain);
++        d::Writer w;
++        w.Put(spiI).Put(spiR).U8(d::SK).U8(0x20).U8(exchange).U8(0x20).U32(id).U32(static_cast<std::uint32_t>(28 + 20 + cipher.size() + 16));
++        w.U8(ps.empty() ? 0 : ps[0].first).U8(0).U16(static_cast<unsigned>(20 + cipher.size() + 16)).Put(iv).Put(cipher);
++        w.Put(ike::View(d::Hmac(d::Hash(d::PrfSha256), ar, {w.b})).first(16));
++        d::Writer out;
++        out.Zero(4).Put(w.b);
++        return out.b;
++    }
++    // All of the setup after the first exchange. The session stands after it.
++    void Rest(ike::Session& s, std::int64_t now) {
++        d::Writer idr;
++        idr.U8(2).Zero(3).Put(std::string_view("ims"));
++        Read(s.send.back().data);
++        s.Take(Answer({{d::IDr, idr.b}, {d::EAP, Hex(Request)}}), true, now);
++        ike::CardAnswer a;
++        a.kind = ike::CardAnswer::Kind::Ok;
++        a.res = ike::Secret(Hex("0102030405060708"));
++        a.ck = ike::Secret(Hex("101112131415161718191a1b1c1d1e1f"));
++        a.ik = ike::Secret(Hex("202122232425262728292a2b2c2d2e2f"));
++        s.Card(a, now);
++        Read(s.send.back().data);
++        s.Take(Answer({{d::EAP, Hex("03070004")}}), true, now);
++        Read(s.send.back().data);
++        constexpr std::string_view pad = "Key Pad for IKEv2";
++        const auto* md = d::Hash(d::PrfSha256);
++        const ike::Secret key = d::Hmac(md, Hex(Msk), {ike::View(reinterpret_cast<const std::uint8_t*>(pad.data()), pad.size())});
++        d::Writer auth, cp;
++        auth.U8(2).Zero(3).Put(d::Hmac(md, key, {initR, ni, d::Hmac(md, pr, {idr.b})}));
++        cp.U8(2).Zero(3).U16(1).U16(4).Put(Hex("c0000201"));
++        s.Take(Answer({{d::AUTH, auth.b}, d::MakeSa({1, 3, Hex("01020304"), Tunnel}), {d::CP, cp.b}}), true, now);
++    }
++    inline static const std::vector<d::Item> Tunnel{{d::ENCR, d::AesCbc, 256}, {d::INTEG, d::HmacSha256, 0}, {d::ESN, 0, 0}};
++    ike::Bytes initI, initR, spiI, spiR = Hex("a1a2a3a4a5a6a7a8"), ni, nr = ike::Bytes(32, 7);
++    ike::Secret ai, ar, ei, er, pi, pr;
++    std::uint8_t exchange = 0;
++    std::uint32_t id = 0;
++};
+ }
+ 
+ int main() {
+@@ -130,6 +208,73 @@ int main() {
+         while (s.state == ike::State::Connecting && now < 100'000) { now = s.Due(); s.Tick(now); }
+         Check(s.why == ike::Why::Unreachable && now == 15'000 && s.send.size() == 3, std::format("nobody answers: an end after {} ms and {} messages", now - 1000, s.send.size()));
+     }
++    // the first answer is not protected: whoever else answers first changes nothing, the gateway's answer counts
++    {
++        ike::Config config;
++        config.identity = Identity;
++        const ike::Path path{"192.0.2.1", "192.0.2.2", 40000};
++        for (int forged = 0; forged < 5; forged++) {
++            ike::Session s(config, [](std::string_view) {});
++            s.Start(path, 1000);
++            Gateway g(s.send[0].data);
++            d::Writer small, other;
++            small.U16(14).U16(0).Zero(256);
++            other.U16(14).U16(0).Zero(10);
++            const std::vector<d::Item> offered{{d::ENCR, d::AesCbc, 256}, {d::PRF, d::PrfSha256, 0}, {d::INTEG, d::HmacSha256, 0}, {d::DH, 14, 0}};
++            const ike::Bytes wrong = forged == 0 ? g.Plain({d::MakeNote(d::NoProposal)})
++                                   : forged == 1 ? g.Plain({d::MakeSa({1, 1, {}, {{d::ENCR, 3, 0}}}), {d::KE, small.b}, {d::Nonce, g.nr}})
++                                   : forged == 2 ? g.Plain({d::MakeSa({1, 1, {}, offered}), {d::KE, other.b}, {d::Nonce, g.nr}})
++                                   : forged == 3 ? g.Plain({{d::SA, Hex("0000")}, {d::KE, small.b}, {d::Nonce, g.nr}})
++                                                 : g.Plain({{d::N, Hex("00")}});
++            s.Take(wrong, false, 1100);
++            Check(s.state == ike::State::Connecting, std::format("a forged answer {} ends nothing", forged));
++            s.Take(g.initR, false, 1200);
++            if (s.state == ike::State::Connecting && s.send.size() == 2) g.Rest(s, 1300);
++            Check(s.state == ike::State::Up, std::format("the tunnel stands after a forged answer {}", forged));
++        }
++        ike::Session s(config, [](std::string_view) {});
++        s.Start(path, 1000);
++        s.Take(Gateway(s.send[0].data).Plain({d::MakeNote(d::NoProposal)}), false, 1100);
++        while (s.state == ike::State::Connecting) s.Tick(s.Due());
++        Check(s.send.size() == 1 && s.why == ike::Why::Unproven && s.code == d::NoProposal, std::format("a refusal without another answer: an end, {} messages, code {}", s.send.size(), s.code));
++    }
++
++    // new keys for the tunnel: the gateway names the group it wants
++    for (const std::vector<unsigned>& wants : {std::vector<unsigned>{15}, {14, 15, 14, 15}}) {
++        ike::Config config;
++        config.identity = Identity;
++        config.rekeyChild = 100'000;
++        ike::Session s(config, [](std::string_view) {});
++        s.Start({"192.0.2.1", "192.0.2.2", 40000}, 1000);
++        Gateway g(s.send[0].data);
++        s.Take(g.initR, false, 1000);
++        g.Rest(s, 1000);
++        Check(s.state == ike::State::Up, "the tunnel stands");
++        std::vector<unsigned> groups;
++        std::int64_t now = 1000;
++        bool done = false;
++        for (int i = 0; i < 40 && s.state == ike::State::Up && !done && now < 130'000; i++) {
++            s.send.clear();
++            now = s.Due();
++            s.Tick(now);
++            if (s.send.empty()) continue;
++            const auto ps = g.Read(s.send.back().data);
++            const ike::Bytes* ke = d::Find(ps, d::KE);
++            if (g.exchange != d::CREATE) { s.Take(g.Answer({}), true, now); continue; }
++            groups.push_back(ke ? static_cast<unsigned>((*ke)[1]) : 0);
++            const unsigned want = wants[std::min(groups.size(), wants.size()) - 1];
++            if (groups.back() != want || wants.size() > 1) { s.Take(g.Answer({d::MakeNote(d::InvalidKe, ike::Bytes{0, static_cast<std::uint8_t>(want)})}), true, now); continue; }
++            auto items = Gateway::Tunnel;
++            items.insert(items.end() - 1, {d::DH, static_cast<std::uint16_t>(want), 0});
++            d::Exchange_ dh(want);
++            s.Take(g.Answer({d::MakeSa({1, 3, Hex("05060708"), items}), {d::Nonce, g.nr}, dh.Payload()}), true, now);
++            done = true;
++        }
++        std::string list;
++        for (unsigned x : groups) list += std::format(" {}", x);
++        if (wants.size() == 1) Check(groups == std::vector<unsigned>{0, 15}, "asked for in the group the gateway names:" + list);
++        else Check(groups.size() <= 3, "a gateway that is never content is asked seldom:" + list);
++    }
+     std::println("{}", Failures ? std::format("Ike: {} failures", Failures) : "Ike: passed");
+     return Failures != 0;
+ }
