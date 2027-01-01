@@ -92,7 +92,7 @@ PACKAGES = PROGRAMS + ["modemmanager", "network-manager", "imsd", "lisbon-ims", 
 OWN = "imsd lisbon-ims qcom-phone-utils lisbon-mm-plugin-mtk-eccci"
 SHIPPED = {
     "phone": ("gcc -shared -fPIC -O1 $(pkg-config --cflags libpipewire-0.3) -o /tmp/card.so /r/tests/telephony/card.c && "
-              "python3 /r/tests/telephony/phone.py {mm}/build /tmp/card.so -j {many} --base {base}", PROGRAMS + ["modemmanager"]),
+              "python3 /r/tests/telephony/phone.py {mm}/build /tmp/card.so -j {many} --base {base} --keep-failed {logs}/phone", PROGRAMS + ["modemmanager"]),
     # the directory of a build, as the test wants it
     "dialer": ("mkdir -p /b/bin /b/plasma-dialer/src && ln -s $(dpkg -L plasma-dialer | grep -E '/(modem-daemon|kde-telephony-daemon)$') /b/bin/ && "
                "ln -s /usr/share/knotifications6/plasma-dialer.notifyrc /b/plasma-dialer/src/ && "
@@ -320,7 +320,7 @@ def suite(name, dirs, logs):
     stage, _, command, _ = SUITES[name]
     for n, d in dirs.items():
         command = command.replace("{%s}" % n, d)
-    command = command.replace("{many}", str(MANY))
+    command = command.replace("{many}", str(MANY)).replace("{logs}", logs)
     start = time.monotonic()
     args = container(stage, command, root=True)
     if name == "update":        # with systemd, which has to be the first process; the result comes through its exit code

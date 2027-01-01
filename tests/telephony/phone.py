@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """A phone without hardware: all programs that take part in a call, together. Only the modem, the sound card and the shell are made up.
 
-usage: phone.py <build directory of ../../modemmanager/tests/calls/build.sh> <card.so> [-v] [-j N] [--keep DIR] [--base DIR] [scenario...]
+usage: phone.py <build directory of ../../modemmanager/tests/calls/build.sh> <card.so> [-v] [-j N] [--keep DIR | --keep-failed DIR] [--base DIR] [scenario...]
 
 Runs in the container of run.py with the installed packages: modem-daemon and kde-telephony-daemon of Plasma Dialer, callaudiod, PipeWire,
 its PulseAudio server and WirePlumber, and ModemManager of the build directory with the simulated modem of its call tests. card.c is the
@@ -272,6 +272,9 @@ class Phone(calls.Bench):
         if ended:
             raise Failed("ended: %s" % ended)
         if again:
+            # ModemManager compares its calls with the modem after an end, and takes a call that is created meanwhile for
+            # ended: two_created_during_list in modemmanager/tests/calls
+            pause(0.7)
             c = self.dial(B)
             self.answered(c)
             pause(1.1)
@@ -441,7 +444,7 @@ KNOWN = {
 }
 
 
-def one(build, name, verbose, keep, card):
+def one(build, name, verbose, keep, good, card):
     Phone.card = card
     p, error = Phone(build, name, verbose, keep), None
     try:
@@ -451,6 +454,8 @@ def one(build, name, verbose, keep, card):
         error = "%s%s" % ("" if isinstance(e, Failed) else type(e).__name__ + ": ", e)
         p.log("     FAILED " + error)
     finally:
+        if not error and not good:
+            p.keep = None
         p.close()
     return error
 
@@ -462,6 +467,7 @@ def main():
     a.add_argument("-v", action="store_true", help="show what happens")
     a.add_argument("-j", type=int, default=8, help="scenarios at the same time (default 8)")
     a.add_argument("--keep", help="write the logs of every scenario to this directory")
+    a.add_argument("--keep-failed", metavar="DIR", help="the same, only of those that fail")
     a.add_argument("--base", help="tree of tuxling-base")
     a.add_argument("scenario", nargs="*")
     a = a.parse_args()
@@ -470,7 +476,7 @@ def main():
             shutil.copytree(os.path.join(a.base, d, "files/usr/share/wireplumber"), "/usr/share/wireplumber", dirs_exist_ok=True)
     names, failed, start = a.scenario or list(SCENARIOS), 0, time.monotonic()
     with concurrent.futures.ProcessPoolExecutor(a.j, max_tasks_per_child=1) as pool:
-        jobs = [pool.submit(one, os.path.abspath(a.build), n, a.v, a.keep, os.path.abspath(a.card)) for n in names]
+        jobs = [pool.submit(one, os.path.abspath(a.build), n, a.v, a.keep or a.keep_failed, bool(a.keep), os.path.abspath(a.card)) for n in names]
         for name, job in zip(names, jobs):
             error = job.result()
             failed += bool(error) and name not in KNOWN
