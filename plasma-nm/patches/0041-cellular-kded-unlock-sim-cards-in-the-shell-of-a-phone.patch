@@ -1,0 +1,1293 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 09:30:00 +0100
+Subject: [PATCH] cellular, kded: unlock SIM cards in the shell of a phone
+Description:
+ SimUnlocker finds the SIM that waits for its PIN or PUK and gives the shell
+ of a phone what it needs to ask for it. The PIN can be kept in the wallet,
+ by the number of the card. It is sent once, and only while no attempt is
+ missing; a refused one is deleted.
+ .
+ On phones the dialogs of the kded module are gone. There were two at once,
+ one for ModemManager and one for NetworkManager, and the upper one blocked
+ the keyboard of the other.
+ .
+ CellularSim: the attempts left were 0 or 1, and PUK and PIN were swapped
+ when a SIM was unlocked with its PUK.
+Forwarded: no
+License: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
+Last-Update: 2027-01-01
+---
+diff --git a/kded/modemmonitor.cpp b/kded/modemmonitor.cpp
+index a72d37e0c..9e8b24cd2 100644
+--- a/kded/modemmonitor.cpp
++++ b/kded/modemmonitor.cpp
+@@ -15,6 +15,7 @@
+ #include <KConfigGroup>
+ #include <KLocalizedString>
+ #include <KMessageBox>
++#include <KRuntimePlatform>
+ #include <KSharedConfig>
+ 
+ #include <NetworkManagerQt/Connection>
+@@ -41,6 +42,11 @@ ModemMonitor::ModemMonitor(QObject *parent)
+     Q_D(ModemMonitor);
+     d->dialog.clear();
+ 
++    // the shell of a phone asks for the PIN (SimUnlocker)
++    if (KRuntimePlatform::runtimePlatform().contains(QStringLiteral("phone"))) {
++        return;
++    }
++
+     KSharedConfigPtr config = KSharedConfig::openConfig(QLatin1String("plasma-nm"));
+     KConfigGroup grp(config, QLatin1String("General"));
+ 
+diff --git a/kded/secretagent.cpp b/kded/secretagent.cpp
+index 2b1d7daef..fc437e414 100644
+--- a/kded/secretagent.cpp
++++ b/kded/secretagent.cpp
+@@ -35,6 +35,7 @@
+ #include <KConfigGroup>
+ #include <KLocalizedString>
+ #include <KPluginFactory>
++#include <KRuntimePlatform>
+ #include <KWindowSystem>
+ #include <KX11Extras>
+ #include <qt6keychain/keychain.h>
+@@ -432,6 +433,13 @@ bool SecretAgent::processGetSecrets(QSharedPointer<SecretsRequest> request)
+         }
+     }
+ 
++    if (setting->type() == NetworkManager::Setting::Gsm && request->hints.contains(QLatin1String("pin"))
++        && KRuntimePlatform::runtimePlatform().contains(QStringLiteral("phone"))) {
++        // the shell of a phone asks for the PIN of the SIM card, the connection comes up after that
++        sendError(SecretAgent::NoSecrets, QStringLiteral("The SIM is unlocked in another way"), request->message);
++        return true;
++    }
++
+     if (!Configuration::self().showPasswordDialog()) {
+         sendError(SecretAgent::NoSecrets, QStringLiteral("Cannot authenticate"), request->message);
+         Q_EMIT secretsError(request->connection_path.path(),
+diff --git a/libs/cellular/CMakeLists.txt b/libs/cellular/CMakeLists.txt
+index 2353e19fc..65cb2d5c7 100644
+--- a/libs/cellular/CMakeLists.txt
++++ b/libs/cellular/CMakeLists.txt
+@@ -21,6 +21,10 @@ target_sources(plasmanm_cellular PRIVATE
+     cellularmodemlist.h
+     simidentities.cpp
+     simidentities.h
++    simpinstore.cpp
++    simpinstore.h
++    simunlocker.cpp
++    simunlocker.h
+ )
+ 
+ target_include_directories(plasmanm_cellular
+@@ -42,6 +46,7 @@ PRIVATE
+     Qt::Xml
+     Qt::Qml
+     Qt::DBus
++    Qt6Keychain::Qt6Keychain
+     plasmanm_editor
+ )
+ 
+@@ -52,3 +57,6 @@ install(TARGETS plasmanm_cellular ${KDE_INSTALL_TARGETS_DEFAULT_ARGS})
+ 
+ # an empty SIM slot: auth-sim-missing of Breeze, all in the text color (a name without a Breeze fallback)
+ install(FILES icons/sim-card-empty-symbolic.svg DESTINATION ${KDE_INSTALL_ICONDIR}/hicolor/scalable/status)
++
++# the user confirms before the settings show a stored PIN
++install(FILES org.kde.plasma.networkmanagement.policy DESTINATION ${KDE_INSTALL_DATADIR}/polkit-1/actions)
+diff --git a/libs/cellular/cellularsim.cpp b/libs/cellular/cellularsim.cpp
+index 40b34312d..496b09cf0 100644
+--- a/libs/cellular/cellularsim.cpp
++++ b/libs/cellular/cellularsim.cpp
+@@ -6,11 +6,18 @@
+ 
+ #include "cellularsim.h"
+ #include "simidentities.h"
++#include "simpinstore.h"
+ #include "plasma_nm_cellular.h"
+ 
+ #include <KLocalizedString>
++#include <QCoreApplication>
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
+ #include <QDBusReply>
+ #include <QPointer>
++#include <QProcess>
+ 
+ using namespace Qt::Literals::StringLiterals;
+ 
+@@ -24,6 +31,7 @@ CellularSim::CellularSim(QObject *parent,
+     , m_mmSim{mmSim}
+     , m_mmModem{mmModem}
+     , m_mmModem3gpp{mmModem3gpp}
++    , m_pinStore{new SimPinStore(this)}
+ {
+     if (m_mmSim) {
+         connect(m_mmSim.data(), &ModemManager::Sim::imsiChanged, this, [this]() {
+@@ -48,6 +56,7 @@ CellularSim::CellularSim(QObject *parent,
+             Q_EMIT lockedChanged();
+             Q_EMIT lockedReasonChanged();
+         });
++        connect(m_mmModem.data(), &ModemManager::Modem::unlockRetriesChanged, this, &CellularSim::unlockRetriesLeftChanged);
+     }
+ 
+     if (m_mmModem3gpp) {
+@@ -69,7 +78,7 @@ bool CellularSim::pinEnabled()
+ 
+ int CellularSim::unlockRetriesLeft()
+ {
+-    return m_mmModem && m_mmModem->unlockRetries()[MM_MODEM_LOCK_SIM_PIN];
++    return m_mmModem ? m_mmModem->unlockRetries().value(MM_MODEM_LOCK_SIM_PIN) : 0;
+ }
+ 
+ bool CellularSim::locked()
+@@ -77,6 +86,16 @@ bool CellularSim::locked()
+     return m_mmModem && m_mmModem->unlockRequired() == MM_MODEM_LOCK_SIM_PIN;
+ }
+ 
++bool CellularSim::pukRequired() const
++{
++    return m_mmModem && m_mmModem->unlockRequired() == MM_MODEM_LOCK_SIM_PUK;
++}
++
++bool CellularSim::pinStored() const
++{
++    return m_mmSim && m_pinStore->contains(m_mmSim->simIdentifier());
++}
++
+ QString CellularSim::lockedReason()
+ {
+     if (!m_mmModem) {
+@@ -219,6 +238,8 @@ QCoro::Task<void> CellularSim::togglePinEnabled(const QString &pin)
+     if (!reply.isValid()) {
+         qCWarning(PLASMA_NM_CELLULAR_LOG) << "Error toggling SIM lock to" << isPinEnabled << ":" << reply.error().message();
+         Q_EMIT errorOccurred(i18n("Error toggling SIM lock: %1", reply.error().message()));
++    } else if (isPinEnabled) {
++        forgetStoredPin();
+     }
+ }
+ 
+@@ -233,6 +254,8 @@ QCoro::Task<void> CellularSim::changePin(const QString &oldPin, const QString &n
+     if (!reply.isValid()) {
+         qCWarning(PLASMA_NM_CELLULAR_LOG) << "Error changing the PIN:" << reply.error().message();
+         Q_EMIT errorOccurred(i18n("Error changing the PIN: %1", reply.error().message()));
++    } else if (pinStored()) {
++        m_pinStore->write(simIdentifier(), newPin);
+     }
+ }
+ 
+@@ -262,7 +285,7 @@ QCoro::Task<void> CellularSim::sendPuk(const QString &pin, const QString &puk)
+ 
+     // the SIM goes away with its modem, also while the call is pending
+     QPointer<CellularSim> self{this};
+-    QDBusReply<void> reply = co_await m_mmSim->sendPuk(pin, puk);
++    QDBusReply<void> reply = co_await m_mmSim->sendPuk(puk, pin);
+     if (!self) {
+         co_return;
+     }
+@@ -271,3 +294,47 @@ QCoro::Task<void> CellularSim::sendPuk(const QString &pin, const QString &puk)
+         Q_EMIT errorOccurred(i18n("Error sending the PUK: %1", reply.error().message()));
+     }
+ }
++
++void CellularSim::askForUnlock()
++{
++    auto call = QDBusMessage::createMethodCall(u"org.kde.plasmashell"_s, u"/SimUnlock"_s, u"org.kde.plasma.SimUnlock"_s, u"Open"_s);
++    call << simIdentifier();
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(call), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher]() {
++        watcher->deleteLater();
++        if (watcher->isError()) {
++            Q_EMIT unlockQuestionUnavailable();
++        }
++    });
++}
++
++void CellularSim::revealStoredPin()
++{
++    auto check = new QProcess(this);
++    connect(check, &QProcess::errorOccurred, check, &QObject::deleteLater);
++    connect(check, &QProcess::finished, this, [this, check](int exitCode, QProcess::ExitStatus status) {
++        check->deleteLater();
++        if (status != QProcess::NormalExit || exitCode != 0) {
++            return; // the user said no
++        }
++        m_pinStore->read(simIdentifier(), [this](const QString &pin) {
++            if (pin.isEmpty()) {
++                Q_EMIT errorOccurred(i18n("The stored PIN could not be read."));
++            } else {
++                Q_EMIT storedPinRevealed(pin);
++            }
++        });
++    });
++    check->start(u"pkcheck"_s,
++                 {u"--action-id"_s,
++                  u"org.kde.plasma.networkmanagement.show-sim-pin"_s,
++                  u"--process"_s,
++                  QString::number(QCoreApplication::applicationPid()),
++                  u"--allow-user-interaction"_s});
++}
++
++void CellularSim::forgetStoredPin()
++{
++    m_pinStore->remove(simIdentifier());
++    Q_EMIT pinStoredChanged();
++}
+diff --git a/libs/cellular/cellularsim.h b/libs/cellular/cellularsim.h
+index 33bc7595b..841bd2188 100644
+--- a/libs/cellular/cellularsim.h
++++ b/libs/cellular/cellularsim.h
+@@ -21,6 +21,7 @@
+ #include <QCoroDBusPendingReply>
+ 
+ class CellularModem;
++class SimPinStore;
+ 
+ class PLASMANM_CELLULAR_EXPORT CellularSim : public QObject
+ {
+@@ -30,6 +31,8 @@ class PLASMANM_CELLULAR_EXPORT CellularSim : public QObject
+     Q_PROPERTY(bool pinEnabled READ pinEnabled NOTIFY pinEnabledChanged) // if there is a PIN set on the SIM
+     Q_PROPERTY(int unlockRetriesLeft READ unlockRetriesLeft NOTIFY unlockRetriesLeftChanged)
+     Q_PROPERTY(bool locked READ locked NOTIFY lockedChanged) // if the SIM is currently locked (requires entering PIN)
++    Q_PROPERTY(bool pukRequired READ pukRequired NOTIFY lockedChanged) // too many wrong PINs
++    Q_PROPERTY(bool pinStored READ pinStored NOTIFY pinStoredChanged) // the PIN is entered for the user (SimPinStore)
+     Q_PROPERTY(QString lockedReason READ lockedReason NOTIFY lockedReasonChanged)
+     Q_PROPERTY(QString imsi READ imsi NOTIFY imsiChanged)
+     Q_PROPERTY(QString eid READ eid NOTIFY eidChanged)
+@@ -56,6 +59,8 @@ public:
+     bool pinEnabled();
+     int unlockRetriesLeft();
+     bool locked();
++    bool pukRequired() const;
++    bool pinStored() const;
+     QString lockedReason();
+     QString imsi();
+     QString eid();
+@@ -77,12 +82,20 @@ public:
+     Q_INVOKABLE QCoro::Task<void> changePin(const QString &oldPin, const QString &newPin);
+     Q_INVOKABLE QCoro::Task<void> sendPin(const QString &pin);
+     Q_INVOKABLE QCoro::Task<void> sendPuk(const QString &pin, const QString &puk);
++    // the question of the shell for the PIN or the PUK (SimUnlocker); unlockQuestionUnavailable() if nobody shows it
++    Q_INVOKABLE void askForUnlock();
++    // the stored PIN, after the user has confirmed with the fingerprint or the PIN of the phone: storedPinRevealed()
++    Q_INVOKABLE void revealStoredPin();
++    Q_INVOKABLE void forgetStoredPin();
+ 
+ Q_SIGNALS:
+     void enabledChanged();
+     void pinEnabledChanged();
+     void unlockRetriesLeftChanged();
+     void lockedChanged();
++    void pinStoredChanged();
++    void storedPinRevealed(const QString &pin);
++    void unlockQuestionUnavailable();
+     void lockedReasonChanged();
+     void imsiChanged();
+     void eidChanged();
+@@ -104,4 +117,5 @@ private:
+     ModemManager::Modem::Ptr m_mmModem;
+     ModemManager::Modem3gpp::Ptr m_mmModem3gpp; // may be nullptr if no sim is inserted
+     int m_slot = 0;
++    SimPinStore *m_pinStore = nullptr;
+ };
+diff --git a/libs/cellular/org.kde.plasma.networkmanagement.policy b/libs/cellular/org.kde.plasma.networkmanagement.policy
+new file mode 100644
+index 000000000..d60a4ef3a
+--- /dev/null
++++ b/libs/cellular/org.kde.plasma.networkmanagement.policy
+@@ -0,0 +1,20 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!-- SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++     SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL -->
++<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD polkit Policy Configuration 1.0//EN" "http://www.freedesktop.org/software/polkit/policyconfig-1.dtd">
++<policyconfig>
++  <vendor>KDE</vendor>
++  <vendor_url>https://kde.org</vendor_url>
++  <action id="org.kde.plasma.networkmanagement.show-sim-pin">
++    <description>Show the stored PIN of a SIM card</description>
++    <description xml:lang="de">Gespeicherte PIN einer SIM-Karte anzeigen</description>
++    <message>Authentication is required to show the PIN of the SIM card.</message>
++    <message xml:lang="de">Zum Anzeigen der SIM-PIN ist eine Bestätigung nötig.</message>
++    <icon_name>auth-sim-locked</icon_name>
++    <defaults>
++      <allow_any>no</allow_any>
++      <allow_inactive>no</allow_inactive>
++      <allow_active>auth_self</allow_active>
++    </defaults>
++  </action>
++</policyconfig>
+diff --git a/libs/cellular/simpinstore.cpp b/libs/cellular/simpinstore.cpp
+new file mode 100644
+index 000000000..4914d0fbe
+--- /dev/null
++++ b/libs/cellular/simpinstore.cpp
+@@ -0,0 +1,128 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#include "simpinstore.h"
++#include "plasma_nm_cellular.h"
++
++#include <QDBusConnection>
++#include <QDBusMessage>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++
++#include <KConfigGroup>
++#include <qt6keychain/keychain.h>
++
++using namespace Qt::Literals::StringLiterals;
++
++namespace
++{
++const QString keychainService = u"SIM PIN"_s;
++}
++
++SimPinStore::SimPinStore(QObject *parent)
++    : QObject(parent)
++    , m_config(KSharedConfig::openConfig(u"simpinrc"_s, KConfig::SimpleConfig))
++{
++}
++
++KConfigGroup SimPinStore::group(const QString &simIdentifier) const
++{
++    m_config->reparseConfiguration(); // the settings write it as well
++    return m_config->group(u"Sim"_s).group(simIdentifier);
++}
++
++void SimPinStore::checkAvailable(const std::function<void(bool)> &done)
++{
++    const auto call = QDBusMessage::createMethodCall(u"io.github.masterxq.Keyhold1"_s,
++                                                     u"/io/github/masterxq/Keyhold1"_s,
++                                                     u"io.github.masterxq.Keyhold1"_s,
++                                                     u"GetCapabilities"_s);
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(call, 5000), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [watcher, done]() {
++        const QDBusPendingReply<QVariantMap> reply = *watcher;
++        watcher->deleteLater();
++        done(reply.isValid() && reply.value().value(u"pin-set"_s).toBool());
++    });
++}
++
++bool SimPinStore::contains(const QString &simIdentifier) const
++{
++    return !simIdentifier.isEmpty() && group(simIdentifier).readEntry("PinStored", false);
++}
++
++void SimPinStore::read(const QString &simIdentifier, const std::function<void(const QString &)> &done)
++{
++    auto job = new QKeychain::ReadPasswordJob(keychainService, this);
++    job->setKey(simIdentifier);
++    connect(job, &QKeychain::Job::finished, this, [this, job, simIdentifier, done]() {
++        if (job->error() == QKeychain::EntryNotFound || (job->error() == QKeychain::NoError && job->textData().isEmpty())) {
++            // the wallet writes with a delay: the phone may have gone off before
++            remove(simIdentifier);
++        } else if (job->error() != QKeychain::NoError) {
++            qCWarning(PLASMA_NM_CELLULAR_LOG) << "The PIN of a SIM could not be read:" << job->errorString();
++        }
++        done(job->error() == QKeychain::NoError ? job->textData() : QString());
++    });
++    job->start();
++}
++
++void SimPinStore::write(const QString &simIdentifier, const QString &pin)
++{
++    auto job = new QKeychain::WritePasswordJob(keychainService, this);
++    job->setKey(simIdentifier);
++    job->setTextData(pin);
++    connect(job, &QKeychain::Job::finished, this, [this, job, simIdentifier]() {
++        if (job->error() != QKeychain::NoError) {
++            qCWarning(PLASMA_NM_CELLULAR_LOG) << "The PIN of a SIM could not be stored:" << job->errorString();
++            return;
++        }
++        auto entry = group(simIdentifier);
++        entry.writeEntry("PinStored", true);
++        entry.sync();
++    });
++    job->start();
++}
++
++void SimPinStore::remove(const QString &simIdentifier)
++{
++    if (!contains(simIdentifier)) {
++        return;
++    }
++    // first, so that it is not used again even if the wallet keeps it
++    auto entry = group(simIdentifier);
++    entry.deleteEntry("PinStored");
++    entry.sync();
++
++    auto job = new QKeychain::DeletePasswordJob(keychainService, this);
++    job->setKey(simIdentifier);
++    connect(job, &QKeychain::Job::finished, this, [job]() {
++        if (job->error() != QKeychain::NoError && job->error() != QKeychain::EntryNotFound) {
++            qCWarning(PLASMA_NM_CELLULAR_LOG) << "The PIN of a SIM could not be removed:" << job->errorString();
++        }
++    });
++    job->start();
++}
++
++bool SimPinStore::attemptOpen(const QString &simIdentifier) const
++{
++    return group(simIdentifier).readEntry("AttemptOpen", false);
++}
++
++void SimPinStore::setAttemptOpen(const QString &simIdentifier, bool open)
++{
++    auto entry = group(simIdentifier);
++    if (entry.readEntry("AttemptOpen", false) == open) {
++        return;
++    }
++    if (open) {
++        entry.writeEntry("AttemptOpen", true);
++    } else {
++        entry.deleteEntry("AttemptOpen");
++    }
++    entry.sync();
++}
++
++#include "moc_simpinstore.cpp"
+diff --git a/libs/cellular/simpinstore.h b/libs/cellular/simpinstore.h
+new file mode 100644
+index 000000000..ed2be598a
+--- /dev/null
++++ b/libs/cellular/simpinstore.h
+@@ -0,0 +1,54 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#pragma once
++
++#include <QObject>
++#include <QString>
++
++#include <functional>
++
++#include <KSharedConfig>
++
++/**
++ * PINs of SIM cards that the user wants to be entered for them.
++ *
++ * The PIN is in the wallet, under the ICCID of the card: it belongs to the card, whatever slot that is in. Which cards
++ * have one is noted in simpinrc, so that nothing opens the wallet for a card without a stored PIN.
++ *
++ * A PIN is stored only where keyhold protects the wallet: there it opens together with the phone, without a question of
++ * its own.
++ */
++class SimPinStore : public QObject
++{
++    Q_OBJECT
++
++public:
++    explicit SimPinStore(QObject *parent = nullptr);
++
++    /** Asks whether PINs can be stored on this device; the answer may come later. */
++    virtual void checkAvailable(const std::function<void(bool)> &done);
++
++    /** Whether there is a PIN for the card. */
++    virtual bool contains(const QString &simIdentifier) const;
++
++    /** Reads the PIN; empty if the wallet did not hand it out. */
++    virtual void read(const QString &simIdentifier, const std::function<void(const QString &)> &done);
++    virtual void write(const QString &simIdentifier, const QString &pin);
++    virtual void remove(const QString &simIdentifier);
++
++    /**
++     * An attempt with the stored PIN has begun and its result is not known. It is written to the disk before the PIN is
++     * sent: after a crash the PIN is not tried again, which could use up the attempts one by one.
++     */
++    virtual bool attemptOpen(const QString &simIdentifier) const;
++    virtual void setAttemptOpen(const QString &simIdentifier, bool open);
++
++private:
++    KConfigGroup group(const QString &simIdentifier) const;
++
++    KSharedConfig::Ptr m_config;
++};
+diff --git a/libs/cellular/simunlocker.cpp b/libs/cellular/simunlocker.cpp
+new file mode 100644
+index 000000000..cc3ce0d7f
+--- /dev/null
++++ b/libs/cellular/simunlocker.cpp
+@@ -0,0 +1,600 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#include "simunlocker.h"
++#include "plasma_nm_cellular.h"
++#include "simidentities.h"
++#include "simpinstore.h"
++
++#include <QDBusConnection>
++#include <QDBusPendingCallWatcher>
++#include <QDBusPendingReply>
++#include <QPointer>
++
++#include <ModemManagerQt/Call>
++#include <ModemManagerQt/Modem>
++#include <ModemManagerQt/ModemVoice>
++#include <ModemManagerQt/Sim>
++#include <NetworkManagerQt/Manager>
++
++#include <chrono>
++#include <memory>
++#include <utility>
++
++using namespace Qt::Literals::StringLiterals;
++using namespace std::chrono_literals;
++
++namespace
++{
++// The stored PIN is sent only while no attempt is missing: a wrong one then still leaves two for the user.
++constexpr int allPinAttempts = 3;
++// ModemManager replaces the objects of both slots when a card is inserted
++constexpr auto goneDelay = 5s;
++constexpr auto unlockedDelay = 1500ms;
++constexpr auto walletTimeout = 8s;
++constexpr auto acceptedTimeout = 30s;
++
++constexpr auto undeliveredDelay = 500ms;
++constexpr int maxUndelivered = 5;
++
++// The modem object was replaced at this moment: the card has not seen the code, no attempt is lost.
++bool isUndelivered(const QDBusError &error)
++{
++    return error.type() == QDBusError::UnknownObject || error.type() == QDBusError::UnknownMethod || error.type() == QDBusError::UnknownInterface
++        || error.type() == QDBusError::ServiceUnknown;
++}
++
++bool isWrongCode(const QString &errorName)
++{
++    return errorName.endsWith(".MobileEquipment.IncorrectPassword"_L1) || errorName.endsWith(".MobileEquipment.SimPuk"_L1)
++        || errorName.endsWith(".MobileEquipment.SimWrong"_L1);
++}
++}
++
++SimUnlocker::SimUnlocker(QObject *parent)
++    : QObject(parent)
++    , m_store(new SimPinStore(this))
++{
++    init();
++}
++
++SimUnlocker::SimUnlocker(SimPinStore *store, QObject *parent)
++    : QObject(parent)
++    , m_store(store)
++{
++    init();
++}
++
++SimUnlocker::~SimUnlocker() = default;
++
++void SimUnlocker::init()
++{
++    m_refresh.setSingleShot(true);
++    m_refresh.setInterval(0);
++    connect(&m_refresh, &QTimer::timeout, this, &SimUnlocker::refresh);
++
++    m_gone.setSingleShot(true);
++    m_gone.setInterval(goneDelay);
++    connect(&m_gone, &QTimer::timeout, this, [this]() {
++        hide();
++        next();
++    });
++
++    m_done.setSingleShot(true);
++    m_done.setInterval(unlockedDelay);
++    connect(&m_done, &QTimer::timeout, this, [this]() {
++        hide();
++        next();
++    });
++
++    connect(ModemManager::notifier(), &ModemManager::Notifier::modemAdded, this, [this](const QString &uni) {
++        watch(uni);
++        scheduleRefresh();
++    });
++    connect(ModemManager::notifier(), &ModemManager::Notifier::modemRemoved, this, &SimUnlocker::scheduleRefresh);
++    connect(ModemManager::notifier(), &ModemManager::Notifier::serviceDisappeared, this, &SimUnlocker::scheduleRefresh);
++    connect(NetworkManager::notifier(), &NetworkManager::Notifier::wwanEnabledChanged, this, &SimUnlocker::scheduleRefresh);
++    const auto devices = ModemManager::modemDevices();
++    for (const auto &device : devices) {
++        watch(device->uni());
++    }
++
++    m_store->checkAvailable([this](bool available) {
++        m_storeAvailable = available;
++        scheduleRefresh();
++    });
++
++    QDBusConnection::sessionBus().registerObject(u"/SimUnlock"_s, this, QDBusConnection::ExportScriptableSlots);
++}
++
++void SimUnlocker::watch(const QString &uni)
++{
++    const auto device = ModemManager::findModemDevice(uni);
++    if (!device) {
++        return;
++    }
++    connect(device.data(), &ModemManager::ModemDevice::simAdded, this, &SimUnlocker::scheduleRefresh, Qt::UniqueConnection);
++    if (const auto modem = device->modemInterface()) {
++        connect(modem.data(), &ModemManager::Modem::unlockRequiredChanged, this, &SimUnlocker::scheduleRefresh, Qt::UniqueConnection);
++        connect(modem.data(), &ModemManager::Modem::unlockRetriesChanged, this, &SimUnlocker::scheduleRefresh, Qt::UniqueConnection);
++        connect(modem.data(), &ModemManager::Modem::stateChanged, this, &SimUnlocker::scheduleRefresh, Qt::UniqueConnection);
++        connect(modem.data(), &ModemManager::Modem::primarySimSlotChanged, this, &SimUnlocker::scheduleRefresh, Qt::UniqueConnection);
++    }
++    if (const auto sim = device->sim()) {
++        connect(sim.data(), &ModemManager::Sim::simIdentifierChanged, this, &SimUnlocker::scheduleRefresh, Qt::UniqueConnection);
++        connect(sim.data(), &ModemManager::Sim::operatorNameChanged, this, &SimUnlocker::scheduleRefresh, Qt::UniqueConnection);
++    }
++    if (const auto voice = device->interface(ModemManager::ModemDevice::VoiceInterface).objectCast<ModemManager::ModemVoice>()) {
++        connect(voice.data(), &ModemManager::ModemVoice::callAdded, this, &SimUnlocker::scheduleRefresh, Qt::UniqueConnection);
++        connect(voice.data(), &ModemManager::ModemVoice::callDeleted, this, &SimUnlocker::scheduleRefresh, Qt::UniqueConnection);
++        const auto calls = voice->calls();
++        for (const auto &call : calls) {
++            connect(call.data(), &ModemManager::Call::stateChanged, this, &SimUnlocker::scheduleRefresh, Qt::UniqueConnection);
++        }
++    }
++}
++
++void SimUnlocker::scheduleRefresh()
++{
++    m_refresh.start();
++}
++
++void SimUnlocker::refresh()
++{
++    QList<Card> locked;
++    QHash<QString, int> usable;
++    bool emptySlot = false;
++
++    const auto devices = ModemManager::modemDevices();
++    for (const auto &device : devices) {
++        watch(device->uni()); // interfaces and SIMs may come after the modem
++        const auto modem = device->modemInterface();
++        if (!modem) {
++            continue;
++        }
++        const MMModemLock lock = modem->unlockRequired();
++        const auto sim = device->sim();
++        const bool asksForPin = lock == MM_MODEM_LOCK_SIM_PIN;
++        const bool asksForPuk = lock == MM_MODEM_LOCK_SIM_PUK;
++        if (modem->state() == MM_MODEM_STATE_FAILED && modem->stateFailedReason() == MM_MODEM_STATE_FAILED_REASON_SIM_MISSING) {
++            emptySlot = true;
++            continue;
++        }
++        if (!sim) {
++            continue;
++        }
++
++        Card card;
++        card.identifier = sim->simIdentifier();
++        card.uni = device->uni();
++        card.slot = int(modem->primarySimSlot());
++        // the modem object is a new one after every insertion, the slot stays
++        card.key = !card.identifier.isEmpty() ? card.identifier : card.slot > 0 ? u"slot %1"_s.arg(card.slot) : card.uni;
++        card.operatorName = sim->operatorName();
++        if (!asksForPin && !asksForPuk) {
++            if (lock != MM_MODEM_LOCK_UNKNOWN) {
++                usable.insert(card.key, card.slot);
++            }
++            continue;
++        }
++        card.kind = asksForPin ? Pin : Puk;
++        const auto retries = modem->unlockRetries();
++        if (const auto it = retries.constFind(lock); it != retries.constEnd()) {
++            card.retries = int(it.value());
++        }
++        if (asksForPuk) {
++            if (card.retries == 0) {
++                card.kind = Blocked;
++            }
++            // the PIN will be a new one
++            m_store->remove(card.identifier);
++        }
++        locked.append(card);
++    }
++
++    for (auto it = usable.constBegin(); it != usable.constEnd(); ++it) {
++        m_unlocked.insert(it.key(), it.value());
++        m_accepted.remove(it.key());
++        m_asked.remove(it.key());
++        m_putOff.remove(it.key());
++    }
++    m_cards = locked;
++    if (emptySlot) {
++        // a card that was taken out: when it is inserted again the user expects the question at once
++        m_unlocked.removeIf([this, &usable](const auto &it) {
++            return !usable.contains(it.key()) && !find(it.key());
++        });
++    }
++
++    if (m_active && m_state == Waiting) {
++        if (const Card *card = find(m_shown.key)) {
++            if (card->kind != m_shown.kind) {
++                m_problem = card->kind == Puk && m_shown.kind == Pin ? NoProblem : m_problem;
++            }
++            m_shown = *card;
++            m_gone.stop();
++            if (const auto held = std::exchange(m_held, {})) {
++                held();
++            }
++        } else if (usable.contains(m_shown.key)) {
++            hide(); // unlocked in another way
++        } else if (!m_gone.isActive()) {
++            m_gone.start();
++        }
++    }
++    next();
++}
++
++void SimUnlocker::next()
++{
++    if (!m_waiting && !blocked() && m_busy.isEmpty()) {
++        for (const Card &card : std::as_const(m_cards)) {
++            // with a stored PIN there is no question, also while the one for another card is open
++            if (card.kind == Pin && card.retries == allPinAttempts && !m_accepted.contains(card.key) && !m_asked.contains(card.key)
++                && m_store->contains(card.identifier)) {
++                if (m_store->attemptOpen(card.identifier)) {
++                    m_asked.insert(card.key);
++                    continue;
++                }
++                tryStoredPin(card);
++                Q_EMIT changed();
++                return;
++            }
++        }
++        if (!m_active) {
++            for (const Card &card : std::as_const(m_cards)) {
++                // A card that worked and locked itself (the modem restarted) does not interrupt the user, who did nothing
++                // to cause it: the question comes with the next unlock of the screen.
++                if (!m_accepted.contains(card.key) && !m_putOff.contains(card.key) && !m_unlocked.contains(card.key)) {
++                    show(card);
++                    break;
++                }
++            }
++        }
++    }
++    Q_EMIT changed();
++}
++
++void SimUnlocker::show(const Card &card)
++{
++    m_shown = card;
++    m_active = true;
++    m_state = Waiting;
++    m_problem = NoProblem;
++}
++
++void SimUnlocker::hide()
++{
++    m_gone.stop();
++    m_done.stop();
++    m_held = {};
++    m_active = false;
++    m_state = Waiting;
++    m_problem = NoProblem;
++    m_shown = {};
++}
++
++void SimUnlocker::tryStoredPin(const Card &card)
++{
++    m_busy = card.key;
++    const QString key = card.key;
++    const QString identifier = card.identifier;
++
++    // the wallet answers late or never if it could not be opened: then the user is asked
++    auto answered = std::make_shared<bool>(false);
++    const auto giveUp = [this, key]() {
++        m_busy.clear();
++        m_asked.insert(key);
++        next();
++    };
++    QTimer::singleShot(walletTimeout, this, [answered, giveUp]() {
++        if (!*answered) {
++            *answered = true;
++            giveUp();
++        }
++    });
++    m_store->read(identifier, [this, answered, giveUp, key, identifier](const QString &pin) {
++        if (*answered) {
++            return;
++        }
++        *answered = true;
++        const Card *card = find(key);
++        if (!card) {
++            m_busy.clear(); // its modem object is being replaced, the next one starts again
++            scheduleRefresh();
++            return;
++        }
++        const auto sim = simOf(*card);
++        if (pin.isEmpty() || !sim || card->kind != Pin || card->retries != allPinAttempts) {
++            giveUp();
++            return;
++        }
++        m_store->setAttemptOpen(identifier, true);
++        send(*card, sim->sendPin(pin), QString(), true);
++    });
++}
++
++void SimUnlocker::submitPin(const QString &pin, bool store)
++{
++    const Card *card = find(m_shown.key);
++    if (!m_active || m_state != Waiting || m_held) {
++        return;
++    }
++    if (!card) {
++        m_held = [this, pin, store]() {
++            submitPin(pin, store);
++        };
++        Q_EMIT changed();
++        return;
++    }
++    if (card->kind != Pin) {
++        return;
++    }
++    if (const auto sim = simOf(*card)) {
++        m_state = Checking;
++        m_problem = NoProblem;
++        // one that is stored already stays the right one
++        const bool keep = (store && canStore()) || m_store->contains(card->identifier);
++        send(*card, sim->sendPin(pin), keep ? pin : QString(), false, [this, pin, store]() {
++            submitPin(pin, store);
++        });
++        Q_EMIT changed();
++    }
++}
++
++void SimUnlocker::submitPuk(const QString &puk, const QString &newPin, bool store)
++{
++    const Card *card = find(m_shown.key);
++    if (!m_active || m_state != Waiting || m_held) {
++        return;
++    }
++    if (!card) {
++        m_held = [this, puk, newPin, store]() {
++            submitPuk(puk, newPin, store);
++        };
++        Q_EMIT changed();
++        return;
++    }
++    if (card->kind != Puk) {
++        return;
++    }
++    if (const auto sim = simOf(*card)) {
++        m_state = Checking;
++        m_problem = NoProblem;
++        send(*card, sim->sendPuk(puk, newPin), store && canStore() ? newPin : QString(), false, [this, puk, newPin, store]() {
++            submitPuk(puk, newPin, store);
++        });
++        Q_EMIT changed();
++    }
++}
++
++void SimUnlocker::send(const Card &card, const QDBusPendingCall &call, const QString &pinToStore, bool stored, const std::function<void()> &again)
++{
++    auto watcher = new QDBusPendingCallWatcher(call, this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, key = card.key, identifier = card.identifier, pinToStore, stored, again]() {
++        const QDBusPendingReply<> reply = *watcher;
++        watcher->deleteLater();
++        if (reply.isError() && isUndelivered(reply.error()) && ++m_undelivered <= maxUndelivered) {
++            if (stored) {
++                m_store->setAttemptOpen(identifier, false);
++                QTimer::singleShot(undeliveredDelay, this, [this]() {
++                    m_busy.clear();
++                    scheduleRefresh();
++                });
++            } else if (m_active && m_shown.key == key && m_state == Checking) {
++                m_state = Waiting;
++                m_held = again;
++                QTimer::singleShot(undeliveredDelay, this, &SimUnlocker::scheduleRefresh); // sends it
++            }
++            return;
++        }
++        m_undelivered = 0;
++        finished(key, identifier, reply.isError() ? reply.error().name() : QString(), pinToStore, stored);
++    });
++}
++
++void SimUnlocker::finished(const QString &key, const QString &identifier, const QString &errorName, const QString &pinToStore, bool stored)
++{
++    const bool wrong = isWrongCode(errorName);
++    if (!errorName.isEmpty()) {
++        qCWarning(PLASMA_NM_CELLULAR_LOG) << "A SIM was not unlocked:" << errorName;
++    }
++
++    if (errorName.isEmpty()) {
++        m_store->setAttemptOpen(identifier, false);
++        if (!pinToStore.isEmpty() && !identifier.isEmpty()) {
++            m_store->write(identifier, pinToStore);
++        }
++        // ModemManager answers before the property changes
++        m_accepted.insert(key);
++        QTimer::singleShot(acceptedTimeout, this, [this, key]() {
++            if (m_accepted.remove(key)) {
++                scheduleRefresh();
++            }
++        });
++    } else if (stored && wrong) {
++        m_store->remove(identifier);
++        m_store->setAttemptOpen(identifier, false);
++    }
++
++    if (stored) {
++        m_busy.clear();
++        if (!errorName.isEmpty()) {
++            m_asked.insert(key);
++            m_unlocked.remove(key);
++            const Card *card = find(key);
++            if (wrong && card && !m_active && !m_waiting) {
++                show(*card);
++                m_problem = StoredPinWrong;
++            }
++        }
++    } else if (m_active && m_shown.key == key) {
++        if (errorName.isEmpty()) {
++            m_state = Unlocked;
++            m_done.start();
++        } else {
++            m_state = Waiting;
++            m_problem = wrong ? WrongCode : Failed;
++        }
++    }
++    scheduleRefresh();
++    Q_EMIT changed();
++}
++
++void SimUnlocker::later()
++{
++    if (!m_active || m_state != Waiting || m_held) {
++        return;
++    }
++    m_putOff.insert(m_shown.key);
++    hide();
++    next();
++}
++
++void SimUnlocker::open()
++{
++    Open(QString());
++}
++
++void SimUnlocker::Open(const QString &simIdentifier)
++{
++    if (simIdentifier.isEmpty()) {
++        m_putOff.clear();
++        m_unlocked.clear();
++    } else {
++        m_putOff.remove(simIdentifier);
++        m_unlocked.remove(simIdentifier);
++    }
++    scheduleRefresh();
++}
++
++void SimUnlocker::setWaiting(bool waiting)
++{
++    if (m_waiting == waiting) {
++        return;
++    }
++    m_waiting = waiting;
++    if (waiting) {
++        if (m_state == Waiting) {
++            hide(); // it starts anew after the lock screen
++        }
++    } else {
++        m_unlocked.clear();
++        m_store->checkAvailable([this](bool available) {
++            m_storeAvailable = available;
++            Q_EMIT changed();
++        });
++    }
++    Q_EMIT waitingChanged();
++    scheduleRefresh();
++    Q_EMIT changed();
++}
++
++const SimUnlocker::Card *SimUnlocker::find(const QString &key) const
++{
++    for (const Card &card : m_cards) {
++        if (card.key == key) {
++            return &card;
++        }
++    }
++    return nullptr;
++}
++
++ModemManager::Sim::Ptr SimUnlocker::simOf(const Card &card) const
++{
++    const auto device = ModemManager::findModemDevice(card.uni);
++    return device ? device->sim() : ModemManager::Sim::Ptr();
++}
++
++bool SimUnlocker::blocked() const
++{
++    // airplane mode
++    if (NetworkManager::status() != NetworkManager::Unknown && !NetworkManager::isWwanEnabled()) {
++        return true;
++    }
++    const auto devices = ModemManager::modemDevices();
++    for (const auto &device : devices) {
++        const auto voice = device->interface(ModemManager::ModemDevice::VoiceInterface).objectCast<ModemManager::ModemVoice>();
++        if (!voice) {
++            continue;
++        }
++        const auto calls = voice->calls();
++        for (const auto &call : calls) {
++            if (call->state() != MM_CALL_STATE_TERMINATED) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++bool SimUnlocker::active() const
++{
++    return m_active && !m_waiting && !blocked();
++}
++
++bool SimUnlocker::pending() const
++{
++    if (active() || !m_busy.isEmpty()) {
++        return false;
++    }
++    return std::any_of(m_cards.cbegin(), m_cards.cend(), [this](const Card &card) {
++        return !m_accepted.contains(card.key);
++    });
++}
++
++// the question, or the first card that waits
++#define CARD (m_active ? m_shown : m_cards.isEmpty() ? Card() : m_cards.constFirst())
++
++SimUnlocker::Kind SimUnlocker::kind() const
++{
++    return CARD.kind;
++}
++
++SimUnlocker::State SimUnlocker::state() const
++{
++    return m_held ? Checking : m_state;
++}
++
++SimUnlocker::Problem SimUnlocker::problem() const
++{
++    return m_problem;
++}
++
++int SimUnlocker::retries() const
++{
++    return CARD.retries;
++}
++
++int SimUnlocker::slot() const
++{
++    return CARD.slot;
++}
++
++QString SimUnlocker::cardDigits() const
++{
++    return CARD.identifier.right(4);
++}
++
++QString SimUnlocker::operatorName() const
++{
++    return CARD.operatorName;
++}
++
++QString SimUnlocker::icon() const
++{
++    const QString identifier = CARD.identifier;
++    return identifier.isEmpty() ? QString() : SimIdentities::instance()->icon(identifier);
++}
++
++#undef CARD
++
++bool SimUnlocker::canStore() const
++{
++    return m_storeAvailable && m_active && !m_shown.identifier.isEmpty();
++}
++
++#include "moc_simunlocker.cpp"
+diff --git a/libs/cellular/simunlocker.h b/libs/cellular/simunlocker.h
+new file mode 100644
+index 000000000..e01262acd
+--- /dev/null
++++ b/libs/cellular/simunlocker.h
+@@ -0,0 +1,165 @@
++/*
++    SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++
++    SPDX-License-Identifier: LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL
++*/
++
++#pragma once
++
++#include "plasmanm_cellular_export.h"
++
++#include <QHash>
++#include <QList>
++#include <QObject>
++#include <QSet>
++#include <QTimer>
++#include <QtQmlIntegration>
++
++#include <ModemManagerQt/Manager>
++#include <ModemManagerQt/ModemDevice>
++
++#include <functional>
++
++class QDBusPendingCall;
++class SimPinStore;
++
++/**
++ * Decides when the user is asked for the PIN or the PUK of a SIM, and unlocks the SIMs whose PIN is stored.
++ *
++ * There is one question at a time, about the card and not about the object of ModemManager: that object, and the one of the
++ * other slot, is replaced several times when a card is inserted. The shell shows the question and says when it has to wait
++ * (locked screen, initial setup).
++ *
++ * The settings ask for the question again with a D-Bus call: object /SimUnlock of the program that shows it, interface
++ * org.kde.plasma.SimUnlock, Open(s ICCID or empty for any).
++ */
++class PLASMANM_CELLULAR_EXPORT SimUnlocker : public QObject
++{
++    Q_OBJECT
++    QML_ELEMENT
++    Q_CLASSINFO("D-Bus Interface", "org.kde.plasma.SimUnlock")
++
++    /** Nobody can answer now: the screen is locked or the phone is being set up. */
++    Q_PROPERTY(bool waiting MEMBER m_waiting WRITE setWaiting NOTIFY waitingChanged)
++    /** The question is to be shown. */
++    Q_PROPERTY(bool active READ active NOTIFY changed)
++    /** A SIM is locked and the question is not shown: put off, or nobody can answer now. */
++    Q_PROPERTY(bool pending READ pending NOTIFY changed)
++
++    // ---- the question, or with pending the first SIM that waits
++    Q_PROPERTY(Kind kind READ kind NOTIFY changed)
++    Q_PROPERTY(State state READ state NOTIFY changed)
++    Q_PROPERTY(Problem problem READ problem NOTIFY changed)
++    /** Attempts left for the PIN or the PUK, -1 if the modem does not say. */
++    Q_PROPERTY(int retries READ retries NOTIFY changed)
++    /** SIM slot (from 1), 0 if not known. */
++    Q_PROPERTY(int slot READ slot NOTIFY changed)
++    /** The last digits of the card number, empty if it cannot be read. */
++    Q_PROPERTY(QString cardDigits READ cardDigits NOTIFY changed)
++    /** Name of the operator, empty while the card does not tell it. */
++    Q_PROPERTY(QString operatorName READ operatorName NOTIFY changed)
++    /** The icon this SIM has everywhere. */
++    Q_PROPERTY(QString icon READ icon NOTIFY changed)
++    /** The PIN can be stored for this card. */
++    Q_PROPERTY(bool canStore READ canStore NOTIFY changed)
++
++public:
++    enum Kind {
++        Pin,
++        Puk,
++        Blocked, ///< no attempts for the PUK left, the card is of no use any more
++    };
++    Q_ENUM(Kind)
++    enum State {
++        Waiting,
++        Checking,
++        Unlocked, ///< shown for a moment
++    };
++    Q_ENUM(State)
++    enum Problem {
++        NoProblem,
++        WrongCode,
++        StoredPinWrong, ///< the stored PIN was refused and is forgotten
++        Failed, ///< something else, no attempt was used as far as we know
++    };
++    Q_ENUM(Problem)
++
++    explicit SimUnlocker(QObject *parent = nullptr);
++    /** For tests. */
++    SimUnlocker(SimPinStore *store, QObject *parent);
++    ~SimUnlocker() override;
++
++    void setWaiting(bool waiting);
++    bool active() const;
++    bool pending() const;
++    Kind kind() const;
++    State state() const;
++    Problem problem() const;
++    int retries() const;
++    int slot() const;
++    QString cardDigits() const;
++    QString operatorName() const;
++    QString icon() const;
++    bool canStore() const;
++
++    /** Sends the PIN. With store it is kept once the card has accepted it. */
++    Q_INVOKABLE void submitPin(const QString &pin, bool store);
++    Q_INVOKABLE void submitPuk(const QString &puk, const QString &newPin, bool store);
++    /** Not now. The question comes back with open(), and after the card or the phone was away. */
++    Q_INVOKABLE void later();
++    Q_INVOKABLE void open();
++
++public Q_SLOTS:
++    Q_SCRIPTABLE void Open(const QString &simIdentifier);
++
++Q_SIGNALS:
++    void waitingChanged();
++    void changed();
++
++private:
++    struct Card {
++        QString key; // ICCID, else the object path
++        QString identifier; // ICCID, may be empty
++        QString uni;
++        Kind kind = Pin;
++        int retries = -1;
++        int slot = 0;
++        QString operatorName;
++    };
++
++    void init();
++    void watch(const QString &uni);
++    void scheduleRefresh();
++    void refresh();
++    /** What to do about the cards; one step, called again after every change. */
++    void next();
++    void show(const Card &card);
++    void hide();
++    void tryStoredPin(const Card &card);
++    void send(const Card &card, const QDBusPendingCall &call, const QString &pinToStore, bool stored, const std::function<void()> &again = {});
++    void finished(const QString &key, const QString &identifier, const QString &errorName, const QString &pinToStore, bool stored);
++    const Card *find(const QString &key) const;
++    bool blocked() const;
++    ModemManager::Sim::Ptr simOf(const Card &card) const;
++
++    SimPinStore *const m_store;
++    bool m_waiting = false;
++    bool m_storeAvailable = false;
++
++    QList<Card> m_cards; // the locked ones
++    Card m_shown; // stays while its modem object is being replaced
++    bool m_active = false;
++    State m_state = Waiting;
++    Problem m_problem = NoProblem;
++    QString m_busy; // key of the card whose stored PIN is read or sent
++    QSet<QString> m_putOff; // the user does not want to be asked now
++    QSet<QString> m_asked; // the stored PIN was tried or cannot be used, ask the user
++    QSet<QString> m_accepted; // unlocked, the modem still has to say so
++    QHash<QString, int> m_unlocked; // cards that worked in this session, with their slot
++    QTimer m_refresh;
++    // entered while the modem objects are being replaced: sent when the card is back
++    std::function<void()> m_held;
++    int m_undelivered = 0; // in a row
++    QTimer m_gone; // the card in question has no modem object
++    QTimer m_done;
++};

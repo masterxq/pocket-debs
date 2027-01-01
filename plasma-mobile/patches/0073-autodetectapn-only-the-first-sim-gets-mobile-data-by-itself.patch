@@ -1,0 +1,127 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 13:00:00 +0100
+Subject: [PATCH] autodetectapn: only the first SIM gets mobile data by itself
+Description:
+ Whether a detected connection connects by itself depended on the number of
+ modems and, for one modem, on its name. On a phone with a modem per SIM slot
+ the modems can appear one after the other, so a new SIM could get mobile data
+ while another one is in use.
+ .
+ Now the only SIM of a phone without any cellular connection gets mobile data,
+ for every other SIM the connection is only added. NetworkManager activates
+ the connection itself; adding and activating in one step also bound it to the
+ modem, and it no longer fitted after moving the SIM to the other slot.
+Forwarded: no
+License: GPL-2.0-or-later OR LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/kded/autodetectapn/autodetectapn.cpp b/kded/autodetectapn/autodetectapn.cpp
+index 55ab61317..b9ec39506 100644
+--- a/kded/autodetectapn/autodetectapn.cpp
++++ b/kded/autodetectapn/autodetectapn.cpp
+@@ -95,9 +95,6 @@ QCoro::Task<void> AutoDetectAPN::checkAndAddAutodetectedAPN()
+ 
+     qCDebug(AUTODETECTAPN_LOG) << "Running APN autodetection...";
+ 
+-    // with several modems, mobile data is enabled on one of them by the user: connections are only added
+-    const bool severalModems = ModemManager::modemDevices().count() > 1;
+-
+     for (ModemManager::ModemDevice::Ptr mmDevice : ModemManager::modemDevices()) {
+         ModemManager::Modem::Ptr mmModem = mmDevice->modemInterface();
+ 
+@@ -131,7 +128,7 @@ QCoro::Task<void> AutoDetectAPN::checkAndAddAutodetectedAPN()
+             continue;
+         }
+ 
+-        co_await addConnection(mmModem, simIdentifier, *detectedAPNOpt, !severalModems, !severalModems);
++        co_await addConnection(simIdentifier, *detectedAPNOpt, isFirstSim());
+         if (!guard) {
+             co_return;
+         }
+@@ -183,7 +180,7 @@ QCoro::Task<void> AutoDetectAPN::replyDetect(QString simIdentifier, QDBusMessage
+             }
+         }
+         if (!ambiguous && uuid.isEmpty()) {
+-            uuid = co_await addConnection(mmDevice->modemInterface(), simIdentifier, *detectedAPN, ModemManager::modemDevices().count() == 1, false);
++            uuid = co_await addConnection(simIdentifier, *detectedAPN, false);
+             if (!guard) {
+                 co_return;
+             }
+@@ -214,24 +211,35 @@ bool AutoDetectAPN::hasConnection(const QString &simIdentifier, NetworkManager::
+     return false;
+ }
+ 
+-QCoro::Task<QString>
+-AutoDetectAPN::addConnection(ModemManager::Modem::Ptr mmModem, QString simIdentifier, const APNEntry &detectedAPN, bool autoconnect, bool activate)
++bool AutoDetectAPN::isFirstSim() const
+ {
+-    if (!mmModem || simIdentifier.isEmpty()) {
+-        co_return QString{};
++    for (const NetworkManager::Connection::Ptr &connection : NetworkManager::listConnections()) {
++        if (connection->settings()->connectionType() == NetworkManager::ConnectionSettings::Gsm) {
++            return false;
++        }
++    }
++    int sims = 0;
++    for (const ModemManager::ModemDevice::Ptr &device : ModemManager::modemDevices()) {
++        // sim() gives an object for an empty slot, too
++        const ModemManager::Modem::Ptr modem = device->modemInterface();
++        if (modem && modem->simPath().size() > 1) {
++            ++sims;
++        }
+     }
++    return sims == 1;
++}
+ 
+-    // The MTK ECCCI slots are exposed as independent modems and can appear at
+-    // different times. Adding an APN must not select the data slot.
+-    const QString device = mmModem->device();
+-    const bool mtkDualSim = device == QStringLiteral("mtk-eccci-sim1") || device == QStringLiteral("mtk-eccci-sim2");
+-    const NetworkManager::ModemDevice::Ptr nmModem = findNMModem(mmModem);
++QCoro::Task<QString> AutoDetectAPN::addConnection(QString simIdentifier, const APNEntry &detectedAPN, bool autoconnect)
++{
++    if (simIdentifier.isEmpty()) {
++        co_return QString{};
++    }
+ 
+     // Create connection. It is not bound to a user, so that it also connects before login.
+     NetworkManager::ConnectionSettings::Ptr settings{new NetworkManager::ConnectionSettings(NetworkManager::ConnectionSettings::Gsm)};
+     settings->setId(detectedAPN.carrier);
+     settings->setUuid(NetworkManager::ConnectionSettings::createNewUuid());
+-    settings->setAutoconnect(autoconnect && !mtkDualSim);
++    settings->setAutoconnect(autoconnect);
+ 
+     // the password, if any, is stored by NetworkManager
+     const NetworkManager::Setting::SecretFlags passwordFlags =
+@@ -264,12 +272,9 @@ AutoDetectAPN::addConnection(ModemManager::Modem::Ptr mmModem, QString simIdenti
+         ipv6Setting->setInitialized(true);
+     }
+ 
+-    QDBusReply<QDBusObjectPath> reply;
+-    if (activate && !mtkDualSim && nmModem) {
+-        reply = co_await NetworkManager::addAndActivateConnection(settings->toMap(), nmModem->uni(), "");
+-    } else {
+-        reply = co_await NetworkManager::addConnection(settings->toMap());
+-    }
++    // With autoconnect NetworkManager connects by itself. Adding and activating in one step would bind the
++    // connection to the modem as well, and it would no longer fit after the SIM moved to another slot.
++    const QDBusReply<QDBusObjectPath> reply = co_await NetworkManager::addConnection(settings->toMap());
+ 
+     if (!reply.isValid()) {
+         qCWarning(AUTODETECTAPN_LOG) << "Error adding autodetected connection:" << reply.error().message();
+diff --git a/kded/autodetectapn/autodetectapn.h b/kded/autodetectapn/autodetectapn.h
+index 84d2e92dc..722319fab 100644
+--- a/kded/autodetectapn/autodetectapn.h
++++ b/kded/autodetectapn/autodetectapn.h
+@@ -41,7 +41,10 @@ public Q_SLOTS:
+ private:
+     QCoro::Task<void> checkAndAddAutodetectedAPN();
+     QCoro::Task<void> replyDetect(QString simIdentifier, QDBusMessage message);
+-    QCoro::Task<QString> addConnection(ModemManager::Modem::Ptr mmModem, QString simIdentifier, const APNEntry &apn, bool autoconnect, bool activate);
++    QCoro::Task<QString> addConnection(QString simIdentifier, const APNEntry &apn, bool autoconnect);
++    // the only SIM, on a phone that never had a cellular connection: it gets mobile data without being asked. Modems of
++    // several SIM slots can appear one after the other, their number says nothing about the SIMs.
++    bool isFirstSim() const;
+     QCoro::Task<void> waitForTurn();
+     NetworkManager::ModemDevice::Ptr findNMModem(ModemManager::Modem::Ptr mmModem);
+     bool hasConnection(const QString &simIdentifier, NetworkManager::ModemDevice::Ptr nmModem) const;
