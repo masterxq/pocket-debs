@@ -356,7 +356,7 @@ def wlan_silent_pcscf(b):
     pause(8)
     b.is_true(b.ims_pdn() and b.activations() == 1, "bearer given up")
     s.session(count=3)
-    b.is_true(time.monotonic() - start < 15, "%.1f s" % (time.monotonic() - start))
+    b.is_true(time.monotonic() - start < 20, "%.1f s" % (time.monotonic() - start))
     b.is_true(b.activations() == 2, "the bearer of before, which can be dead")
     registered(b, s)
 

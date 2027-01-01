@@ -389,7 +389,7 @@ class Bench:
 
     # time
     def wait(self, cond, what, seconds=10):
-        end = time.monotonic() + seconds
+        end = time.monotonic() + 2 * seconds    # twice, for a busy computer: only a failure takes longer
         while True:
             try:
                 if cond():

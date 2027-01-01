@@ -76,22 +76,27 @@ SUITES = {
     "imsd": ("ims", ["imsd"], "make -s -C {imsd}/build -f /r/imsd/debian/build.mk SRC={imsd}/src check", ["imsd"]),
     "lisbon-ims": ("ims", ["lisbon-ims"], "sh -c 'cd " + LISBON + " && ./build/test-ims && ./build/test-wlan && "
                    "python3 -B tests/service/wlan.py build/lisbon-wlan build/shim.so'", ["lisbon-ims", "imsd"]),
+    "wlan-loss": ("ims", ["lisbon-ims"], "python3 /r/tests/telephony/wlan_loss.py " + LISBON, ["lisbon-ims"]),
     "q6voiced": ("modem", ["q6voiced"], "python3 /r/qcom-phone-utils/tests/q6voiced/run.py {q6voiced}/q6voiced {q6voiced}/alsa.so "
                  "--patches {q6voiced}/patches.txt", ["qcom-phone-utils", "modemmanager"]),
 }
 
 
 # Suites with the programs as packages, all of them in one system: name -> (command, packages whose change it is about)
-PACKAGES = ["kf6-knotifications", "kf6-kpeople", "plasma-dialer", "pipewire", "wireplumber", "callaudiod"]
+PROGRAMS = ["kf6-knotifications", "kf6-kpeople", "plasma-dialer", "pipewire", "wireplumber", "callaudiod"]
+PACKAGES = PROGRAMS + ["modemmanager", "network-manager", "imsd", "lisbon-ims", "qcom-phone-utils"]
+# which .deb of them: those the image has from Debian, and these
+OWN = "imsd lisbon-ims qcom-phone-utils lisbon-mm-plugin-mtk-eccci"
 SHIPPED = {
     "phone": ("gcc -shared -fPIC -O1 $(pkg-config --cflags libpipewire-0.3) -o /tmp/card.so /r/tests/telephony/card.c && "
-              "python3 /r/tests/telephony/phone.py {mm}/build /tmp/card.so -j {many} --base {base}", PACKAGES + ["modemmanager"]),
+              "python3 /r/tests/telephony/phone.py {mm}/build /tmp/card.so -j {many} --base {base}", PROGRAMS + ["modemmanager"]),
     # the directory of a build, as the test wants it
     "dialer": ("mkdir -p /b/bin /b/plasma-dialer/src && ln -s $(dpkg -L plasma-dialer | grep -E '/(modem-daemon|kde-telephony-daemon)$') /b/bin/ && "
                "ln -s /usr/share/knotifications6/plasma-dialer.notifyrc /b/plasma-dialer/src/ && "
                "python3 /r/plasma-dialer/tests/calls/run.py /b -j 12", ["plasma-dialer"]),
     "hfp": ("python3 /r/pipewire/tests/hfp/run.py /usr/lib/$(gcc -dumpmachine)/spa-0.2 -j 12 "
             "--modem-daemon $(dpkg -L plasma-dialer | grep '/modem-daemon$')", ["pipewire", "plasma-dialer"]),
+    "update": ("python3 /r/tests/telephony/update.py /debs", PACKAGES),
 }
 # Tests that come with a branch of their own: until it is merged the suite is left out, and says so.
 if not os.path.exists(os.path.join(REPO, "pipewire/tests/hfp")):
@@ -211,8 +216,13 @@ def packages(commits, given):
         for p in PACKAGES:
             files += glob.glob(debs(p, commits) + "/*.deb")
     files = sorted(f for f in files if not re.search(r"-(dbgsym|doc)_", f))
+    # only what is installed already, in the version of this repository
+    install = ("FROM pocket-debs-telephony-phone\nCOPY *.deb /debs/\n"
+               "RUN cd /debs && apt-get update -qq && apt-get install -y -qq --no-install-recommends --allow-downgrades "
+               "$(for f in *.deb; do p=$(dpkg-deb -f $f Package); case \" " + OWN + " \" in *\" $p \"*) echo ./$f ;; "
+               "*) dpkg -s $p > /dev/null 2>&1 && echo ./$f || rm $f ;; esac; done)\n")
     with open(os.path.join(HERE, "Dockerfile"), "rb") as f:
-        key = hashlib.sha256(f.read())
+        key = hashlib.sha256(f.read() + install.encode())
     for f in files:
         with open(f, "rb") as d:
             key.update(d.read())
@@ -224,9 +234,7 @@ def packages(commits, given):
             for f in files:
                 shutil.copy(f, d)
             with open(d + "/Dockerfile", "w") as f:
-                # only what is installed already, in the version of this repository
-                f.write("FROM pocket-debs-telephony-phone\nCOPY *.deb /debs/\nRUN cd /debs && apt-get update -qq && apt-get install -y -qq --no-install-recommends "
-                        "--allow-downgrades $(for f in *.deb; do dpkg -s $(dpkg-deb -f $f Package) > /dev/null 2>&1 && echo ./$f; done) && rm -rf /debs\n")
+                f.write(install)
             sh("docker", "build", "-q", "-t", name, d)
         finally:
             shutil.rmtree(d, ignore_errors=True)
@@ -307,10 +315,22 @@ def suite(name, dirs, logs):
         command = command.replace("{%s}" % n, d)
     command = command.replace("{many}", str(MANY))
     start = time.monotonic()
-    p = subprocess.run(container(stage, command, root=True), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    args = container(stage, command, root=True)
+    if name == "update":        # with systemd, which has to be the first process; the result comes through its exit code
+        args.remove("--init")
+        output = os.path.join(logs, "update.out")
+        open(output, "w").close()
+        i = args.index(IMAGES[stage])
+        args[i:] = ["-v", output + ":/output", IMAGES[stage], "sh", "/r/tests/telephony/systemd.sh", command]
+    p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", timeout=900)
+    text = p.stdout
+    if name == "update":
+        with open(output) as f:
+            text += f.read()
+        os.unlink(output)
     with open(os.path.join(logs, name + ".log"), "w") as f:
-        f.write(p.stdout)
-    return p.returncode, time.monotonic() - start, p.stdout
+        f.write(text)
+    return p.returncode, time.monotonic() - start, text
 
 
 def main():
