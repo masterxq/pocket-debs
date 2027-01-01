@@ -1,0 +1,224 @@
+From 356bf7887f9d1c35cec97e9b2193789a5169f99a Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 19:23:22 +0100
+Subject: [PATCH] Keep the route to the P-CSCF
+
+It goes when the bearer's device is set down or its address leaves for a
+moment, seen after calls over 2G. Nothing set it again: no flow could be
+opened, and the network's own connections for incoming calls stayed without
+an answer. The kernel's word on it is listened to now, and the route is
+looked after before each connect as well.
+---
+ implementations/main.cpp | 26 +++++++++++++++---
+ interfaces/ImsdXfrm.cppm | 59 +++++++++++++++++++++++++++++++++-------
+ tests/Bench/bench.py     | 30 ++++++++++++++++++++
+ 3 files changed, 101 insertions(+), 14 deletions(-)
+
+diff --git a/implementations/main.cpp b/implementations/main.cpp
+index bade672..3160254 100644
+--- a/implementations/main.cpp
++++ b/implementations/main.cpp
+@@ -1854,9 +1854,13 @@ private:
+         }
+         timerfd_settime(loopFd_, TFD_TIMER_ABSTIME, &its, nullptr);
+         p.push_back({loopFd_, POLLIN, 0});
++        p.push_back({routeWatch_.Fd(), POLLIN, 0});
+         poll(p.data(), p.size(), -1);
+         Wake.Clear();
+         CheckLink();
++        // without the route no connection of the network is answered: a call
++        // that comes in would be lost until the next refresh notices
++        if (p.back().revents && routeWatch_.Changed() && registered_) KeepRoute();
+     }
+ 
+     // When the loop's next turn is due at the latest: the conditions are
+@@ -1927,7 +1931,7 @@ private:
+         for (int i = 0; i < 3 && !ok; i++) {
+             // the FIN of a flow closed this moment is not acknowledged yet
+             if (i > 0) poll(nullptr, 0, 300);
+-            ok = sip_.Connect(local_, PortUc, pcscf_, portPs_, transport_, /*tries=*/1, 0, call_ || smsOut_ ? holdAlarm_ : netAlarm_, waitMs);
++            ok = ConnectFlow(/*tries=*/1, call_ || smsOut_ ? holdAlarm_ : netAlarm_, waitMs);
+             if (!ok && !sip_.LastConnectLocal()) break;
+         }
+         if (ok) recovery_.OnNetworkAnswered();
+@@ -2291,7 +2295,7 @@ private:
+         if (parked_) return OpenFlow(FlowWait);
+         if (portPs_ == 0 || !recovery_.Reconnectable()) return false;
+         sip_.Abort();
+-        return sip_.Connect(local_, PortUc, pcscf_, portPs_, transport_, /*tries=*/1, 0, holdAlarm_, FlowWait);
++        return ConnectFlow(/*tries=*/1, holdAlarm_, FlowWait);
+     }
+ 
+     // A registration that runs out takes its calls with it, so its refresh
+@@ -2549,6 +2553,7 @@ private:
+     imsd::host::ModemLink& link_;
+     imsd::host::MediaLink* const media_;
+     imsd::kernel::Ipsec kernel_;
++    imsd::kernel::RouteWatch routeWatch_;
+     std::string pcscf_, dev_, outDir_, local_, mediaBin_;
+     long flowLinger_ = 2;                  // FLOW_LINGER=: seconds after the last word on an idle TCP flow until the daemon closes it (CloseIdle); 0: never
+     bool parked_ = false;                  // the registration stands without a client flow
+@@ -2856,6 +2861,19 @@ private:
+     void RefreshPani() { ctx_.panInfo = link_.Network(netAlarm_).pani; }
+ 
+     void RouteTo(const std::string& peer) { kernel_.Route(peer, dev_, local_); }
++    // The route of the registration that stands. It goes when the device is
++    // set down or the address leaves it for a moment; while they are away
++    // there is nothing to be done, and their return is told.
++    void KeepRoute() {
++        if (pcscf_.empty() || !OnLink(dev_, local_)) return;
++        try { if (kernel_.RouteAgain(pcscf_, dev_, local_)) Log("the route to the P-CSCF was gone: set again"); }
++        catch (const std::exception& e) { Log(std::format("the route to the P-CSCF: {}", e.what())); }
++    }
++    // A connection for the registration that stands.
++    bool ConnectFlow(int tries, const std::function<void()>& tick, int waitMs = 12000) {
++        KeepRoute();
++        return sip_.Connect(local_, PortUc, pcscf_, portPs_, transport_, tries, 0, tick, waitMs);
++    }
+ 
+     // ---- bring-up: warm resume if an SA + state file exist, else fresh ----
+     void BringUp() {
+@@ -3680,7 +3698,7 @@ private:
+         if (recovery_.Reconnectable() && call_->ResendDue()) {
+             Log(std::format("call {}: the client flow died before any response to the INVITE; reopening it", call_->Uni()));
+             sip_.Abort();
+-            ok = sip_.Connect(local_, PortUc, pcscf_, portPs_, transport_, /*tries=*/1, 0, holdAlarm_, media_ ? FlowWait : 12000) && Execute(call_->OnFlowReopened());
++            ok = ConnectFlow(/*tries=*/1, holdAlarm_, media_ ? FlowWait : 12000) && Execute(call_->OnFlowReopened());
+         }
+         if (!ok && call_ && !call_->Terminated()) Execute(call_->OnFlowLost());
+         MaybeDropCall();
+@@ -3748,7 +3766,7 @@ private:
+         if (!registered_ || Boot() - lastRefresh_ < RefreshInterval()) Log("client flow dead; reconnecting");
+         Step step(*this);
+         sip_.Close();
+-        if (!sip_.Connect(local_, PortUc, pcscf_, portPs_, transport_, /*tries=*/2, 0, netAlarm_)) {
++        if (!ConnectFlow(/*tries=*/2, netAlarm_)) {
+             if (AddressGone()) return;
+             if (sip_.LastConnectLocal()) {
+                 Down("no-network");
+diff --git a/interfaces/ImsdXfrm.cppm b/interfaces/ImsdXfrm.cppm
+index 4576007..4e36b00 100644
+--- a/interfaces/ImsdXfrm.cppm
++++ b/interfaces/ImsdXfrm.cppm
+@@ -269,17 +269,11 @@ public:
+     // The host route to `peer`, over `dev` and from `local`, and none other
+     // of the slot's to it.
+     void Route(const std::string& peer, const std::string& dev, const std::string& local) {
+-        auto d = Need(peer), l = Need(local);
+-        const int ifindex = static_cast<int>(if_nametoindex(dev.c_str()));
+-        if (!ifindex) throw Error(std::format("no device {}", dev));
+-        const std::size_t n = d.family == AF_INET6 ? 16 : 4;
+-        Request r(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE);
+-        rtmsg m = RouteHead(d.family);
+-        m.rtm_scope = d.family == AF_INET6 ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK;
+-        m.rtm_type = RTN_UNICAST;
+-        r.Body(m).Attribute(RTA_DST, &d.a, n).Attribute(RTA_OIF, ifindex).Attribute(RTA_PRIORITY, RouteMetric).Attribute(RTA_PREFSRC, &l.a, n);
+-        if (int err = route_.Run(r)) throw Error(std::format("no route to the P-CSCF: {}", strerror(err)));
++        if (int err = SetRoute(peer, dev, local, NLM_F_REPLACE)) throw Error(std::format("no route to the P-CSCF: {}", strerror(err)));
+     }
++    // The same where it may have gone with the device or its address.
++    // True: it was gone, and is there again.
++    bool RouteAgain(const std::string& peer, const std::string& dev, const std::string& local) { return SetRoute(peer, dev, local, NLM_F_EXCL) == 0; }
+     int RemoveRoutes() {
+         struct Entry { int family; std::array<char, 16> dst; int oif; std::uint32_t metric; };
+         std::vector<Entry> found;
+@@ -317,6 +311,18 @@ public:
+     }
+ 
+ private:
++    int SetRoute(const std::string& peer, const std::string& dev, const std::string& local, int how) {
++        auto d = Need(peer), l = Need(local);
++        const int ifindex = static_cast<int>(if_nametoindex(dev.c_str()));
++        if (!ifindex) throw Error(std::format("no device {}", dev));
++        const std::size_t n = d.family == AF_INET6 ? 16 : 4;
++        Request r(RTM_NEWROUTE, NLM_F_ACK | NLM_F_CREATE | how);
++        rtmsg m = RouteHead(d.family);
++        m.rtm_scope = d.family == AF_INET6 ? RT_SCOPE_UNIVERSE : RT_SCOPE_LINK;
++        m.rtm_type = RTN_UNICAST;
++        r.Body(m).Attribute(RTA_DST, &d.a, n).Attribute(RTA_OIF, ifindex).Attribute(RTA_PRIORITY, RouteMetric).Attribute(RTA_PREFSRC, &l.a, n);
++        return route_.Run(r);
++    }
+     struct StateEntry { int family; xfrm_address_t src, dst; std::uint32_t spi, reqid; std::string auth, enc; };
+     struct PolicyEntry { xfrm_selector sel; int dir; std::uint32_t reqid, priority; };
+ 
+@@ -487,6 +493,39 @@ private:
+     Socket route_{NETLINK_ROUTE};
+ };
+ 
++// The kernel's word on routes, addresses and devices. It says nothing of the
++// routes that go with a device set down, so all three are listened to.
++class RouteWatch {
++public:
++    RouteWatch() : fd_(socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE)) {
++        sockaddr_nl a{};
++        a.nl_family = AF_NETLINK;
++        a.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
++        if (fd_ >= 0 && bind(fd_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) { close(fd_); fd_ = -1; }
++    }
++    ~RouteWatch() { if (fd_ >= 0) close(fd_); }
++    RouteWatch(const RouteWatch&) = delete;
++    RouteWatch& operator=(const RouteWatch&) = delete;
++    int Fd() const { return fd_; }   // -1: none, poll(2) passes over it
++    // Reads what is there. True: a route may be missing now.
++    bool Changed() {
++        bool changed = false;
++        alignas(nlmsghdr) char buffer[16384];
++        for (;;) {
++            const ssize_t n = recv(fd_, buffer, sizeof buffer, 0);
++            if (n < 0 && errno == EINTR) continue;
++            if (n < 0 && errno == ENOBUFS) { changed = true; continue; }
++            if (n <= 0) return changed;
++            int left = static_cast<int>(n);
++            for (auto* h = reinterpret_cast<nlmsghdr*>(buffer); NLMSG_OK(h, left); h = NLMSG_NEXT(h, left))
++                if (h->nlmsg_type == RTM_DELROUTE || h->nlmsg_type == RTM_NEWLINK || h->nlmsg_type == RTM_NEWADDR) changed = true;
++        }
++    }
++
++private:
++    int fd_;
++};
++
+ // The network device of the tunnel to an ePDG: a TUN device whose packets the
+ // process reads and writes, with the addresses the gateway gave. What the
+ // phone sends from one of them goes there by a rule and a table of its own;
+diff --git a/tests/Bench/bench.py b/tests/Bench/bench.py
+index 2e58b0b..827d638 100755
+--- a/tests/Bench/bench.py
++++ b/tests/Bench/bench.py
+@@ -2172,6 +2172,36 @@ def idle_flow():
+     p.finish()
+ 
+ 
++@case
++def route_lost():
++    """the route to the P-CSCF goes, by itself or with the device: back at once, and a call comes in"""
++    for what in ("taken away", "device down"):
++        p = Phone(FLOW_LINGER="1")
++        _, reg2, flow, at = p.ready()
++        subscribed(p, flow, reg2)
++        check("the idle flow is closed", flow.ended(5) is not None)
++        there = p.routes()
++        check("the route", len(there) == 1, there)
++        if what == "device down":
++            sh("ip", "netns", "exec", "ue", "sysctl", "-qw", "net.ipv6.conf.ims0.keep_addr_on_down=1")
++            sh("ip", "-n", "ue", "link", "set", "ims0", "down")
++            check("gone", wait(lambda: not p.routes(), 2), p.routes())
++            sh("ip", "-n", "ue", "link", "set", "ims0", "up")
++            sh("ip", "-n", "ue", "route", "replace", "fd00:7::/64", "dev", "ims0")      # of the others: went with the device, too
++        else:
++            sh("ip", "-n", "ue", "route", "del", at, "dev", "ims0", "proto", "211")
++        check(f"{what}: back", p.says("set again", 4) and wait(lambda: p.routes() == there, 1), p.routes())
++        net = p.network.call(at, reg2, "mt-route")
++        check("a call is answered", bool(net.until("SIP/2.0 480", 5)))
++        check("still registered, nothing recovered", p.owner.all("status")[-1]["registration"] == "yes" and "reconnecting" not in p.journal())
++        check("the connection closed again", net.ended(5) is not None)
++        time.sleep(0.3)
++        turns = p.turns()
++        time.sleep(2)
++        check("the daemon sleeps", p.turns() - turns <= 2, p.turns() - turns)
++        p.finish()
++
++
+ @case
+ def flow_closed_by_the_network():
+     """a P-CSCF that ends idle flows does not cause a registration; one that resets them does"""
