@@ -1,0 +1,116 @@
+From 9cdc5c68c6fc7095a91692f8a6ef8797d32d5bd8 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 19:41:26 +0100
+Subject: [PATCH] Leave no connection behind that sends again
+
+A request the network had not acknowledged when its flow was closed stayed
+with the kernel, which sends it again for minutes. Once the SAs of that
+registration were gone it left the bearer in the clear, with the number of
+the card in it. Such a connection is reset now; what was said the moment
+before has up to 0.2 s to be acknowledged.
+---
+ implementations/main.cpp | 23 ++++++++++++++++++-----
+ tests/Bench/bench.py     | 20 ++++++++++++++++++++
+ 2 files changed, 38 insertions(+), 5 deletions(-)
+
+diff --git a/implementations/main.cpp b/implementations/main.cpp
+index 3160254..d175a0b 100644
+--- a/implementations/main.cpp
++++ b/implementations/main.cpp
+@@ -42,7 +42,9 @@ its subscriber set on the main thread too.
+ #include <poll.h>
+ #include <pthread.h>
+ #include <pwd.h>
++#include <linux/sockios.h>
+ #include <signal.h>
++#include <sys/ioctl.h>
+ #include <sys/prctl.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+@@ -320,6 +322,17 @@ double Boot() {
+     return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) / 1e9;
+ }
+ 
++// Closes a connection, without one that stays behind in the kernel with
++// something to send: it would send that again for minutes, on and on without
++// an answer, and in the clear once the SAs it was made for are gone. What was
++// said this moment has a little time to be acknowledged.
++void CloseConnection(int fd) {
++    int left = 0;
++    for (int i = 0; i < 20 && ioctl(fd, SIOCOUTQ, &left) == 0 && left > 0; i++) poll(nullptr, 0, 10);
++    if (left > 0) { linger l{1, 0}; setsockopt(fd, SOL_SOCKET, SO_LINGER, &l, sizeof l); }
++    close(fd);
++}
++
+ class SipFlow {
+ public:
+     // TCP: connect up to `tries` times (12-s timeout each, 10 s apart). An
+@@ -516,7 +529,7 @@ public:
+     int Number() const { return number_; }   // counts the connects that stood
+     // What was read and not yet dispatched goes with the flow: nothing
+     // read from it can be answered once it is closed.
+-    void Close() { if (fd_ >= 0) { close(fd_); fd_ = -1; } alive_ = false; peerClosed_ = false; fb_ = {}; }
++    void Close() { if (fd_ >= 0) { if (transport_ == Transport::Tcp) CloseConnection(fd_); else close(fd_); fd_ = -1; } alive_ = false; peerClosed_ = false; fb_ = {}; }
+     // Close of an idle flow: a FIN, and nothing of the connection stays
+     // once the peer has acknowledged it. The minute of TIME_WAIT would
+     // refuse a connect from the same port (EADDRNOTAVAIL), and the next one
+@@ -544,7 +557,7 @@ public:
+     // kernel's table until the peer has acknowledged ours, and a connect from
+     // its port meanwhile is refused (EADDRNOTAVAIL). For a dead flow only.
+     void Abort() {
+-        if (fd_ >= 0) { linger l{1, 0}; setsockopt(fd_, SOL_SOCKET, SO_LINGER, &l, sizeof l); }
++        if (fd_ >= 0) { linger l{1, 0}; setsockopt(fd_, SOL_SOCKET, SO_LINGER, &l, sizeof l); close(fd_); fd_ = -1; }
+         Close();
+     }
+ private:
+@@ -788,7 +801,7 @@ public:
+     // something, on the boot clock; 0 while none is held.
+     double LastUsed() const { return conns_.empty() ? 0 : used_; }
+     void CloseConnections() {
+-        for (auto& c : conns_) close(c.fd);
++        for (auto& c : conns_) CloseConnection(c.fd);
+         conns_.clear();
+     }
+ 
+@@ -798,8 +811,8 @@ public:
+         for (int f : listeners_) close(f);
+         for (int f : udp_) close(f);
+         for (auto& c : conns_) {
+-            if (abort) { linger l{1, 0}; setsockopt(c.fd, SOL_SOCKET, SO_LINGER, &l, sizeof l); }
+-            close(c.fd);
++            if (abort) { linger l{1, 0}; setsockopt(c.fd, SOL_SOCKET, SO_LINGER, &l, sizeof l); close(c.fd); }
++            else CloseConnection(c.fd);
+         }
+         listeners_.clear(); udp_.clear(); conns_.clear();
+         udpUc_ = udpUs_ = -1;
+diff --git a/tests/Bench/bench.py b/tests/Bench/bench.py
+index 47b5cc8..36c6389 100755
+--- a/tests/Bench/bench.py
++++ b/tests/Bench/bench.py
+@@ -2175,6 +2175,26 @@ def idle_flow():
+     p.finish()
+ 
+ 
++@case
++def nothing_sent_later():
++    """a request the network never acknowledged is not sent again in the clear when its SAs are gone"""
++    p = Phone(REFRESH_INTERVAL="6")
++    _, reg, flow, _ = p.ready()
++    subscribed(p, flow, reg)
++    sh("ip", "-n", "net", "route", "replace", "blackhole", UE)
++    check("the refresh is not answered", p.says("re-REGISTER failed", 30), p.journal()[-300:])
++    p.owner.session(address=UE2)
++    p.network.ue = UE2
++    _, reg, second, at = p.network.register(timeout=20)
++    check("registered in the next one", p.owner.status("yes") is not None)
++    subscribed(p, second, reg)
++    for _ in range(4):      # the kernel's pauses between two tries double
++        again = second.until("REGISTER", 7)
++        if again:
++            second.send(p.network.ok(again, at))
++    p.finish()
++
++
+ @case
+ def route_lost():
+     """the route to the P-CSCF goes, by itself or with the device: back at once, and a call comes in"""
