@@ -17,6 +17,7 @@ All identities, keys and addresses are invented.
 
 import argparse
 import concurrent.futures
+import contextlib
 import fcntl
 import importlib.util
 import os
@@ -60,6 +61,11 @@ KEEP = ("disable_ipv6", "addr_gen_mode", "accept_ra", "accept_ra_defrtr", "accep
 
 def imsi(slot):
     return "00101000000000%d" % slot
+
+
+def later(seconds=600):
+    """The time a registration expires, as the service tells it: a fixed one is over on a computer that has been on for long."""
+    return int((time.clock_gettime(time.CLOCK_BOOTTIME) + seconds) * 1000)
 
 
 def sh(*args):
@@ -695,7 +701,7 @@ def switch_off(b):
     """stop, stopped, net device, bearer; the client's call ends when that is done."""
     b.internet()
     s, m = b.running()
-    s.status("yes", "yes", until=123456789)
+    s.status("yes", "yes", until=later())
     b.shows("yes", "none", supported="yes")     # voice stays "no"
     order = []
     s.on = lambda x: order.append((x["type"], bool(b.ims_pdn()), device(m["dev"])["up"]))
@@ -866,7 +872,8 @@ class Flood:
         while self.on:
             for n in range(8):
                 if self.raise_all:
-                    fcntl.ioctl(s, 0x8914, struct.pack("16sH14x", b"ccmni%d" % n, 0x1091))     # SIOCSIFFLAGS: IFF_UP
+                    with contextlib.suppress(PermissionError):      # Service changes the user for a moment, for all threads
+                        fcntl.ioctl(s, 0x8914, struct.pack("16sH14x", b"ccmni%d" % n, 0x1091))     # SIOCSIFFLAGS: IFF_UP
             with self.b.wires.lock:
                 for n in self.b.wires.prefixes:
                     self.b.wires.router(n)
@@ -1167,7 +1174,7 @@ def service_absent(b):
     b.is_true(not b.activations(), "bearer without the service")
     s = b.serve()
     m = s.session()
-    s.status("yes", "yes", until=123456789)
+    s.status("yes", "yes", until=later())
     b.shows("yes", "none")
     s.close()
     b.shows("unknown", "unknown", voice="unknown")
