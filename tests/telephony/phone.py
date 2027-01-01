@@ -435,6 +435,20 @@ def speaker_at_once_dialing(p):
     p.rest(*wanted)
 
 
+def buttons_in_next_call(p):
+    """Calls follow closely, and the card goes from one profile to the next but one in no time. The speaker and mute buttons work in each."""
+    for _ in range(4):
+        c = p.dial()
+        p.app("setSpeakerMode", "(b)", True)
+        p.in_call(speaker=True)
+        p.app("setMute", "(b)", True)
+        p.check(p.muted, lambda: "not muted")
+        p.modem.end(c, 16)
+        # so long WirePlumber keeps the profile, the next call comes in this moment
+        pause(1)
+    p.rest(*[(A, OUT, False)] * 4)
+
+
 def speaker_without_card(p):
     """A tap while the card is gone, as WirePlumber starts again. At the end of a call such a tap is over as well."""
     c = p.ring()
@@ -478,7 +492,7 @@ def ends_without_daemon(p):
 
 
 SCENARIOS = {f.__name__: f for f in (call_in, call_out, call_missed, call_rejected, call_busy, music, music_not_answered, speaker, speaker_off_again, speaker_at_once,
-                                     speaker_at_once_dialing, speaker_without_card, mute,
+                                     speaker_at_once_dialing, buttons_in_next_call, speaker_without_card, mute,
                                      missed_after_crash, ends_without_daemon)}
 
 
