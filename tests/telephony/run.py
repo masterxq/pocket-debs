@@ -61,6 +61,8 @@ BUILDS = {
                  "cc -O2 -o $DIR/q6voiced $DIR/src/subprojects/q6voiced/q6voiced.c $(pkg-config --cflags --libs dbus-1 alsa)\n"
                  "cc -shared -fPIC -o $DIR/alsa.so $RECIPE/tests/q6voiced/alsa.c"),
 }
+BUILDS["spacebar"] = ("spacebar", "messages", UNPACK + "cmake -G Ninja -S $DIR/src -B $DIR/build -DCMAKE_BUILD_TYPE=Debug -DLINAUTO=OFF -DBUILD_TESTING=OFF && "
+                      "ninja -C $DIR/build spacebar-daemon")
 MM, LISBON = "modemmanager/tests/", "{lisbon-ims}/src"
 # Suites: name -> (stage, builds, command, packages whose change it is about). {name} is the directory of a build.
 SUITES = {
@@ -80,6 +82,7 @@ SUITES = {
     "q6voiced": ("modem", ["q6voiced"], "python3 /r/qcom-phone-utils/tests/q6voiced/run.py {q6voiced}/q6voiced {q6voiced}/alsa.so "
                  "--patches {q6voiced}/patches.txt", ["qcom-phone-utils", "modemmanager"]),
 }
+SUITES["spacebar"] = ("messages", ["spacebar"], "python3 /r/spacebar/tests/messages/run.py {spacebar}/build/bin/spacebar-daemon", ["spacebar"])
 
 
 # Suites with the programs as packages, all of them in one system: name -> (command, packages whose change it is about)
@@ -103,6 +106,10 @@ if not os.path.exists(os.path.join(REPO, "pipewire/tests/hfp")):
     del SHIPPED["hfp"]
 ABSENT = [] if "hfp" in SHIPPED else ["hfp (pipewire/tests/hfp)"]
 SUITES.update({n: ("phone", ["mm"] if "{mm}" in c else [], c, about) for n, (c, about) in SHIPPED.items()})
+# The jobs of a CI run, which build and run next to each other; together they have every suite.
+GROUPS = {"channel": ["channel"], "modemmanager": ["calls", "ussd", "bearers", "bearers-ims", "ims", "units"], "messages": ["spacebar"],
+          "packages": list(SHIPPED)}
+GROUPS["services"] = [n for n in SUITES if not any(n in g for g in GROUPS.values())]
 # A change in one of these is tested with everything.
 CONCERNED = sorted({p for s in SUITES.values() for p in s[3]} | {"tests"})
 
@@ -342,12 +349,17 @@ def main():
     p.add_argument("--near", metavar="PACKAGE", action="append", default=[])
     p.add_argument("--repeat", type=int, default=1, help="run everything N times, to find tests that fail without a reason")
     p.add_argument("--list", action="store_true")
+    p.add_argument("--packages", action="store_true", help="only list the recipes whose packages the suites take")
     p.add_argument("--concerns", metavar="COMMIT", help="only say whether what changed since COMMIT has to do with telephony: yes or no")
-    p.add_argument("--group", choices=["source", "packages"], help="the suites with programs built here, or the ones with the packages")
+    p.add_argument("--group", choices=sorted(GROUPS), help="the suites of one CI job")
+    p.add_argument("--prepare", action="store_true", help="only build what does not need the packages")
     a = p.parse_args()
     if a.list:
         for n, s in SUITES.items():
             print("%-16s %s" % (n, " ".join(s[3])))
+        return 0
+    if a.packages:
+        print("\n".join(PACKAGES))
         return 0
     if a.concerns:
         changed = {f.split("/")[0] for f in sh("git", "-C", REPO, "diff", "--name-only", a.concerns + "...HEAD").splitlines()}
@@ -356,7 +368,7 @@ def main():
     for n in ABSENT:
         print("not in this tree: " + n)
     names = a.suite or [n for n, s in SUITES.items() if (not a.near or set(a.near) & set(s[3]))
-                        and (not a.group or (n in SHIPPED) == (a.group == "packages"))]
+                        and (not a.group or n in GROUPS[a.group])]
     unknown = [n for n in names if n not in SUITES]
     if unknown or not names:
         p.error("no such suite: " + " ".join(unknown or a.near))
@@ -370,7 +382,7 @@ def main():
         for stage in sorted({SUITES[n][0] for n in names} | {BUILDS[b][1] for n in names for b in SUITES[n][1]}):
             image(stage)
         ready, dirs = time.monotonic(), {}
-        if "phone" in IMAGES:
+        if "phone" in IMAGES and not a.prepare:
             IMAGES["phone"] = packages(commits, a.debs)
             if "phone" in names:
                 dirs["base"] = base(a.base)
@@ -380,6 +392,9 @@ def main():
     except Broken as e:
         print("BROKEN %s" % e)
         return 2
+    if a.prepare:
+        print("prepared in %.0f s" % (time.monotonic() - start))
+        return 0
     print("images %.0f s, builds %.0f s" % (ready - start, time.monotonic() - ready), flush=True)
     failed, start = [], time.monotonic()
     for _ in range(a.repeat):

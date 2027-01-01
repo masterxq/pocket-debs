@@ -223,7 +223,7 @@ submodule (the header of the workflow shows the call); `bau.yml` adds the publis
     tests/telephony/run.py phone calls           # single suites; --near plasma-dialer: the ones a package is in
     tests/telephony/run.py --with pipewire=main~3 hfp    # with the recipe of another commit
 
-One command for the programs that take part in a call: ModemManager, NetworkManager, imsd, lisbon-ims and q6voiced are
+One command for the programs that take part in a call: ModemManager, NetworkManager, imsd, lisbon-ims, q6voiced and the daemon of Spacebar are
 built from their recipes and run against simulated modems, networks and sound cards; the suites `phone`, `dialer` and
 `hfp` take the finished packages of Plasma Dialer, PipeWire, WirePlumber and callaudiod, put them into one system and make up
 only the modem, the card, the headset and the shell. Each program is also killed and restarted there, at rest and in
