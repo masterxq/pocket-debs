@@ -369,7 +369,7 @@ class Service:
     def readable(self, _fd, _condition):
         try:
             data = self.sock.recv(8192).decode()
-        except BlockingIOError:
+        except (BlockingIOError, ConnectionResetError):     # reset: the peer closed without reading; what it wrote comes after the error
             return True
         except OSError:
             data = ""

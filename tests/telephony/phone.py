@@ -172,6 +172,11 @@ class Phone(calls.Bench):
     def audio(self, name):
         return self.on_session(AUDIO, "/org/mobian_project/CallAudio", "org.freedesktop.DBus.Properties", "Get", "(ss)", AUDIO, name)[0]
 
+    def sinks(self):
+        return " ".join(re.findall(r'device\.profile\.name = "([^"]*)"', subprocess.run(
+            ["pactl", "-s", "unix:" + self.dir + "/pulse/native", "list", "sinks"], stdout=subprocess.PIPE, text=True, env={
+                "PATH": os.environ["PATH"], "HOME": self.dir, "XDG_RUNTIME_DIR": self.dir, "LANG": "C.UTF-8"}).stdout))
+
     # the card
     def card_says(self, kind):
         with open(self.cardlog) as f:
@@ -233,6 +238,10 @@ class Phone(calls.Bench):
         self.check(lambda: self.profile().startswith("Voice Call") and ("Speaker" in self.profile()) == speaker,
                    lambda: "profile in the call: " + self.profile())
         self.check(lambda: self.audio("MicState") == 1 and not self.muted(), lambda: "microphone off in the call")
+        self.check(lambda: (self.audio("SpeakerState") == 1) == speaker, lambda: "callaudiod in the call: speaker %s" % self.audio("SpeakerState"))
+        # A tap while the card changes its profile is lost, callaudiod has no sink then: the next step waits, as a finger does.
+        self.check(lambda: ("Voice Call: %s: sink" % ("Speaker" if speaker else "Earpiece")) in self.sinks(), lambda: "sinks in the call: " + self.sinks())
+        pause(0.5)
 
     def over(self, c):
         """The other side hangs up."""
@@ -358,6 +367,7 @@ def speaker(p):
 
 def speaker_off_again(p):
     c = p.dial()
+    p.in_call()
     p.app("setSpeakerMode", "(b)", True)
     p.in_call(speaker=True)
     p.modem.connect(c)

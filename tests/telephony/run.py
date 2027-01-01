@@ -37,7 +37,13 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 OUT = os.path.abspath(os.environ.get("TELEPHONY_OUT", os.path.join(REPO, "out/telephony")))
 MEMORY = os.environ.get("TELEPHONY_MEMORY", "8g")
 IMAGES = {}
+CORES = len(os.sched_getaffinity(0))
 CPUS = ["--cpuset-cpus", os.environ["TELEPHONY_CPUS"]] if "TELEPHONY_CPUS" in os.environ else []     # e.g. 0-3: as on a small runner
+if CPUS:
+    CORES = sum(int(r.split("-")[-1]) - int(r.split("-")[0]) + 1 for r in CPUS[1].split(","))
+# The tests mostly wait, but some measure time: on a small computer fewer suites and scenarios at the same time.
+MANY, ABREAST = min(24, 3 * CORES), 99 if CORES >= 8 else 3
+LONG = ["channel", "ussd", "calls", "phone", "q6voiced"]        # the long ones first
 # The settings and WirePlumber scripts the phone has besides the packages
 BASE = "https://github.com/masterxq/tuxling-base.git"
 LABEL = "telephony-tests=%d" % os.getpid()
@@ -58,13 +64,13 @@ BUILDS = {
 MM, LISBON = "modemmanager/tests/", "{lisbon-ims}/src"
 # Suites: name -> (stage, builds, command, packages whose change it is about). {name} is the directory of a build.
 SUITES = {
-    "calls": ("modem", ["mm"], "python3 /r/" + MM + "calls/run.py {mm}/build -j 24", ["modemmanager"]),
-    "ussd": ("modem", ["mm"], "python3 /r/" + MM + "ussd/run.py {mm}/build -j 24", ["modemmanager"]),
+    "calls": ("modem", ["mm"], "python3 /r/" + MM + "calls/run.py {mm}/build -j {many}", ["modemmanager"]),
+    "ussd": ("modem", ["mm"], "python3 /r/" + MM + "ussd/run.py {mm}/build -j {many}", ["modemmanager"]),
     "bearers": ("modem", ["mm"], "python3 /r/" + MM + "bearers/run.py {mm}/build -j 12", ["modemmanager"]),
     "bearers-ims": ("modem", ["mm"], "python3 /r/" + MM + "bearers/ims.py {mm}/build -j 12", ["modemmanager"]),
     "ims": ("modem", ["mm-ims"], "python3 /r/" + MM + "ims/run.py {mm-ims}/build -j 12", ["modemmanager"]),
     "units": ("modem", ["mm"], "meson test -C {mm}/build --no-rebuild --print-errorlogs", ["modemmanager"]),
-    "channel": ("modem", ["mm"], "python3 /r/" + MM + "channel/run.py {mm}/build -j 24", ["modemmanager", "imsd"]),
+    "channel": ("modem", ["mm"], "python3 /r/" + MM + "channel/run.py {mm}/build -j {many}", ["modemmanager", "imsd"]),
     "network-manager": ("modem", ["nm", "mm"], "cp -r {nm}/inst /tmp/nm && mount --bind /tmp/nm {nm}/inst && "   # its plugins have to belong to root
                         "python3 /r/network-manager/tests/bearers/run.py {nm}/inst {mm}/build -j 12", ["network-manager", "modemmanager"]),
     "imsd": ("ims", ["imsd"], "make -s -C {imsd}/build -f /r/imsd/debian/build.mk SRC={imsd}/src check", ["imsd"]),
@@ -79,7 +85,7 @@ SUITES = {
 PACKAGES = ["kf6-knotifications", "kf6-kpeople", "plasma-dialer", "pipewire", "wireplumber", "callaudiod"]
 SHIPPED = {
     "phone": ("gcc -shared -fPIC -O1 $(pkg-config --cflags libpipewire-0.3) -o /tmp/card.so /r/tests/telephony/card.c && "
-              "python3 /r/tests/telephony/phone.py {mm}/build /tmp/card.so -j 12 --base {base}", PACKAGES + ["modemmanager"]),
+              "python3 /r/tests/telephony/phone.py {mm}/build /tmp/card.so -j {many} --base {base}", PACKAGES + ["modemmanager"]),
     # the directory of a build, as the test wants it
     "dialer": ("mkdir -p /b/bin /b/plasma-dialer/src && ln -s $(dpkg -L plasma-dialer | grep -E '/(modem-daemon|kde-telephony-daemon)$') /b/bin/ && "
                "ln -s /usr/share/knotifications6/plasma-dialer.notifyrc /b/plasma-dialer/src/ && "
@@ -299,6 +305,7 @@ def suite(name, dirs, logs):
     stage, _, command, _ = SUITES[name]
     for n, d in dirs.items():
         command = command.replace("{%s}" % n, d)
+    command = command.replace("{many}", str(MANY))
     start = time.monotonic()
     p = subprocess.run(container(stage, command, root=True), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     with open(os.path.join(logs, name + ".log"), "w") as f:
@@ -333,6 +340,7 @@ def main():
     unknown = [n for n in names if n not in SUITES]
     if unknown or not names:
         p.error("no such suite: " + " ".join(unknown or a.near))
+    names.sort(key=lambda n: LONG.index(n) if n in LONG else len(LONG))
     commits = dict(c.split("=", 1) for c in a.commits)
     logs = os.path.join(OUT, "logs")
     os.makedirs(logs, exist_ok=True)
@@ -355,7 +363,7 @@ def main():
     print("images %.0f s, builds %.0f s" % (ready - start, time.monotonic() - ready), flush=True)
     failed, start = [], time.monotonic()
     for _ in range(a.repeat):
-        with concurrent.futures.ThreadPoolExecutor(len(names)) as pool:
+        with concurrent.futures.ThreadPoolExecutor(min(ABREAST, len(names))) as pool:
             jobs = {pool.submit(suite, n, dirs, logs): n for n in names}
             for job in concurrent.futures.as_completed(jobs):
                 rc, took, text = job.result()
@@ -364,7 +372,7 @@ def main():
                     print("".join("       %s\n" % l[:300] for l in text.splitlines() if re.match(r"(known|later) ", l)), end="", flush=True)
                 else:
                     failed.append(jobs[job])
-                    lines = [l for l in text.splitlines() if re.match(r"(FAIL|known|Traceback|\w*Error|later|    \S)", l)] or text.splitlines()[-15:]
+                    lines = [l for l in text.splitlines() if re.match(r"(\S+ +FAIL|FAIL|known|Traceback|\w*Error|later|    \S)", l)] or text.splitlines()[-15:]
                     print("\n".join("       " + l[:400] for l in lines[:25]), flush=True)
     print("%s, tests %.0f s, logs in %s" % ("FAILED: " + " ".join(failed) if failed else "all good", time.monotonic() - start, logs))
     return 1 if failed else 0
