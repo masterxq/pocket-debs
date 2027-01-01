@@ -1,0 +1,171 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:45:48 +0100
+Subject: [PATCH] daemon: take over the calls that are there at the start
+Description:
+ After a crash the telephony daemon knew nothing of a call that was there
+ already: a call that rang could not be answered in a notification any more,
+ and after a call callaudiod stayed in its call mode, with the speaker and
+ the microphone of the call. The daemon asks for the calls when it starts,
+ and ends the call mode if the call is over.
+ .
+ systemd does not start a program from an autostart entry again. Both
+ daemons are started again after a crash, otherwise no call rings until the
+ next login.
+Forwarded: no
+License: LicenseRef-KDE-Accepted-GPL (as the patched files), CC0-1.0 (autostart-restart.conf)
+Last-Update: 2027-01-01
+---
+diff --git a/autostart-restart.conf b/autostart-restart.conf
+new file mode 100644
+index 0000000..6390e1d
+--- /dev/null
++++ b/autostart-restart.conf
+@@ -0,0 +1,7 @@
++# SPDX-FileCopyrightText: none
++# SPDX-License-Identifier: CC0-1.0
++
++# The unit that systemd makes of an autostart entry stays down after a crash: no call would ring until the next login.
++[Service]
++Restart=on-failure
++RestartSec=1
+diff --git a/kde-telephony-daemon/src/CMakeLists.txt b/kde-telephony-daemon/src/CMakeLists.txt
+index b4d500a..2e8cf0b 100644
+--- a/kde-telephony-daemon/src/CMakeLists.txt
++++ b/kde-telephony-daemon/src/CMakeLists.txt
+@@ -121,3 +121,4 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/org.kde.telephony.service DESTINATION
+ kconfig_add_kcfg_files(kde-telephony-daemon ../../plasma-dialer/src/config.kcfgc GENERATE_MOC)
+ install(TARGETS kde-telephony-daemon DESTINATION ${KDE_INSTALL_FULL_LIBEXECDIR})
+ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/daemon-autostart.desktop DESTINATION ${KDE_INSTALL_AUTOSTARTDIR} RENAME org.kde.telephony.daemon.desktop)
++install(FILES ${CMAKE_SOURCE_DIR}/autostart-restart.conf DESTINATION "${KDE_INSTALL_SYSTEMDUSERUNITDIR}/app-org.kde.telephony.daemon@autostart.service.d" RENAME restart.conf)
+diff --git a/kde-telephony-daemon/src/dialer-manager.cpp b/kde-telephony-daemon/src/dialer-manager.cpp
+index 4a31b03..5c4f88a 100644
+--- a/kde-telephony-daemon/src/dialer-manager.cpp
++++ b/kde-telephony-daemon/src/dialer-manager.cpp
+@@ -6,6 +6,7 @@
+ #include "dialer-manager.h"
+ 
+ #include <algorithm>
++#include <utility>
+ 
+ #include <glib.h>
+ 
+@@ -220,11 +221,15 @@ void DialerManager::onUtilsCallDeleted(const QString &deviceUni, const QString &
+ 
+ void DialerManager::onUtilsCallsChanged(const DialerTypes::CallDataVector &calls)
+ {
++    const bool modeKnown = std::exchange(m_modeKnown, true) || m_callAudio;
+     m_callStates.clear();
+     for (const auto &call : calls) {
+         m_callStates.insert(call.id, call.state);
+     }
+     updateAudioMode();
++    if (!modeKnown && !m_callAudio) {
++        leaveCallMode();
++    }
+     resumeMedia();
+ }
+ 
+@@ -271,6 +276,16 @@ void DialerManager::updateAudioMode()
+     }
+ }
+ 
++// The call this service was started for ended while the service was gone: nobody else ends the mode.
++void DialerManager::leaveCallMode()
++{
++#ifndef LOWER_LIBCALLAUDIO_VERSION
++    if (call_audio_get_audio_mode() == CALL_AUDIO_MODE_CALL) {
++        enable_default_mode();
++    }
++#endif // LOWER_LIBCALLAUDIO_VERSION
++}
++
+ void DialerManager::onEndToneFinished()
+ {
+     enable_default_mode();
+diff --git a/kde-telephony-daemon/src/dialer-manager.h b/kde-telephony-daemon/src/dialer-manager.h
+index 6501ff4..05ec081 100644
+--- a/kde-telephony-daemon/src/dialer-manager.h
++++ b/kde-telephony-daemon/src/dialer-manager.h
+@@ -47,6 +47,7 @@ public Q_SLOTS:
+ 
+ private:
+     void updateAudioMode();
++    void leaveCallMode();
+     void onEndToneFinished();
+     void updateAudioRoutes();
+     void pauseMedia();
+@@ -64,6 +65,8 @@ private:
+     // the calls and their states; callaudiod is in call mode while one of them needs the call audio
+     QHash<QString, DialerTypes::CallState> m_callStates;
+     bool m_callAudio = false;
++    // whether the mode of callaudiod was compared with the calls that were there before this service
++    bool m_modeKnown = false;
+     // the state shown by DialerUtils comes from callaudiod, not from a client
+     bool m_syncingState = false;
+ };
+diff --git a/kde-telephony-daemon/src/main.cpp b/kde-telephony-daemon/src/main.cpp
+index 72c76ef..f698bfc 100644
+--- a/kde-telephony-daemon/src/main.cpp
++++ b/kde-telephony-daemon/src/main.cpp
+@@ -84,5 +84,8 @@ int main(int argc, char **argv)
+     dbus.registerObject(QStringLiteral("/org/kde/telephony/DialerUtils/tel/mm"), dialerUtils);
+     dbus.registerService(QStringLiteral("org.kde.telephony.DialerUtils"));
+ 
++    // the calls that are there already, e.g. when this service is started again after a crash
++    callUtils->fetchCalls();
++
+     return app.exec();
+ }
+diff --git a/kde-telephony-daemon/src/notification-manager.cpp b/kde-telephony-daemon/src/notification-manager.cpp
+index 681ea87..a66ac37 100644
+--- a/kde-telephony-daemon/src/notification-manager.cpp
++++ b/kde-telephony-daemon/src/notification-manager.cpp
+@@ -72,6 +72,7 @@ void NotificationManager::setCallUtils(org::kde::telephony::CallUtils *callUtils
+     connect(m_callUtils, &org::kde::telephony::CallUtils::callAdded, this, &NotificationManager::onCallAdded);
+     connect(m_callUtils, &org::kde::telephony::CallUtils::callStateChanged, this, &NotificationManager::onCallStateChanged);
+     connect(m_callUtils, &org::kde::telephony::CallUtils::callDeleted, this, &NotificationManager::onCallDeleted);
++    connect(m_callUtils, &org::kde::telephony::CallUtils::callsChanged, this, &NotificationManager::onCallsChanged);
+     // hung up here, on the call screen or in the notification: not a missed call
+     connect(m_callUtils, &org::kde::telephony::CallUtils::hungUp, this, [this](const QString &, const QString &callUni) {
+         m_unansweredCalls.remove(callUni);
+@@ -142,6 +143,19 @@ void NotificationManager::onCallAdded(const QString &deviceUni,
+     }
+ }
+ 
++// Sent whenever a client asks for the calls. New here are only those that are older than this service.
++void NotificationManager::onCallsChanged(const DialerTypes::CallDataVector &calls)
++{
++    for (const DialerTypes::CallData &callData : calls) {
++        const bool known = std::any_of(m_calls.cbegin(), m_calls.cend(), [&callData](const Call &call) {
++            return call.callUni == callData.id;
++        });
++        if (!known && callData.state != DialerTypes::CallState::Terminated) {
++            onCallAdded(QString(), callData.id, callData.direction, callData.state, callData.stateReason, callData.communicationWith);
++        }
++    }
++}
++
+ void NotificationManager::onCallDeleted(const QString &deviceUni, const QString &callUni)
+ {
+     qDebug() << Q_FUNC_INFO << "call deleted" << deviceUni << callUni;
+diff --git a/kde-telephony-daemon/src/notification-manager.h b/kde-telephony-daemon/src/notification-manager.h
+index 92644fb..fb0fc15 100644
+--- a/kde-telephony-daemon/src/notification-manager.h
++++ b/kde-telephony-daemon/src/notification-manager.h
+@@ -36,6 +36,7 @@ private Q_SLOTS:
+                      const DialerTypes::CallStateReason &callStateReason,
+                      const QString communicationWith);
+     void onCallDeleted(const QString &deviceUni, const QString &callUni);
++    void onCallsChanged(const DialerTypes::CallDataVector &calls);
+     void onCallStateChanged(const DialerTypes::CallData &callData);
+ 
+ private:
+diff --git a/modem-daemon/src/CMakeLists.txt b/modem-daemon/src/CMakeLists.txt
+index 99c0fea..dfc943a 100644
+--- a/modem-daemon/src/CMakeLists.txt
++++ b/modem-daemon/src/CMakeLists.txt
+@@ -72,3 +72,4 @@ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/org.kde.modemdaemon.service DESTINATIO
+ 
+ install(TARGETS modem-daemon DESTINATION ${KDE_INSTALL_FULL_LIBEXECDIR})
+ install(FILES ${CMAKE_CURRENT_BINARY_DIR}/daemon-autostart.desktop DESTINATION ${KDE_INSTALL_AUTOSTARTDIR} RENAME org.kde.modem.daemon.desktop)
++install(FILES ${CMAKE_SOURCE_DIR}/autostart-restart.conf DESTINATION "${KDE_INSTALL_SYSTEMDUSERUNITDIR}/app-org.kde.modem.daemon@autostart.service.d" RENAME restart.conf)
