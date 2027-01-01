@@ -20,6 +20,8 @@ After=multi-user.target
 Type=exec
 ExecStart=/usr/local/bin/the-test
 EOF
+# images of Debian forbid the scripts of packages to start and stop services
+rm -f /usr/sbin/policy-rc.d
 # this one waits for the modem of a phone
 mkdir -p /etc/systemd/system/qcom-modem-setup.service.d
 printf '[Service]\nExecStart=\nExecStart=/bin/true\n' > /etc/systemd/system/qcom-modem-setup.service.d/test.conf

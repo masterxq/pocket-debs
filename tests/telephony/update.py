@@ -24,8 +24,8 @@ CONTENT = [
     ("lisbon-mm-plugin-mtk-eccci", "*/ModemManager/libmm-plugin-mtk-eccci.so", None),
     ("libspa-0.2-bluetooth", "*/spa-0.2/bluez5/libspa-bluez5.so", "libdbus-1"),
 ]
-# started by D-Bus when somebody needs it, and ends by itself
-ON_DEMAND = ["NetworkManager-dispatcher.service"]
+# started by D-Bus when somebody needs them, and end by themselves
+ON_DEMAND = ["NetworkManager-dispatcher.service", "nm-priv-helper.service"]
 
 
 def sh(*args, check=True):
