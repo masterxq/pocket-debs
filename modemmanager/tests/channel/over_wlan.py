@@ -88,7 +88,7 @@ def radio(b, on, wait=True):
 
 
 def sessions(s):
-    return [m.get("access", "lte") for m in s.all("session")]
+    return [m["access"].replace("lte-fdd", "lte") for m in s.all("session")]
 
 
 def about_wlan(b, slot=1):
@@ -188,7 +188,7 @@ def wlan_there_and_back(b):
     pause(1.5)
     b.is_true(not b.ims_pdn(), "too early")
     lte = s.session(count=3)
-    b.is_true("access" not in lte and lte["dev"].startswith("ccmni"), "session: %s" % lte)
+    b.is_true(lte["access"] == "lte-fdd" and lte["dev"].startswith("ccmni"), "session: %s" % lte)
     b.is_true(len(s.all("stop")) == 1, "a stop before the new generation: %s" % s.all("stop"))
     t.wants("no")
     # sent one right after the other, over two sockets
@@ -234,7 +234,7 @@ def wlan_away(b):
     wlan(b, None)
     start = time.monotonic()
     m = s.session(count=3)
-    b.is_true("access" not in m, "session: %s" % m)
+    b.is_true(m["access"] == "lte-fdd", "session: %s" % m)
     b.is_true(time.monotonic() - start < 5, "%.1f s" % (time.monotonic() - start))
     b.is_true(s.all("stop")[-1]["network"] == "no", "stop: %s" % s.all("stop"))
     t.wants("no")
@@ -404,7 +404,7 @@ def wlan_tunnel_ends_on_the_way_back(b):
     t.wants("no")
     b.slots[1].release()
     m = s.session(count=3)
-    b.is_true("access" not in m, "session: %s" % m)
+    b.is_true(m["access"] == "lte-fdd", "session: %s" % m)
     registered(b, s)
     shows(b, "no", "no-network")
 
@@ -799,7 +799,7 @@ def wlan_services_restart(b):
     registered(b, s)
     t.close()
     s.session(count=2)
-    b.is_true("access" not in s.now, "session: %s" % s.now)
+    b.is_true(s.now["access"] == "lte-fdd", "session: %s" % s.now)
     registered(b, s)
     shows(b, "unknown", "unknown", voice="unknown")
     t = Tunnel(b)
