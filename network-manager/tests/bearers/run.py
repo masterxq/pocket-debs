@@ -20,7 +20,7 @@ import subprocess
 import sys
 import uuid
 
-from gi.repository import GLib
+from gi.repository import Gio, GLib
 
 sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("bearers", os.path.join(
@@ -31,6 +31,12 @@ Failed, pause, INTERNET, IMS = bearers.Failed, bearers.pause, bearers.INTERNET, 
 OTHER = "other.invalid"
 NM, ROOT = "org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager"
 OFF, ON = 30, 100       # NMDeviceState: disconnected, activated
+AGENT = """<node><interface name="org.freedesktop.NetworkManager.SecretAgent">
+<method name="GetSecrets"><arg type="a{sa{sv}}" direction="in"/><arg type="o" direction="in"/><arg type="s" direction="in"/>
+<arg type="as" direction="in"/><arg type="u" direction="in"/><arg type="a{sa{sv}}" direction="out"/></method>
+<method name="CancelGetSecrets"><arg type="o" direction="in"/><arg type="s" direction="in"/></method>
+<method name="SaveSecrets"><arg type="a{sa{sv}}" direction="in"/><arg type="o" direction="in"/></method>
+<method name="DeleteSecrets"><arg type="a{sa{sv}}" direction="in"/><arg type="o" direction="in"/></method></interface></node>"""
 CONFIG = """[main]
 plugins=keyfile
 auth-polkit=false
@@ -85,16 +91,30 @@ class Bench(bearers.Bench):
         self.device_states.append(new)
         self.log("     ** device state %d (reason %d)" % (new, reason))
 
-    def profile(self, apn=INTERNET, auto=False):
+    def profile(self, apn=INTERNET, auto=False, pin=None):
         """Without an APN: the one of the provider."""
         s = GLib.Variant
         return self.dbus(ROOT + "/Settings", NM + ".Settings", "AddConnectionUnsaved", s("(a{sa{sv}})", ({
             "connection": {"id": s("s", apn or "provider"), "uuid": s("s", str(uuid.uuid4())), "type": s("s", "gsm"), "autoconnect": s("b", auto)},
-            "gsm": {"apn": s("s", apn)} if apn else {"auto-config": s("b", True)}, "ipv4": {"method": s("s", "auto")}, "ipv6": {"method": s("s", "disabled")}},)), NM)[0]
+            "gsm": {**({"apn": s("s", apn)} if apn else {"auto-config": s("b", True)}), **({"pin": s("s", pin)} if pin else {})}, "ipv4": {"method": s("s", "auto")}, "ipv6": {"method": s("s", "disabled")}},)), NM)[0]
 
     def on(self, profile):
         """Internet on; does not wait for it."""
         return self.dbus(ROOT, NM, "ActivateConnection", GLib.Variant("(ooo)", (profile, self.device, "/")), NM)[0]
+
+    def agent(self):
+        """A secret agent as the one of the desktop, that has no PIN. Returns the list of what it is asked for."""
+        asked = []
+
+        def call(_bus, _sender, _path, _interface, method, args, invocation):
+            if method == "GetSecrets":
+                asked.append((args.unpack()[2], args.unpack()[3]))
+                invocation.return_dbus_error(NM + ".SecretAgent.NoSecrets", "none")
+            else:
+                invocation.return_value(None)
+        self.bus.register_object(ROOT + "/SecretAgent", Gio.DBusNodeInfo.new_for_xml(AGENT).interfaces[0], call, None, None)
+        self.dbus(ROOT + "/AgentManager", NM + ".AgentManager", "Register", GLib.Variant("(s)", ("test.agent",)), NM)
+        return asked
 
     def off(self):
         """Internet off, as the user interface does it."""
@@ -507,7 +527,41 @@ def single_network_takes_internet(b):
         raise Failed("device states: %s" % b.device_states)
 
 
-SCENARIOS = "(internet|network|ims|airplane|sleep|stop|single)_"
+# A SIM that is locked with its PIN
+
+def pin_not_known(b):
+    """Another program unlocks the SIM: NetworkManager asks nobody, and connects as soon as it can."""
+    asked = b.agent()
+    profile = b.profile(auto=True)
+    pause(3)
+    if asked or b.modem.pin is None:
+        raise Failed("asked for %s" % asked)
+    try:
+        b.on(profile)
+        pause(1)
+    except GLib.Error as e:
+        b.log("     " + str(e))
+    if asked:
+        raise Failed("asked for %s when it was activated" % asked)
+    sim = b.prop(b.path, bearers.MM + ".Modem", "Sim")
+    b.done(b.request(sim, bearers.MM + ".Sim", "SendPin", GLib.Variant("(s)", (PIN,))), 30)
+    b.wait(lambda: b.connected() == [INTERNET], "internet after the SIM was unlocked", 60)
+    b.device_is(ON)
+    if asked:
+        raise Failed("asked for %s after the SIM was unlocked" % asked)
+
+
+def pin_in_the_profile(b):
+    """As without the patch: NetworkManager unlocks the SIM."""
+    asked = b.agent()
+    b.profile(auto=True, pin=PIN)
+    b.wait(lambda: b.connected() == [INTERNET], "internet", 60)
+    if asked:
+        raise Failed("asked for %s" % asked)
+
+
+PIN = "1234"
+SCENARIOS = "(internet|network|ims|airplane|sleep|stop|single|pin)_"
 
 
 def inside(nm, mm, name, verbose, keep):
@@ -521,6 +575,7 @@ def inside(nm, mm, name, verbose, keep):
         subprocess.run(["ip", "link", "add", "ccmni%d" % i, "type", "dummy"], check=True)
     b, error = Bench(mm, name, verbose, keep), None
     b.nm, b.keep_connected = nm, name == "sleep_kept"
+    b.modem.pin = PIN if name.startswith("pin_") else None
     try:
         b.begin()
         globals()[name](b)
