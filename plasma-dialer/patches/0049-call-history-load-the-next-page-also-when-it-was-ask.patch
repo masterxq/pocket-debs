@@ -1,0 +1,250 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 17:28:29 +0100
+Subject: [PATCH] call history: load the next page also when it was asked for too early
+Description:
+ A view asks for the next page once, when it reaches the end of the list. The
+ model dropped that while another request was on its way, e.g. for a call that
+ had just been added, and older calls did not load until the list was moved
+ again. Keep the wish until the page is there.
+ .
+ When the call a page was to begin after had been removed elsewhere, the model
+ only fetched the newest calls again and asked with the same call the next
+ time: older calls could not be reached any more. Drop that row and load the
+ page after the one before it.
+ .
+ The tests no longer depend on the time a request takes.
+Forwarded: no
+License: LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2027-01-01
+---
+diff --git a/kde-telephony-plugin-declarative/autotests/call-history-test.cpp b/kde-telephony-plugin-declarative/autotests/call-history-test.cpp
+index c2c78f5..0c1ca90 100644
+--- a/kde-telephony-plugin-declarative/autotests/call-history-test.cpp
++++ b/kde-telephony-plugin-declarative/autotests/call-history-test.cpp
+@@ -13,6 +13,7 @@
+ #include <QStandardPaths>
+ #include <QTest>
+ 
++#include <functional>
+ #include <optional>
+ 
+ #include "call-history-database.h"
+@@ -37,6 +38,33 @@ public Q_SLOTS:
+     }
+ };
+ 
++// The daemon, with something that happens while it answers: the request of the model is on its way then.
++class BusyDatabase : public QObject
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.kde.telephony.CallHistoryDatabase")
++public:
++    explicit BusyDatabase(CallHistoryDatabase *database)
++        : m_database(database)
++    {
++        connect(m_database, &CallHistoryDatabase::callsChanged, this, &BusyDatabase::callsChanged);
++    }
++    std::function<void(const QString &id)> whileFetching;
++Q_SIGNALS:
++    void callsChanged();
++public Q_SLOTS:
++    DialerTypes::CallDataVector fetchCallsBefore(const QString &id, int limit)
++    {
++        if (whileFetching) {
++            whileFetching(id);
++        }
++        return m_database->fetchCallsBefore(id, limit);
++    }
++
++private:
++    CallHistoryDatabase *const m_database;
++};
++
+ // asks for no pages itself
+ class Tester : public QAbstractItemModelTester
+ {
+@@ -62,6 +90,7 @@ private Q_SLOTS:
+     void sameTime();
+     void newCallWhileScrolledDown();
+     void newCallWhilePageIsLoading();
++    void pageWantedDuringRefresh();
+     void removeCalls();
+     void positionRemovedElsewhere();
+     void clear();
+@@ -240,6 +269,29 @@ void CallHistoryTest::newCallWhilePageIsLoading()
+     QCOMPARE(ids(model), allIds());
+ }
+ 
++void CallHistoryTest::pageWantedDuringRefresh()
++{
++    fill(300);
++    QDBusConnection::sessionBus().unregisterObject(Path);
++    BusyDatabase busy(m_database);
++    QVERIFY(QDBusConnection::sessionBus().registerObject(Path, &busy, QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllSignals));
++    CallHistoryModel model;
++    Tester tester(&model);
++    load(model, 1);
++    const QString last = ids(model).constLast();
++    QStringList asked;
++    busy.whileFetching = [&](const QString &id) {
++        // a view at the end asks once, while the new call is fetched
++        if (asked.isEmpty()) {
++            model.fetchMore({});
++        }
++        asked.append(id);
++    };
++    m_database->addCall(call(QDateTime::currentDateTime()));
++    QTRY_COMPARE(model.rowCount(), 101);
++    QCOMPARE(asked, QStringList({QString(), last}));
++}
++
+ void CallHistoryTest::removeCalls()
+ {
+     fill(300);
+@@ -265,12 +317,13 @@ void CallHistoryTest::positionRemovedElsewhere()
+     fill(300);
+     CallHistoryModel model;
+     load(model, 2);
++    // the next page is to begin after this one
+     m_database->remove(model.index(99).data(CallModel::EventRole).toString());
+-    QTest::qWait(50);
+     QTest::ignoreMessage(QtWarningMsg, QRegularExpression(u"Could not read the call history.*"_s));
+     model.fetchMore({});
+-    QTest::qWait(50);
+-    QVERIFY(model.rowCount() >= CallHistoryModel::PageSize);
++    QTRY_COMPARE(model.rowCount(), 149);
++    load(model, 1000);
++    QCOMPARE(ids(model), allIds());
+ }
+ 
+ void CallHistoryTest::clear()
+diff --git a/kde-telephony-plugin-declarative/src/call-history-model.cpp b/kde-telephony-plugin-declarative/src/call-history-model.cpp
+index ce534db..345fea1 100644
+--- a/kde-telephony-plugin-declarative/src/call-history-model.cpp
++++ b/kde-telephony-plugin-declarative/src/call-history-model.cpp
+@@ -33,11 +33,20 @@ bool CallHistoryModel::canFetchMore(const QModelIndex &parent) const
+ 
+ void CallHistoryModel::fetchMore(const QModelIndex &parent)
+ {
+-    if (canFetchMore(parent) && !m_requesting) {
+-        request(m_calls.isEmpty() ? QString() : m_calls.constLast().id);
++    if (!canFetchMore(parent)) {
++        return;
++    }
++    m_pageWanted = true;
++    if (!m_requesting) {
++        requestNextPage();
+     }
+ }
+ 
++void CallHistoryModel::requestNextPage()
++{
++    request(m_calls.isEmpty() ? QString() : m_calls.constLast().id);
++}
++
+ void CallHistoryModel::request(const QString &beforeId)
+ {
+     m_requesting = true;
+@@ -52,9 +61,11 @@ void CallHistoryModel::request(const QString &beforeId)
+         }
+         if (reply.isError()) {
+             qWarning() << "Could not read the call history:" << reply.error();
+-            // the call the page was to begin after is gone: begin again with the newest ones
+-            if (reply.error().type() == QDBusError::InvalidArgs) {
+-                m_refreshPending = true;
++            if (reply.error().type() == QDBusError::InvalidArgs && !beforeId.isEmpty()) {
++                // the call the page was to begin after is gone: the page begins after the one before it
++                if (!m_calls.isEmpty() && m_calls.constLast().id == beforeId) {
++                    dropRow(m_calls.size() - 1);
++                }
+             } else {
+                 // no further attempts until the history changes
+                 m_complete = true;
+@@ -63,6 +74,7 @@ void CallHistoryModel::request(const QString &beforeId)
+             updateNewest(reply.value(), reply.value().size() < PageSize);
+         } else if (!m_calls.isEmpty() && m_calls.constLast().id == beforeId) {
+             m_complete = reply.value().size() < PageSize;
++            m_pageWanted = false;
+             append(reply.value());
+         }
+         finishRequest();
+@@ -94,6 +106,8 @@ void CallHistoryModel::finishRequest()
+     }
+     if (m_refreshPending) {
+         refresh();
++    } else if (m_pageWanted && !m_complete) {
++        requestNextPage();
+     }
+ }
+ 
+@@ -130,6 +144,7 @@ void CallHistoryModel::updateNewest(const DialerTypes::CallDataVector &newest, b
+         beginResetModel();
+         m_calls = newest;
+         m_complete = isAll;
++        m_pageWanted = false;
+         endResetModel();
+         return;
+     }
+@@ -142,9 +157,7 @@ void CallHistoryModel::updateNewest(const DialerTypes::CallDataVector &newest, b
+         ids.insert(call.id);
+     }
+     const auto removeAt = [this, &covered](int row) {
+-        beginRemoveRows({}, row, row);
+-        m_calls.removeAt(row);
+-        endRemoveRows();
++        dropRow(row);
+         --covered;
+     };
+     int row = 0;
+@@ -165,6 +178,13 @@ void CallHistoryModel::updateNewest(const DialerTypes::CallDataVector &newest, b
+     }
+ }
+ 
++void CallHistoryModel::dropRow(int row)
++{
++    beginRemoveRows({}, row, row);
++    m_calls.removeAt(row);
++    endRemoveRows();
++}
++
+ int CallHistoryModel::rowOf(const QString &id) const
+ {
+     for (int row = 0; row < m_calls.size(); ++row) {
+@@ -202,9 +222,7 @@ void CallHistoryModel::removeCall(const QString &id)
+         // the refresh sees only the newest page
+         const int row = rowOf(id);
+         if (row >= 0) {
+-            beginRemoveRows({}, row, row);
+-            m_calls.removeAt(row);
+-            endRemoveRows();
++            dropRow(row);
+         }
+     });
+ }
+diff --git a/kde-telephony-plugin-declarative/src/call-history-model.h b/kde-telephony-plugin-declarative/src/call-history-model.h
+index b7dc236..a56b0b1 100644
+--- a/kde-telephony-plugin-declarative/src/call-history-model.h
++++ b/kde-telephony-plugin-declarative/src/call-history-model.h
+@@ -46,11 +46,13 @@ Q_SIGNALS:
+ private:
+     // the page before the call with this id, the newest one if it is empty
+     void request(const QString &beforeId);
++    void requestNextPage();
+     void requestAll();
+     void finishRequest();
+     void refresh();
+     void append(const DialerTypes::CallDataVector &calls);
+     void updateNewest(const DialerTypes::CallDataVector &newest, bool isAll);
++    void dropRow(int row);
+     int rowOf(const QString &id) const;
+ 
+     org::kde::telephony::CallHistoryDatabase *m_databaseInterface;
+@@ -59,6 +61,8 @@ private:
+     // the oldest call is in the model
+     bool m_complete = false;
+     bool m_requesting = false;
++    // a view wants the next page. It asks once: kept until the page is there, whatever else is on its way.
++    bool m_pageWanted = false;
+     // the history changed while a page was on its way
+     bool m_refreshPending = false;
+ };
