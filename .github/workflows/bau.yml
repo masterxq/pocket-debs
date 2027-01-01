@@ -1,5 +1,8 @@
 # Builds the packages of this repository natively on the GitHub arm64 runner, only those whose inputs changed
 # (reusable workflow pakete: plan, build stages, artifacts, cache upkeep; see there), and publishes them from main.
+# A pull request that changes a package of the telephony stack also runs its tests (tests/telephony/run.py), all of
+# them, next to the package builds; the suites with the packages as soon as those are there. The job "telephony" is the
+# result, for every pull request, so it can be a required check.
 name: bau
 
 on:
@@ -47,3 +50,95 @@ jobs:
       artefakte: '*_*'
     secrets:
       CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}
+
+  telephony-plan:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      concerned: ${{ steps.plan.outputs.concerned }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -eu
+          concerned=$(tests/telephony/run.py --concerns "$BASE")
+          echo "concerned=$concerned" | tee -a "$GITHUB_OUTPUT"
+
+  telephony-source:
+    name: telephony-${{ matrix.group }}
+    needs: telephony-plan
+    if: ${{ needs.telephony-plan.outputs.concerned == 'yes' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [channel, modemmanager, services, messages]
+    steps:
+      - uses: actions/checkout@v7
+      - name: modules of the kernel
+        run: for m in tun dummy esp4 esp6 xfrm_user xfrm_interface; do sudo modprobe "$m" || echo "::warning::no module $m"; done
+      - run: tests/telephony/run.py --group ${{ matrix.group }}
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: telephony-${{ matrix.group }}
+          path: out/telephony/logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # With the packages of this run, the ones main would publish. It gets ready while they are built, and takes them as
+  # soon as they are there.
+  telephony-packages:
+    needs: telephony-plan
+    if: ${{ needs.telephony-plan.outputs.concerned == 'yes' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: tests/telephony/run.py --group packages --prepare
+      - name: packages of this run
+        run: |
+          set -eu
+          for q in $(tests/telephony/run.py --packages); do
+            name=${q}_$(./bau.sh schluessel "$q" | sed -n 's/^fassung=\([0-9]*:\)\?//p')
+            until gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "$name" -D "out/debs/$name" 2> /dev/null; do
+              rm -rf "out/debs/$name"
+              failed=$(gh run view "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" --json jobs \
+                --jq '[.jobs[] | select((.name | startswith("pakete")) and .conclusion == "failure") | .name] | join(", ")')
+              [ -z "$failed" ] || { echo "::error::no $name: $failed"; exit 1; }
+              sleep 10
+            done
+            echo "$name"
+          done
+      - run: tests/telephony/run.py --group packages --debs out/debs
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: telephony-packages
+          path: out/telephony/logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  telephony:
+    needs: [telephony-plan, telephony-source, telephony-packages]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - env:
+          PLAN: ${{ needs.telephony-plan.result }}
+          CONCERNED: ${{ needs.telephony-plan.outputs.concerned }}
+          SOURCE: ${{ needs.telephony-source.result }}
+          PACKAGES: ${{ needs.telephony-packages.result }}
+        run: |
+          echo "plan $PLAN, concerned ${CONCERNED:--}, source $SOURCE, packages $PACKAGES"
+          [ "$PLAN" = success ] && { [ "$CONCERNED" = no ] || [ "$SOURCE $PACKAGES" = "success success" ]; }

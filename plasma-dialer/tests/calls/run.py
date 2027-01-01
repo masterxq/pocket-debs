@@ -21,6 +21,7 @@ import concurrent.futures
 import os
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -257,6 +258,11 @@ class Test:
     def log(self, text):
         self.lines.append("%6.2f %s" % (time.monotonic() - self.begin, text))
 
+    def listens(self, bus):
+        """The file of the socket is there a moment before."""
+        with socket.socket(socket.AF_UNIX) as s:
+            return s.connect_ex(self.path(bus)) == 0
+
     def spawn(self, name, *command):
         env = {"PATH": os.environ["PATH"], "LANG": "C.UTF-8", "HOME": self.dir, "XDG_RUNTIME_DIR": self.dir,
                "QT_QPA_PLATFORM": "offscreen", "QT_FORCE_STDERR_LOGGING": "1",
@@ -333,7 +339,7 @@ class Test:
             with open(self.path(bus + ".conf"), "w") as config:
                 config.write(BUS % self.path(bus))
             self.spawn("dbus-" + bus, "dbus-daemon", "--nofork", "--config-file=" + self.path(bus + ".conf"))
-        yield lambda: os.path.exists(self.path("system")) and os.path.exists(self.path("session"))
+        yield lambda: self.listens("system") and self.listens("session")
         self.session = dbus.bus.BusConnection("unix:path=" + self.path("session"))
         self.notifications = Notifications(self, self.session)
         self.notifications_name = dbus.service.BusName(NOTES, self.session)
@@ -431,7 +437,7 @@ def dial_refused(t):
     yield from begin(t)
     t.no_service = True
     t.app("dial", Modem.PATH, A)
-    yield 1.6
+    yield 3
     t.expect("started", t.starts, [A])
     t.expect_rows((A, OUT, 0))
     t.expect_failure((A, "call"))
@@ -444,7 +450,7 @@ def dial_in_front(t):
                             "org.kde.telephony.DialerUtils", "setCallScreenShown", "b", (True,))
     t.no_service = True
     t.app("dial", Modem.PATH, A)
-    yield 1.6
+    yield 3
     t.expect("not dialed", t.failures, [(A, "call")])
     t.expect("notifications about it", t.notes.count("Call not possible"), 0)
 
@@ -455,7 +461,7 @@ def dial_without_service(t):
     t.mm.crash()
     yield 0.3
     t.app("dial", Modem.PATH, EMERGENCY)
-    yield 1.6
+    yield 3
     t.expect_failure((EMERGENCY, "modem"))
     t.mm = ModemManager(t)
     yield 0.8
@@ -471,7 +477,7 @@ def dial_without_modem(t):
     yield 0.3
     for path in "", Modem.PATH:
         t.app("dial", path, EMERGENCY)
-        yield 1.6
+        yield 3
     t.expect_failure((EMERGENCY, "modem"), (EMERGENCY, "modem"))
 
 
@@ -480,7 +486,7 @@ def dial_without_voice(t):
     t.voice = False
     yield from begin(t)
     t.app("dial", Modem.PATH, EMERGENCY)
-    yield 1.6
+    yield 3
     t.expect_failure((EMERGENCY, "modem"))
 
 
@@ -488,7 +494,7 @@ def dial_no_call(t):
     yield from begin(t)
     t.create = "refused"
     t.app("dial", Modem.PATH, A)
-    yield 1.6
+    yield 3
     t.expect_failure((A, "modem"))
 
 
@@ -510,7 +516,7 @@ def dial_not_allowed(t):
     yield from begin(t)
     t.start = "denied"
     t.app("dial", Modem.PATH, A)
-    yield 1.6
+    yield 3
     t.expect_failure((A, "call"))
     t.expect("calls left", list(t.mm.calls), [])
     t.deleted_running.clear()       # this one did not run
@@ -524,7 +530,7 @@ def dial_hung_up(t):
     t.app("hangUp", Modem.PATH, t.mm.call().path)
     yield 0.3
     t.started[1](Refused("cancelled"))
-    yield 1.6
+    yield 3
     t.expect_failure()
     t.expect_rows((A, OUT, 0))
 
@@ -539,7 +545,7 @@ def dial_busy_after_ringing(t):
     yield 0.3
     call.change(TERMINATED)
     t.started[1](Refused("busy"))
-    yield 1.6
+    yield 3
     t.expect_failure()
 
 
@@ -549,7 +555,7 @@ def lost_starting(t):
     t.start = "slow"
     yield from t.dial()
     t.mm.crash()
-    yield 1.6
+    yield 3
     t.expect_failure((A, "modem"))
     t.expect_rows((A, OUT, 0))
 

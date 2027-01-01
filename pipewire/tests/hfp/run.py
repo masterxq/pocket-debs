@@ -139,7 +139,7 @@ class Test(calls.Test):
             with open(self.path(bus + ".conf"), "w") as config:
                 config.write(calls.BUS % self.path(bus))
             self.spawn("dbus-" + bus, "dbus-daemon", "--nofork", "--config-file=" + self.path(bus + ".conf"))
-        yield lambda: os.path.exists(self.path("system")) and os.path.exists(self.path("session"))
+        yield lambda: self.listens("system") and self.listens("session")
         self.session = dbus.bus.BusConnection("unix:path=" + self.path("session"))
         self.bluez = Bluez(self, dbus.bus.BusConnection("unix:path=" + self.path("system")))
         self.mm = ModemManager(self)

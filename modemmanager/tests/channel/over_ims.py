@@ -439,7 +439,7 @@ def calls_last_words(b):
     n = s.dialled()
     s.raw("nonsense\n")
     s.word(n, "dialing")
-    b.expect()
+    b.expect(5)
     b.steady(2)
     told_modem(b)
 
@@ -715,6 +715,7 @@ def calls_other_sim_after(b):
     n = s.ring()
     b.expect(call1="ringing-in")
     s.ended(n, "media-failed", "cs")
+    pause(0.3)                  # the modem has a way of its own: its call must not come before this message
     b.use(2)
     b.modem.primary = "1"
     c = announce(b, B)

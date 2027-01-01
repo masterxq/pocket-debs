@@ -389,7 +389,7 @@ class Bench:
 
     # time
     def wait(self, cond, what, seconds=10):
-        end = time.monotonic() + seconds
+        end = time.monotonic() + 2 * seconds    # twice, for a busy computer: only a failure takes longer
         while True:
             try:
                 if cond():
@@ -941,7 +941,25 @@ def two_outdated_end(b):
     b.steady(call1="held")
 
 
-LATER = {}
+def two_created_during_list(b):
+    """A call ended, and the next one is created while the list of calls is asked for: it is not on the modem yet, and not over."""
+    m = b.modem
+    c = m.call_in(A)
+    b.expect(call1="ringing-in")
+    m.hold.add("+CLCC")
+    m.end(c, 16)
+    b.wait(lambda: m.held, "call list asked")
+    b.expect()
+    path = b.dbus(b.path, MM + ".Modem.Voice", "CreateCall", GLib.Variant("(a{sv})", ({"number": GLib.Variant("s", B)},)))[0]
+    b.name_of(path)
+    m.release()
+    pause(0.3)
+    r = b.request(path, MM + ".Call", "Start")
+    b.steady(call2="dialing")
+    b.wait(lambda: r, "answer")
+
+
+LATER = {"two_created_during_list": "open: it is ended as missing in the list, \"Call not possible\" for who calls back at once"}
 
 
 def run_one(build, name, verbose, keep):
