@@ -1,0 +1,994 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Find the frequency of the mains supply
+Description:
+ Lamps flicker with twice the frequency of the mains supply, and the rolling
+ shutter turns that into bands. The exposure time hides them when it is a
+ multiple of the period, for which the frequency has to be known.
+ .
+ The driver gives sums over the rows for eight columns. Take the part of 100
+ and 120 Hz from them in each frame and look for the one that moves from frame
+ to frame as the light does. Bands that stand still at the frame rate are told
+ from the scene by the columns, which all show them at the same height, and by
+ a trial with the matching exposure time.
+ .
+ The new algorithm Flicker puts the result into the active state.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/src/ipa/vfe170/algorithms/flicker.cpp b/src/ipa/vfe170/algorithms/flicker.cpp
+new file mode 100644
+index 0000000..527835d
+--- /dev/null
++++ b/src/ipa/vfe170/algorithms/flicker.cpp
+@@ -0,0 +1,83 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Frequency of the mains supply
++ */
++
++#include "flicker.h"
++
++#include <libcamera/base/log.h>
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(Vfe170Flicker)
++
++namespace ipa::vfe170::algorithms {
++
++/**
++ * \class Flicker
++ * \brief Look for bands in the images from lamps on the mains supply
++ *
++ * The frequency found goes to IPAActiveState::flicker for the exposure, which
++ * hides the bands. It has no parameters, and does nothing without the row sums
++ * of the driver. In the tuning it comes before Agc.
++ */
++
++int Flicker::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &configInfo)
++{
++	detector_.configure(context.configuration.size, context.configuration.sensor.lineDuration);
++	context.activeState.flicker.frequency = detector_.frequency();
++
++	return 0;
++}
++
++void Flicker::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
++		      [[maybe_unused]] IPAFrameContext &frameContext, Vfe170Params *params)
++{
++	if (!context.configuration.moreStats)
++		return;
++
++	struct vfe170_params_row_stats block{};
++	block.config = detector_.config();
++	sender_.send(params, block);
++}
++
++void Flicker::process(IPAContext &context, const uint32_t frame, IPAFrameContext &frameContext,
++		      const Vfe170Stats *stats, [[maybe_unused]] ControlList &metadata)
++{
++	/* The light of the flash hides the bands */
++	if (!context.configuration.moreStats || !stats || frameContext.light != FlashLightNone)
++		return;
++
++	const auto *rows = stats->block<StatsBlock::Row>();
++	if (!rows)
++		return;
++
++	detector_.process(*rows, frame, frameContext.sensor.exposureTime,
++			  frameContext.sensor.frameDuration);
++
++	unsigned int &frequency = context.activeState.flicker.frequency;
++	if (frequency != detector_.frequency())
++		LOG(Vfe170Flicker, Info)
++			<< "Mains frequency: " << frequency << " -> " << detector_.frequency() << " Hz";
++	frequency = detector_.frequency();
++}
++
++void Flicker::record(const IPAContext &context, Decisions *decisions) const
++{
++	if (!context.configuration.moreStats)
++		return;
++
++	Decisions out;
++	out.add("frequency", detector_.frequency()).add("count", detector_.count());
++	for (const auto &[index, name] : { std::pair{ 0, "hz50" }, std::pair{ 1, "hz60" } }) {
++		const FlickerDetector::Evidence &e = detector_.evidence()[index];
++		out.add(name, std::array<double, 3>{ e.amplitude, e.explained, e.agreement });
++	}
++	decisions->add("flicker", out);
++}
++
++REGISTER_IPA_ALGORITHM(Flicker, "Flicker")
++
++} /* namespace ipa::vfe170::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/algorithms/flicker.h b/src/ipa/vfe170/algorithms/flicker.h
+new file mode 100644
+index 0000000..7a6dfb4
+--- /dev/null
++++ b/src/ipa/vfe170/algorithms/flicker.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Frequency of the mains supply
++ */
++
++#pragma once
++
++#include "../flicker_detector.h"
++
++#include "algorithm.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170::algorithms {
++
++class Flicker : public Algorithm
++{
++public:
++	int configure(IPAContext &context, const IPAConfigInfo &configInfo) override;
++	void prepare(IPAContext &context, const uint32_t frame,
++		     IPAFrameContext &frameContext, Vfe170Params *params) override;
++	void process(IPAContext &context, const uint32_t frame,
++		     IPAFrameContext &frameContext, const Vfe170Stats *stats,
++		     ControlList &metadata) override;
++	void record(const IPAContext &context, Decisions *decisions) const override;
++
++private:
++	FlickerDetector detector_;
++	BlockSender<ParamsBlock::RowStats> sender_;
++};
++
++} /* namespace ipa::vfe170::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/algorithms/meson.build b/src/ipa/vfe170/algorithms/meson.build
+index b025092..378cb5a 100644
+--- a/src/ipa/vfe170/algorithms/meson.build
++++ b/src/ipa/vfe170/algorithms/meson.build
+@@ -6,6 +6,7 @@ vfe170_ipa_algorithms = files([
+     'awb.cpp',
+     'blc.cpp',
+     'colour.cpp',
++    'flicker.cpp',
+     'ipe.cpp',
+     'lens_shading.cpp',
+     'photos.cpp',
+diff --git a/src/ipa/vfe170/data/README.rst b/src/ipa/vfe170/data/README.rst
+index b6b4ac0..eab5dda 100644
+--- a/src/ipa/vfe170/data/README.rst
++++ b/src/ipa/vfe170/data/README.rst
+@@ -100,7 +100,7 @@ Algorithms
+ ----------
+ 
+ The parameters of Linearization, BlackLevel, PhasePixels, DefectPixels,
+-NoiseReduction, LensShading, Ccm, ToneMapping, Gamma, Awb and Af are described with their
++NoiseReduction, LensShading, Ccm, ToneMapping, Gamma, Flicker, Awb and Af are described with their
+ classes in ``algorithms``. LensShading takes its tables for the active area of
+ the sensor, the modes use the part of it they show.
+ 
+diff --git a/src/ipa/vfe170/flicker_detector.cpp b/src/ipa/vfe170/flicker_detector.cpp
+new file mode 100644
+index 0000000..0d0fdda
+--- /dev/null
++++ b/src/ipa/vfe170/flicker_detector.cpp
+@@ -0,0 +1,366 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Light that changes with the mains supply
++ */
++
++#include "flicker_detector.h"
++
++#include <algorithm>
++#include <cmath>
++#include <numbers>
++#include <string.h>
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++using namespace std::literals::chrono_literals;
++
++/**
++ * \class FlickerDetector
++ * \brief Find out whether the light flickers with a mains supply of 50 or 60 Hz
++ *
++ * Lamps flicker with twice the frequency of the mains supply. The rows of the
++ * image are exposed one after the other, so they show it as bands, unless the
++ * exposure time is a multiple of the period.
++ *
++ * The sums of the rows give the part of each frequency in the columns of an
++ * image. From one frame to the next the bands move by a distance that is known
++ * from the duration of the frame, whereas the scene stays or moves in another
++ * way. All columns show the bands at the same height.
++ *
++ * With some frame durations the bands stand still, those of 60 Hz for example at
++ * 30 frames per second. Then only the columns tell them from the scene. In that
++ * case the frequency is given a trial: with an exposure time that suits it, the
++ * bands go away and a pattern of the scene stays.
++ */
++
++namespace {
++
++/* Unknowns next to the wave: a polynomial for the scene */
++constexpr unsigned int kDegree = 4;
++constexpr unsigned int kUnknowns = kDegree + 2;
++
++/* Least part of the light that changes, less is not visible */
++constexpr double kMinAmplitude = 0.003;
++constexpr double kMinExplained = 0.3;
++constexpr double kMinAgreement = 0.5;
++/* The same for bands that stand still */
++constexpr double kMinStandingAmplitude = 0.005;
++constexpr double kMinStandingAgreement = 0.75;
++/* Distance the bands have to move in all frames together, in periods */
++constexpr double kMinMovement = 0.75;
++/* Evaluations that have to agree */
++constexpr unsigned int kMovingCount = 2;
++constexpr unsigned int kStandingCount = 4;
++/* Part of the light that reaches the images with a matching exposure time */
++constexpr double kHidden = 0.3;
++/* Evaluations for which nothing is tried again */
++constexpr unsigned int kBlocked = 150;
++
++/* sin(pi x) / (pi x) */
++double sinc(double x)
++{
++	const double a = std::numbers::pi * x;
++	return std::abs(a) < 1e-6 ? 1.0 : std::sin(a) / a;
++}
++
++} /* namespace */
++
++void FlickerDetector::configure(const Size &size, utils::Duration lineDuration)
++{
++	config_ = {};
++	config_.columns = kColumns;
++	config_.width = size.width / kColumns & ~1U;
++	config_.height = std::clamp((size.height + VFE170_ROW_MAX_ROWS - 1) / VFE170_ROW_MAX_ROWS, 4U, 16U);
++	config_.rows = std::min<unsigned int>(size.height / config_.height, VFE170_ROW_MAX_ROWS);
++	config_.left = (size.width - kColumns * config_.width) / 2 & ~1U;
++
++	lineDuration_ = lineDuration;
++	prepared_ = {};
++	frames_.clear();
++	last_.reset();
++	time_ = 0s;
++	evidence_ = {};
++	candidate_ = 0;
++	count_ = 0;
++	blocked_ = 0;
++	if (trial_)
++		frequency_ = trial_->before;
++	trial_.reset();
++}
++
++/*
++ * The weights of the rows for the least squares fit of a wave and a polynomial
++ * to the values of a column
++ */
++void FlickerDetector::prepare(const struct vfe170_row_config &config)
++{
++	const unsigned int rows = config.rows;
++
++	for (unsigned int f = 0; f < kFrequencies.size(); f++) {
++		const double step = 2 * kFrequencies[f] * config.height * lineDuration_.get<std::ratio<1>>();
++		auto basis = [&](unsigned int row) {
++			std::array<double, kUnknowns> b;
++			const double phase = 2 * std::numbers::pi * step * row;
++			b[0] = std::cos(phase);
++			b[1] = std::sin(phase);
++			const double x = 2.0 * row / (rows - 1) - 1.0;
++			/* Legendre polynomials */
++			b[2] = 1.0;
++			b[3] = x;
++			for (unsigned int i = 2; i < kDegree; i++)
++				b[2 + i] = ((2 * i - 1) * x * b[1 + i] - (i - 1) * b[i]) / i;
++			return b;
++		};
++
++		/* The normal matrix with the unit vectors of the wave beside it */
++		std::array<std::array<double, kUnknowns + 2>, kUnknowns> m{};
++		for (unsigned int row = 0; row < rows; row++) {
++			const auto b = basis(row);
++			for (unsigned int i = 0; i < kUnknowns; i++) {
++				for (unsigned int j = 0; j < kUnknowns; j++)
++					m[i][j] += b[i] * b[j];
++			}
++		}
++		m[0][kUnknowns] = 1.0;
++		m[1][kUnknowns + 1] = 1.0;
++
++		weights_[f].assign(rows, 0.0);
++		bool valid = true;
++		for (unsigned int i = 0; i < kUnknowns && valid; i++) {
++			/* Less than a period or so, the wave is no more than a polynomial */
++			valid = m[i][i] > 0.02 * rows / (2 * kDegree);
++			for (unsigned int j = 0; j < kUnknowns && valid; j++) {
++				if (i == j)
++					continue;
++				const double factor = m[j][i] / m[i][i];
++				for (unsigned int k = i; k < kUnknowns + 2; k++)
++					m[j][k] -= factor * m[i][k];
++			}
++		}
++		if (!valid)
++			continue;
++
++		for (unsigned int row = 0; row < rows; row++) {
++			const auto b = basis(row);
++			double c = 0.0;
++			double s = 0.0;
++			for (unsigned int i = 0; i < kUnknowns; i++) {
++				c += m[i][kUnknowns] / m[i][i] * b[i];
++				s += m[i][kUnknowns + 1] / m[i][i] * b[i];
++			}
++			/* The value is the real part of the result times e^(i phase) */
++			weights_[f][row] = { c, -s };
++		}
++	}
++
++	prepared_ = config;
++}
++
++void FlickerDetector::process(const struct vfe170_stats_row &stats, uint32_t frame,
++			      utils::Duration exposureTime, utils::Duration frameDuration)
++{
++	const struct vfe170_row_config &config = stats.config;
++
++	if (config.columns != kColumns || config.rows < 64 || config.rows > VFE170_ROW_MAX_ROWS ||
++	    lineDuration_ <= 0s || exposureTime <= 0s || frameDuration <= 0s)
++		return;
++
++	if (memcmp(&config, &prepared_, offsetof(struct vfe170_row_config, shift))) {
++		prepare(config);
++		frames_.clear();
++	}
++
++	/* A few frames may be missing, their duration has to be known */
++	const uint32_t frames = last_ ? frame - *last_ : 0;
++	if (!last_ || frames > 4) {
++		frames_.clear();
++		time_ = 0s;
++	} else {
++		time_ += frames * frameDuration;
++	}
++	last_ = frame;
++
++	Frame current;
++	std::vector<double> values(config.rows);
++	unsigned int valid = 0;
++	for (unsigned int c = 0; c < kColumns; c++) {
++		bool dark = false;
++		for (unsigned int row = 0; row < config.rows; row++) {
++			const unsigned int sum = stats.sum[row * kColumns + c];
++			dark |= sum < 16;
++			values[row] = dark ? 0.0 : std::log(sum);
++		}
++		valid += !dark;
++		for (unsigned int f = 0; f < kFrequencies.size(); f++) {
++			Complex part = 0.0;
++			for (unsigned int row = 0; row < config.rows && !dark; row++)
++				part += values[row] * weights_[f][row];
++			current.parts[f][c] = part;
++		}
++	}
++	if (valid < kColumns / 2) {
++		frames_.clear();
++		return;
++	}
++
++	/* The light of a row is the mean over the time before it is read */
++	for (unsigned int f = 0; f < kFrequencies.size(); f++) {
++		const double periods = 2 * kFrequencies[f] * exposureTime.get<std::ratio<1>>();
++		const double turns = 2 * kFrequencies[f] * time_.get<std::ratio<1>>() - periods / 2;
++		current.light[f] = std::polar(1.0, 2 * std::numbers::pi * std::fmod(turns, 1.0)) *
++				   sinc(periods);
++	}
++
++	frames_.push_back(current);
++	if (frames_.size() < kFrames)
++		return;
++
++	for (unsigned int f = 0; f < kFrequencies.size(); f++)
++		evidence_[f] = evaluate(f);
++	decide();
++	frames_.clear();
++	time_ = 0s;
++}
++
++FlickerDetector::Evidence FlickerDetector::evaluate(unsigned int index) const
++{
++	const double count = frames_.size();
++	Evidence result;
++
++	Complex sumLight = 0.0;
++	double sumLight2 = 0.0;
++	for (const Frame &frame : frames_) {
++		sumLight += frame.light[index];
++		sumLight2 += std::norm(frame.light[index]);
++	}
++	const double visible = std::sqrt(sumLight2 / count);
++
++	/* Sum of the turns between the frames, 0 when the bands stand still */
++	double movement = 0.0;
++	for (unsigned int i = 1; i < frames_.size(); i++)
++		movement += std::arg(frames_[i].light[index] * std::conj(frames_[i - 1].light[index]));
++	const bool standing = std::abs(movement) / (2 * std::numbers::pi) < kMinMovement;
++
++	/*
++	 * Each column is the same in all frames plus the light with an unknown
++	 * amplitude and phase. When it stands still there is only the sum of both.
++	 */
++	Complex sum = 0.0;
++	double sum2 = 0.0;
++	double changes = 0.0;
++	double explained = 0.0;
++	for (unsigned int c = 0; c < kColumns; c++) {
++		Complex mean = 0.0;
++		for (const Frame &frame : frames_)
++			mean += frame.parts[index][c] / count;
++
++		Complex part = mean;
++		if (!standing) {
++			const Complex meanLight = sumLight / count;
++			Complex product = 0.0;
++			double total = 0.0;
++			for (const Frame &frame : frames_) {
++				product += (frame.parts[index][c] - mean) *
++					   std::conj(frame.light[index] - meanLight);
++				total += std::norm(frame.parts[index][c] - mean);
++			}
++			const double light = sumLight2 - count * std::norm(meanLight);
++			if (light <= 1e-9 * count)
++				return result;
++			part = product / light;
++			changes += total;
++			explained += std::norm(product) / light;
++			part *= visible;
++		}
++		sum += part;
++		sum2 += std::norm(part);
++	}
++
++	if (sum2 <= 0.0)
++		return result;
++
++	result.amplitude = std::abs(sum) / kColumns;
++	result.agreement = std::norm(sum) / (kColumns * sum2);
++	if (!standing && changes > 0.0)
++		result.explained = explained / changes;
++
++	return result;
++}
++
++/* Whether a pattern that stood still has gone away with the exposure time for it */
++void FlickerDetector::checkTrial()
++{
++	double visible = 0.0;
++	for (const Frame &frame : frames_)
++		visible = std::max(visible, std::abs(frame.light[trial_->index]));
++	if (visible > kHidden * trial_->visible)
++		return;
++
++	const Evidence &e = evidence_[trial_->index];
++	if (e.amplitude > trial_->amplitude / 2 && e.agreement > kMinAgreement) {
++		frequency_ = trial_->before;
++		blocked_ = kBlocked;
++	}
++	trial_.reset();
++}
++
++void FlickerDetector::decide()
++{
++	if (blocked_)
++		blocked_--;
++	if (trial_)
++		checkTrial();
++
++	unsigned int found = 0;
++	unsigned int needed = kMovingCount;
++	double best = 0.0;
++	for (unsigned int f = 0; f < kFrequencies.size(); f++) {
++		const Evidence &e = evidence_[f];
++		if (e.amplitude < kMinAmplitude || e.agreement < kMinAgreement ||
++		    e.explained < kMinExplained || e.explained <= best)
++			continue;
++		best = e.explained;
++		found = kFrequencies[f];
++	}
++
++	/*
++	 * Only the frequency can stand still in the image that the exposure time
++	 * does not suit. The other one is not looked for: it would be hidden.
++	 */
++	for (unsigned int f = 0; f < kFrequencies.size() && !found && !blocked_ && !trial_; f++) {
++		const Evidence &e = evidence_[f];
++		const double visible = std::abs(frames_.back().light[f]);
++		const double other = std::abs(frames_.back().light[1 - f]);
++		if (e.explained > 0.0 || other > kHidden * visible ||
++		    e.amplitude < kMinStandingAmplitude || e.agreement < kMinStandingAgreement)
++			continue;
++		found = kFrequencies[f];
++		needed = kStandingCount;
++	}
++
++	if (!found || found == frequency_) {
++		candidate_ = 0;
++		count_ = 0;
++		return;
++	}
++
++	count_ = found == candidate_ ? count_ + 1 : 1;
++	candidate_ = found;
++	if (count_ < needed)
++		return;
++
++	const unsigned int index = found == kFrequencies[1];
++	trial_.reset();
++	if (needed == kStandingCount)
++		trial_ = { frequency_, index, evidence_[index].amplitude,
++			   std::abs(frames_.back().light[index]) };
++	frequency_ = found;
++	candidate_ = 0;
++	count_ = 0;
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/flicker_detector.h b/src/ipa/vfe170/flicker_detector.h
+new file mode 100644
+index 0000000..90c09b9
+--- /dev/null
++++ b/src/ipa/vfe170/flicker_detector.h
+@@ -0,0 +1,102 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Light that changes with the mains supply
++ */
++
++#pragma once
++
++#include <array>
++#include <complex>
++#include <optional>
++#include <stdint.h>
++#include <vector>
++
++#include <linux/media/qcom/vfe170-config.h>
++
++#include <libcamera/base/utils.h>
++
++#include <libcamera/geometry.h>
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++class FlickerDetector
++{
++public:
++	/* What the last evaluation has found for one frequency */
++	struct Evidence {
++		/* Part of the light that changes in the images */
++		double amplitude = 0.0;
++		/* Part of the changes from frame to frame that it explains, 0 when it stands still */
++		double explained = 0.0;
++		/* How far the columns of the image agree, up to 1 */
++		double agreement = 0.0;
++	};
++
++	/* Start again, the frequency found so far stays */
++	void configure(const Size &size, utils::Duration lineDuration);
++	/* The setup of the row sums */
++	const struct vfe170_row_config &config() const { return config_; }
++
++	void process(const struct vfe170_stats_row &stats, uint32_t frame,
++		     utils::Duration exposureTime, utils::Duration frameDuration);
++
++	/* Of the mains supply in Hz, 0 as long as no flicker was seen */
++	unsigned int frequency() const { return frequency_; }
++
++	/* Number of evaluations in a row for a frequency other than the current one */
++	unsigned int count() const { return count_; }
++	/* For 50 and 60 Hz */
++	const std::array<Evidence, 2> &evidence() const { return evidence_; }
++
++private:
++	using Complex = std::complex<double>;
++
++	static constexpr std::array<unsigned int, 2> kFrequencies{ 50, 60 };
++	static constexpr unsigned int kColumns = 8;
++	static constexpr unsigned int kFrames = 12;
++
++	/* The part of a frequency in the columns of a frame */
++	struct Frame {
++		std::array<std::array<Complex, kColumns>, 2> parts;
++		/* What the sensor gets of light with an amplitude and phase of 1 */
++		std::array<Complex, 2> light;
++	};
++
++	/* Something that does not move from frame to frame and may be in the scene */
++	struct Trial {
++		unsigned int before;
++		unsigned int index;
++		double amplitude;
++		double visible;
++	};
++
++	void prepare(const struct vfe170_row_config &config);
++	Evidence evaluate(unsigned int index) const;
++	void decide();
++	void checkTrial();
++
++	struct vfe170_row_config config_{};
++	utils::Duration lineDuration_;
++
++	/* The setup the weights are for, one for each row and frequency */
++	struct vfe170_row_config prepared_{};
++	std::array<std::vector<Complex>, 2> weights_;
++
++	std::vector<Frame> frames_;
++	std::optional<uint32_t> last_;
++	utils::Duration time_;
++
++	std::array<Evidence, 2> evidence_;
++	unsigned int frequency_ = 0;
++	unsigned int candidate_ = 0;
++	unsigned int count_ = 0;
++	std::optional<Trial> trial_;
++	/* Evaluations until patterns that stand still count again */
++	unsigned int blocked_ = 0;
++};
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index 735dedd..2fbef40 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -127,6 +127,11 @@ struct IPAActiveState {
+ 		bool valid;
+ 	} awb;
+ 
++	struct {
++		/* Of the mains supply in Hz, 0 as long as no flicker was seen */
++		unsigned int frequency = 0;
++	} flicker;
++
+ 	struct {
+ 		/* A scan asked for waits for the exposure with the light of the flash */
+ 		bool waiting = false;
+diff --git a/src/ipa/vfe170/meson.build b/src/ipa/vfe170/meson.build
+index 4a919c1..878cb0c 100644
+--- a/src/ipa/vfe170/meson.build
++++ b/src/ipa/vfe170/meson.build
+@@ -9,6 +9,7 @@ vfe170_ipa_sources = files([
+     'exposure_model.cpp',
+     'exposure_regulator.cpp',
+     'flash_model.cpp',
++    'flicker_detector.cpp',
+     'focus_model.cpp',
+     'focus_regulator.cpp',
+     'ipe_colour.cpp',
+diff --git a/test/vfe170/flicker.cpp b/test/vfe170/flicker.cpp
+new file mode 100644
+index 0000000..832a417
+--- /dev/null
++++ b/test/vfe170/flicker.cpp
+@@ -0,0 +1,226 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * vfe170 IPA: frequency of the mains supply from the light
++ */
++
++#include <cmath>
++#include <functional>
++#include <iostream>
++#include <memory>
++#include <numbers>
++#include <random>
++
++#include "vfe170/flicker_detector.h"
++
++#include "isp.h"
++#include "test.h"
++
++using namespace libcamera;
++using namespace libcamera::ipa::vfe170;
++using namespace std::literals::chrono_literals;
++
++#define CHECK(condition)                                                                           \
++	do {                                                                                       \
++		if (!(condition)) {                                                                \
++			std::cerr << __func__ << ":" << __LINE__ << ": " #condition << std::endl; \
++			return TestFail;                                                           \
++		}                                                                                  \
++	} while (0)
++
++namespace {
++
++constexpr Size kSize{ 2328, 1748 };
++constexpr utils::Duration kLine = 14us;
++
++/* A scene with a lamp, taken by a sensor whose exposure follows the detector */
++class Camera
++{
++public:
++	/* Frequency of the light and part of it that changes */
++	double hz = 100.0;
++	double depth = 0.3;
++	double phase = 1.0;
++	double frameMs = 1000.0 / 30;
++	/* Half periods of the mains supply to expose for, or a fixed time */
++	unsigned int periods = 2;
++	double exposureMs = 0.0;
++	double level = 20000.0;
++	double noise = 0.001;
++	std::function<double(double x, double y, unsigned int frame)> scene =
++		[](double, double, unsigned int) { return 1.0; };
++
++	Camera() { detector.configure(kSize, kLine); }
++
++	unsigned int run(unsigned int frames)
++	{
++		auto stats = std::make_unique<struct vfe170_stats_row>();
++		stats->config = detector.config();
++		const auto &config = stats->config;
++
++		for (unsigned int i = 0; i < frames; i++, frame_++) {
++			const unsigned int mains = detector.frequency() ? detector.frequency() : 50;
++			const double exposure = (exposureMs > 0.0 ? exposureMs : periods * 500.0 / mains) / 1000;
++			const double x = std::numbers::pi * hz * exposure;
++			for (unsigned int row = 0; row < config.rows; row++) {
++				const double t = frame_ * frameMs / 1000 - exposure / 2 +
++						 row * config.height * kLine.get<std::ratio<1>>();
++				const double light = 1 + depth * std::sin(x) / x *
++								 std::cos(2 * std::numbers::pi * hz * t + phase);
++				for (unsigned int c = 0; c < config.columns; c++)
++					stats->sum[row * config.columns + c] =
++						level * light * (1 + noise * normal_(random_)) *
++						scene((c + 0.5) / config.columns, (row + 0.5) / config.rows, frame_);
++			}
++			detector.process(*stats, frame_, exposure * 1s, frameMs * 1ms);
++		}
++
++		return detector.frequency();
++	}
++
++	FlickerDetector detector;
++
++private:
++	unsigned int frame_ = 0;
++	std::mt19937 random_{ 1 };
++	std::normal_distribution<double> normal_;
++};
++
++double pattern(double x, double y)
++{
++	return 0.5 + 0.2 * std::sin(9 * x + 14 * y) + 0.15 * std::sin(23 * y - 11 * x + 1) +
++	       (std::fmod(5 * x + 3 * y, 1.0) < 0.4 ? 0.1 : 0.0);
++}
++
++} /* namespace */
++
++class FlickerTest : public Test
++{
++public:
++	FlickerTest(const std::string &tuning)
++		: tuning_(tuning)
++	{
++	}
++
++protected:
++	int moving()
++	{
++		/* The bands of 50 Hz move at 30 frames per second */
++		Camera camera;
++		camera.exposureMs = 5;
++		CHECK(camera.run(12) == 0);
++		CHECK(camera.run(12) == 50);
++		/* It goes on when the exposure time hides them */
++		camera.exposureMs = 0;
++		CHECK(camera.run(200) == 50);
++
++		/* 60 Hz at other frame rates, also with a scene that moves */
++		for (double ms : { 1000.0 / 26, 40.0, 36.0, 1000.0 / 29, 1000.0 / 60 * 1.1, 1000.0 / 50 }) {
++			for (bool moves : { false, true }) {
++				Camera other;
++				other.hz = 120;
++				other.depth = 0.5;
++				other.frameMs = ms;
++				other.periods = ms > 20 ? 2 : 1;
++				other.scene = [=](double x, double y, unsigned int frame) {
++					const double shift = moves ? 0.002 * frame : 0.0;
++					return pattern(x + shift, y + shift);
++				};
++				CHECK(other.run(60) == 60);
++				CHECK(other.run(300) == 60);
++			}
++		}
++
++		return TestPass;
++	}
++
++	int standing()
++	{
++		/* 60 Hz at 30 frames per second */
++		Camera camera;
++		camera.hz = 120;
++		CHECK(camera.run(100) == 60);
++		CHECK(camera.run(400) == 60);
++
++		/* Then a lamp with 50 Hz */
++		camera.hz = 100;
++		CHECK(camera.run(48) == 50);
++
++		/* A pattern of the scene, the frequency does not suit it */
++		Camera blinds;
++		blinds.depth = 0;
++		blinds.scene = [](double, double y, unsigned int) {
++			return 0.5 + 0.05 * std::cos(2 * std::numbers::pi * 120 * kLine.get<std::ratio<1>>() *
++						     kSize.height * y);
++		};
++		blinds.run(100);
++		CHECK(blinds.run(1000) == 0);
++
++		return TestPass;
++	}
++
++	int nothing()
++	{
++		/* Daylight, standing still or moving, and too dark to tell */
++		for (double speed : { 0.0, 0.001, 0.01, 0.05 }) {
++			for (double ms : { 1000.0 / 30, 40.0, 50.0, 1000.0 / 60 }) {
++				Camera camera;
++				camera.depth = 0;
++				camera.frameMs = ms;
++				camera.periods = 1;
++				camera.scene = [=](double x, double y, unsigned int frame) {
++					return pattern(x + speed * frame, y + speed * frame / 2);
++				};
++				CHECK(camera.run(600) == 0);
++			}
++		}
++
++		Camera dark;
++		dark.level = 10;
++		CHECK(dark.run(200) == 0);
++
++		return TestPass;
++	}
++
++	/* The row sums of the driver get to the detector */
++	int ipa()
++	{
++		for (bool more : { false, true }) {
++			Isp isp("imx376", tuning_, false);
++			isp.moreStats = more;
++			isp.lightHz = 100;
++			isp.lightDepth = 0.4;
++			/* So bright that the exposure is shorter than a period */
++			isp.scene.light = { 3000.0, 6000.0, 4000.0 };
++			CHECK(!isp.init() && !isp.configure(StreamUsePreview, { 2592, 1940 }) && !isp.start());
++			for (unsigned int i = 0; i < 100; i++)
++				isp.run();
++			CHECK(!!isp.block(VFE170_PARAMS_ROW_STATS) == more);
++			isp.stop();
++		}
++
++		return TestPass;
++	}
++
++	int run() override
++	{
++		for (auto test : { &FlickerTest::moving, &FlickerTest::standing, &FlickerTest::nothing,
++				   &FlickerTest::ipa }) {
++			const int ret = (this->*test)();
++			if (ret != TestPass)
++				return ret;
++		}
++
++		return TestPass;
++	}
++
++private:
++	std::string tuning_;
++};
++
++int main(int argc, char **argv)
++{
++	if (argc != 2)
++		return TestFail;
++
++	return FlickerTest(argv[1]).execute();
++}
+diff --git a/test/vfe170/flicker.yaml b/test/vfe170/flicker.yaml
+new file mode 100644
+index 0000000..4472654
+--- /dev/null
++++ b/test/vfe170/flicker.yaml
+@@ -0,0 +1,8 @@
++# SPDX-License-Identifier: CC0-1.0
++%YAML 1.1
++---
++version: 1
++algorithms:
++  - Flicker:
++  - Agc:
++...
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index af7ac83..b93ddae 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -226,6 +226,9 @@ public:
+ 	 * parameters of the shading correct it.
+ 	 */
+ 	std::array<double, 2> tint{};
++	/* Frequency of the light and the part of it that changes, for the row sums */
++	double lightHz = 0.0;
++	double lightDepth = 0.0;
+ 	/* For FrameRecorder */
+ 	std::string recordFile;
+ 	/* The driver gives all statistics */
+@@ -581,6 +584,26 @@ private:
+ 			}
+ 		}
+ 
++		const auto *rowSetup = params<struct vfe170_params_row_stats>(VFE170_PARAMS_ROW_STATS);
++		if (moreStats && rowSetup) {
++			auto *rows = addStats<struct vfe170_stats_row>(buffer, VFE170_STATS_ROW);
++			rows->config = rowSetup->config;
++			const double seconds = current_.exposure * kLineUs / 1e6;
++			const double periods = M_PI * lightHz * seconds;
++			for (unsigned int i = 0; i < rows->config.rows; i++) {
++				const double time = (frame * (size_.height + current_.vblank) +
++						     i * rows->config.height) * kLineUs / 1e6 - seconds / 2;
++				const double light = periods > 0.0
++							     ? 1 + lightDepth * std::sin(periods) / periods *
++									   std::cos(2 * M_PI * std::fmod(lightHz * time, 1.0))
++							     : 1.0;
++				for (unsigned int c = 0; c < rows->config.columns; c++)
++					rows->sum[i * rows->config.columns + c] =
++						2 * light * level(1, (c + 0.5) / rows->config.columns,
++								  (i + 0.5) / rows->config.rows);
++			}
++		}
++
+ 		auto *focus = addStats<struct vfe170_stats_focus>(buffer, VFE170_STATS_FOCUS);
+ 		if (const auto *setup = params<struct vfe170_params_focus_stats>(VFE170_PARAMS_FOCUS_STATS)) {
+ 			focus->num_regions = setup->num_regions;
+diff --git a/test/vfe170/meson.build b/test/vfe170/meson.build
+index de96b77..9fe6c11 100644
+--- a/test/vfe170/meson.build
++++ b/test/vfe170/meson.build
+@@ -6,8 +6,8 @@ endif
+ 
+ vfe170_ipa_dir = meson.project_source_root() / 'src/ipa/vfe170'
+ 
+-foreach name : ['compression', 'correction', 'flash', 'focus', 'light', 'motion',
+-                'regulation', 'shading', 'table', 'tone']
++foreach name : ['compression', 'correction', 'flash', 'flicker', 'focus', 'light',
++                'motion', 'regulation', 'shading', 'table', 'tone']
+     exe = executable('vfe170-' + name,
+                      [name + '.cpp', vfe170_ipa_sources],
+                      dependencies : [libcamera_private, libipa_dep],
+@@ -29,6 +29,10 @@ test('vfe170-flash', vfe170_flash,
+      args : meson.current_source_dir() / 'flash.yaml',
+      suite : 'vfe170', is_parallel : false)
+ 
++test('vfe170-flicker', vfe170_flicker,
++     args : meson.current_source_dir() / 'flicker.yaml',
++     suite : 'vfe170', is_parallel : false)
++
+ test('vfe170-focus', vfe170_focus,
+      args : [meson.current_source_dir() / 'focus.yaml',
+              meson.current_source_dir() / 'phase.yaml'],

@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:56:55 +0100
+Subject: [PATCH] Engine: a refusal that passes is tried again after seconds
+
+A network that has just taken a deregistration can answer the next first
+REGISTER with 480, and imsd then waited 21 min. A 408, 480, 500, 503 or
+504 without a Retry-After to a fresh registration that has no old one
+behind it is now followed by a wait of 15, 30 and 60 s, and then by the
+schedule of the other refusals.
+---
+ implementations/main.cpp    | 14 +++++++-------
+ interfaces/Imsd-Engine.cppm | 16 +++++++++++++++-
+ tests/Engine/main.cpp       | 21 +++++++++++++++++++++
+ 3 files changed, 43 insertions(+), 8 deletions(-)
+
+diff --git a/implementations/main.cpp b/implementations/main.cpp
+index 1ac0b79..f24feb8 100644
+--- a/implementations/main.cpp
++++ b/implementations/main.cpp
+@@ -1711,8 +1711,8 @@ private:
+                 DeferBringUp(e.what(), imsd::engine::RegRecovery::Failure::Throttled, 0);
+             } catch (const RefusedError& e) {
+                 // A refused initial registration (403, 5xx) waits like a
+-                // throttle.
+-                DeferBringUp(e.what(), imsd::engine::RegRecovery::Failure::Refused, e.retryAfter);
++                // throttle, a temporary refusal shorter at first.
++                DeferBringUp(e.what(), imsd::engine::RegRecovery::Failure::Refused, e.retryAfter, e.status);
+             } catch (const imsd::kernel::Error& e) {
+                 reason_ = "error";   // also before there was an attempt: the guard, the old entries
+                 DeferBringUp(e.what(), imsd::engine::RegRecovery::Failure::Silent, 0);
+@@ -2035,8 +2035,8 @@ private:
+     // recovery step runs from inside the wait — portPs_ says so to
+     // MaybeReconnect, whatever the attempt left in it — so a Dial
+     // meanwhile collapses at once, as in dev mode.
+-    void DeferBringUp(std::string_view why, imsd::engine::RegRecovery::Failure f, long retryAfter) {
+-        FreshAttemptFailed(f, retryAfter, std::format("bring-up deferred: {}", why));
++    void DeferBringUp(std::string_view why, imsd::engine::RegRecovery::Failure f, long retryAfter, int status = 0) {
++        FreshAttemptFailed(f, retryAfter, std::format("bring-up deferred: {}", why), status);
+         portPs_ = 0;
+         WaitForPolicy();
+     }
+@@ -3339,7 +3339,7 @@ private:
+         } catch (const ThrottledError& e) {
+             FreshAttemptFailed(F::Throttled, 0, std::format("fresh registration deferred: {}", e.what()));
+         } catch (const RefusedError& e) {
+-            FreshAttemptFailed(F::Refused, e.retryAfter, std::format("fresh registration refused: {}", e.what()));
++            FreshAttemptFailed(F::Refused, e.retryAfter, std::format("fresh registration refused: {}", e.what()), e.status);
+         } catch (const std::exception& e) {
+             FreshAttemptFailed(F::Silent, 0, std::format("fresh registration failed: {}", e.what()));
+         }
+@@ -3372,14 +3372,14 @@ private:
+     // After a failed fresh attempt, in recovery or at bring-up: the
+     // attempt's flow closed (a refused protected REGISTER leaves it open),
+     // the policy told, and its next step logged.
+-    void FreshAttemptFailed(imsd::engine::RegRecovery::Failure f, long retryAfter, const std::string& what) {
++    void FreshAttemptFailed(imsd::engine::RegRecovery::Failure f, long retryAfter, const std::string& what, int status = 0) {
+         CloseFlowAfterWait();
+         if (!OnLink(dev_, local_)) Log(what);   // said before the address's own line: a refusal is always in the journal
+         // a reason that is there is the attempt's own (the card, the kernel)
+         Down(!reason_.empty() ? std::string(reason_) : f == imsd::engine::RegRecovery::Failure::Silent ? "timeout" : "registration-rejected");
+         if (AddressGone()) return;
+         bool wasReconnectable = recovery_.Reconnectable();
+-        recovery_.OnFreshFailure(Boot(), f, retryAfter, saReplaced_);
++        recovery_.OnFreshFailure(Boot(), f, retryAfter, saReplaced_, status);
+         KeepHolds();
+         Log(std::format("{}{}; {}", what, wasReconnectable && !recovery_.Reconnectable() ? " — the old registration is gone" : "", NextStep()));
+     }
+diff --git a/interfaces/Imsd-Engine.cppm b/interfaces/Imsd-Engine.cppm
+index 07b8394..e8eef34 100644
+--- a/interfaces/Imsd-Engine.cppm
++++ b/interfaces/Imsd-Engine.cppm
+@@ -155,6 +155,15 @@ export namespace imsd::engine {
+         // heard again then — one REGISTER an hour at most, never a day
+         // unregistered on one answer.
+         static constexpr long RetryAfterMax = ThrottleMinutesMax * 60;
++        // A final that names no fault of the subscriber but a state that
++        // passes, without a Retry-After, to a fresh registration with no
++        // old one behind it (a 480 to the first REGISTER 0.3 s after a
++        // deregistration, one network): the first of them are followed by
++        // a short wait, doubling, then the schedule has it as any refusal.
++        // The network's holds like the others: a restart keeps them.
++        static constexpr int TransientRetries = 3;
++        static constexpr double TransientDelayMin = 15;
++        static constexpr bool Transient(int status) { return status == 408 || status == 480 || status == 500 || status == 503 || status == 504; }
+         // A connect refused locally — our own 4-tuple still in TIME_WAIT
+         // (up to 60 s after we closed it), no route yet — is not the
+         // network's answer: retried soon, never counted, the backoff
+@@ -180,6 +189,7 @@ export namespace imsd::engine {
+         int refusals = 0;
+         int silentCycles = 0;
+         int freshAttempts = 0;
++        int transients = 0;         // temporary refusals answered with a short wait since the last success
+         double reconnectDelay = ReconnectDelayMin;
+         double freshDelay = FreshDelayMin;
+         int throttleMinutes = ThrottleMinutesMin;
+@@ -292,7 +302,7 @@ export namespace imsd::engine {
+         // RetryAfterMax); silence backs
+         // it off 30 s → 10 min. A reconnect over the old SA meanwhile waits
+         // at least the reconnect backoff.
+-        void OnFreshFailure(double now, Failure f, long retryAfter = 0, bool saReplaced = false) {
++        void OnFreshFailure(double now, Failure f, long retryAfter = 0, bool saReplaced = false, int status = 0) {
+             lastLocal = false;
+             if (f != Failure::Silent) OnNetworkAnswered();
+             freshAttempts++;
+@@ -304,6 +314,10 @@ export namespace imsd::engine {
+                 freshDelay = std::min(freshDelay * 2, FreshDelayMax);
+                 return;
+             }
++            if (f == Failure::Refused && retryAfter <= 0 && oldGone && Transient(status) && transients < TransientRetries) {
++                freshHoldUntil = std::max(freshHoldUntil, now + TransientDelayMin * (1 << transients++));
++                return;
++            }
+             double wait = throttleMinutes * 60.0;
+             throttleMinutes = std::min(throttleMinutes * 3 / 2, ThrottleMinutesMax);
+             if (retryAfter > 0) wait = std::max(static_cast<double>(std::min(retryAfter, RetryAfterMax)), FreshDelayMin);
+diff --git a/tests/Engine/main.cpp b/tests/Engine/main.cpp
+index 4a7c514..da2c453 100644
+--- a/tests/Engine/main.cpp
++++ b/tests/Engine/main.cpp
+@@ -1583,6 +1583,27 @@ int main() {
+         Check(h.throttleMinutes == 46, "the schedule still advances underneath (21 -> 31 -> 46)");
+         h.OnFreshFailure(1000, F::Silent, 600);
+         Check(h.freshHoldUntil == 1030 && h.Next(1000).at == 1030, "Retry-After is a refusal's word; silence keeps its own backoff");
++        // a state of the network that passes: three short waits, then the schedule
++        RegRecovery tr;
++        tr.OldGone();
++        double at = 1000;
++        for (double wait : {15.0, 30.0, 60.0}) {
++            tr.OnFreshFailure(at, F::Refused, 0, false, 480);
++            Check(tr.Next(at).step == S::Fresh && tr.Next(at).at == at + wait, "a 480 to a fresh registration with no old one: again after a short wait, doubling");
++            Check(tr.Holds(at).freshHold == wait && tr.throttleMinutes == 21, "…which a restart keeps, the schedule untouched");
++            at += wait;
++        }
++        tr.OnFreshFailure(at, F::Refused, 0, false, 480);
++        Check(tr.Next(at).at == at + 21 * 60, "…the fourth in a row is on the schedule");
++        tr.OnSuccess();
++        tr.OnFreshFailure(1000, F::Refused, 0, false, 480);
++        Check(tr.freshHoldUntil == 1000 + 21 * 60, "a 480 while the old registration stands: the schedule, a try can cost that registration");
++        for (int status : {403, 404, 0}) {
++            RegRecovery n; n.OldGone(); n.OnFreshFailure(1000, F::Refused, 0, false, status);
++            Check(n.freshHoldUntil == 1000 + 21 * 60, "a refusal that names the subscriber: the schedule at once");
++        }
++        RegRecovery tw; tw.OldGone(); tw.OnFreshFailure(1000, F::Refused, 300, false, 503);
++        Check(tw.freshHoldUntil == 1300, "a temporary refusal with a Retry-After: the network's time");
+         Check(g.Fresh(), "a failed fresh attempt stays on the fresh step");
+         g.OnSuccess();
+         Check(!g.Fresh() && g.throttleMinutes == 21 && g.freshDelay == 30, "success resets the fresh schedule too");

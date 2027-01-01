@@ -1,0 +1,418 @@
+Description: Voice over IMS: common part of all modems
+ Adds the interface MMIfaceModemIms (src/mm-iface-modem-ims.c, a file of its
+ own) to every broadband modem: settings of the phone model, the wish stored
+ for the SIM card (src/mm-ims-settings.c), its transfer into the modem, which
+ waits for the end of a call, and the status on D-Bus with the end of a
+ registration.
+ .
+ A plugin implements check_support() and set_desired(), and reports the status.
+ Without that, or if the phone model offers nothing, no interface is exported
+ and the modem gets no additional command.
+ .
+ src/mm-ims-access.c is for plugins whose modem leaves the choice between LTE and
+ WLAN and the tunnel over WLAN to the phone; nothing of it is used by itself.
+ .
+ --test-ims-root=PATH: other place for the files, for the tests.
+Author: pocket-debs
+Forwarded: no
+Last-Update: 2026-12-30
+License: GPL-2.0-or-later
+---
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -46,6 +46,8 @@ sources = files(
+   'mm-cbm-part.c',
+   'mm-charsets.c',
+   'mm-error-helpers.c',
++  'mm-ims-access-rules.c',
++  'mm-ims-settings.c',
+   'mm-log.c',
+   'mm-log-object.c',
+   'mm-modem-helpers.c',
+@@ -308,6 +310,10 @@ sources = files(
+   'mm-iface-modem-cdma.c',
+   'mm-iface-modem-cell-broadcast.c',
+   'mm-iface-modem-firmware.c',
++  'mm-iface-modem-ims.c',
++  'mm-ims-access.c',
++  'mm-ims-channel.c',
++  'mm-ims-wlan.c',
+   'mm-iface-modem-location.c',
+   'mm-iface-modem-messaging.c',
+   'mm-iface-modem-oma.c',
+--- a/src/mm-broadband-modem.c
++++ b/src/mm-broadband-modem.c
+@@ -44,6 +44,7 @@
+ #include "mm-iface-modem-time.h"
+ #include "mm-iface-modem-firmware.h"
+ #include "mm-iface-modem-sar.h"
++#include "mm-iface-modem-ims.h"
+ #include "mm-iface-modem-signal.h"
+ #include "mm-iface-modem-oma.h"
+ #include "mm-broadband-bearer.h"
+@@ -79,6 +80,7 @@ static void iface_modem_signal_init               (MMIfaceModemSignalInterface
+ static void iface_modem_oma_init                  (MMIfaceModemOmaInterface                *iface);
+ static void iface_modem_firmware_init             (MMIfaceModemFirmwareInterface           *iface);
+ static void iface_modem_sar_init                  (MMIfaceModemSarInterface                *iface);
++static void iface_modem_ims_init                  (MMIfaceModemImsInterface                *iface);
+ 
+ G_DEFINE_TYPE_EXTENDED (MMBroadbandModem, mm_broadband_modem, MM_TYPE_BASE_MODEM, 0,
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init)
+@@ -95,6 +97,7 @@ G_DEFINE_TYPE_EXTENDED (MMBroadbandModem, mm_broadband_modem, MM_TYPE_BASE_MODEM
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_SIGNAL, iface_modem_signal_init)
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_OMA, iface_modem_oma_init)
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_SAR, iface_modem_sar_init)
++                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_IMS, iface_modem_ims_init)
+                         G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_FIRMWARE, iface_modem_firmware_init))
+ 
+ enum {
+@@ -114,6 +117,7 @@ enum {
+     PROP_MODEM_OMA_DBUS_SKELETON,
+     PROP_MODEM_FIRMWARE_DBUS_SKELETON,
+     PROP_MODEM_SAR_DBUS_SKELETON,
++    PROP_MODEM_IMS_DBUS_SKELETON,
+     PROP_MODEM_SIM,
+     PROP_MODEM_SIM_SLOTS,
+     PROP_MODEM_BEARER_LIST,
+@@ -295,6 +299,10 @@ struct _MMBroadbandModemPrivate {
+     /* Properties */
+     GObject  *modem_sar_dbus_skeleton;
+ 
++    /*<--- Modem IMS interface --->*/
++    /* Properties */
++    GObject  *modem_ims_dbus_skeleton;
++
+     /*<--- Modem CellBroadcast interface --->*/
+     /* Properties */
+     GObject *modem_cell_broadcast_dbus_skeleton;
+@@ -12049,6 +12057,7 @@ typedef enum {
+     DISABLING_STEP_FIRST_AFTER_ENABLE_FAILED,
+     DISABLING_STEP_IFACE_SIMPLE,
+     DISABLING_STEP_IFACE_FIRMWARE,
++    DISABLING_STEP_IFACE_IMS,
+     DISABLING_STEP_IFACE_VOICE,
+     DISABLING_STEP_IFACE_SIGNAL,
+     DISABLING_STEP_IFACE_OMA,
+@@ -12158,6 +12167,7 @@ INTERFACE_DISABLE_READY_FN (iface_modem_voice,                MM_IFACE_MODEM_VOI
+ INTERFACE_DISABLE_READY_FN (iface_modem_signal,               MM_IFACE_MODEM_SIGNAL,               FALSE)
+ INTERFACE_DISABLE_READY_FN (iface_modem_time,                 MM_IFACE_MODEM_TIME,                 FALSE)
+ INTERFACE_DISABLE_READY_FN (iface_modem_oma,                  MM_IFACE_MODEM_OMA,                  FALSE)
++INTERFACE_DISABLE_READY_FN (iface_modem_ims,                  MM_IFACE_MODEM_IMS,                  FALSE)
+ 
+ static void
+ bearer_list_disconnect_bearers_ready (MMBearerList *list,
+@@ -12298,6 +12308,17 @@ disabling_step (GTask *task)
+         ctx->step++;
+         /* fall through */
+ 
++    case DISABLING_STEP_IFACE_IMS:
++        if (self->priv->modem_ims_dbus_skeleton) {
++            mm_obj_dbg (self, "modem has voice over IMS, disabling the IMS interface...");
++            mm_iface_modem_ims_disable (MM_IFACE_MODEM_IMS (self),
++                                        (GAsyncReadyCallback)iface_modem_ims_disable_ready,
++                                        task);
++            return;
++        }
++        ctx->step++;
++        /* fall through */
++
+     case DISABLING_STEP_IFACE_VOICE:
+         if (self->priv->modem_voice_dbus_skeleton) {
+             mm_obj_dbg (self, "modem has voice capabilities, disabling the Voice interface...");
+@@ -12521,6 +12542,7 @@ typedef enum {
+     ENABLING_STEP_IFACE_SIGNAL,
+     ENABLING_STEP_IFACE_OMA,
+     ENABLING_STEP_IFACE_VOICE,
++    ENABLING_STEP_IFACE_IMS,
+     ENABLING_STEP_IFACE_FIRMWARE,
+     ENABLING_STEP_IFACE_SIMPLE,
+     ENABLING_STEP_LAST,
+@@ -12636,6 +12658,7 @@ INTERFACE_ENABLE_READY_FN (iface_modem_voice,                MM_IFACE_MODEM_VOIC
+ INTERFACE_ENABLE_READY_FN (iface_modem_signal,               MM_IFACE_MODEM_SIGNAL,               FALSE)
+ INTERFACE_ENABLE_READY_FN (iface_modem_time,                 MM_IFACE_MODEM_TIME,                 FALSE)
+ INTERFACE_ENABLE_READY_FN (iface_modem_oma,                  MM_IFACE_MODEM_OMA,                  FALSE)
++INTERFACE_ENABLE_READY_FN (iface_modem_ims,                  MM_IFACE_MODEM_IMS,                  FALSE)
+ 
+ static void
+ enabling_started_ready (MMBroadbandModem *self,
+@@ -12876,6 +12899,19 @@ enabling_step (GTask *task)
+         ctx->step++;
+        /* fall through */
+ 
++    case ENABLING_STEP_IFACE_IMS:
++        /* After the Voice interface: the settings must not change during a call */
++        if (self->priv->modem_ims_dbus_skeleton) {
++            mm_obj_dbg (self, "modem has voice over IMS, enabling the IMS interface...");
++            mm_iface_modem_ims_enable (MM_IFACE_MODEM_IMS (self),
++                                       g_task_get_cancellable (task),
++                                       (GAsyncReadyCallback)iface_modem_ims_enable_ready,
++                                       task);
++            return;
++        }
++        ctx->step++;
++       /* fall through */
++
+     case ENABLING_STEP_IFACE_FIRMWARE:
+         ctx->step++;
+        /* fall through */
+@@ -12985,6 +13021,7 @@ typedef enum {
+     SYNCING_STEP_IFACE_MODEM,
+     SYNCING_STEP_IFACE_3GPP,
+     SYNCING_STEP_IFACE_TIME,
++    SYNCING_STEP_IFACE_IMS,
+     SYNCING_STEP_LAST,
+ } SyncingStep;
+ 
+@@ -13002,6 +13039,24 @@ synchronize_finish (MMBaseModem   *self,
+     return g_task_propagate_boolean (G_TASK (res), error);
+ }
+ 
++static void
++iface_modem_ims_sync_ready (MMIfaceModemIms *self,
++                            GAsyncResult    *res,
++                            GTask           *task)
++{
++    SyncingContext    *ctx;
++    g_autoptr(GError)  error = NULL;
++
++    ctx = g_task_get_task_data (task);
++
++    if (!mm_iface_modem_ims_sync_finish (self, res, &error))
++        mm_obj_warn (self, "IMS interface synchronization failed: %s", error->message);
++
++    /* Go on to next step */
++    ctx->step++;
++    syncing_step (task);
++}
++
+ static void
+ iface_modem_time_sync_ready (MMIfaceModemTime *self,
+                              GAsyncResult     *res,
+@@ -13139,6 +13194,18 @@ syncing_step (GTask *task)
+         ctx->step++;
+         /* fall through */
+ 
++    case SYNCING_STEP_IFACE_IMS:
++        /* Start IMS interface synchronization, only if modem was enabled */
++        if (self->priv->modem_ims_dbus_skeleton &&
++            (self->priv->modem_state >= MM_MODEM_STATE_ENABLED)) {
++            mm_obj_msg (self, "resume synchronization state (%d/%d): IMS interface sync",
++                        ctx->step, SYNCING_STEP_LAST);
++            mm_iface_modem_ims_sync (MM_IFACE_MODEM_IMS (self), (GAsyncReadyCallback)iface_modem_ims_sync_ready, task);
++            return;
++        }
++        ctx->step++;
++        /* fall through */
++
+     case SYNCING_STEP_LAST:
+         mm_obj_msg (self, "resume synchronization state (%d/%d): all done",
+                     ctx->step, SYNCING_STEP_LAST);
+@@ -13292,6 +13359,7 @@ typedef enum {
+     INITIALIZE_STEP_IFACE_OMA,
+     INITIALIZE_STEP_IFACE_SAR,
+     INITIALIZE_STEP_IFACE_CELL_BROADCAST,
++    INITIALIZE_STEP_IFACE_IMS,
+     INITIALIZE_STEP_FALLBACK_LIMITED,
+     INITIALIZE_STEP_IFACE_LOCATION,
+     INITIALIZE_STEP_IFACE_VOICE,
+@@ -13474,6 +13542,7 @@ INTERFACE_INIT_READY_FN (iface_modem_oma,                  MM_IFACE_MODEM_OMA,
+ INTERFACE_INIT_READY_FN (iface_modem_firmware,             MM_IFACE_MODEM_FIRMWARE,             FALSE)
+ INTERFACE_INIT_READY_FN (iface_modem_sar,                  MM_IFACE_MODEM_SAR,                  FALSE)
+ INTERFACE_INIT_READY_FN (iface_modem_cell_broadcast,       MM_IFACE_MODEM_CELL_BROADCAST,       FALSE)
++INTERFACE_INIT_READY_FN (iface_modem_ims,                  MM_IFACE_MODEM_IMS,                  FALSE)
+ 
+ static void
+ initialize_step (GTask *task)
+@@ -13634,6 +13703,14 @@ initialize_step (GTask *task)
+                                                   task);
+         return;
+ 
++    case INITIALIZE_STEP_IFACE_IMS:
++        /* Initialize the IMS interface */
++        mm_iface_modem_ims_initialize (MM_IFACE_MODEM_IMS (ctx->self),
++                                       g_task_get_cancellable (task),
++                                       (GAsyncReadyCallback)iface_modem_ims_initialize_ready,
++                                       task);
++        return;
++
+     case INITIALIZE_STEP_FALLBACK_LIMITED:
+         /* All the initialization steps after this one will be run both on
+          * successful and locked/failed initializations. */
+@@ -13701,6 +13778,7 @@ initialize_step (GTask *task)
+                 mm_iface_modem_signal_shutdown (MM_IFACE_MODEM_SIGNAL (ctx->self));
+                 mm_iface_modem_messaging_shutdown (MM_IFACE_MODEM_MESSAGING (ctx->self));
+                 mm_iface_modem_time_shutdown (MM_IFACE_MODEM_TIME (ctx->self));
++                mm_iface_modem_ims_shutdown (MM_IFACE_MODEM_IMS (ctx->self));
+                 mm_iface_modem_simple_shutdown (MM_IFACE_MODEM_SIMPLE (ctx->self));
+             }
+ 
+@@ -13946,6 +14024,10 @@ set_property (GObject *object,
+         g_clear_object (&self->priv->modem_sar_dbus_skeleton);
+         self->priv->modem_sar_dbus_skeleton = g_value_dup_object (value);
+         break;
++    case PROP_MODEM_IMS_DBUS_SKELETON:
++        g_clear_object (&self->priv->modem_ims_dbus_skeleton);
++        self->priv->modem_ims_dbus_skeleton = g_value_dup_object (value);
++        break;
+     case PROP_MODEM_SIM:
+         g_clear_object (&self->priv->modem_sim);
+         self->priv->modem_sim = g_value_dup_object (value);
+@@ -14110,6 +14192,9 @@ get_property (GObject *object,
+     case PROP_MODEM_SAR_DBUS_SKELETON:
+         g_value_set_object (value, self->priv->modem_sar_dbus_skeleton);
+         break;
++    case PROP_MODEM_IMS_DBUS_SKELETON:
++        g_value_set_object (value, self->priv->modem_ims_dbus_skeleton);
++        break;
+     case PROP_MODEM_SIM:
+         g_value_set_object (value, self->priv->modem_sim);
+         break;
+@@ -14345,6 +14430,11 @@ dispose (GObject *object)
+         g_clear_object (&self->priv->modem_sar_dbus_skeleton);
+     }
+ 
++    if (self->priv->modem_ims_dbus_skeleton) {
++        mm_iface_modem_ims_shutdown (MM_IFACE_MODEM_IMS (object));
++        g_clear_object (&self->priv->modem_ims_dbus_skeleton);
++    }
++
+     g_clear_object (&self->priv->modem_3gpp_initial_eps_bearer);
+     g_clear_object (&self->priv->modem_sim);
+     g_clear_pointer (&self->priv->modem_sim_slots, g_ptr_array_unref);
+@@ -14688,6 +14778,11 @@ iface_modem_sar_init (MMIfaceModemSarInterface *iface)
+ {
+ }
+ 
++static void
++iface_modem_ims_init (MMIfaceModemImsInterface *iface)
++{
++}
++
+ static void
+ mm_broadband_modem_class_init (MMBroadbandModemClass *klass)
+ {
+@@ -14784,6 +14879,10 @@ mm_broadband_modem_class_init (MMBroadbandModemClass *klass)
+                                       PROP_MODEM_SAR_DBUS_SKELETON,
+                                       MM_IFACE_MODEM_SAR_DBUS_SKELETON);
+ 
++    g_object_class_override_property (object_class,
++                                      PROP_MODEM_IMS_DBUS_SKELETON,
++                                      MM_IFACE_MODEM_IMS_DBUS_SKELETON);
++
+     g_object_class_override_property (object_class,
+                                       PROP_MODEM_FIRMWARE_DBUS_SKELETON,
+                                       MM_IFACE_MODEM_FIRMWARE_DBUS_SKELETON);
+--- a/src/mm-base-manager.c
++++ b/src/mm-base-manager.c
+@@ -60,6 +60,7 @@
+ #include "mm-log-object.h"
+ #include "mm-base-modem.h"
+ #include "mm-iface-modem.h"
++#include "mm-iface-modem-ims.h"
+ 
+ #include "mm-dispatcher-modem-setup.h"
+ 
+@@ -1328,6 +1329,8 @@
+         if (modem) {
+             guint count = 0;
+ 
++            if (has_cleanup_flag (flags, MM_BASE_MANAGER_CLEANUP_EXIT) && MM_IS_IFACE_MODEM_IMS (modem))
++                mm_iface_modem_ims_leave (MM_IFACE_MODEM_IMS (modem));
+             mm_iface_modem_count_bearers (MM_IFACE_MODEM (modem),
+                                           MM_IFACE_MODEM_COUNT_BEARERS_FLAG_ACTIVE,
+                                           &count,
+--- a/src/mm-context.c
++++ b/src/mm-context.c
+@@ -245,6 +245,7 @@ static gint      test_quick_resume_sync_delay = 3000;
+ static gboolean  test_no_qrtr;
+ #endif
+ static gboolean  test_multiplex_requested;
++static gchar    *test_ims_root;
+ #if defined WITH_MBIM
+ static gboolean  test_mbimex_profile_management;
+ #endif
+@@ -305,6 +306,11 @@ static const GOptionEntry test_entries[] = {
+         NULL
+     },
+ #endif
++    {
++        "test-ims-root", 0, 0, G_OPTION_ARG_FILENAME, &test_ims_root,
++        "Directory to use instead of / for the settings of voice over IMS",
++        "[PATH]"
++    },
+     {
+         "test-multiplex-requested", 0, 0, G_OPTION_ARG_NONE, &test_multiplex_requested,
+         "Default to request multiplex support if no explicitly given",
+@@ -398,6 +404,12 @@ mm_context_get_test_no_qrtr (void)
+ }
+ #endif
+ 
++const gchar *
++mm_context_get_test_ims_root (void)
++{
++    return test_ims_root;
++}
++
+ gboolean
+ mm_context_get_test_multiplex_requested (void)
+ {
+--- a/src/mm-context.h
++++ b/src/mm-context.h
+@@ -64,6 +64,7 @@ guint        mm_context_get_test_quick_resume_sync_delay  (void);
+ gboolean     mm_context_get_test_no_qrtr (void);
+ #endif
+ gboolean     mm_context_get_test_multiplex_requested (void);
++const gchar *mm_context_get_test_ims_root            (void);
+ #if defined WITH_MBIM
+ gboolean     mm_context_get_test_mbimex_profile_management (void);
+ #endif
+--- a/src/mm-iface-modem-voice.c
++++ b/src/mm-iface-modem-voice.c
+@@ -20,6 +20,7 @@
+ 
+ #include "mm-iface-modem.h"
+ #include "mm-iface-modem-voice.h"
++#include "mm-iface-modem-ims.h"
+ #include "mm-call-list.h"
+ #include "mm-error-helpers.h"
+ #include "mm-log-object.h"
+@@ -556,6 +557,9 @@ mm_iface_modem_voice_report_all_calls (MMIfaceModemVoice *self,
+     }
+     g_list_free (ctx.call_info_list);
+     g_object_unref (list);
++
++    for (l = call_info_list; l && ((MMCallInfo *) l->data)->state == MM_CALL_STATE_TERMINATED; l = g_list_next (l));
++    mm_iface_modem_ims_calls_reported (MM_IFACE_MODEM_IMS (self), l != NULL);
+ }
+ 
+ /*****************************************************************************/
+@@ -3123,12 +3123,15 @@
+                                const GValue *from_value,
+                                GValue       *to_value)
+ {
+-    MMModemState state;
++    MMModemState       state;
++    g_autoptr(GObject) self = g_binding_dup_source (binding);
+ 
+     /* If the modem is REGISTERED, we allow any kind of call, otherwise
+-     * only emergency calls */
++     * only emergency calls, unless calls can be made over IMS on WLAN (mm-iface-modem-ims.c
++     * sets the property when that changes) */
+     state = g_value_get_enum (from_value);
+-    g_value_set_boolean (to_value, (state < MM_MODEM_STATE_REGISTERED));
++    g_value_set_boolean (to_value, (state < MM_MODEM_STATE_REGISTERED &&
++                                    !(self && mm_iface_modem_ims_has_wlan_voice (MM_IFACE_MODEM_IMS (self)))));
+     return TRUE;
+ }
+ 
+--- a/src/tests/meson.build
++++ b/src/tests/meson.build
+@@ -6,6 +6,8 @@ test_units = {
+   'cbm-part': libhelpers_dep,
+   'charsets': libhelpers_dep,
+   'error-helpers': libhelpers_dep,
++  'ims-access-rules': libhelpers_dep,
++  'ims-settings': libhelpers_dep,
+   'kernel-device-helpers': libkerneldevice_dep,
+   'modem-helpers': libhelpers_dep,
+   'sms-part-3gpp': libhelpers_dep,

@@ -1,0 +1,750 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] pipeline: camss: Align the images of a photo
+Description:
+ The BPS gives a small image next to each developed one. The IPA compares it
+ with the one of the first image, in a thread of its own so that the preview
+ does not wait, and the parameters of the IPE follow when the place of the
+ image is known.
+ .
+ Photos of several images need the node for the small ones, without it they
+ are made of a single one as before.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/include/libcamera/ipa/vfe170.mojom b/include/libcamera/ipa/vfe170.mojom
+index 6888d29..73d0392 100644
+--- a/include/libcamera/ipa/vfe170.mojom
++++ b/include/libcamera/ipa/vfe170.mojom
+@@ -36,6 +36,9 @@ struct StillInfo {
+ 	bool limitedRange;
+ 	/* How many raw images it can be made of */
+ 	uint32 maxImages;
++	/* The images to align them by, of all of the raw one */
++	libcamera.Size alignSize;
++	uint32 alignStride;
+ };
+ 
+ struct IPAConfigInfo {
+@@ -127,6 +130,11 @@ interface IPAVfe170Interface {
+ 	[async] addStillFrame(uint32 still, uint32 sequence,
+ 			      libcamera.ControlList sensorControls);
+ 	[async] computeBpsParams(uint32 still, uint32 index, uint32 bufferId);
++	/*
++	 * An image to align the raw ones by, for each but only with several of them.
++	 * The parameters of the IPE follow after stillAligned().
++	 */
++	[async] alignStill(uint32 still, uint32 index, uint32 bufferId);
+ 	[async] computeStillParams(uint32 still, uint32 index, uint32 bufferId);
+ 	[async] endStill(uint32 still);
+ 	/*
+@@ -151,6 +159,7 @@ interface IPAVfe170EventInterface {
+ 	ipeParamsComputed(uint32 bufferId, uint32 bytesused);
+ 	stillPlanned(uint32 still, uint32 frames);
+ 	bpsParamsComputed(uint32 bufferId, uint32 bytesused);
++	stillAligned(uint32 bufferId);
+ 	stillParamsComputed(uint32 bufferId, uint32 bytesused);
+ 	statsProcessed(uint32 sequence, uint32 bufferId,
+ 		       libcamera.ControlList metadata);
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index 2fbef40..9c2eabd 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -189,7 +189,10 @@ struct IPAFrameContext {
+ 	std::shared_ptr<const std::array<float, IPE170_GAMMA_POINTS>> curve;
+ 	/* The gain by the luminance, of which the IPE has got to do its part */
+ 	std::optional<ToneCurve::Curve> gain;
+-	/* From the image the IPE has got before, when somebody looked for it */
++	/*
++	 * To the image the IPE has got before, when somebody looked for it. For photos
++	 * from their first image to this one.
++	 */
+ 	std::optional<Motion> motion;
+ 
+ 	SensorState sensor{};
+diff --git a/src/ipa/vfe170/meson.build b/src/ipa/vfe170/meson.build
+index ff8470e..0882eef 100644
+--- a/src/ipa/vfe170/meson.build
++++ b/src/ipa/vfe170/meson.build
+@@ -25,6 +25,7 @@ vfe170_ipa_sources = files([
+     'phase_data.cpp',
+     'phase_pixels.cpp',
+     'range_table.cpp',
++    'still_aligner.cpp',
+     'tintless.cpp',
+     'tone_curve.cpp',
+     'vfe170.cpp',
+diff --git a/src/ipa/vfe170/still_aligner.cpp b/src/ipa/vfe170/still_aligner.cpp
+new file mode 100644
+index 0000000..7d43c26
+--- /dev/null
++++ b/src/ipa/vfe170/still_aligner.cpp
+@@ -0,0 +1,76 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Alignment of the images of photos in the background
++ */
++
++#include "still_aligner.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++class StillAligner::Worker : public Object
++{
++public:
++	Worker(const std::atomic<unsigned int> &session)
++		: session_(session)
++	{
++	}
++
++	void align(Job job, unsigned int session)
++	{
++		if (session != session_)
++			return;
++
++		Motion motion;
++		if (job.index == 0)
++			aligner_.setReference(job.plane);
++		else
++			motion = aligner_.align(job.plane);
++		done.emit(job, motion, session);
++	}
++
++	void wait() {}
++
++	Signal<Job, Motion, unsigned int> done;
++
++private:
++	const std::atomic<unsigned int> &session_;
++	ImageAligner aligner_;
++};
++
++StillAligner::StillAligner()
++	: worker_(std::make_unique<Worker>(session_))
++{
++	worker_->done.connect(this, &StillAligner::done);
++	worker_->moveToThread(&thread_);
++	thread_.start();
++}
++
++StillAligner::~StillAligner()
++{
++	stop();
++	thread_.exit();
++	thread_.wait();
++}
++
++void StillAligner::align(const Job &job)
++{
++	worker_->invokeMethod(&Worker::align, ConnectionTypeQueued, job, session_.load());
++}
++
++void StillAligner::stop()
++{
++	session_++;
++	worker_->invokeMethod(&Worker::wait, ConnectionTypeBlocking);
++}
++
++void StillAligner::done(Job job, Motion motion, unsigned int session)
++{
++	if (session == session_)
++		aligned.emit(job, motion);
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/still_aligner.h b/src/ipa/vfe170/still_aligner.h
+new file mode 100644
+index 0000000..7d902b7
+--- /dev/null
++++ b/src/ipa/vfe170/still_aligner.h
+@@ -0,0 +1,60 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Alignment of the images of photos in the background
++ */
++
++#pragma once
++
++#include <atomic>
++#include <memory>
++#include <stdint.h>
++
++#include <libcamera/base/object.h>
++#include <libcamera/base/signal.h>
++#include <libcamera/base/thread.h>
++
++#include "image_aligner.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/*
++ * ImageAligner in a thread of its own, as it takes longer than the statistics of
++ * a frame may wait. The results come in the thread the object belongs to.
++ */
++class StillAligner : public Object
++{
++public:
++	struct Job {
++		uint32_t still;
++		/* The images of a photo follow each other, 0 is the one for the others */
++		uint32_t index;
++		uint32_t bufferId;
++		/* To stay until the result is there or stop() returns */
++		ImageAligner::Plane plane;
++	};
++
++	StillAligner();
++	~StillAligner();
++
++	void align(const Job &job);
++	/* No result comes any more */
++	void stop();
++
++	Signal<Job, Motion> aligned;
++
++private:
++	class Worker;
++
++	void done(Job job, Motion motion, unsigned int session);
++
++	Thread thread_{ "StillAligner" };
++	std::unique_ptr<Worker> worker_;
++	/* The work of the ones before is void */
++	std::atomic<unsigned int> session_{ 0 };
++};
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/vfe170.cpp b/src/ipa/vfe170/vfe170.cpp
+index 1b5e085..74961ce 100644
+--- a/src/ipa/vfe170/vfe170.cpp
++++ b/src/ipa/vfe170/vfe170.cpp
+@@ -35,6 +35,7 @@
+ 
+ #include "ipa_context.h"
+ #include "module.h"
++#include "still_aligner.h"
+ 
+ namespace libcamera {
+ 
+@@ -76,6 +77,7 @@ public:
+ 	void addStillFrame(uint32_t still, uint32_t sequence,
+ 			   const ControlList &sensorControls) override;
+ 	void computeBpsParams(uint32_t still, uint32_t index, uint32_t bufferId) override;
++	void alignStill(uint32_t still, uint32_t index, uint32_t bufferId) override;
+ 	void computeStillParams(uint32_t still, uint32_t index, uint32_t bufferId) override;
+ 	void endStill(uint32_t still) override;
+ 	void flashLimited(double share) override;
+@@ -104,6 +106,7 @@ private:
+ 	void recordSetup();
+ 	void recordParams(Target target, uint32_t sequence, uint32_t still, uint32_t bufferId);
+ 	void recordStats(uint32_t sequence, uint32_t bufferId, const IPAFrameContext &frameContext);
++	void storeMotion(StillAligner::Job job, Motion motion);
+ 	static Decisions applied(const IPAFrameContext &frameContext);
+ 
+ 	FrameRecorder recorder_;
+@@ -120,6 +123,10 @@ private:
+ 	std::map<uint32_t, IPAFrameContext> applied_;
+ 	/* The frames of the photos in progress */
+ 	std::map<uint32_t, std::vector<IPAFrameContext>> stills_;
++	/* Only there for photos of several images */
++	std::unique_ptr<StillAligner> aligner_;
++	Size alignSize_;
++	uint32_t alignStride_ = 0;
+ 	uint32_t sequence_ = 0;
+ 	/* The ISP and the IPE start without any settings */
+ 	bool all_ = true;
+@@ -317,6 +324,12 @@ int IPAVfe170::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCon
+ 		still.rec709, still.limitedRange,
+ 	};
+ 	config.maxStillImages = std::max(still.maxImages, 1U);
++	alignSize_ = still.alignSize;
++	alignStride_ = still.alignStride;
++	if (config.maxStillImages > 1 && !aligner_) {
++		aligner_ = std::make_unique<StillAligner>();
++		aligner_->aligned.connect(this, &IPAVfe170::storeMotion);
++	}
+ 	/* The local tone mapping undoes the flat curve, and works on noise reduced images */
+ 	config.ipeColours = !input.isNull() && context_.tuned.localToneMapping &&
+ 			    context_.tuned.flatGamma;
+@@ -416,6 +429,8 @@ void IPAVfe170::start(const ControlList &controls, uint32_t paramsBufferId,
+ /* The pipeline handler turns off the flash itself */
+ void IPAVfe170::stop()
+ {
++	if (aligner_)
++		aligner_->stop();
+ 	recorder_.close();
+ 	for (const auto &algo : algorithms())
+ 		static_cast<vfe170::Algorithm *>(algo.get())->stop(context_);
+@@ -723,6 +738,41 @@ void IPAVfe170::computeBpsParams(uint32_t still, uint32_t index, uint32_t buffer
+ 	bpsParamsComputed.emit(bufferId, params.bytesused());
+ }
+ 
++void IPAVfe170::alignStill(uint32_t still, uint32_t index, uint32_t bufferId)
++{
++	const std::span<const uint8_t> luma = buffers_.at(bufferId).planes()[0];
++
++	if (!aligner_ || luma.size() < static_cast<size_t>(alignStride_) * alignSize_.height) {
++		storeMotion({ still, index, bufferId, {} }, {});
++		return;
++	}
++	aligner_->align({ still, index, bufferId, { luma.data(), alignStride_, alignSize_ } });
++}
++
++/* An image that does not fit to the first one has no confidence and takes no part */
++void IPAVfe170::storeMotion(StillAligner::Job job, Motion motion)
++{
++	const auto it = stills_.find(job.still);
++	if (it != stills_.end() && job.index > 0 && job.index < it->second.size()) {
++		/* In pixels of the raw image */
++		const Size &size = context_.configuration.still.size;
++		const double scale = static_cast<double>(size.width) / alignSize_.width;
++		motion.matrix[2] *= scale;
++		motion.matrix[5] *= scale;
++		motion.matrix[6] /= scale;
++		motion.matrix[7] /= scale;
++
++		IPAFrameContext &frameContext = it->second[job.index];
++		frameContext.motion = motion;
++		if (recorder_.isOpen())
++			recorder_.write('M', frameContext.sequence, Decisions()
++				.add("still", job.still).add("index", job.index)
++				.add("matrix", motion.matrix)
++				.add("confidence", motion.confidence).str());
++	}
++	stillAligned.emit(job.bufferId);
++}
++
+ void IPAVfe170::computeStillParams(uint32_t still, uint32_t index, uint32_t bufferId)
+ {
+ 	const auto it = stills_.find(still);
+diff --git a/src/libcamera/pipeline/camss/camss.cpp b/src/libcamera/pipeline/camss/camss.cpp
+index b0d6a57..62c8c4a 100644
+--- a/src/libcamera/pipeline/camss/camss.cpp
++++ b/src/libcamera/pipeline/camss/camss.cpp
+@@ -314,6 +314,7 @@ private:
+ 	void statsProcessed(uint32_t sequence, uint32_t bufferId, const ControlList &metadata);
+ 	void ipeParamsComputed(uint32_t bufferId, uint32_t bytesused);
+ 	void bpsParamsComputed(uint32_t bufferId, uint32_t bytesused);
++	void stillAligned(uint32_t bufferId);
+ 	void stillParamsComputed(uint32_t bufferId, uint32_t bytesused);
+ 
+ 	FrameRecorder recorder_;
+@@ -496,7 +497,8 @@ private:
+ 	void ipeParamsReady(FrameBuffer *buffer);
+ 
+ 	void bpsParamsNeeded(unsigned int still, unsigned int index, uint32_t bufferId);
+-	void stillParamsNeeded(unsigned int still, unsigned int pass, uint32_t bufferId);
++	void stillParamsNeeded(unsigned int still, unsigned int index, uint32_t bufferId);
++	void alignNeeded(unsigned int still, unsigned int index, uint32_t bufferId);
+ 	void motionFound(FrameBuffer *image, FrameBuffer *vectors);
+ 	void stillDeveloped(unsigned int still, unsigned int index, FrameBuffer *image);
+ 	void rawDone(FrameBuffer *buffer);
+@@ -667,6 +669,7 @@ int CamssCameraData::loadIPA()
+ 	ipa_->statsProcessed.connect(this, &CamssCameraData::statsProcessed);
+ 	ipa_->ipeParamsComputed.connect(this, &CamssCameraData::ipeParamsComputed);
+ 	ipa_->stillPlanned.connect(this, &CamssCameraData::stillPlanned);
++	ipa_->stillAligned.connect(this, &CamssCameraData::stillAligned);
+ 	ipa_->bpsParamsComputed.connect(this, &CamssCameraData::bpsParamsComputed);
+ 	ipa_->stillParamsComputed.connect(this, &CamssCameraData::stillParamsComputed);
+ 
+@@ -1515,6 +1518,12 @@ void CamssCameraData::bpsParamsComputed(uint32_t bufferId, uint32_t bytesused)
+ 		pipe()->stillProcessor_->bpsParamsComputed(bufferId, bytesused);
+ }
+ 
++void CamssCameraData::stillAligned(uint32_t bufferId)
++{
++	if (stillStarted_)
++		pipe()->stillProcessor_->aligned(bufferId);
++}
++
+ void CamssCameraData::stillParamsComputed(uint32_t bufferId, uint32_t bytesused)
+ {
+ 	if (stillStarted_)
+@@ -2208,6 +2217,8 @@ int PipelineHandlerCamss::configureImages(CamssCameraData *data, bool useIpe)
+ 						ColorSpace::Range::Limited;
+ 		configInfo.still.maxImages = std::min(stillProcessor_->maxImages(),
+ 						      kMaxStillFrames);
++		configInfo.still.alignSize = stillProcessor_->alignLayout().size;
++		configInfo.still.alignStride = stillProcessor_->alignLayout().stride;
+ 	}
+ 
+ 	bool rawPhase = false;
+@@ -2292,6 +2303,7 @@ int PipelineHandlerCamss::allocateBuffers(CamssCameraData &data)
+ 	if (data.stillStarted_) {
+ 		all.push_back(&stillProcessor_->bpsParams());
+ 		all.push_back(&stillProcessor_->ipeParams());
++		all.push_back(&stillProcessor_->alignImages());
+ 	}
+ 
+ 	std::vector<IPABuffer> ipaBuffers;
+@@ -2713,11 +2725,17 @@ void PipelineHandlerCamss::bpsParamsNeeded(unsigned int still, unsigned int inde
+ 		cameraData(activeCamera_)->ipa_->computeBpsParams(still, index, bufferId);
+ }
+ 
+-void PipelineHandlerCamss::stillParamsNeeded(unsigned int still, unsigned int pass,
++void PipelineHandlerCamss::stillParamsNeeded(unsigned int still, unsigned int index,
+ 					     uint32_t bufferId)
+ {
+ 	if (activeCamera_)
+-		cameraData(activeCamera_)->ipa_->computeStillParams(still, pass, bufferId);
++		cameraData(activeCamera_)->ipa_->computeStillParams(still, index, bufferId);
++}
++
++void PipelineHandlerCamss::alignNeeded(unsigned int still, unsigned int index, uint32_t bufferId)
++{
++	if (activeCamera_)
++		cameraData(activeCamera_)->ipa_->alignStill(still, index, bufferId);
+ }
+ 
+ void PipelineHandlerCamss::motionFound(FrameBuffer *image, FrameBuffer *vectors)
+@@ -2878,6 +2896,7 @@ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
+ 	if (stillProcessor_) {
+ 		stillProcessor_->bpsParamsNeeded.connect(this, &PipelineHandlerCamss::bpsParamsNeeded);
+ 		stillProcessor_->ipeParamsNeeded.connect(this, &PipelineHandlerCamss::stillParamsNeeded);
++		stillProcessor_->alignNeeded.connect(this, &PipelineHandlerCamss::alignNeeded);
+ 		stillProcessor_->developed.connect(this, &PipelineHandlerCamss::stillDeveloped);
+ 		stillProcessor_->rawDone.connect(this, &PipelineHandlerCamss::rawDone);
+ 		stillProcessor_->photoDone.connect(this, &PipelineHandlerCamss::photoDone);
+diff --git a/src/libcamera/pipeline/camss/still_processor.cpp b/src/libcamera/pipeline/camss/still_processor.cpp
+index 35152f7..3957975 100644
+--- a/src/libcamera/pipeline/camss/still_processor.cpp
++++ b/src/libcamera/pipeline/camss/still_processor.cpp
+@@ -15,6 +15,7 @@
+ #include "still_processor.h"
+ 
+ #include <algorithm>
++#include <limits>
+ #include <utility>
+ 
+ #include <linux/videodev2.h>
+@@ -36,7 +37,10 @@ namespace {
+ /* Images between the BPS and the IPE, of about 1.5 times the size in 16 bit */
+ constexpr unsigned int kImageCount = 2;
+ constexpr unsigned int kParamsCount = 2;
++/* Both sides of the images to align by are smaller by this */
++constexpr unsigned int kAlignReduction = 3;
+ constexpr unsigned int kStrideAlignment = 128;
++constexpr char kAlignNode[] = "qcom-bps-registration";
+ 
+ } /* namespace */
+ 
+@@ -92,8 +96,11 @@ std::unique_ptr<StillProcessor> StillProcessor::create(PipelineHandler *pipe,
+ 
+ std::vector<V4L2VideoDevice *> StillProcessor::nodes() const
+ {
+-	return { bpsParams_.get(), bpsInput_.get(), bpsOutput_.get(),
+-		 ipeParams_.get(), ipeInput_.get(), ipeOutput_.get() };
++	std::vector<V4L2VideoDevice *> all{ bpsParams_.get(), bpsInput_.get(), bpsOutput_.get(),
++					    ipeParams_.get(), ipeInput_.get(), ipeOutput_.get() };
++	if (bpsAlign_)
++		all.push_back(bpsAlign_.get());
++	return all;
+ }
+ 
+ bool StillProcessor::open()
+@@ -104,6 +111,8 @@ bool StillProcessor::open()
+ 	ipeInput_ = V4L2VideoDevice::fromEntityName(ipeMedia_.get(), "qcom-ipe-offline-input");
+ 	ipeOutput_ = V4L2VideoDevice::fromEntityName(ipeMedia_.get(), "qcom-ipe-offline-output0");
+ 	ipeParams_ = V4L2VideoDevice::fromEntityName(ipeMedia_.get(), "qcom-ipe-offline-params");
++	if (bpsMedia_->getEntityByName(kAlignNode))
++		bpsAlign_ = V4L2VideoDevice::fromEntityName(bpsMedia_.get(), kAlignNode);
+ 	for (V4L2VideoDevice *node : nodes()) {
+ 		if (!node || node->open() < 0)
+ 			return false;
+@@ -112,6 +121,8 @@ bool StillProcessor::open()
+ 	bpsInput_->bufferReady.connect(this, &StillProcessor::bpsInputReady);
+ 	bpsOutput_->bufferReady.connect(this, &StillProcessor::bpsOutputReady);
+ 	bpsParams_->bufferReady.connect(this, &StillProcessor::bpsParamsReady);
++	if (bpsAlign_)
++		bpsAlign_->bufferReady.connect(this, &StillProcessor::alignImageReady);
+ 	ipeInput_->bufferReady.connect(this, &StillProcessor::ipeInputReady);
+ 	ipeOutput_->bufferReady.connect(this, &StillProcessor::ipeOutputReady);
+ 	ipeParams_->bufferReady.connect(this, &StillProcessor::ipeParamsReady);
+@@ -136,9 +147,25 @@ bool StillProcessor::configure(const V4L2PixelFormat &raw, const Size &size, uns
+ 	}
+ 
+ 	developedLayout_ = { size, imageStride, fourcc };
++	if (!bpsAlign_)
++		return true;
++
++	const V4L2PixelFormat nv12(V4L2_PIX_FMT_NV12);
++	const Size alignSize = (size / kAlignReduction).alignedUpTo(2, 2);
++	const unsigned int alignStride = utils::alignUp(alignSize.width, kStrideAlignment);
++	if (setVideoFormat(bpsAlign_.get(), nv12, alignSize, alignStride)) {
++		LOG(Camss, Warning) << "No images of " << alignSize << " to align photos by";
++		return false;
++	}
++	alignLayout_ = { alignSize, alignStride, nv12 };
+ 	return true;
+ }
+ 
++unsigned int StillProcessor::maxImages() const
++{
++	return bpsAlign_ ? std::numeric_limits<unsigned int>::max() : 1;
++}
++
+ int StillProcessor::exportBuffers(unsigned int count,
+ 				  std::vector<std::unique_ptr<FrameBuffer>> *buffers)
+ {
+@@ -158,6 +185,8 @@ int StillProcessor::allocate(unsigned int rawCount, unsigned int outputCount)
+ 		ret = ipeOutput_->importBuffers(outputCount);
+ 	if (ret >= 0)
+ 		ret = ipeParams_->allocateBuffers(kParamsCount, &ipeParamsBuffers_);
++	if (ret >= 0 && bpsAlign_)
++		ret = bpsAlign_->allocateBuffers(kImageCount, &alignImages_);
+ 	if (ret < 0) {
+ 		release();
+ 		return ret;
+@@ -165,6 +194,8 @@ int StillProcessor::allocate(unsigned int rawCount, unsigned int outputCount)
+ 
+ 	for (const auto &buffer : images_)
+ 		freeImages_.push(buffer.get());
++	for (const auto &buffer : alignImages_)
++		freeAlignImages_.push(buffer.get());
+ 	for (const auto &buffer : bpsParamsBuffers_)
+ 		freeBpsParams_.push(buffer.get());
+ 	for (const auto &buffer : ipeParamsBuffers_)
+@@ -202,14 +233,17 @@ void StillProcessor::stop()
+ 	developing_.clear();
+ 	finishing_.clear();
+ 	merging_.clear();
++	alignJobs_.clear();
+ }
+ 
+ void StillProcessor::release()
+ {
+ 	freeImages_ = {};
++	freeAlignImages_ = {};
+ 	freeBpsParams_ = {};
+ 	freeIpeParams_ = {};
+ 	images_.clear();
++	alignImages_.clear();
+ 	bpsParamsBuffers_.clear();
+ 	ipeParamsBuffers_.clear();
+ 	for (V4L2VideoDevice *node : nodes())
+@@ -228,6 +262,7 @@ void StillProcessor::process(const Photo &photo)
+ 	Job job;
+ 	job.photo = photo;
+ 	job.images.resize(photo.raws.size());
++	job.aligned.resize(photo.raws.size(), photo.raws.size() == 1);
+ 	jobs_.push_back(std::move(job));
+ 
+ 	if (!running_ || stopped_)
+@@ -244,13 +279,20 @@ void StillProcessor::schedule()
+ 
+ 	for (Job &job : jobs_) {
+ 		while (!job.failed && job.begun < job.photo.raws.size()) {
+-			if (freeImages_.empty() || freeBpsParams_.empty())
++			const bool align = job.photo.raws.size() > 1;
++			if (freeImages_.empty() || freeBpsParams_.empty() ||
++			    (align && freeAlignImages_.empty()))
+ 				break;
+ 
+ 			FrameBuffer *params = freeBpsParams_.front();
+ 			freeBpsParams_.pop();
+-			bpsJobs_[params->cookie()] = { job.photo.id, job.begun, freeImages_.front() };
++			Raw &raw = bpsJobs_[params->cookie()];
++			raw = { job.photo.id, job.begun, freeImages_.front(), nullptr };
+ 			freeImages_.pop();
++			if (align) {
++				raw.alignImage = freeAlignImages_.front();
++				freeAlignImages_.pop();
++			}
+ 			bpsParamsNeeded.emit(job.photo.id, job.begun++, params->cookie());
+ 		}
+ 
+@@ -260,7 +302,8 @@ void StillProcessor::schedule()
+ 	}
+ 
+ 	for (Job &job : jobs_) {
+-		while (!job.failed && job.merged < job.photo.raws.size() && job.images[job.merged]) {
++		while (!job.failed && job.merged < job.photo.raws.size() &&
++		       job.images[job.merged] && job.aligned[job.merged]) {
+ 			if (freeIpeParams_.empty())
+ 				return;
+ 
+@@ -289,6 +332,8 @@ void StillProcessor::bpsParamsComputed(uint32_t bufferId, uint32_t bytesused)
+ 	if (!job || job->failed || stopped_) {
+ 		freeBpsParams_.push(params->get());
+ 		freeImages_.push(raw.image);
++		if (raw.alignImage)
++			freeAlignImages_.push(raw.alignImage);
+ 		if (job && !job->failed)
+ 			fail(job);
+ 		schedule();
+@@ -301,12 +346,15 @@ void StillProcessor::bpsParamsComputed(uint32_t bufferId, uint32_t bytesused)
+ 	/* The image is not free until the device gives it back */
+ 	if (!failed)
+ 		input = nullptr;
+-	if (failed || bpsOutput_->queueBuffer(raw.image)) {
++	if (failed || bpsOutput_->queueBuffer(raw.image) ||
++	    (raw.alignImage && bpsAlign_->queueBuffer(raw.alignImage))) {
+ 		stopFailed();
+ 		return;
+ 	}
+ 
+ 	developing_[raw.image] = raw;
++	if (raw.alignImage)
++		alignJobs_[raw.alignImage] = { raw.id, raw.index };
+ }
+ 
+ void StillProcessor::ipeParamsComputed(uint32_t bufferId, uint32_t bytesused)
+@@ -425,6 +473,42 @@ void StillProcessor::bpsParamsReady(FrameBuffer *buffer)
+ 	schedule();
+ }
+ 
++void StillProcessor::alignImageReady(FrameBuffer *buffer)
++{
++	const auto entry = alignJobs_.find(buffer);
++	if (!running_ || entry == alignJobs_.end())
++		return;
++
++	const auto [id, index] = entry->second;
++	Job *job = findJob(id);
++	if (job && !job->failed && buffer->metadata().status == FrameMetadata::FrameSuccess) {
++		alignNeeded.emit(id, index, buffer->cookie());
++		return;
++	}
++
++	alignJobs_.erase(entry);
++	freeAlignImages_.push(buffer);
++	if (job && !job->failed)
++		fail(job);
++	schedule();
++}
++
++void StillProcessor::aligned(uint32_t bufferId)
++{
++	const auto entry = std::find_if(alignJobs_.begin(), alignJobs_.end(), [&](const auto &e) {
++		return e.first->cookie() == bufferId;
++	});
++	if (!running_ || entry == alignJobs_.end())
++		return;
++
++	const auto [id, index] = entry->second;
++	freeAlignImages_.push(entry->first);
++	alignJobs_.erase(entry);
++	if (Job *job = findJob(id))
++		job->aligned[index] = true;
++	schedule();
++}
++
+ void StillProcessor::ipeInputReady(FrameBuffer *buffer)
+ {
+ 	const auto entry = merging_.extract(buffer);
+diff --git a/src/libcamera/pipeline/camss/still_processor.h b/src/libcamera/pipeline/camss/still_processor.h
+index c7ded4d..b0a171e 100644
+--- a/src/libcamera/pipeline/camss/still_processor.h
++++ b/src/libcamera/pipeline/camss/still_processor.h
+@@ -49,7 +49,7 @@ public:
+ 	bool configure(const V4L2PixelFormat &raw, const Size &size, unsigned int stride,
+ 		       const StreamConfiguration &output);
+ 	/* Raw images for a photo the devices can blend */
+-	unsigned int maxImages() const { return 1; }
++	unsigned int maxImages() const;
+ 	int exportBuffers(unsigned int count, std::vector<std::unique_ptr<FrameBuffer>> *buffers);
+ 
+ 	int allocate(unsigned int rawCount, unsigned int outputCount);
+@@ -58,18 +58,25 @@ public:
+ 	void release();
+ 
+ 	const FrameRecorder::Layout &developedLayout() const { return developedLayout_; }
++	/* The images to align the ones of a photo by */
++	const FrameRecorder::Layout &alignLayout() const { return alignLayout_; }
+ 
+ 	/* The parameter buffers for the IPA, their cookies tell them apart */
+ 	const std::vector<std::unique_ptr<FrameBuffer>> &bpsParams() const { return bpsParamsBuffers_; }
+ 	const std::vector<std::unique_ptr<FrameBuffer>> &ipeParams() const { return ipeParamsBuffers_; }
++	/* These as well, and they are for reading */
++	const std::vector<std::unique_ptr<FrameBuffer>> &alignImages() const { return alignImages_; }
+ 
+ 	void process(const Photo &photo);
+ 	void bpsParamsComputed(uint32_t bufferId, uint32_t bytesused);
+ 	void ipeParamsComputed(uint32_t bufferId, uint32_t bytesused);
++	void aligned(uint32_t bufferId);
+ 
+ 	/* The parameters for each image of a photo */
+ 	Signal<unsigned int, unsigned int, uint32_t> bpsParamsNeeded;
+ 	Signal<unsigned int, unsigned int, uint32_t> ipeParamsNeeded;
++	/* The image to align one of several by, until aligned() */
++	Signal<unsigned int, unsigned int, uint32_t> alignNeeded;
+ 	/* An image from the BPS, before the IPE takes it */
+ 	Signal<unsigned int, unsigned int, FrameBuffer *> developed;
+ 	Signal<FrameBuffer *> rawDone;
+@@ -80,6 +87,8 @@ private:
+ 		Photo photo;
+ 		/* The images of the BPS, in the order of the raw ones */
+ 		std::vector<FrameBuffer *> images;
++		/* The ones whose place is known */
++		std::vector<bool> aligned;
+ 		/* Raw images the parameters have been asked for */
+ 		unsigned int begun = 0;
+ 		/* Images the parameters of the IPE have been asked for */
+@@ -92,6 +101,8 @@ private:
+ 		unsigned int id;
+ 		unsigned int index;
+ 		FrameBuffer *image;
++		/* Null for a photo of one image */
++		FrameBuffer *alignImage;
+ 	};
+ 	struct Pass {
+ 		unsigned int id;
+@@ -111,6 +122,7 @@ private:
+ 	void bpsInputReady(FrameBuffer *buffer);
+ 	void bpsOutputReady(FrameBuffer *buffer);
+ 	void bpsParamsReady(FrameBuffer *buffer);
++	void alignImageReady(FrameBuffer *buffer);
+ 	void ipeInputReady(FrameBuffer *buffer);
+ 	void ipeOutputReady(FrameBuffer *buffer);
+ 	void ipeParamsReady(FrameBuffer *buffer);
+@@ -120,15 +132,20 @@ private:
+ 	std::unique_ptr<V4L2VideoDevice> bpsInput_;
+ 	std::unique_ptr<V4L2VideoDevice> bpsOutput_;
+ 	std::unique_ptr<V4L2VideoDevice> bpsParams_;
++	/* Null with drivers that only do single images */
++	std::unique_ptr<V4L2VideoDevice> bpsAlign_;
+ 	std::unique_ptr<V4L2VideoDevice> ipeInput_;
+ 	std::unique_ptr<V4L2VideoDevice> ipeOutput_;
+ 	std::unique_ptr<V4L2VideoDevice> ipeParams_;
+ 
+ 	FrameRecorder::Layout developedLayout_{};
++	FrameRecorder::Layout alignLayout_{};
+ 	std::vector<std::unique_ptr<FrameBuffer>> images_;
++	std::vector<std::unique_ptr<FrameBuffer>> alignImages_;
+ 	std::vector<std::unique_ptr<FrameBuffer>> bpsParamsBuffers_;
+ 	std::vector<std::unique_ptr<FrameBuffer>> ipeParamsBuffers_;
+ 	std::queue<FrameBuffer *> freeImages_;
++	std::queue<FrameBuffer *> freeAlignImages_;
+ 	std::queue<FrameBuffer *> freeBpsParams_;
+ 	std::queue<FrameBuffer *> freeIpeParams_;
+ 
+@@ -138,6 +155,7 @@ private:
+ 	std::map<uint32_t, Pass> ipeJobs_;
+ 	/* What is with the hardware, by the output */
+ 	std::map<FrameBuffer *, Raw> developing_;
++	std::map<FrameBuffer *, Pass> alignJobs_;
+ 	std::map<FrameBuffer *, unsigned int> finishing_;
+ 	/* Images at the IPE that do not complete their photo */
+ 	std::map<FrameBuffer *, unsigned int> merging_;
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index b93ddae..a3fa348 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -113,7 +113,7 @@ public:
+ 		ipeActive = hasIpe && ipa_->usesIpe(use, size);
+ 		if (ipeActive) {
+ 			config.ipeInput = config.ipeCrop = config.ipeOutput = size;
+-			config.still = { size, size, size, false, false, 1 };
++			config.still = { size, size, size, false, false, 1, {}, 0 };
+ 		}
+ 		bool rawPhase, motion;
+ 		return ipa_->configure(config, &controls, &rawPhase, &motion);

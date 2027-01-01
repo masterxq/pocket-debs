@@ -1,0 +1,5307 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 10:00:00 +0100
+Subject: [PATCH] ipa, pipeline: camss: Process the images with the IPE
+Description:
+ The image processing engine of SDM845 improves the images behind the VFE:
+ noise reduction on three sizes, a temporal filter, local tone mapping, the
+ colours with a table by hue and saturation, sharpening and scaling. The
+ pipeline handler puts it between the VFE and the application when the kernel
+ has got a driver for it and the tuning has got values. The VFE writes 10 bit
+ images with two reduced ones into buffers of the pipeline handler then, and
+ the IPE writes into the ones of the application. Otherwise nothing changes.
+ .
+ The IPA calculates the parameters for each frame from the settings the VFE has
+ processed it with. For the colours in the IPE the VFE leaves out the matrix and
+ applies a fixed gamma, which the noise reduction and the tone mapping expect.
+ .
+ The tables of values can depend on the size of the image, on the scaling and
+ on the gain now. A list of them may be empty to switch a block off.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/include/libcamera/ipa/vfe170.mojom b/include/libcamera/ipa/vfe170.mojom
+index 9410487..660b075 100644
+--- a/include/libcamera/ipa/vfe170.mojom
++++ b/include/libcamera/ipa/vfe170.mojom
+@@ -33,6 +33,13 @@ struct IPAConfigInfo {
+ 	bool limitedRange;
+ 	/* Of the raw image, 0 when the IPA cannot get it */
+ 	uint32 rawStride;
++	/*
++	 * The image the IPE gets from the VFE, empty without the IPE, and the part
++	 * of it for the image of the application with its size
++	 */
++	libcamera.Size ipeInput;
++	libcamera.Size ipeCrop;
++	libcamera.Size ipeOutput;
+ };
+ 
+ struct StartResult {
+@@ -46,14 +53,16 @@ struct StartResult {
+ /*
+  * The parameters and statistics buffers circulate on their own, not bound to
+  * requests: frames are identified by the sequence number the ISP gives them.
++ * The IPE only processes the frames for the application.
+  */
+ interface IPAVfe170Interface {
++	/* ipeTuned: there are values for the IPE, which has got no use otherwise */
+ 	init(libcamera.IPASettings settings,
+ 	     libcamera.IPACameraSensorInfo sensorInfo,
+ 	     libcamera.ControlInfoMap sensorControls,
+ 	     libcamera.ControlInfoMap lensControls,
+ 	     bool hasFlash)
+-		=> (int32 ret, libcamera.ControlInfoMap ipaControls);
++		=> (int32 ret, libcamera.ControlInfoMap ipaControls, bool ipeTuned);
+ 	/* rawPhase: the phase differences come from the raw image of the frame */
+ 	configure(IPAConfigInfo configInfo)
+ 		=> (int32 ret, libcamera.ControlInfoMap ipaControls, bool rawPhase);
+@@ -70,6 +79,9 @@ interface IPAVfe170Interface {
+ 	/* phaseBufferId: phase differences of the sensor or the raw image, 0 for none */
+ 	[async] processStats(uint32 sequence, uint32 bufferId, uint32 phaseBufferId,
+ 			     libcamera.ControlList sensorControls, FlashLight light);
++	/* The parameters of the IPE for a frame of the ISP */
++	[async] computeIpeParams(uint32 sequence, uint32 bufferId,
++				 libcamera.ControlList sensorControls);
+ 	/*
+ 	 * The light for one frame in relation to the one for metering, 1 when both
+ 	 * get the current asked for
+@@ -89,6 +101,7 @@ interface IPAVfe170EventInterface {
+ 	setFlash(FlashAction action, uint32 milliamps, uint32 frameMilliamps,
+ 		 uint32 exposureTime, uint32 frameDuration);
+ 	paramsComputed(uint32 bufferId, uint32 bytesused);
++	ipeParamsComputed(uint32 bufferId, uint32 bytesused);
+ 	statsProcessed(uint32 sequence, uint32 bufferId,
+ 		       libcamera.ControlList metadata);
+ };
+diff --git a/src/ipa/vfe170/algorithms/algorithm.h b/src/ipa/vfe170/algorithms/algorithm.h
+index c9771ab..184ca7f 100644
+--- a/src/ipa/vfe170/algorithms/algorithm.h
++++ b/src/ipa/vfe170/algorithms/algorithm.h
+@@ -24,6 +24,13 @@ public:
+ 	 */
+ 	virtual void background([[maybe_unused]] IPAContext &context) {}
+ 
++	/* The parameters of the IPE for a frame that the VFE has processed with @frameContext */
++	virtual void prepareIpe([[maybe_unused]] IPAContext &context,
++				[[maybe_unused]] const IPAFrameContext &frameContext,
++				[[maybe_unused]] Ipe170Params *params)
++	{
++	}
++
+ 	/* The camera stops, the state stays for the next session */
+ 	virtual void stop([[maybe_unused]] IPAContext &context) {}
+ 
+diff --git a/src/ipa/vfe170/algorithms/colour.cpp b/src/ipa/vfe170/algorithms/colour.cpp
+index 94878b5..b510f57 100644
+--- a/src/ipa/vfe170/algorithms/colour.cpp
++++ b/src/ipa/vfe170/algorithms/colour.cpp
+@@ -93,12 +93,20 @@ void Ccm::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		std::copy_n(manual_->begin(), 9, values.begin());
+ 	} else if (!regions_.empty()) {
+ 		values.fill(0.0);
+-		regions_.forEach(context.scene(), [&](const Values &v, double weight) {
++		regions_.forEach(frameContext.scene, [&](const Values &v, double weight) {
+ 			for (unsigned int i = 0; i < v.size(); i++)
+ 				values[i] += weight * v[i];
+ 		});
+ 	}
+ 
++	std::copy_n(values.begin(), 9, frameContext.ccm.begin());
++	std::copy_n(values.begin() + 9, 3, frameContext.colourOffset.begin());
++
++	if (context.configuration.ipe.colours) {
++		sender_.disable(params);
++		return;
++	}
++
+ 	/* As many fractional bits as the largest coefficient leaves */
+ 	double max = 0.0;
+ 	for (unsigned int i = 0; i < 9; i++)
+@@ -109,16 +117,25 @@ void Ccm::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 		block.shift++;
+ 
+ 	const double one = 128 << block.shift;
+-	for (unsigned int i = 0; i < 9; i++) {
++	for (unsigned int i = 0; i < 9; i++)
+ 		block.coeff[i / 3][i % 3] = std::lround(std::clamp(values[i] * one, -2048.0, 2047.0));
+-		frameContext.ccm[i] = values[i];
+-	}
+ 	for (unsigned int i = 0; i < 3; i++)
+ 		block.offset[i] = std::lround(std::clamp(values[9 + i], -1024.0, 1023.0));
+ 
+ 	sender_.send(params, block);
+ }
+ 
++void Ccm::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++		     Ipe170Params *params)
++{
++	if (!context.configuration.ipe.colours)
++		return;
++
++	struct ipe170_params_color_correction block{};
++	colourCorrection(frameContext.ccm, frameContext.colourOffset, &block);
++	ipeSender_.send(params, block);
++}
++
+ void Ccm::process([[maybe_unused]] IPAContext &context,
+ 		  [[maybe_unused]] const uint32_t frame,
+ 		  IPAFrameContext &frameContext,
+@@ -139,23 +156,52 @@ void Ccm::process([[maybe_unused]] IPAContext &context,
+  * The compression comes from the exposure regulation, which has got the
+  * parameter "compression" for it. See ToneCurve for the parameters here, without
+  * them the block is off.
++ *
++ * With "local" the IPE does a part of it by the brightness of the surroundings.
++ * It holds "setup" with the values that apply always and "regions" with the ones
++ * by the exposure index, see struct LocalToneSetup and struct LocalTone.
+  */
+-int ToneMapping::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++int ToneMapping::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	const ValueNode &local = tuningData["local"];
++
++	if (tuningData.contains("local")) {
++		localSetup_ = parseValues<LocalToneSetup>(local["setup"]);
++		if (!localSetup_ || !parseTable(local, &local_)) {
++			LOG(Vfe170Colour, Error) << "Invalid local tone mapping";
++			return -EINVAL;
++		}
++	}
++	context.tuned.localToneMapping = localSetup_.has_value();
++
+ 	return curve_.init(tuningData);
+ }
+ 
+ void ToneMapping::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 			  IPAFrameContext &frameContext, Vfe170Params *params)
+ {
+-	const auto &agc = context.activeState.agc;
+-
+-	frameContext.compression = agc.compression;
++	frameContext.compression = context.activeState.agc.compression;
+ 
+-	if (curve_.empty())
++	if (curve_.empty()) {
+ 		sender_.disable(params);
+-	else
+-		sender_.send(params, curve_.block(agc.index, agc.compression, agc.darkGain));
++		return;
++	}
++
++	frameContext.gain = curve_.curve(frameContext.scene, context.activeState.agc.darkGain,
++					 context.configuration.ipe.colours);
++	sender_.send(params, ToneCurve::block(*frameContext.gain));
++}
++
++void ToneMapping::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++			     Ipe170Params *params)
++{
++	if (!context.configuration.ipe.colours)
++		return;
++
++	struct ipe170_params_local_tone_mapping block;
++	localToneMapping(*localSetup_, valuesAt(local_, frameContext.scene),
++			 context.flatGamma, context.inverseGamma, frameContext.gain, &block);
++	ipeSender_.send(params, block);
+ }
+ 
+ /* -----------------------------------------------------------------------------
+@@ -164,12 +210,19 @@ void ToneMapping::prepare(IPAContext &context, [[maybe_unused]] const uint32_t f
+ 
+ std::optional<Gamma::Curve> Gamma::parseCurve(const ValueNode &region)
+ {
+-	const auto points = parseNumbers(region["curve"], VFE170_GAMMA_POINTS);
+-	if (!points)
++	const ValueNode &node = region["curve"];
++	const auto points = parseNumbers(node, node.size());
++	if (!points || (points->size() != IPE170_GAMMA_POINTS &&
++			points->size() != VFE170_GAMMA_POINTS))
+ 		return std::nullopt;
+ 
++	const unsigned int step = (IPE170_GAMMA_POINTS - 1) / (points->size() - 1);
+ 	Curve curve;
+-	std::copy_n(points->begin(), curve.size(), curve.begin());
++	for (unsigned int i = 0; i < curve.size(); i++) {
++		const unsigned int k = std::min<unsigned int>(i / step, points->size() - 2);
++		const double share = static_cast<double>(i - k * step) / step;
++		curve[i] = (*points)[k] * (1.0 - share) + (*points)[k + 1] * share;
++	}
+ 
+ 	return curve;
+ }
+@@ -178,9 +231,12 @@ std::optional<Gamma::Curve> Gamma::parseCurve(const ValueNode &region)
+  * \class Gamma
+  * \brief Tone curve
+  *
+- * "regions" lists the curves ("curve", 65 points from 0 to 1024) by the exposure
+- * index and the colour temperature, "uses" other lists for a use of the camera.
+- * Without regions the curve is the one of sRGB.
++ * "regions" lists the curves ("curve", 65 or 257 points from 0 to 1024) by the
++ * exposure index and the colour temperature, "uses" other lists for a use of the
++ * camera. Without regions the curve is the one of sRGB.
++ *
++ * "flat" is a curve for the VFE while the IPE does the colours. The IPE takes it
++ * back before it applies the other one.
+  */
+ int Gamma::init(IPAContext &context, const ValueNode &tuningData)
+ {
+@@ -190,66 +246,106 @@ int Gamma::init(IPAContext &context, const ValueNode &tuningData)
+ 		return -EINVAL;
+ 	}
+ 
++	if (tuningData.contains("flat")) {
++		const auto flat = parseCurve(tuningData["flat"]);
++		if (!flat) {
++			LOG(Vfe170Colour, Error) << "Invalid flat tone curve";
++			return -EINVAL;
++		}
++		flat_ = vfeBlock(*flat);
++		std::copy_n(flat_.lut[0], context.flatGamma.size(), context.flatGamma.begin());
++		context.inverseGamma = inverseGamma(context.flatGamma);
++		context.tuned.flatGamma = true;
++	}
++
+ 	context.ctrlMap[&controls::Brightness] = ControlInfo(-1.0f, 1.0f, 0.0f);
+ 	context.ctrlMap[&controls::Contrast] = ControlInfo(0.0f, 2.0f, 1.0f);
+ 
+ 	return 0;
+ }
+ 
+-int Gamma::configure([[maybe_unused]] IPAContext &context,
+-		     [[maybe_unused]] const IPAConfigInfo &configInfo)
++struct vfe170_params_gamma Gamma::vfeBlock(const Curve &curve)
+ {
+-	brightness_ = 0.0f;
+-	contrast_ = 1.0f;
++	constexpr unsigned int kStep = (IPE170_GAMMA_POINTS - 1) / (VFE170_GAMMA_POINTS - 1);
++	struct vfe170_params_gamma block{};
++
++	for (unsigned int i = 0; i < VFE170_GAMMA_POINTS; i++) {
++		for (auto &lut : block.lut)
++			lut[i] = std::clamp<int>(std::lround(curve[i * kStep]), 0, 1023);
++	}
++
++	return block;
++}
++
++int Gamma::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &configInfo)
++{
++	context.activeState.brightness = 0.0f;
++	context.activeState.contrast = 1.0f;
+ 	return 0;
+ }
+ 
+-void Gamma::queueRequest([[maybe_unused]] IPAContext &context,
+-			 [[maybe_unused]] const uint32_t frame,
++void Gamma::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 			 [[maybe_unused]] IPAFrameContext &frameContext,
+ 			 const ControlList &controls)
+ {
+-	brightness_ = controls.get(controls::Brightness).value_or(brightness_);
+-	contrast_ = controls.get(controls::Contrast).value_or(contrast_);
++	auto &state = context.activeState;
++
++	state.brightness = controls.get(controls::Brightness).value_or(state.brightness);
++	state.contrast = controls.get(controls::Contrast).value_or(state.contrast);
+ }
+ 
+ void Gamma::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+-		    [[maybe_unused]] IPAFrameContext &frameContext, Vfe170Params *params)
++		    IPAFrameContext &frameContext, Vfe170Params *params)
+ {
++	const auto &state = context.activeState;
+ 	Curve curve{};
+ 
+ 	if (!regions_.empty()) {
+-		regions_.forEach(context.scene(), [&](const Curve &c, double weight) {
++		regions_.forEach(frameContext.scene, [&](const Curve &c, double weight) {
+ 			for (unsigned int i = 0; i < c.size(); i++)
+ 				curve[i] += weight * c[i];
+ 		});
+ 	} else {
+ 		for (unsigned int i = 0; i < curve.size(); i++) {
+-			const double x = i / static_cast<double>(VFE170_GAMMA_POINTS - 1);
++			const double x = i / static_cast<double>(curve.size() - 1);
+ 			curve[i] = 1024 * (x <= 0.0031308
+ 						   ? 12.92 * x
+ 						   : 1.055 * std::pow(x, 1 / 2.4) - 0.055);
+ 		}
+ 	}
+ 
+-	struct vfe170_params_gamma block{};
+-	for (unsigned int i = 0; i < curve.size(); i++) {
+-		const double y = (curve[i] - 512) * contrast_ + 512 + brightness_ * 512;
+-		for (auto &lut : block.lut)
+-			lut[i] = std::lround(std::clamp(y, 0.0, 1023.0));
++	if (state.contrast != 1.0f || state.brightness != 0.0f) {
++		for (float &y : curve)
++			y = (y - 512) * state.contrast + 512 + state.brightness * 512;
+ 	}
+ 
+-	sender_.send(params, block);
++	if (context.configuration.ipe.colours) {
++		sender_.send(params, flat_);
++		frameContext.curve = std::make_shared<const Curve>(curve);
++	} else {
++		sender_.send(params, vfeBlock(curve));
++	}
++}
++
++void Gamma::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++		       Ipe170Params *params)
++{
++	if (!context.configuration.ipe.colours || !frameContext.curve)
++		return;
++
++	struct ipe170_params_gamma block{};
++	gammaCurve(*frameContext.curve, &block);
++	ipeSender_.send(params, block);
+ }
+ 
+-void Gamma::process([[maybe_unused]] IPAContext &context,
++void Gamma::process(IPAContext &context,
+ 		    [[maybe_unused]] const uint32_t frame,
+ 		    [[maybe_unused]] IPAFrameContext &frameContext,
+ 		    [[maybe_unused]] const Vfe170Stats *stats,
+ 		    ControlList &metadata)
+ {
+-	metadata.set(controls::Brightness, brightness_);
+-	metadata.set(controls::Contrast, contrast_);
++	metadata.set(controls::Brightness, context.activeState.brightness);
++	metadata.set(controls::Contrast, context.activeState.contrast);
+ }
+ 
+ /* -----------------------------------------------------------------------------
+@@ -259,40 +355,56 @@ void Gamma::process([[maybe_unused]] IPAContext &context,
+ /**
+  * \class ColorConversion
+  * \brief Conversion to the YCbCr encoding of the stream
++ *
++ * "regions" lists the values for the IPE by the exposure index and the colour
++ * temperature: the weights of red, green and blue in the "luma", and "chroma"
++ * with a, b, c and d of
++ *
++ * Cb = a * ((B - G) + b * (R - G)), Cr = c * ((R - G) + d * (B - G))
++ *
++ * in pairs for a positive and a negative result, and "lumaOffset" and
++ * "chromaOffset". They are the ones for a full range image in ITU-R BT.601.
+  */
+-int ColorConversion::init(IPAContext &context, [[maybe_unused]] const ValueNode &tuningData)
++int ColorConversion::init(IPAContext &context, const ValueNode &tuningData)
+ {
++	if (tuningData.contains("regions") && !parseTable(tuningData, &regions_)) {
++		LOG(Vfe170Colour, Error) << "Invalid colour conversions";
++		return -EINVAL;
++	}
++
+ 	context.ctrlMap[&controls::Saturation] = ControlInfo(0.0f, 2.0f, 1.0f);
+ 	return 0;
+ }
+ 
+-int ColorConversion::configure([[maybe_unused]] IPAContext &context,
+-			       const IPAConfigInfo &configInfo)
++int ColorConversion::configure(IPAContext &context, const IPAConfigInfo &configInfo)
+ {
+ 	rec709_ = configInfo.rec709;
+ 	limited_ = configInfo.limitedRange;
+-	saturation_ = 1.0f;
++	context.activeState.saturation = 1.0f;
+ 	return 0;
+ }
+ 
+-void ColorConversion::queueRequest([[maybe_unused]] IPAContext &context,
+-				   [[maybe_unused]] const uint32_t frame,
++void ColorConversion::queueRequest(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 				   [[maybe_unused]] IPAFrameContext &frameContext,
+ 				   const ControlList &controls)
+ {
+-	saturation_ = controls.get(controls::Saturation).value_or(saturation_);
++	float &saturation = context.activeState.saturation;
++
++	saturation = controls.get(controls::Saturation).value_or(saturation);
+ }
+ 
+-void ColorConversion::prepare([[maybe_unused]] IPAContext &context,
+-			      [[maybe_unused]] const uint32_t frame,
++void ColorConversion::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 			      [[maybe_unused]] IPAFrameContext &frameContext,
+ 			      Vfe170Params *params)
+ {
+-	const double kr = rec709_ ? 0.2126 : 0.299;
+-	const double kb = rec709_ ? 0.0722 : 0.114;
++	/* What the IPE gets is always the same */
++	const bool ipe = context.configuration.ipe.colours;
++	const bool limited = limited_ && !ipe;
++	const auto &[kr, kb] = rec709_ && !ipe ? kRec709 : kRec601;
+ 	const double kg = 1.0 - kr - kb;
+-	const double luma = limited_ ? 219.0 / 255.0 : 1.0;
+-	const double chroma = (limited_ ? 224.0 / 255.0 : 1.0) * saturation_ / 2;
++	const double luma = limited ? 219.0 / 255.0 : 1.0;
++	const double chroma = (ipe ? static_cast<double>(kChromaRange)
++				   : (limited ? 224.0 / 255.0 : 1.0) * context.activeState.saturation) / 2;
+ 
+ 	const double matrix[3][3] = {
+ 		{ kr * luma, kg * luma, kb * luma },
+@@ -304,21 +416,64 @@ void ColorConversion::prepare([[maybe_unused]] IPAContext &context,
+ 	for (unsigned int i = 0; i < 3; i++) {
+ 		for (unsigned int j = 0; j < 3; j++)
+ 			block.coeff[i][j] = std::lround(matrix[i][j] * 1024);
+-		block.offset[i] = i ? 512 : limited_ ? 64 : 0;
+-		block.min[i] = limited_ ? 64 : 0;
+-		block.max[i] = limited_ ? (i ? 960 : 940) : 1023;
++		block.offset[i] = i ? 512 : limited ? 64 : 0;
++		block.min[i] = limited ? 64 : 0;
++		block.max[i] = limited ? (i ? 960 : 940) : 1023;
+ 	}
+ 
+ 	sender_.send(params, block);
+ }
+ 
+-void ColorConversion::process([[maybe_unused]] IPAContext &context,
+-			      [[maybe_unused]] const uint32_t frame,
++void ColorConversion::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++				 Ipe170Params *params)
++{
++	if (!context.configuration.ipe.colours)
++		return;
++
++	struct ipe170_params_yuv_to_rgb input{};
++	yuvToRgb(&input);
++	yuvToRgbSender_.send(params, input);
++
++	/* Relative to BT.601, so that the values of the tuning keep their effect */
++	const auto &[kr, kb] = kRec601;
++	ChromaConversion values{
++		{ kr, 1.0f - kr - kb, kb }, 0,
++		{ 0.5f, 0.5f, -kr / (1 - kb), -kr / (1 - kb),
++		  0.5f, 0.5f, -kb / (1 - kr), -kb / (1 - kr) }, { 512, 512 }
++	};
++	if (!regions_.empty())
++		values = valuesAt(regions_, frameContext.scene);
++
++	if (rec709_) {
++		const auto &[r, b] = kRec709;
++		values.luma[0] *= r / kr;
++		values.luma[1] *= (1 - r - b) / (1 - kr - kb);
++		values.luma[2] *= b / kb;
++		for (unsigned int i = 0; i < 2; i++) {
++			values.chroma[2 + i] *= r / (1 - b) * (1 - kb) / kr;
++			values.chroma[6 + i] *= b / (1 - r) * (1 - kr) / kb;
++		}
++	}
++
++	const float luma = limited_ ? 219.0f / 255.0f : 1.0f;
++	const float chroma = (limited_ ? 224.0f / 255.0f : 1.0f) * context.activeState.saturation;
++	for (float &value : values.luma)
++		value *= luma;
++	values.lumaOffset = values.lumaOffset * luma + (limited_ ? 64 : 0);
++	for (unsigned int i : { 0, 1, 4, 5 })
++		values.chroma[i] *= chroma;
++
++	struct ipe170_params_rgb_to_yuv output{};
++	rgbToYuv(values, &output);
++	rgbToYuvSender_.send(params, output);
++}
++
++void ColorConversion::process(IPAContext &context, [[maybe_unused]] const uint32_t frame,
+ 			      [[maybe_unused]] IPAFrameContext &frameContext,
+ 			      [[maybe_unused]] const Vfe170Stats *stats,
+ 			      ControlList &metadata)
+ {
+-	metadata.set(controls::Saturation, saturation_);
++	metadata.set(controls::Saturation, context.activeState.saturation);
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Ccm, "Ccm")
+diff --git a/src/ipa/vfe170/algorithms/colour.h b/src/ipa/vfe170/algorithms/colour.h
+index 75e0246..792ecbc 100644
+--- a/src/ipa/vfe170/algorithms/colour.h
++++ b/src/ipa/vfe170/algorithms/colour.h
+@@ -8,6 +8,8 @@
+ #include <array>
+ #include <optional>
+ 
++#include "../ipe_colour.h"
++#include "../ipe_tone.h"
+ #include "../tone_curve.h"
+ #include "../use_table.h"
+ 
+@@ -26,6 +28,8 @@ public:
+ 			  IPAFrameContext &frameContext, const ControlList &controls) override;
+ 	void prepare(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext, Vfe170Params *params) override;
++	void prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++			Ipe170Params *params) override;
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext, const Vfe170Stats *stats,
+ 		     ControlList &metadata) override;
+@@ -39,6 +43,7 @@ private:
+ 	UseTable<Values> regions_;
+ 	std::optional<std::array<float, 9>> manual_;
+ 	BlockSender<ParamsBlock::ColorCorrection> sender_;
++	IpeSender<IpeBlock::ColorCorrection> ipeSender_;
+ };
+ 
+ class ToneMapping : public Algorithm
+@@ -47,10 +52,16 @@ public:
+ 	int init(IPAContext &context, const ValueNode &tuningData) override;
+ 	void prepare(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext, Vfe170Params *params) override;
++	void prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++			Ipe170Params *params) override;
+ 
+ private:
+ 	ToneCurve curve_;
+ 	BlockSender<ParamsBlock::ToneMapping> sender_;
++
++	std::optional<LocalToneSetup> localSetup_;
++	UseTable<LocalTone> local_;
++	IpeSender<IpeBlock::LocalToneMapping> ipeSender_;
+ };
+ 
+ class Gamma : public Algorithm
+@@ -62,19 +73,24 @@ public:
+ 			  IPAFrameContext &frameContext, const ControlList &controls) override;
+ 	void prepare(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext, Vfe170Params *params) override;
++	void prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++			Ipe170Params *params) override;
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext, const Vfe170Stats *stats,
+ 		     ControlList &metadata) override;
+ 
+ private:
+-	using Curve = std::array<double, VFE170_GAMMA_POINTS>;
++	/* The points of the IPE, every fourth one is a point of the VFE */
++	using Curve = std::array<float, IPE170_GAMMA_POINTS>;
+ 
+ 	static std::optional<Curve> parseCurve(const ValueNode &region);
++	static struct vfe170_params_gamma vfeBlock(const Curve &curve);
+ 
+ 	UseTable<Curve> regions_;
+-	float brightness_ = 0.0f;
+-	float contrast_ = 1.0f;
++	/* For the VFE in front of the IPE */
++	struct vfe170_params_gamma flat_{};
+ 	BlockSender<ParamsBlock::Gamma> sender_;
++	IpeSender<IpeBlock::Gamma> ipeSender_;
+ };
+ 
+ class ColorConversion : public Algorithm
+@@ -86,15 +102,23 @@ public:
+ 			  IPAFrameContext &frameContext, const ControlList &controls) override;
+ 	void prepare(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext, Vfe170Params *params) override;
++	void prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++			Ipe170Params *params) override;
+ 	void process(IPAContext &context, const uint32_t frame,
+ 		     IPAFrameContext &frameContext, const Vfe170Stats *stats,
+ 		     ControlList &metadata) override;
+ 
+ private:
++	/* Weights of red and blue in the luma */
++	static constexpr double kRec601[2] = { 0.299, 0.114 };
++	static constexpr double kRec709[2] = { 0.2126, 0.0722 };
++
+ 	bool rec709_ = false;
+ 	bool limited_ = false;
+-	float saturation_ = 1.0f;
++	UseTable<ChromaConversion> regions_;
+ 	BlockSender<ParamsBlock::ColorConversion> sender_;
++	IpeSender<IpeBlock::YuvToRgb> yuvToRgbSender_;
++	IpeSender<IpeBlock::RgbToYuv> rgbToYuvSender_;
+ };
+ 
+ } /* namespace ipa::vfe170::algorithms */
+diff --git a/src/ipa/vfe170/algorithms/ipe.cpp b/src/ipa/vfe170/algorithms/ipe.cpp
+new file mode 100644
+index 0000000..4058dc5
+--- /dev/null
++++ b/src/ipa/vfe170/algorithms/ipe.cpp
+@@ -0,0 +1,261 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Noise reduction, temporal filter, colour details and sharpening by the IPE 170
++ */
++
++#include "ipe.h"
++
++#include <libcamera/base/log.h>
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(Vfe170Ipe)
++
++namespace ipa::vfe170::algorithms {
++
++namespace {
++
++/*
++ * "stages" of a region holds the values of the full size, of a quarter and of a
++ * sixteenth of it. Only what differs from the region before is listed, in the
++ * first region what differs from the stage before.
++ */
++template<typename Stages>
++bool parseStages(const ValueNode &tuningData, UseTable<Stages> *table)
++{
++	std::optional<Stages> last;
++	const auto parse = [&](const ValueNode &region) -> std::optional<Stages> {
++		const ValueNode &nodes = region["stages"];
++		Stages stages;
++		if (nodes.size() != stages.size())
++			return std::nullopt;
++
++		for (unsigned int i = 0; i < stages.size(); i++) {
++			const auto *base = last ? &(*last)[i] : i ? &stages[i - 1] : nullptr;
++			const auto stage = parseValues<typename Stages::value_type>(nodes[i], base);
++			if (!stage)
++				return std::nullopt;
++			stages[i] = *stage;
++		}
++
++		return last = stages;
++	};
++
++	return table->parse(tuningData, parse, "gain");
++}
++
++} /* namespace */
++
++/**
++ * \class IpeNoiseReduction
++ * \brief Noise reduction on three sizes of the image
++ *
++ * "regions" lists the values by the gain of the image ("gain") and the colour
++ * temperature. "stages" of a region holds the values of the full size, of a
++ * quarter and of a sixteenth of it, see struct NoiseStage. Without regions the
++ * block is off.
++ */
++int IpeNoiseReduction::init(IPAContext &context, const ValueNode &tuningData)
++{
++	if (!tuningData.contains("regions"))
++		return 0;
++
++	if (!parseStages(tuningData, &regions_)) {
++		LOG(Vfe170Ipe, Error) << "Invalid noise reduction";
++		return -EINVAL;
++	}
++	context.tuned.noiseReduction = true;
++
++	return 0;
++}
++
++void IpeNoiseReduction::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++				   Ipe170Params *params)
++{
++	const Scene scene = frameContext.gainScene();
++	if (!regions_.applies(scene)) {
++		sender_.disable(params);
++		senderDs4_.disable(params);
++		senderDs16_.disable(params);
++		return;
++	}
++
++	std::array<WeightedSum<NoiseStage>, std::tuple_size_v<NoiseStages>> stages;
++	regions_.visit(scene, [&](const NoiseStages &values, const auto &share) {
++		for (unsigned int i = 0; i < stages.size(); i++)
++			stages[i].add(values[i], share.weight, share.nearest);
++	});
++
++	const Size &size = context.configuration.ipe.size;
++	const auto send = [&](unsigned int stage, auto &sender) {
++		struct ipe170_params_noise_reduction block{};
++		noiseReduction(stages[stage].value(), stage, stages.size(), size.width, size.height, &block);
++		sender.send(params, block);
++	};
++	send(0, sender_);
++	send(1, senderDs4_);
++	send(2, senderDs16_);
++}
++
++/**
++ * \class IpeTemporalFilter
++ * \brief Reduce the noise with the help of the frame before
++ *
++ * "regions" lists the values by the gain of the image ("gain"). "stages" of a
++ * region holds the values of the three sizes, see struct TemporalStage. Without
++ * regions the filter is off, as it should be for still images: the first frame
++ * has none before it, and later ones may show something else.
++ */
++int IpeTemporalFilter::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++{
++	if (tuningData.contains("regions") && !parseStages(tuningData, &regions_)) {
++		LOG(Vfe170Ipe, Error) << "Invalid temporal filter";
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++void IpeTemporalFilter::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++				   Ipe170Params *params)
++{
++	/* The filter mixes in the result of the noise reduction */
++	const Scene scene = frameContext.gainScene();
++	if (!regions_.applies(scene) || !context.tuned.noiseReduction) {
++		sender_.disable(params);
++		senderDs4_.disable(params);
++		senderDs16_.disable(params);
++		return;
++	}
++
++	std::array<WeightedSum<TemporalStage>, std::tuple_size_v<TemporalStages>> stages;
++	std::array<float, std::tuple_size_v<TemporalStages>> enabled{};
++	regions_.visit(scene, [&](const TemporalStages &values, const auto &share) {
++		for (unsigned int i = 0; i < stages.size(); i++) {
++			stages[i].add(values[i], share.weight, share.nearest);
++			if (share.lower)
++				enabled[i] = values[i].enabled;
++		}
++	});
++
++	const Size &size = context.configuration.ipe.size;
++	const auto send = [&](unsigned int stage, auto &sender) {
++		struct ipe170_params_temporal_filter block{};
++		TemporalStage values = stages[stage].value();
++		values.enabled = enabled[stage];
++		temporalFilter(values, stage, size.width, size.height, &block);
++		sender.send(params, block);
++	};
++	send(0, sender_);
++	send(1, senderDs4_);
++	send(2, senderDs16_);
++}
++
++/**
++ * \class ChromaticAberrationCorrection
++ * \brief Take away the colour fringes of the lens
++ *
++ * See struct ChromaticAberration for the values. Without any the block is off.
++ */
++int ChromaticAberrationCorrection::init([[maybe_unused]] IPAContext &context,
++					const ValueNode &tuningData)
++{
++	if (!tuningData.size())
++		return 0;
++
++	const auto values = parseValues<ChromaticAberration>(tuningData);
++	if (!values) {
++		LOG(Vfe170Ipe, Error) << "Invalid correction of the chromatic aberration";
++		return -EINVAL;
++	}
++
++	block_.emplace();
++	*block_ = {};
++	chromaticAberration(*values, &*block_);
++
++	return 0;
++}
++
++void ChromaticAberrationCorrection::prepareIpe([[maybe_unused]] IPAContext &context,
++					       [[maybe_unused]] const IPAFrameContext &frameContext,
++					       Ipe170Params *params)
++{
++	if (block_)
++		sender_.send(params, *block_);
++}
++
++/**
++ * \class ColorTable
++ * \brief Change colours by their hue and saturation
++ *
++ * "setup" holds the values that apply always, see struct ColourTableSetup, and
++ * "regions" lists the ones by the exposure index and the colour temperature, see
++ * struct ColourTable. Without regions the block is off.
++ */
++int ColorTable::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++{
++	if (!tuningData.contains("regions"))
++		return 0;
++
++	const auto setup = parseValues<ColourTableSetup>(tuningData["setup"]);
++	if (!setup || !parseTable(tuningData, &regions_)) {
++		LOG(Vfe170Ipe, Error) << "Invalid colour table";
++		return -EINVAL;
++	}
++	setup_ = *setup;
++
++	return 0;
++}
++
++void ColorTable::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++			    Ipe170Params *params)
++{
++	if (!regions_.applies(frameContext.scene) || !context.configuration.ipe.colours)
++		return;
++
++	struct ipe170_params_color_table block{};
++	colourTable(setup_, valuesAt(regions_, frameContext.scene), &block);
++	sender_.send(params, block);
++}
++
++/**
++ * \class Sharpening
++ * \brief Sharpening
++ *
++ * "regions" lists the values by the gain of the image ("gain"), see struct
++ * Sharpness. Without regions the block is off.
++ */
++int Sharpening::init([[maybe_unused]] IPAContext &context, const ValueNode &tuningData)
++{
++	if (tuningData.contains("regions") && !parseTable(tuningData, &regions_, "gain")) {
++		LOG(Vfe170Ipe, Error) << "Invalid sharpening";
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++void Sharpening::prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++			    Ipe170Params *params)
++{
++	const Scene scene = frameContext.gainScene();
++	if (!regions_.applies(scene)) {
++		sender_.disable(params);
++		return;
++	}
++
++	const Size &size = context.configuration.ipe.size;
++	struct ipe170_params_sharpening block{};
++	sharpening(valuesAt(regions_, scene), size.width, size.height, &block);
++	sender_.send(params, block);
++}
++
++REGISTER_IPA_ALGORITHM(IpeNoiseReduction, "IpeNoiseReduction")
++REGISTER_IPA_ALGORITHM(IpeTemporalFilter, "IpeTemporalFilter")
++REGISTER_IPA_ALGORITHM(ChromaticAberrationCorrection, "ChromaticAberration")
++REGISTER_IPA_ALGORITHM(ColorTable, "ColorTable")
++REGISTER_IPA_ALGORITHM(Sharpening, "Sharpening")
++
++} /* namespace ipa::vfe170::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/algorithms/ipe.h b/src/ipa/vfe170/algorithms/ipe.h
+new file mode 100644
+index 0000000..e875693
+--- /dev/null
++++ b/src/ipa/vfe170/algorithms/ipe.h
+@@ -0,0 +1,91 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Noise reduction, temporal filter, colour details and sharpening by the IPE 170
++ */
++
++#pragma once
++
++#include <array>
++#include <optional>
++
++#include "../ipe_colour.h"
++#include "../ipe_noise.h"
++#include "../ipe_sharpness.h"
++#include "../ipe_temporal.h"
++#include "../ipe_values.h"
++#include "../use_table.h"
++
++#include "algorithm.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170::algorithms {
++
++class IpeNoiseReduction : public Algorithm
++{
++public:
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	void prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++			Ipe170Params *params) override;
++
++private:
++	UseTable<NoiseStages> regions_;
++	IpeSender<IpeBlock::NoiseReduction> sender_;
++	IpeSender<IpeBlock::NoiseReductionDs4> senderDs4_;
++	IpeSender<IpeBlock::NoiseReductionDs16> senderDs16_;
++};
++
++class IpeTemporalFilter : public Algorithm
++{
++public:
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	void prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++			Ipe170Params *params) override;
++
++private:
++	UseTable<TemporalStages> regions_;
++	IpeSender<IpeBlock::TemporalFilter> sender_;
++	IpeSender<IpeBlock::TemporalFilterDs4> senderDs4_;
++	IpeSender<IpeBlock::TemporalFilterDs16> senderDs16_;
++};
++
++class ChromaticAberrationCorrection : public Algorithm
++{
++public:
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	void prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++			Ipe170Params *params) override;
++
++private:
++	std::optional<struct ipe170_params_chromatic_aberration> block_;
++	IpeSender<IpeBlock::ChromaticAberration> sender_;
++};
++
++class ColorTable : public Algorithm
++{
++public:
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	void prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++			Ipe170Params *params) override;
++
++private:
++	ColourTableSetup setup_;
++	UseTable<ColourTable> regions_;
++	IpeSender<IpeBlock::ColorTable> sender_;
++};
++
++class Sharpening : public Algorithm
++{
++public:
++	int init(IPAContext &context, const ValueNode &tuningData) override;
++	void prepareIpe(IPAContext &context, const IPAFrameContext &frameContext,
++			Ipe170Params *params) override;
++
++private:
++	UseTable<Sharpness> regions_;
++	IpeSender<IpeBlock::Sharpening> sender_;
++};
++
++} /* namespace ipa::vfe170::algorithms */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/algorithms/meson.build b/src/ipa/vfe170/algorithms/meson.build
+index 832c561..e7df188 100644
+--- a/src/ipa/vfe170/algorithms/meson.build
++++ b/src/ipa/vfe170/algorithms/meson.build
+@@ -6,6 +6,7 @@ vfe170_ipa_algorithms = files([
+     'awb.cpp',
+     'blc.cpp',
+     'colour.cpp',
++    'ipe.cpp',
+     'lens_shading.cpp',
+     'raw_correction.cpp',
+ ])
+diff --git a/src/ipa/vfe170/data/README.rst b/src/ipa/vfe170/data/README.rst
+index 6d586f2..9d33782 100644
+--- a/src/ipa/vfe170/data/README.rst
++++ b/src/ipa/vfe170/data/README.rst
+@@ -54,18 +54,47 @@ A table by the index is a list of rows ``[from, to, values...]`` in rising
+ order. A row applies from ``from`` to ``to``, between two rows the values are
+ mixed linearly, below the first and above the last one the outer row applies.
+ 
+-``Ccm``, ``Gamma`` and ``LensShading`` select by the index and the colour
+-temperature. Their ``regions`` are a list of dictionaries with ``index: [from,
+-to]``, ``ct: [from, to]`` and the values, sorted by the index first. A range that
+-is missing covers everything. ``uses`` may hold other lists for ``preview``,
+-``still`` and ``video``. In place of the list of regions there may be a list of
+-dictionaries with ``compression: [from, to]``, a range of the gain of a dynamic
+-range compression, and the ``regions`` for it. The gain is 1 without any.
+-``flash`` may hold another list for images with the light of the flash.
++``Ccm``, ``Gamma``, ``LensShading``, ``ToneMapping``, ``ColorConversion`` and
++``ColorTable`` select by the index and the colour temperature. Their ``regions`` are
++a list of dictionaries with ``index: [from, to]``, ``ct: [from, to]`` and the values,
++sorted by the index first. A range that is missing covers everything. ``uses`` may
++hold other lists for ``preview``, ``still`` and ``video``, and an empty list switches
++the block off. In place of the list of regions there may be a list of
++dictionaries with a range and the ``regions`` for it:
++
++``scale``
++  the factor by which the IPE makes the image smaller
++``compression``
++  the gain of a dynamic range compression, 1 without any
++
++``sizes`` is a list of dictionaries with the ``size: [width, height]`` of the image
++of the sensor and the ``regions`` and ``uses`` for it.
++
++``IpeNoiseReduction``, ``IpeTemporalFilter`` and ``Sharpening`` do the same, with the
++gain of the image (``gain: [from, to]``) in place of the index. It includes the gain of the dynamic
++range compression.
++
++``flash`` may hold another list for images with the light of the flash, in place of
++``regions`` and ``uses``.
+ 
+ ``PhasePixels``, ``DefectPixels`` and ``NoiseReduction`` select by the gain of the
+ sensor. Their ``gains`` are a list of dictionaries with ``gain: [from, to]``.
+ 
++Image processing engine
++-----------------------
++
++The IPE takes part when the kernel has got a driver for it and the tuning has got
++``regions`` for ``IpeNoiseReduction``. The colours move from the VFE to it if there
++are ``flat`` of ``Gamma`` and ``local`` of ``ToneMapping`` as well. ``ChromaticAberration``
++and ``Sharpening`` are independent of that, ``ColorTable`` needs the colours in the
++IPE. The values are the ones of the structures in ``ipe_noise.h``,
++``ipe_temporal.h``, ``ipe_sharpness.h``, ``ipe_colour.h`` and ``ipe_tone.h`` by their
++names. In the tables of the IPE a region lists only what differs from the region before
++it in the file.
++
++``IpeTemporalFilter`` mixes a frame with the one before. It needs the noise reduction and
++should have got an empty list for ``still``.
++
+ Algorithms
+ ----------
+ 
+diff --git a/src/ipa/vfe170/data/imx371.yaml b/src/ipa/vfe170/data/imx371.yaml
+index 1f0ecab..8c94e49 100644
+--- a/src/ipa/vfe170/data/imx371.yaml
++++ b/src/ipa/vfe170/data/imx371.yaml
+@@ -15,5 +15,10 @@ algorithms:
+   - ToneMapping:
+   - Gamma:
+   - ColorConversion:
++  - IpeNoiseReduction:
++  - IpeTemporalFilter:
++  - ChromaticAberration:
++  - ColorTable:
++  - Sharpening:
+   - Af:
+ ...
+diff --git a/src/ipa/vfe170/data/imx376.yaml b/src/ipa/vfe170/data/imx376.yaml
+index 6c24753..03bcc84 100644
+--- a/src/ipa/vfe170/data/imx376.yaml
++++ b/src/ipa/vfe170/data/imx376.yaml
+@@ -34,6 +34,11 @@ algorithms:
+   - ToneMapping:
+   - Gamma:
+   - ColorConversion:
++  - IpeNoiseReduction:
++  - IpeTemporalFilter:
++  - ChromaticAberration:
++  - ColorTable:
++  - Sharpening:
+   # The LC898217XC voice coil motor has got positions from 0 to 2047, higher
+   # ones focus nearer. The map spreads the nominal 0 to 10 dioptres over the
+   # travel of the motor until the calibration gives the positions of the module.
+diff --git a/src/ipa/vfe170/data/imx519.yaml b/src/ipa/vfe170/data/imx519.yaml
+index fdd4ddf..f7d758c 100644
+--- a/src/ipa/vfe170/data/imx519.yaml
++++ b/src/ipa/vfe170/data/imx519.yaml
+@@ -15,6 +15,11 @@ algorithms:
+   - ToneMapping:
+   - Gamma:
+   - ColorConversion:
++  - IpeNoiseReduction:
++  - IpeTemporalFilter:
++  - ChromaticAberration:
++  - ColorTable:
++  - Sharpening:
+   # The LC898217XC voice coil motor has got positions from 0 to 2047, higher
+   # ones focus nearer. The map spreads the nominal 0 to 10 dioptres over the
+   # travel of the motor until the calibration gives the positions of the module.
+diff --git a/src/ipa/vfe170/data/uncalibrated.yaml b/src/ipa/vfe170/data/uncalibrated.yaml
+index 1f0ecab..8c94e49 100644
+--- a/src/ipa/vfe170/data/uncalibrated.yaml
++++ b/src/ipa/vfe170/data/uncalibrated.yaml
+@@ -15,5 +15,10 @@ algorithms:
+   - ToneMapping:
+   - Gamma:
+   - ColorConversion:
++  - IpeNoiseReduction:
++  - IpeTemporalFilter:
++  - ChromaticAberration:
++  - ColorTable:
++  - Sharpening:
+   - Af:
+ ...
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index 10751a0..c88b6e5 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -18,10 +18,13 @@
+ #include <libcamera/ipa/core_ipa_interface.h>
+ #include <libcamera/ipa/vfe170_ipa_interface.h>
+ 
++#include <linux/media/qcom/ipe170-config.h>
++
+ #include <libipa/camera_sensor_helper.h>
+ 
+ #include "locus_awb.h"
+ #include "phase_data.h"
++#include "tone_curve.h"
+ #include "use_table.h"
+ 
+ namespace libcamera {
+@@ -52,6 +55,19 @@ struct IPASessionConfiguration {
+ 		/* 1 without a digital gain */
+ 		double digitalGainMax;
+ 	} sensor;
++
++	/* The IPE behind the VFE */
++	struct {
++		/* It does the colours, the VFE leaves them alone */
++		bool colours;
++		/* Its input, and the factor it makes that smaller by */
++		Size size;
++		double scale;
++	} ipe;
++
++	/* Encoding of the images for the application */
++	bool rec709;
++	bool limitedRange;
+ };
+ 
+ /*
+@@ -109,6 +125,11 @@ struct IPAActiveState {
+ 
+ 	/* Black level in 14 bit */
+ 	double blackLevel;
++
++	/* Settings of the application */
++	float brightness;
++	float contrast;
++	float saturation;
+ };
+ 
+ /* The sensor settings a frame was taken with */
+@@ -123,14 +144,31 @@ struct SensorState {
+ 
+ /* The parameters a frame was processed with */
+ struct IPAFrameContext {
++	Scene scene{};
+ 	std::array<double, 3> gains{ 1.0, 1.0, 1.0 };
+ 	double kelvin = 0.0;
+ 	/* Of the dynamic range, see ToneMapping */
+ 	double compression = 1.0;
+ 	std::array<float, 9> ccm{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
++	std::array<float, 3> colourOffset{};
++	/* The final tone curve */
++	std::shared_ptr<const std::array<float, IPE170_GAMMA_POINTS>> curve;
++	/* The gain by the luminance, of which the IPE has got to do its part */
++	std::optional<ToneCurve::Curve> gain;
+ 
+ 	SensorState sensor{};
+ 	FlashLight light = FlashLightNone;
++
++	/*
++	 * For the tables of the IPE that depend on the gain in place of the index.
++	 * The dark parts have got the one of the compression as well.
++	 */
++	Scene gainScene() const
++	{
++		Scene result = scene;
++		result.index = sensor.analogueGain * sensor.digitalGain * scene.compression;
++		return result;
++	}
+ };
+ 
+ /* Settings for the sensor, the lens and the flash, to be sent when set */
+@@ -172,6 +210,17 @@ struct IPAContext {
+ 	/* The current frame itself with rawPhase */
+ 	std::span<const uint8_t> raw;
+ 
++	/* The tuning has got what the IPE needs for this */
++	struct {
++		bool noiseReduction = false;
++		bool localToneMapping = false;
++		bool flatGamma = false;
++	} tuned;
++
++	/* The tone curve of the VFE in front of the IPE, and the inverse one */
++	std::array<uint16_t, 64> flatGamma{};
++	std::array<uint16_t, IPE170_LTM_POINTS> inverseGamma{};
++
+ 	ControlInfoMap::Map ctrlMap;
+ 	std::unique_ptr<CameraSensorHelper> camHelper;
+ 
+@@ -183,9 +232,9 @@ struct IPAContext {
+ 
+ 	Scene scene() const
+ 	{
+-		return { configuration.use, activeState.agc.compression,
+-			 activeState.agc.index, activeState.awb.kelvin,
+-			 activeState.flash.firing };
++		return { configuration.use, configuration.size, configuration.ipe.scale,
++			 activeState.agc.compression, activeState.agc.index,
++			 activeState.awb.kelvin, activeState.flash.firing };
+ 	}
+ };
+ 
+diff --git a/src/ipa/vfe170/ipe_colour.cpp b/src/ipa/vfe170/ipe_colour.cpp
+new file mode 100644
+index 0000000..6767f18
+--- /dev/null
++++ b/src/ipa/vfe170/ipe_colour.cpp
+@@ -0,0 +1,195 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Colours of the Qualcomm IPE 170
++ */
++
++#include "ipe_colour.h"
++
++#include <algorithm>
++#include <cmath>
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++namespace {
++
++constexpr ValueKey kAberrationKeys[] = {
++	IPE_SWITCH_KEY(ChromaticAberration, luma, 1),
++	IPE_SWITCH_KEY(ChromaticAberration, chroma, 1),
++	IPE_SWITCH_KEY(ChromaticAberration, flatness, 1),
++	IPE_SWITCH_KEY(ChromaticAberration, saturation, 1),
++	IPE_SWITCH_KEY(ChromaticAberration, second, 1),
++};
++
++constexpr ValueKey kConversionKeys[] = {
++	IPE_KEY(ChromaConversion, luma),
++	IPE_KEY(ChromaConversion, lumaOffset),
++	IPE_KEY(ChromaConversion, chroma),
++	IPE_KEY(ChromaConversion, chromaOffset),
++};
++
++constexpr ValueKey kTableSetupKeys[] = {
++	IPE_KEY(ColourTableSetup, hueKnee),
++	IPE_KEY(ColourTableSetup, saturationKnee),
++	IPE_KEY(ColourTableSetup, luma),
++	IPE_KEY(ColourTableSetup, hueShift),
++	IPE_KEY(ColourTableSetup, saturationShift),
++};
++
++constexpr ValueKey kTableKeys[] = {
++	IPE_KEY(ColourTable, hue),
++	IPE_KEY(ColourTable, saturation),
++	IPE_KEY(ColourTable, ramp),
++	IPE_KEY(ColourTable, boundary),
++};
++
++/* Hues have got 2048 steps for 60 degrees */
++constexpr float kHue = 2048.0f / 60.0f;
++constexpr float kQ11 = 2048.0f;
++constexpr float kQ9 = 512.0f;
++constexpr float kQ8 = 256.0f;
++constexpr float kQ4 = 16.0f;
++
++/* 1 / (@to - @from), rounded up */
++int inverse(int from, int to, int one, int max)
++{
++	if (to <= from)
++		return 1;
++
++	return std::min((one + to - from - 1) / (to - from), max);
++}
++
++} /* namespace */
++
++template<>
++std::span<const ValueKey> valueKeys<ChromaticAberration>()
++{
++	return kAberrationKeys;
++}
++
++template<>
++std::span<const ValueKey> valueKeys<ChromaConversion>()
++{
++	return kConversionKeys;
++}
++
++template<>
++std::span<const ValueKey> valueKeys<ColourTableSetup>()
++{
++	return kTableSetupKeys;
++}
++
++template<>
++std::span<const ValueKey> valueKeys<ColourTable>()
++{
++	return kTableKeys;
++}
++
++void chromaticAberration(const ChromaticAberration &v,
++			 struct ipe170_params_chromatic_aberration *block)
++{
++	block->luma = quantize(v.luma, 0, 63);
++	block->chroma = quantize(v.chroma, 0, 1023);
++	block->flatness = quantize(v.flatness, 0, 1023);
++	block->saturation = quantize(v.saturation, 0, 511);
++	block->second = v.second > 0.0f;
++}
++
++void yuvToRgb(struct ipe170_params_yuv_to_rgb *block)
++{
++	/* Rows G, B, R. The input is the output of the VFE */
++	constexpr float kMatrix[3][3] = {
++		{ 1.0f, -0.344136f, -0.714136f },
++		{ 1.0f, 1.772f, 0.0f },
++		{ 1.0f, 0.0f, 1.402f },
++	};
++
++	for (unsigned int row = 0; row < 3; row++) {
++		for (unsigned int i = 0; i < 3; i++)
++			block->coeff[row][i] = quantize(kMatrix[row][i] * 1024.0f *
++								(i ? 1.0f / kChromaRange : 1.0f),
++							-4096, 4095);
++
++		block->input_offset[row] = row ? 512 : 0;
++		block->output_offset[row] = 0;
++		block->min[row] = 0;
++		block->max[row] = 1023;
++	}
++}
++
++void colourCorrection(const std::array<float, 9> &matrix, const std::array<float, 3> &offset,
++		      struct ipe170_params_color_correction *block)
++{
++	block->shift = 0;
++	for (unsigned int i = 0; i < 9; i++)
++		block->coeff[i / 3][i % 3] =
++			quantize(matrix[i] * 128.0f, -2048, 2047);
++	for (unsigned int i = 0; i < 3; i++)
++		block->offset[i] = quantize(offset[i], -1024, 1023);
++}
++
++void gammaCurve(const std::array<float, IPE170_GAMMA_POINTS> &curve,
++		struct ipe170_params_gamma *block)
++{
++	for (auto &lut : block->lut)
++		for (unsigned int i = 0; i < IPE170_GAMMA_POINTS; i++)
++			lut[i] = quantize(curve[i], 0,
++					  i + 1 == IPE170_GAMMA_POINTS ? 1024 : 1023);
++}
++
++void rgbToYuv(const ChromaConversion &v, struct ipe170_params_rgb_to_yuv *block)
++{
++	for (unsigned int i = 0; i < 3; i++)
++		block->luma[i] = quantize(v.luma[i] * kQ8, -2048, 2047);
++	block->luma_offset = quantize(v.lumaOffset, -1024, 1023);
++	for (unsigned int i = 0; i < 8; i++)
++		block->chroma[i] = quantize(v.chroma[i] * kQ8, -2048, 2047);
++	for (unsigned int i = 0; i < 2; i++)
++		block->chroma_offset[i] = quantize(v.chromaOffset[i], -1024, 1023);
++}
++
++void colourTable(const ColourTableSetup &setup, const ColourTable &v,
++		 struct ipe170_params_color_table *block)
++{
++	for (unsigned int i = 0; i < IPE170_TABLE_HUES; i++)
++		block->hue_knee[i] = quantize(setup.hueKnee[i] * kHue, 0, 0x3000);
++	for (unsigned int i = 0; i < IPE170_TABLE_SATURATIONS; i++)
++		block->saturation_knee[i] = quantize(setup.saturationKnee[i] * kQ11, 0, 0x800);
++
++	for (unsigned int i = 0; i + 1 < IPE170_TABLE_HUES; i++)
++		block->hue_inverse[i] = inverse(block->hue_knee[i], block->hue_knee[i + 1],
++						16384, 16383);
++	for (unsigned int i = 0; i + 1 < IPE170_TABLE_SATURATIONS; i++)
++		block->saturation_inverse[i] = inverse(block->saturation_knee[i],
++						       block->saturation_knee[i + 1],
++						       2048, 2047);
++
++	block->hue_shift = quantize(setup.hueShift, 0, 5);
++	block->saturation_shift = quantize(setup.saturationShift, 0, 3);
++
++	const float hue = kHue / (1 << block->hue_shift);
++	const float saturation = kQ11 / (1 << block->saturation_shift);
++	for (unsigned int i = 0; i < IPE170_TABLE_HUES; i++) {
++		const unsigned int row = i % (IPE170_TABLE_HUES - 1);
++
++		for (unsigned int j = 0; j < IPE170_TABLE_SATURATIONS; j++) {
++			block->hue[i][j] = quantize(v.hue[row][j] * hue, -511, 511);
++			block->saturation[i][j] = quantize(v.saturation[row][j] * saturation,
++							   -511, 511);
++		}
++	}
++
++	for (unsigned int i = 0; i < 4; i++)
++		block->ramp[i] = quantize(v.ramp[i] * kQ11, 0, 2047);
++	for (unsigned int i = 0; i < 2; i++) {
++		block->ramp_inverse[i] = inverse(block->ramp[2 * i], block->ramp[2 * i + 1],
++						 2048, 2047);
++		block->coeff[i] = quantize(setup.luma[i] * kQ9, 0, 255);
++	}
++	block->boundary = quantize(v.boundary * kQ4, 0, 16);
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/ipe_colour.h b/src/ipa/vfe170/ipe_colour.h
+new file mode 100644
+index 0000000..da14657
+--- /dev/null
++++ b/src/ipa/vfe170/ipe_colour.h
+@@ -0,0 +1,82 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Colours of the Qualcomm IPE 170
++ */
++
++#pragma once
++
++#include <array>
++
++#include <linux/media/qcom/ipe170-config.h>
++
++#include "ipe_values.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/* All levels are on a scale up to 1023, unless noted otherwise */
++
++struct ChromaticAberration {
++	float luma;
++	float chroma;
++	float flatness;
++	float saturation;
++	/* Switch */
++	float second;
++};
++
++/* See struct ipe170_params_rgb_to_yuv */
++struct ChromaConversion {
++	float luma[3];
++	float lumaOffset;
++	float chroma[8];
++	float chromaOffset[2];
++};
++
++/* Hues in degrees, saturations and weights from 0 to 1 */
++struct ColourTableSetup {
++	float hueKnee[IPE170_TABLE_HUES];
++	float saturationKnee[IPE170_TABLE_SATURATIONS];
++	float luma[2];
++	float hueShift;
++	float saturationShift;
++};
++
++/* The first hue is the last one as well */
++struct ColourTable {
++	float hue[IPE170_TABLE_HUES - 1][IPE170_TABLE_SATURATIONS];
++	float saturation[IPE170_TABLE_HUES - 1][IPE170_TABLE_SATURATIONS];
++	float ramp[4];
++	float boundary;
++};
++
++template<>
++std::span<const ValueKey> valueKeys<ChromaticAberration>();
++template<>
++std::span<const ValueKey> valueKeys<ChromaConversion>();
++template<>
++std::span<const ValueKey> valueKeys<ColourTableSetup>();
++template<>
++std::span<const ValueKey> valueKeys<ColourTable>();
++
++void chromaticAberration(const ChromaticAberration &v,
++			 struct ipe170_params_chromatic_aberration *block);
++/*
++ * Between the VFE and the IPE the images are full range YCbCr (ITU-R BT.601).
++ * Cb and Cr take up 127 of 255 steps to both sides.
++ */
++inline constexpr float kChromaRange = 254.0f / 255.0f;
++
++void yuvToRgb(struct ipe170_params_yuv_to_rgb *block);
++/* @matrix: row by row, red, green, blue */
++void colourCorrection(const std::array<float, 9> &matrix, const std::array<float, 3> &offset,
++		      struct ipe170_params_color_correction *block);
++void gammaCurve(const std::array<float, IPE170_GAMMA_POINTS> &curve, struct ipe170_params_gamma *block);
++void rgbToYuv(const ChromaConversion &v, struct ipe170_params_rgb_to_yuv *block);
++void colourTable(const ColourTableSetup &setup, const ColourTable &v,
++		 struct ipe170_params_color_table *block);
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/ipe_noise.cpp b/src/ipa/vfe170/ipe_noise.cpp
+new file mode 100644
+index 0000000..4f9c053
+--- /dev/null
++++ b/src/ipa/vfe170/ipe_noise.cpp
+@@ -0,0 +1,578 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Noise reduction of the Qualcomm IPE 170
++ */
++
++#include "ipe_noise.h"
++
++#include <iterator>
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++namespace {
++
++constexpr ValueKey kKeys[] = {
++	IPE_KEY(NoiseStage, lumaRadius),
++	IPE_KEY(NoiseStage, chromaRadius),
++	IPE_KEY(NoiseStage, centre),
++	IPE_KEY(NoiseStage, horizontal),
++	IPE_KEY(NoiseStage, lumaValue),
++	IPE_KEY(NoiseStage, lumaSlope),
++	IPE_KEY(NoiseStage, lumaLimit),
++	IPE_KEY(NoiseStage, lumaCbValue),
++	IPE_KEY(NoiseStage, lumaCbSlope),
++	IPE_KEY(NoiseStage, lumaCbLimit),
++	IPE_KEY(NoiseStage, lumaCrValue),
++	IPE_KEY(NoiseStage, lumaCrSlope),
++	IPE_KEY(NoiseStage, lumaCrLimit),
++	IPE_KEY(NoiseStage, chromaValue),
++	IPE_KEY(NoiseStage, chromaSlope),
++	IPE_KEY(NoiseStage, chromaLimit),
++	IPE_KEY(NoiseStage, chromaCbValue),
++	IPE_KEY(NoiseStage, chromaCbSlope),
++	IPE_KEY(NoiseStage, chromaCbLimit),
++	IPE_KEY(NoiseStage, chromaCrValue),
++	IPE_KEY(NoiseStage, chromaCrSlope),
++	IPE_KEY(NoiseStage, chromaCrLimit),
++	IPE_KEY(NoiseStage, lumaScale),
++	IPE_KEY(NoiseStage, chromaScale),
++	IPE_KEY(NoiseStage, lumaGain),
++	IPE_KEY(NoiseStage, chromaGain),
++	IPE_KEY(NoiseStage, greyScale),
++	IPE_KEY(NoiseStage, lumaSize),
++	IPE_KEY(NoiseStage, lumaShift),
++	IPE_KEY(NoiseStage, chromaSize),
++	IPE_KEY(NoiseStage, listed),
++	IPE_KEY(NoiseStage, kernel),
++	IPE_KEY(NoiseStage, kernel2),
++	IPE_KEY(NoiseStage, lumaReference),
++	IPE_KEY(NoiseStage, chromaReference),
++	IPE_SWITCH_KEY(NoiseStage, greyLuma, 1),
++	IPE_SWITCH_KEY(NoiseStage, greyChroma, 1),
++	IPE_KEY(NoiseStage, greyFactor),
++	IPE_KEY(NoiseStage, greyLevel),
++	IPE_KEY(NoiseStage, greySlope),
++	IPE_SWITCH_KEY(NoiseStage, greyBlend, 1),
++	IPE_KEY(NoiseStage, greyFilter),
++	IPE_KEY(NoiseStage, greyThreshold),
++	IPE_KEY(NoiseStage, greyLumaFactor),
++	IPE_SWITCH_KEY(NoiseStage, greyLumaMode, 1),
++	IPE_KEY(NoiseStage, second),
++	IPE_KEY(NoiseStage, secondEdge),
++	IPE_KEY(NoiseStage, secondReference),
++	IPE_KEY(NoiseStage, secondMode),
++	IPE_KEY(NoiseStage, secondShift),
++	IPE_KEY(NoiseStage, secondThreshold),
++	IPE_SWITCH_KEY(NoiseStage, edge, 1),
++	IPE_SWITCH_KEY(NoiseStage, edge2, 1),
++	IPE_KEY(NoiseStage, blend),
++	IPE_KEY(NoiseStage, blendLuma),
++	IPE_KEY(NoiseStage, blendDetail),
++	IPE_KEY(NoiseStage, blendChroma),
++	IPE_KEY(NoiseStage, indications),
++	IPE_KEY(NoiseStage, indicationsLuma),
++	IPE_KEY(NoiseStage, indicationsChroma),
++	IPE_KEY(NoiseStage, lowpassThreshold),
++	IPE_KEY(NoiseStage, lowpass),
++};
++
++int rounded(float value)
++{
++	return std::lround(value);
++}
++
++/* Switches and exponents go to the larger value while two sets are mixed */
++int ceiled(float value)
++{
++	return std::max<int>(std::ceil(value), 0);
++}
++
++/* -----------------------------------------------------------------------------
++ * Factors for the comparison with the next smaller stage
++ */
++
++/*
++ * A factor in 1/16 is a power of two plus or minus another one:
++ * (16 << base) +- (64 >> shift). These are the ones in use.
++ */
++struct Factor {
++	int value;
++	int code;
++};
++
++constexpr int plus(int base, int shift) { return base << 3 | shift; }
++constexpr int minus(int base, int shift) { return (4 | base) << 3 | shift; }
++
++constexpr Factor kFactors[] = {
++	{ 16, minus(1, 2) }, { 17, plus(0, 6) }, { 18, plus(0, 5) },
++	{ 20, plus(0, 4) }, { 24, plus(0, 3) }, { 28, minus(1, 4) },
++	{ 30, minus(1, 5) }, { 32, plus(0, 2) }, { 34, plus(1, 5) },
++	{ 36, plus(1, 4) }, { 40, plus(1, 3) }, { 48, plus(0, 1) },
++	{ 56, minus(2, 3) }, { 60, minus(2, 4) }, { 64, plus(1, 1) },
++	{ 72, plus(2, 3) }, { 80, plus(0, 0) },
++};
++
++/* The largest one that is not larger than @value */
++int factorCode(int value)
++{
++	const Factor *found = &kFactors[0];
++	for (const Factor &factor : kFactors) {
++		if (factor.value > value)
++			break;
++		found = &factor;
++	}
++
++	return found->code;
++}
++
++/* The nearest one of those that are sufficient for a similarity */
++int nearestFactor(int value)
++{
++	static constexpr int kSteps[] = { 16, 17, 18, 20, 24, 28, 30, 32, 40, 48, 56, 64, 72, 80 };
++
++	int best = kSteps[0];
++	for (int step : kSteps) {
++		if (std::abs(step - value) < std::abs(best - value))
++			best = step;
++	}
++
++	return best;
++}
++
++/* Factors at the similarities 16, 32, 64 and 80 for the levels of difference */
++using FactorRow = std::array<int, 4>;
++
++constexpr FactorRow kLumaFactors[] = {
++	{ 16, 16, 16, 16 }, { 16, 18, 24, 27 }, { 16, 24, 32, 36 },
++	{ 16, 32, 48, 56 }, { 16, 32, 64, 80 },
++};
++constexpr FactorRow kChromaFactors[] = {
++	{ 16, 16, 16, 16 }, { 16, 21, 26, 28 }, { 16, 30, 43, 52 }, { 16, 32, 64, 80 },
++};
++
++int differenceFactor(const FactorRow &row, int similarity)
++{
++	const int x = nearestFactor(std::clamp(similarity, 16, 80));
++
++	if (x < 32)
++		return ((x - 16) * (row[1] - row[0]) + row[0] * 16) >> 4;
++	if (x < 64)
++		return ((x - 32) / 2 * (row[2] - row[1]) + row[1] * 16) >> 4;
++	return std::min(((x - 64) * (row[3] - row[2]) + row[2] * 16) >> 4, 80);
++}
++
++/* -----------------------------------------------------------------------------
++ * Parts of the block
++ */
++
++template<std::size_t N, typename T>
++void copyRounded(const float (&from)[N], T (&to)[N])
++{
++	for (std::size_t i = 0; i < N; i++)
++		to[i] = rounded(from[i]);
++}
++
++void setCurve(const float (&value)[17], const float (&slope)[8],
++	      const float (&limit)[2], struct ipe170_nr_curve *curve)
++{
++	copyRounded(value, curve->value);
++	copyRounded(slope, curve->slope);
++	copyRounded(limit, curve->limit);
++}
++
++/* The weight of the centre is split into a power of two and the rest */
++void setKernel(const float (&values)[12], struct ipe170_nr_kernel *kernel)
++{
++	const int weight = ceiled(values[0]);
++	int exponent = 2;
++
++	while (exponent < 5 && weight >= 2 << exponent)
++		exponent++;
++
++	kernel->centre = exponent - 2;
++	kernel->rest = std::clamp(weight - (1 << exponent), 0, 15);
++	for (unsigned int i = 0; i < IPE170_NR_TAPS; i++)
++		kernel->tap[i] = ceiled(values[i + 1]);
++}
++
++/* A round kernel of the size, which counts from 0 to 4 */
++void setKernel(int size, struct ipe170_nr_kernel *kernel)
++{
++	static constexpr uint8_t kTaps[5][IPE170_NR_TAPS] = {
++		{},
++		{ 1 },
++		{ 2, 2, 1, 0, 1 },
++		{ 2, 2, 2, 2, 2, 1, 0, 1 },
++		{ 2, 2, 2, 2, 2, 2, 2, 2, 1, 0, 1 },
++	};
++
++	std::copy_n(kTaps[std::min(size, 4)], IPE170_NR_TAPS, kernel->tap);
++}
++
++struct ipe170_nr_scale scaled(int factor, const float (&scale)[2])
++{
++	const int value = rounded(scale[0]);
++	const int offset = rounded(scale[1]);
++
++	if (factor == 16)
++		return { static_cast<uint16_t>(value), static_cast<int16_t>(offset) };
++
++	return { static_cast<uint16_t>(std::min(factor * value >> 4, 63)),
++		 static_cast<int16_t>(std::clamp(factor * offset >> 4, -256, 255)) };
++}
++
++/* Position of the centre in the pixels of a stage */
++int centreAt(int centre, unsigned int size, unsigned int scale)
++{
++	const int64_t position = static_cast<int64_t>(centre) * size >> 14;
++
++	return (position + scale / 2) / scale;
++}
++
++/* Scaled distance from the centre to the edge that is farther away */
++int64_t farthest(int centre, unsigned int size, int weight)
++{
++	const int last = size - 1;
++	const int edge = std::max(last - centre, 1 - centre - static_cast<int>(size)) >
++			 std::abs(centre) ? last : 0;
++
++	return static_cast<int64_t>(edge - centre) * weight >> 10;
++}
++
++int start(int centre, int step)
++{
++	return (-centre * step + 1) >> 1;
++}
++
++int end(int centre, unsigned int size, int step)
++{
++	return (step * (static_cast<int>(size) - 1 - centre) + 1) >> 1;
++}
++
++/* The distance is scaled so that it is 1 in the farthest corner */
++void setRadius(const NoiseStage &v, unsigned int stage, unsigned int width,
++	       unsigned int height, struct ipe170_params_noise_reduction *block)
++{
++	struct ipe170_nr_radial &radial = block->radial;
++	const auto fits = [](int value, int bits) {
++		return value >= -(1 << (bits - 1)) && value < 1 << (bits - 1);
++	};
++	const unsigned int scale = 1 << 2 * stage;
++	const int horizontal = rounded(v.horizontal);
++	const int vertical = 0x10000 - horizontal;
++	const int x = centreAt(rounded(v.centre[0]), width, scale);
++	const int y = centreAt(rounded(v.centre[1]), height, scale);
++
++	if (horizontal <= 0 || vertical <= 0)
++		return;
++
++	for (unsigned int i = 0; i < stage; i++) {
++		width = (width + 7) / 8 * 2;
++		height = (height + 7) / 8 * 2;
++	}
++
++	const int64_t dx = farthest(x, width, horizontal);
++	const int64_t dy = farthest(y, height, vertical);
++	const int64_t radius = std::ceil(std::sqrt((dx * dx >> 10) + (dy * dy >> 10)));
++	/* The bounds are the same for both directions */
++	const unsigned int size = std::max(width, height);
++	const int64_t inverse = 0xffff0000LL / std::max<int64_t>(radius, 1);
++	int xStep = inverse * horizontal >> 23;
++	int yStep = inverse * vertical >> 23;
++	int range = 7;
++
++	while (range && !(fits(xStep, 17) && fits(yStep, 17) &&
++			  fits(start(x, xStep), 24) && fits(start(y, yStep), 24) &&
++			  fits(end(x, size, xStep), 24) && fits(end(y, size, yStep), 24))) {
++		range--;
++		xStep /= 2;
++		yStep /= 2;
++	}
++
++	block->flags |= IPE170_NR_RADIAL;
++	radial.x_start = start(x, xStep);
++	radial.y_start = start(y, yStep);
++	radial.x_step = xStep;
++	radial.y_step = yStep;
++	radial.range = range;
++	for (unsigned int i = 0; i < 2; i++) {
++		copyRounded(v.lumaRadius[i], radial.luma[i]);
++		copyRounded(v.chromaRadius[i], radial.chroma[i]);
++	}
++}
++
++void setGrey(const NoiseStage &v, struct ipe170_params_noise_reduction *block)
++{
++	struct ipe170_nr_grey &grey = block->grey;
++	const bool chroma = v.greyFilter[1] &&
++			    (rounded(v.greyThreshold[0]) || rounded(v.greyThreshold[1]) ||
++			     rounded(v.greyThreshold[2]));
++	const bool luma = v.greyFilter[0] &&
++			  (rounded(v.greyLumaFactor[0]) || rounded(v.greyLumaFactor[1]));
++	const bool blend = rounded(v.greyBlend);
++
++	if (rounded(v.greyLuma[0]))
++		block->flags |= IPE170_NR_GREY_BY_LUMA;
++	if (rounded(v.greyChroma[0]))
++		block->flags |= IPE170_NR_GREY_BY_CHROMA;
++	if (!chroma && !luma && !blend)
++		return;
++
++	block->flags |= IPE170_NR_GREY;
++	if (luma || blend) {
++		const int factor = rounded(v.greyFactor[0]);
++		grey.factor[0] = rounded(v.greyFactor[1]);
++		grey.factor[1] = factor;
++		grey.factor[2] = (factor * 115 + 64) >> 7;
++		grey.factor[3] = (factor * 306 + 64) >> 7;
++	}
++
++	if (chroma) {
++		block->flags |= IPE170_NR_GREY_CHROMA;
++		copyRounded(v.greyThreshold, grey.threshold);
++	}
++	if (luma) {
++		block->flags |= IPE170_NR_GREY_LUMA;
++		copyRounded(v.greyLumaFactor, grey.luma_factor);
++		grey.luma_mode = rounded(v.greyLumaMode);
++	}
++	if (!chroma && !luma)
++		return;
++
++	/* Falls with luma and rises with chroma, from 0 to 64 around the middle */
++	const int luma0 = rounded(v.greyLuma[1]);
++	const int chroma0 = rounded(v.greyChroma[1]);
++	const int lumaWidth = std::max((luma0 >> 3) + 1, rounded(v.greyLuma[2]) - luma0);
++	const int chromaWidth = std::max((chroma0 >> 3) + 1, rounded(v.greyChroma[2]) - chroma0);
++	const int lumaSlope = 4096 / lumaWidth;
++	const int chromaSlope = std::min(4096 / chromaWidth, 4095);
++
++	grey.chroma_slope = chromaSlope;
++	grey.chroma_offset = 64 - (chromaSlope * (chroma0 + (chromaWidth >> 1)) >> 6);
++	grey.luma_slope = -lumaSlope;
++	grey.luma_offset = (lumaSlope * (luma0 + (lumaWidth >> 1)) >> 6) + 32;
++}
++
++void setSecondFilter(const NoiseStage &v, struct ipe170_params_noise_reduction *block)
++{
++	/* The value that switches the thresholds at edges off */
++	static constexpr int kNoEdge = 65;
++
++	struct ipe170_nr_filter2 &filter = block->filter2;
++
++	if (!v.second)
++		return;
++
++	block->flags |= IPE170_NR_FILTER2;
++	filter.mode = ceiled(v.secondMode);
++	filter.shift = ceiled(v.secondShift);
++	for (unsigned int i = 0; i < 4; i++)
++		filter.threshold[i] = ceiled(v.secondThreshold[i]);
++
++	if (rounded(v.greyBlend))
++		block->flags |= IPE170_NR_FILTER2_GREY;
++	if (v.secondReference && filter.mode != 6)
++		block->flags |= IPE170_NR_FILTER2_REFERENCE;
++	if (!v.secondEdge)
++		return;
++	if (rounded(v.greyScale[0]) != kNoEdge)
++		block->flags |= IPE170_NR_FILTER2_EDGE;
++
++	const int strength = rounded(v.edge[1]);
++	const int far = std::max(128 - (rounded(v.edge[2]) * strength >> 4), 0);
++	filter.edge_mode = !rounded(v.edge[0]);
++	filter.edge[0] = (128 - strength) * 9 >> 7;
++	filter.edge[1] = far * 25 >> 7;
++
++	const int strength2 = rounded(v.edge2[1]);
++	const int far2 = std::max(128 - (rounded(v.edge2[2]) * strength2 >> 4), 0);
++	static constexpr int kNear[] = { 3, 5, 9 };
++	static constexpr int kFar[] = { 15, 25, 19 };
++	filter.edge2_mode = !rounded(v.edge2[0]);
++	for (unsigned int i = 0; i < 3; i++) {
++		filter.edge2[i] = ((128 - strength2) * kNear[i] >> 7) + 1;
++		filter.edge2[3 + i] = (far2 * kFar[i] >> 7) + 1;
++	}
++}
++
++void setBlend(const NoiseStage &v, struct ipe170_params_noise_reduction *block)
++{
++	struct ipe170_nr_blend &blend = block->blend;
++	const auto any = [](std::span<const float> values) {
++		return std::any_of(values.begin(), values.end(),
++				   [](float value) { return rounded(value) != 0; });
++	};
++	const bool curve = v.blend[1] && any(v.blendLuma);
++
++	if (!v.blend[0])
++		return;
++
++	if (curve || ceiled(v.blendDetail)) {
++		const int detail = v.listed ? ceiled(v.blendDetail) : 0;
++		const int details[] = { 0, detail * 26 >> 7, detail >> 1, detail * 102 >> 7, detail };
++
++		block->flags |= IPE170_NR_BLEND_LUMA | IPE170_NR_BLEND_LUMA_SAME |
++				IPE170_NR_BLEND_DETAIL_SAME;
++		if (!curve)
++			block->flags |= IPE170_NR_NO_BLEND_CURVE;
++		for (unsigned int i = 0; i < 5; i++) {
++			const int luma = v.blend[1] ? std::min(rounded(v.blendLuma[i]), 128) : 0;
++			std::fill_n(blend.luma[i], 4, luma);
++			std::fill_n(blend.detail[i], 4, std::min(details[i], 255));
++		}
++	}
++
++	if (v.blend[2] && any(v.blendChroma)) {
++		block->flags |= IPE170_NR_BLEND_CHROMA | IPE170_NR_BLEND_CHROMA_SAME;
++		for (unsigned int i = 0; i < 6; i++)
++			std::fill_n(blend.chroma[i], 2, std::min(rounded(v.blendChroma[i]), 255));
++	}
++
++	if (rounded(v.greyBlend))
++		block->flags |= IPE170_NR_BLEND_GREY;
++}
++
++void setIndications(const NoiseStage &v, struct ipe170_params_noise_reduction *block)
++{
++	static constexpr int kSmall[] = { 4, 4, 6, 6 };
++	static constexpr int kMiddle[] = { 12, 10, 12, 12 };
++
++	struct ipe170_nr_indications &indications = block->indications;
++	const auto part = [](int strength, int share) { return (strength * share + 64) >> 7; };
++
++	if (v.indications[0]) {
++		const int size = ceiled(v.indicationsLuma[1]);
++		const int size2 = ceiled(v.indicationsLuma[2]);
++		const int strength = rounded(v.indicationsLuma[3]);
++		const int shape = std::min((size * 2 - 2) | size2, 3);
++
++		block->flags |= IPE170_NR_INDICATIONS_LUMA;
++		indications.luma_mode = ceiled(v.indicationsLuma[0]);
++		indications.luma_size[0] = size - 1;
++		indications.luma_size[1] = size2;
++		indications.luma_shift = ceiled(v.indicationsLuma[4]);
++		indications.luma[0] = indications.luma2[0] = part(strength, kSmall[shape]);
++		indications.luma[1] = indications.luma2[1] = part(strength, kMiddle[shape]);
++		indications.luma[2] = part(strength, 16);
++		indications.luma2[2] = part(strength, 20);
++	}
++
++	if (v.indications[1]) {
++		const int size = ceiled(v.indicationsChroma[1]);
++		const int strength = rounded(v.indicationsChroma[2]);
++		const int shape = std::min(size, 3);
++
++		block->flags |= IPE170_NR_INDICATIONS_CHROMA;
++		indications.chroma_mode = ceiled(v.indicationsChroma[0]);
++		indications.chroma_size = size;
++		indications.chroma_shift = ceiled(v.indicationsChroma[3]);
++		indications.chroma[0] = part(strength, kSmall[shape]);
++		indications.chroma[1] = part(strength, kMiddle[shape]);
++	}
++}
++
++} /* namespace */
++
++template<>
++std::span<const ValueKey> valueKeys<NoiseStage>()
++{
++	return kKeys;
++}
++
++void noiseReduction(const NoiseStage &v, unsigned int stage, unsigned int stages,
++		    unsigned int width, unsigned int height,
++		    struct ipe170_params_noise_reduction *block)
++{
++	/* A smaller stage delivers its result, a larger one uses it */
++	const bool smaller = stage + 1 < stages;
++	/* Pixels that are compared, as listed by the size of the filters */
++	static constexpr uint32_t kLumaShape = 0x934f3e;
++	static constexpr uint32_t kChromaShape = 0x4f3e;
++
++	*block = {};
++	block->flags = IPE170_NR_LUMA | IPE170_NR_CHROMA;
++	setRadius(v, stage, width, height, block);
++
++	setCurve(v.lumaValue, v.lumaSlope, v.lumaLimit, &block->luma[0]);
++	setCurve(v.lumaCbValue, v.lumaCbSlope, v.lumaCbLimit, &block->luma[1]);
++	setCurve(v.lumaCrValue, v.lumaCrSlope, v.lumaCrLimit, &block->luma[2]);
++	setCurve(v.chromaValue, v.chromaSlope, v.chromaLimit, &block->chroma[0]);
++	setCurve(v.chromaCbValue, v.chromaCbSlope, v.chromaCbLimit, &block->chroma[1]);
++	setCurve(v.chromaCrValue, v.chromaCrSlope, v.chromaCrLimit, &block->chroma[2]);
++
++	for (unsigned int i = 0; i < 9; i++)
++		block->luma_scale[i] = scaled(16, v.lumaScale[i]);
++
++	/* The last four are the first three ones for the smaller second kernel */
++	const int factor = rounded(v.greyScale[0]);
++	const int factor2 = rounded(v.greyScale[1]);
++	for (unsigned int i = 0; i < 5; i++)
++		block->chroma_scale[i] = scaled(16, v.chromaScale[i]);
++	block->chroma_scale[5].scale = std::min(factor, 63);
++	block->chroma_scale[6] = scaled(factor, v.chromaScale[0]);
++	block->chroma_scale[7] = scaled(factor2, v.chromaScale[1]);
++	block->chroma_scale[8] = scaled(factor2, v.chromaScale[2]);
++
++	block->luma_gain = rounded(v.lumaGain);
++	block->chroma_gain = rounded(v.chromaGain);
++
++	block->luma_size[0] = ceiled(v.lumaSize[0]);
++	block->luma_size[1] = v.listed ? ceiled(v.lumaSize[1]) : 0;
++	if (block->luma_size[0] || block->luma_size[1]) {
++		block->luma_shape[0] = kLumaShape;
++		block->luma_shape[1] = kLumaShape;
++		if (v.listed) {
++			setKernel(v.kernel, &block->kernel[0]);
++			setKernel(v.kernel2, &block->kernel[1]);
++			copyRounded(v.lumaShift, block->luma_shift);
++		} else {
++			setKernel(block->luma_size[0], &block->kernel[0]);
++			block->luma_shift[0] = 2;
++			block->luma_shift[1] = 2;
++		}
++	}
++	block->chroma_size = std::min(ceiled(v.chromaSize), 3);
++	block->chroma_shape[0] = kChromaShape;
++	block->chroma_shape[1] = kChromaShape;
++	copyRounded(v.greyLevel, block->chroma_level);
++	copyRounded(v.greySlope, block->chroma_slope);
++
++	const int lumaReference = rounded(v.lumaReference);
++	if (smaller && lumaReference) {
++		block->flags |= IPE170_NR_LUMA_REFERENCE;
++		for (unsigned int i = 0; i < 5; i++) {
++			const int x = differenceFactor(kLumaFactors[i], lumaReference);
++			block->luma_reference[0][i] = factorCode(x);
++			block->luma_reference[1][i] = factorCode(x * 3 >> 2);
++		}
++	}
++	const int chromaReference = rounded(v.chromaReference);
++	if (smaller && chromaReference) {
++		block->flags |= IPE170_NR_CHROMA_REFERENCE;
++		for (unsigned int i = 0; i < 4; i++) {
++			const int x = differenceFactor(kChromaFactors[i], chromaReference);
++			block->chroma_reference[0][i] = factorCode(x);
++			block->chroma_reference[1][i] = factorCode(x * 3 >> 2);
++			block->chroma_reference[2][i] = factorCode(x >> 1);
++		}
++	}
++
++	setGrey(v, block);
++	setSecondFilter(v, block);
++	if (smaller)
++		setBlend(v, block);
++	if (stage)
++		setIndications(v, block);
++
++	block->lowpass_threshold = ceiled(v.lowpassThreshold);
++	if (rounded(v.lowpass) <= 128) {
++		block->flags |= IPE170_NR_CHROMA_LOWPASS;
++		block->lowpass_weight = rounded(v.lowpass) * 9 >> 7;
++	}
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/ipe_noise.h b/src/ipa/vfe170/ipe_noise.h
+new file mode 100644
+index 0000000..65bd18c
+--- /dev/null
++++ b/src/ipa/vfe170/ipe_noise.h
+@@ -0,0 +1,128 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Noise reduction of the Qualcomm IPE 170
++ */
++
++#pragma once
++
++#include <array>
++#include <linux/media/qcom/ipe170-config.h>
++
++#include "ipe_values.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/*
++ * One stage of the noise reduction. Strengths and shares are given in 1/128 and
++ * thresholds in the units of the image, luma with 10 and chroma with 8 bit.
++ */
++struct NoiseStage {
++	/*
++	 * Factors for the thresholds of luma and chroma, for the first and the
++	 * other ones, by the squared distance from a point. This point is given
++	 * in 1/16384 of the image. The weight of the horizontal distance is
++	 * listed, both weights add up to 65536.
++	 */
++	float lumaRadius[2][17];
++	float chromaRadius[2][17];
++	float centre[2];
++	float horizontal;
++
++	/* Thresholds for luma, Cb and Cr at 17 levels of luma */
++	float lumaValue[17];
++	float lumaSlope[8];
++	float lumaLimit[2];
++	float lumaCbValue[17];
++	float lumaCbSlope[8];
++	float lumaCbLimit[2];
++	float lumaCrValue[17];
++	float lumaCrSlope[8];
++	float lumaCrLimit[2];
++	float chromaValue[17];
++	float chromaSlope[8];
++	float chromaLimit[2];
++	float chromaCbValue[17];
++	float chromaCbSlope[8];
++	float chromaCbLimit[2];
++	float chromaCrValue[17];
++	float chromaCrSlope[8];
++	float chromaCrLimit[2];
++	/* Factor in 1/16 and offset of these for the parts of the filter */
++	float lumaScale[9][2];
++	float chromaScale[5][2];
++	float lumaGain;
++	float chromaGain;
++	/* Factors in 1/16 for the thresholds near to grey */
++	float greyScale[2];
++
++	/* Sizes of the kernels, 0 to 4, and for chroma 0 to 3 */
++	float lumaSize[2];
++	float lumaShift[2];
++	float chromaSize;
++	/* The kernels if they are listed: weight of the centre and exponents */
++	float listed;
++	float kernel[12];
++	float kernel2[12];
++
++	/* Similarity with the next smaller stage, 16 to 80, 0 is off */
++	float lumaReference;
++	float chromaReference;
++
++	/* Levels of luma and chroma between which a colour gets grey */
++	float greyLuma[3];
++	float greyChroma[3];
++	float greyFactor[2];
++	float greyLevel[2];
++	float greySlope[2];
++	float greyBlend;
++	/* Whether the filters change for grey, and how */
++	float greyFilter[2];
++	float greyThreshold[3];
++	float greyLumaFactor[2];
++	float greyLumaMode;
++
++	/* Second chroma filter */
++	float second;
++	float secondEdge;
++	float secondReference;
++	float secondMode;
++	float secondShift;
++	float secondThreshold[4];
++	float edge[3];
++	float edge2[3];
++
++	/* Blending with the next smaller stage */
++	float blend[3];
++	float blendLuma[5];
++	float blendDetail;
++	float blendChroma[6];
++
++	/* Filter of the indications for the next larger stage */
++	float indications[2];
++	float indicationsLuma[5];
++	float indicationsChroma[4];
++
++	/* Low pass for chroma */
++	float lowpassThreshold;
++	float lowpass;
++};
++
++template<>
++std::span<const ValueKey> valueKeys<NoiseStage>();
++
++/* The stage with the full size first */
++using NoiseStages = std::array<NoiseStage, 3>;
++
++/*
++ * Fill in the parameters of @stage out of @stages, 0 is the one with the full
++ * size, which is @width x @height.
++ */
++void noiseReduction(const NoiseStage &v, unsigned int stage, unsigned int stages,
++		    unsigned int width, unsigned int height,
++		    struct ipe170_params_noise_reduction *block);
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/ipe_sharpness.cpp b/src/ipa/vfe170/ipe_sharpness.cpp
+new file mode 100644
+index 0000000..d56ac84
+--- /dev/null
++++ b/src/ipa/vfe170/ipe_sharpness.cpp
+@@ -0,0 +1,227 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Sharpening of the Qualcomm IPE 170
++ */
++
++#include "ipe_sharpness.h"
++
++#include <bit>
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++namespace {
++
++constexpr ValueKey kKeys[] = {
++	IPE_KEY(Sharpness, layers),
++	IPE_KEY(Sharpness, contrast),
++	IPE_KEY(Sharpness, chroma),
++	IPE_KEY(Sharpness, align),
++	IPE_KEY(Sharpness, skin),
++	IPE_KEY(Sharpness, radial),
++	IPE_SWITCH_KEY(Sharpness, highPass, 10),
++	IPE_SWITCH_KEY(Sharpness, lowPass, 10),
++	IPE_SWITCH_KEY(Sharpness, activityFilter, 6),
++	IPE_SWITCH_KEY(Sharpness, coarseHighPass, 6),
++	IPE_SWITCH_KEY(Sharpness, coarseLowPass, 6),
++	IPE_SWITCH_KEY(Sharpness, coarseActivityFilter, 6),
++	IPE_KEY(Sharpness, activity),
++	IPE_KEY(Sharpness, weight),
++	IPE_KEY(Sharpness, threshold),
++	IPE_KEY(Sharpness, gainPositive),
++	IPE_KEY(Sharpness, gainNegative),
++	IPE_KEY(Sharpness, gainWeight),
++	IPE_KEY(Sharpness, clamp),
++	IPE_KEY(Sharpness, clampShift),
++	IPE_KEY(Sharpness, clampScale),
++	IPE_SWITCH_KEY(Sharpness, median, 2),
++	IPE_KEY(Sharpness, medianBlend),
++	IPE_KEY(Sharpness, normalization),
++	IPE_KEY(Sharpness, totalMax),
++	IPE_KEY(Sharpness, totalScale),
++	IPE_KEY(Sharpness, contrastPositive),
++	IPE_KEY(Sharpness, contrastNegative),
++	IPE_KEY(Sharpness, chromaPositive),
++	IPE_KEY(Sharpness, chromaNegative),
++	IPE_KEY(Sharpness, edge),
++	IPE_KEY(Sharpness, radius),
++	IPE_KEY(Sharpness, radialGain),
++	IPE_KEY(Sharpness, radialActivity),
++	IPE_KEY(Sharpness, skinHue),
++	IPE_KEY(Sharpness, skinLuma),
++	IPE_KEY(Sharpness, skinSaturation),
++	IPE_KEY(Sharpness, skinTransition),
++	IPE_KEY(Sharpness, skinGain),
++	IPE_KEY(Sharpness, skinActivity),
++};
++
++constexpr float kQ8 = 256.0f;
++constexpr float kQ5 = 32.0f;
++constexpr float kQ4 = 16.0f;
++
++/*
++ * Fill the table with values between the points, the last ones stay constant.
++ * The result is @offset plus the value times @factor.
++ */
++template<std::size_t N>
++void setTable(const float (&points)[N], int offset, float factor,
++	      __u8 (&table)[IPE170_SHARP_LUT])
++{
++	constexpr std::size_t kStep = IPE170_SHARP_LUT / N;
++	const int sign = factor < 0.0f ? -1 : 1;
++	factor = std::abs(factor);
++
++	for (std::size_t i = 0; i < IPE170_SHARP_LUT; i++) {
++		const std::size_t point = i / kStep;
++		float value = points[point];
++		if (point + 1 < N)
++			value += static_cast<float>(i % kStep) / kStep *
++				 (points[point + 1] - value);
++
++		table[i] = std::clamp<int>(offset + sign * std::lround(value * factor), 0, 255);
++	}
++}
++
++/* The last value has got the most bits, the one in front of it one less */
++template<std::size_t N>
++void setFilter(const float (&values)[N], int bits, __s16 (&filter)[N])
++{
++	for (std::size_t i = 0; i < N; i++) {
++		const int limit = 1 << (bits - 1 + (i + 2 == N) + 2 * (i + 1 == N));
++		filter[i] = std::clamp<int>(values[i], -limit, limit - 1);
++	}
++}
++
++void setRadial(const float (&values)[4], const int (&radius)[4],
++	       struct ipe170_sharp_radial *radial)
++{
++	const auto limited = [](float value) { return std::clamp(value, 0.0f, 7.9960938f); };
++
++	for (unsigned int i = 0; i < IPE170_SHARP_RADII; i++) {
++		const float start = limited(values[i]);
++		const float slope = (limited(values[i + 1]) - start) / (radius[i + 1] - radius[i]);
++
++		/* 11 bit for the slope, the rest is the shift */
++		int exponent;
++		double mantissa = std::frexp(std::abs(slope), &exponent);
++		if (std::ceil(mantissa * 2048.0) > 2047.0) {
++			mantissa = 0.5;
++			exponent++;
++		}
++		const int shift = std::max(2 - exponent, 0);
++		const int value = std::ceil(std::ldexp(mantissa, shift ? 11 : exponent + 9));
++
++		radial->base[i] = std::lround(start * kQ8);
++		radial->slope[i] = slope < 0.0f ? -value : value;
++		radial->shift[i] = shift;
++	}
++}
++
++void setSkin(const Sharpness &v, struct ipe170_sharp_skin *skin)
++{
++	const auto slope = [&](unsigned int i) {
++		const int width = skin->luma_max - skin->luma_min;
++		return width > 0 ? quantize((v.skinSaturation[1][i] - v.skinSaturation[0][i]) /
++					    width * kQ8, 0, 255) : 0;
++	};
++
++	skin->hue_min = std::min(std::abs(std::lround(v.skinHue[0] * kQ8)), 1023L);
++	skin->hue_max = std::min(std::abs(std::lround(v.skinHue[1] * kQ8)), 255L);
++	skin->luma_min = quantize(v.skinLuma[0] * kQ8, 0, 255);
++	skin->luma_max = quantize(v.skinLuma[1] * kQ8, 0, 255);
++	skin->saturation_min = quantize(v.skinSaturation[0][0] * kQ8, 0, 255);
++	skin->saturation_max = quantize(v.skinSaturation[0][1] * kQ8, 0, 255);
++	skin->saturation_min_slope = slope(0);
++	skin->saturation_max_slope = slope(1);
++
++	const float transition = (100.0f - v.skinTransition[1]) /
++				 ((16.0f - v.skinTransition[0]) * 200.0f) * kQ8;
++	skin->boundary = quantize(v.skinTransition[0], 1, 15);
++	skin->transition = quantize(transition, 0, 128);
++	skin->transition_neutral = quantize(v.skinTransition[2] * transition, 0, 128);
++}
++
++} /* namespace */
++
++template<>
++std::span<const ValueKey> valueKeys<Sharpness>()
++{
++	return kKeys;
++}
++
++void sharpening(const Sharpness &v, unsigned int width, unsigned int height,
++		struct ipe170_params_sharpening *block)
++{
++	*block = {};
++
++	for (const auto &[value, flag] : { std::pair{ v.layers[0], IPE170_SHARP_LAYER1 },
++					   std::pair{ v.layers[1], IPE170_SHARP_LAYER2 },
++					   std::pair{ v.contrast, IPE170_SHARP_CONTRAST },
++					   std::pair{ v.chroma, IPE170_SHARP_CHROMA },
++					   std::pair{ v.align, IPE170_SHARP_ALIGN },
++					   std::pair{ v.skin, IPE170_SHARP_SKIN_TONES },
++					   std::pair{ v.radial, IPE170_SHARP_RADIAL } }) {
++		if (value > 0.0f)
++			block->flags |= flag;
++	}
++
++	setFilter(v.highPass, 10, block->high_pass1);
++	setFilter(v.lowPass, 10, block->low_pass1);
++	setFilter(v.activityFilter, 8, block->activity1);
++	setFilter(v.coarseHighPass, 8, block->high_pass2);
++	setFilter(v.coarseLowPass, 8, block->low_pass2);
++	setFilter(v.coarseActivityFilter, 8, block->activity2);
++
++	for (unsigned int i = 0; i < 2; i++) {
++		struct ipe170_sharp_layer &layer = block->layer[i];
++
++		layer.clamp_max = quantize(v.clamp[i][0], -256, 255);
++		layer.clamp_min = quantize(v.clamp[i][1], -256, 255);
++		layer.clamp_shift = quantize(v.clampShift[i] * 64.0f, 0, 255);
++		layer.clamp_scale = quantize(v.clampScale[i], 0, 255);
++		layer.median = v.median[i] >= 1.0f;
++		setTable(v.activity[i], 255, -kQ8, layer.activity);
++		setTable(v.weight[i], 0, kQ8, layer.weight);
++		setTable(v.threshold[i], 0, 1.0f, layer.threshold);
++		setTable(v.gainPositive[i], 0, kQ5, layer.gain_positive);
++		setTable(v.gainNegative[i], 0, kQ5, layer.gain_negative);
++		setTable(v.gainWeight[i], 255, -kQ8, layer.gain_weight);
++		block->median_blend[i] = quantize(v.medianBlend[i] * kQ4, 0, 15);
++	}
++	block->normalization = quantize(v.normalization / 100.0f * kQ4, 0, 16);
++	block->total_max = quantize(v.totalMax, 0, 255);
++	block->total_scale = quantize(v.totalScale * kQ5, 0, 255);
++
++	setTable(v.contrastPositive, 256, -kQ8, block->contrast_positive);
++	setTable(v.contrastNegative, 256, -kQ8, block->contrast_negative);
++	setTable(v.chromaPositive, 256, -kQ8, block->chroma_positive);
++	setTable(v.chromaNegative, 256, -kQ8, block->chroma_negative);
++
++	block->smooth_threshold = quantize(v.edge[0] * 25.0f, 0, 0x1fff);
++	block->smooth_shift = quantize(v.edge[1], 0, 8);
++	block->corner_threshold = quantize(v.edge[2] * 1024.0f, 0, 0xffff);
++	block->smooth_strength = quantize(v.edge[3] * 1024.0f, 0, 0x3ff);
++
++	/* Squared distance of the corner from the centre in 12 bit */
++	const uint32_t corner = (width / 2) * (width / 2) + (height / 2) * (height / 2);
++	int radius[4];
++	block->radius_shift = std::max<int>(std::bit_width(corner) - 12, 0);
++	block->radius_weight = 64;
++	for (unsigned int i = 0; i < 4; i++)
++		radius[i] = static_cast<float>(corner) * v.radius[i] /
++			    static_cast<float>(1 << block->radius_shift);
++	std::copy_n(radius, IPE170_SHARP_RADII, block->radius);
++	setRadial(v.radialGain, radius, &block->radial_gain);
++	setRadial(v.radialActivity, radius, &block->radial_activity);
++
++	setSkin(v, &block->skin);
++	for (unsigned int i = 0; i < IPE170_SHARP_SKIN; i++) {
++		block->skin_gain[i] = std::clamp<int>(256 - std::lround(v.skinGain[i] * kQ8), 0, 255);
++		block->skin_activity[i] = std::clamp<int>(256 - std::lround(v.skinActivity[i] * kQ8), 0, 255);
++	}
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/ipe_sharpness.h b/src/ipa/vfe170/ipe_sharpness.h
+new file mode 100644
+index 0000000..e492cde
+--- /dev/null
++++ b/src/ipa/vfe170/ipe_sharpness.h
+@@ -0,0 +1,84 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Sharpening of the Qualcomm IPE 170
++ */
++
++#pragma once
++
++#include <linux/media/qcom/ipe170-config.h>
++
++#include "ipe_values.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/*
++ * The first index of the pairs is the layer, fine and coarse structures. The
++ * tables have got luma or the activity as input, from 0 to 1.
++ */
++struct Sharpness {
++	/* Switches */
++	float layers[2];
++	float contrast;
++	float chroma;
++	float align;
++	float skin;
++	float radial;
++
++	float highPass[10];
++	float lowPass[10];
++	float activityFilter[6];
++	float coarseHighPass[6];
++	float coarseLowPass[6];
++	float coarseActivityFilter[6];
++
++	float activity[2][64];
++	float weight[2][64];
++	float threshold[2][64];
++	float gainPositive[2][64];
++	float gainNegative[2][64];
++	float gainWeight[2][64];
++	float clamp[2][2];
++	float clampShift[2];
++	float clampScale[2];
++	float median[2];
++	float medianBlend[2];
++	float normalization;
++	float totalMax;
++	float totalScale;
++
++	/* Local contrast and coloured edges */
++	float contrastPositive[32];
++	float contrastNegative[32];
++	float chromaPositive[32];
++	float chromaNegative[32];
++
++	/* Alignment with edges: threshold, shift, limit for corners, strength */
++	float edge[4];
++
++	/* Corrections at shares of the squared distance to the corner */
++	float radius[4];
++	float radialGain[4];
++	float radialActivity[4];
++
++	/* Lowest and highest values, and the saturation at both ends of luma */
++	float skinHue[2];
++	float skinLuma[2];
++	float skinSaturation[2][2];
++	/* Boundary, probability at the boundary, factor towards grey */
++	float skinTransition[3];
++	float skinGain[17];
++	float skinActivity[17];
++};
++
++template<>
++std::span<const ValueKey> valueKeys<Sharpness>();
++
++/* The size of the image that is sharpened */
++void sharpening(const Sharpness &v, unsigned int width, unsigned int height,
++		struct ipe170_params_sharpening *block);
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/ipe_temporal.cpp b/src/ipa/vfe170/ipe_temporal.cpp
+new file mode 100644
+index 0000000..365b574
+--- /dev/null
++++ b/src/ipa/vfe170/ipe_temporal.cpp
+@@ -0,0 +1,344 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Temporal filter of the Qualcomm IPE 170
++ */
++
++#include "ipe_temporal.h"
++
++#include <iterator>
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++namespace {
++
++constexpr ValueKey kKeys[] = {
++	IPE_KEY(TemporalStage, enabled),
++	IPE_KEY(TemporalStage, single),
++	IPE_KEY(TemporalStage, singleWeight),
++	IPE_KEY(TemporalStage, singleThreshold),
++	IPE_KEY(TemporalStage, ghost),
++	IPE_KEY(TemporalStage, smear),
++	IPE_KEY(TemporalStage, decide),
++	IPE_KEY(TemporalStage, noiseBy),
++	IPE_KEY(TemporalStage, blendMode),
++	IPE_KEY(TemporalStage, sameWeights),
++	IPE_KEY(TemporalStage, invert),
++	IPE_KEY(TemporalStage, reflect),
++	IPE_KEY(TemporalStage, indications),
++	IPE_KEY(TemporalStage, indicationsFirst),
++	IPE_SWITCH_KEY(TemporalStage, erode, 1),
++	IPE_SWITCH_KEY(TemporalStage, dilate, 1),
++	IPE_KEY(TemporalStage, confidence),
++	IPE_KEY(TemporalStage, confidenceLoss),
++	IPE_SWITCH_KEY(TemporalStage, compare, 2),
++	IPE_SWITCH_KEY(TemporalStage, smooth, 2),
++	IPE_SWITCH_KEY(TemporalStage, dither, 3),
++	IPE_KEY(TemporalStage, lumaNoise),
++	IPE_KEY(TemporalStage, lumaSlope),
++	IPE_KEY(TemporalStage, lumaLimit),
++	IPE_KEY(TemporalStage, cbNoise),
++	IPE_KEY(TemporalStage, cbSlope),
++	IPE_KEY(TemporalStage, cbLimit),
++	IPE_KEY(TemporalStage, crNoise),
++	IPE_KEY(TemporalStage, crSlope),
++	IPE_KEY(TemporalStage, crLimit),
++	IPE_KEY(TemporalStage, chromaLimit),
++	IPE_KEY(TemporalStage, lumaLowOffset),
++	IPE_KEY(TemporalStage, lumaLowFactor),
++	IPE_KEY(TemporalStage, lumaHighOffset),
++	IPE_KEY(TemporalStage, lumaHighFactor),
++	IPE_KEY(TemporalStage, chromaLowOffset),
++	IPE_KEY(TemporalStage, chromaLowFactor),
++	IPE_KEY(TemporalStage, chromaHighOffset),
++	IPE_KEY(TemporalStage, chromaHighFactor),
++	IPE_SWITCH_KEY(TemporalStage, edge, 1),
++	IPE_KEY(TemporalStage, edgeLowFactor),
++	IPE_KEY(TemporalStage, edgeHighFactor),
++	IPE_KEY(TemporalStage, edgeLowOffset),
++	IPE_KEY(TemporalStage, edgeHighOffset),
++	IPE_KEY(TemporalStage, lumaWeight),
++	IPE_KEY(TemporalStage, chromaWeight),
++	IPE_KEY(TemporalStage, constantWeight),
++	IPE_KEY(TemporalStage, lumaReduced),
++	IPE_KEY(TemporalStage, chromaReduced),
++	IPE_KEY(TemporalStage, startWeight),
++	IPE_KEY(TemporalStage, radial),
++	IPE_KEY(TemporalStage, centre),
++	IPE_KEY(TemporalStage, distance),
++	IPE_KEY(TemporalStage, lumaRadius),
++	IPE_KEY(TemporalStage, chromaRadius),
++	IPE_SWITCH_KEY(TemporalStage, blocks, 1),
++	IPE_SWITCH_KEY(TemporalStage, blockCount, 2),
++	IPE_KEY(TemporalStage, blockThreshold),
++	IPE_KEY(TemporalStage, blockDeadZone),
++};
++
++int rounded(float value)
++{
++	return std::lround(value);
++}
++
++template<std::size_t N, typename T>
++void copyRounded(const float (&from)[N], T *to)
++{
++	for (std::size_t i = 0; i < N; i++)
++		to[i] = rounded(from[i]);
++}
++
++void setNoise(const float (&value)[17], const float (&slope)[8], const float (&limit)[2],
++	      unsigned int plane, struct ipe170_tf_noise *noise)
++{
++	copyRounded(value, noise->value[plane]);
++	copyRounded(slope, noise->slope[plane]);
++	noise->max[plane] = rounded(limit[0]);
++	noise->min[plane] = rounded(limit[1]);
++}
++
++/* All factors are shifted so that the largest one fits */
++void setSimilarity(const float (&lowOffset)[10], const float (&lowFactor)[10],
++		   const float (&highOffset)[10], const float (&highFactor)[10],
++		   struct ipe170_tf_similarity *similarity)
++{
++	static constexpr int kLowBits = 9;
++	static constexpr int kHighBits = 10;
++
++	const int low = rounded(*std::max_element(std::begin(lowFactor), std::end(lowFactor)));
++	const int high = rounded(*std::max_element(std::begin(highFactor), std::end(highFactor)));
++	int shift = 0;
++
++	while (shift < 3 && (low >> shift >= 1 << kLowBits || high >> shift >= 1 << kHighBits))
++		shift++;
++
++	copyRounded(lowOffset, similarity->low_offset);
++	copyRounded(highOffset, similarity->high_offset);
++	similarity->shift = shift;
++	for (unsigned int i = 0; i < 10; i++) {
++		const auto shifted = [&](float factor, int max) {
++			return std::min((rounded(factor) + ((1 << shift) >> 1)) >> shift, max);
++		};
++		similarity->low_scale[i] = shifted(lowFactor[i], 0x3ff);
++		similarity->high_scale[i] = shifted(highFactor[i], 0x7ff);
++	}
++}
++
++void setWeights(const float (&weight)[2][9], const float (&reduced)[3], float constant,
++		struct ipe170_tf_weights *weights)
++{
++	copyRounded(weight[0], weights->similarity);
++	copyRounded(weight[1], weights->similarity2);
++	weights->reduced_min = rounded(reduced[0]);
++	weights->reduced_max = rounded(reduced[1]);
++	weights->reduced_slope = rounded(reduced[2]);
++	weights->constant = rounded(constant);
++}
++
++/* Returns the shift */
++int setRadius(const float (&radius)[16], uint8_t *factors)
++{
++	const int shift = std::any_of(std::begin(radius), std::end(radius),
++				      [](float value) { return rounded(value) > 255; });
++
++	for (unsigned int i = 0; i < 16; i++)
++		factors[i] = std::min((rounded(radius[i]) + shift) >> shift, 255);
++
++	return shift;
++}
++
++/* The distance is 1 in the corners */
++void setRadial(const TemporalStage &v, unsigned int stage, unsigned int width,
++	       unsigned int height, struct ipe170_params_temporal_filter *block)
++{
++	struct ipe170_tf_radial &radial = block->radial;
++	const auto step = [](float distance, unsigned int size) {
++		const uint32_t scaled = rounded(distance) * size;
++		return ((scaled >> 15) + (15 << 16)) / std::max(scaled >> 14, 1U);
++	};
++	const auto start = [](float centre, unsigned int size, int step_) {
++		return -step_ * static_cast<int>(rounded(centre) * size >> 14);
++	};
++
++	for (unsigned int i = 0; i < stage; i++) {
++		width = (width + 7) / 8 * 2;
++		height = (height + 7) / 8 * 2;
++	}
++
++	block->flags |= IPE170_TF_RADIAL;
++	radial.x_step = step(v.distance[0], width);
++	radial.y_step = step(v.distance[1], height);
++	radial.x_start = start(v.centre[0], width, radial.x_step);
++	radial.y_start = start(v.centre[1], height, radial.y_step);
++	radial.luma_shift = setRadius(v.lumaRadius, radial.luma);
++	radial.chroma_shift = setRadius(v.chromaRadius, radial.chroma);
++}
++
++/* Blend the images in front of and behind the noise reduction */
++void setSingle(const TemporalStage &v, struct ipe170_params_temporal_filter *block)
++{
++	/* The noise is a constant */
++	static constexpr int kNoise[] = { 100, 30, 30 };
++	static constexpr int kChromaLimit = 0x1ff;
++
++	block->flags = IPE170_TF_NO_REFERENCE | IPE170_TF_INPUT_REDUCED |
++		       IPE170_TF_GHOST_LUMA | IPE170_TF_GHOST_CHROMA |
++		       IPE170_TF_DECIDE_LUMA | IPE170_TF_DECIDE_CHROMA |
++		       IPE170_TF_NOISE_BY_LUMA;
++	block->luma_compare = 3;
++	block->blocks.threshold = 60;
++
++	/* Not in use */
++	std::fill_n(block->edge.low_scale, 2, 15);
++	std::fill_n(block->edge.high_scale, 2, 28);
++
++	for (unsigned int plane = 0; plane < 3; plane++) {
++		std::fill_n(block->noise.value[plane], IPE170_TF_LEVELS, kNoise[plane]);
++		block->noise.max[plane] = kNoise[plane];
++		block->noise.min[plane] = kNoise[plane];
++		block->noise.chroma[plane] = kChromaLimit;
++	}
++
++	const auto set = [&](unsigned int plane, struct ipe170_tf_similarity *similarity,
++			     struct ipe170_tf_weights *weights) {
++		const int low = std::min(rounded(v.singleThreshold[plane][0]) * 2, 0x3ff);
++		const int high = std::min(rounded(v.singleThreshold[plane][1]) * 2, 0x7ff);
++
++		std::fill_n(similarity->low_scale, IPE170_TF_POINTS, low);
++		std::fill_n(similarity->high_scale, IPE170_TF_POINTS, high);
++		similarity->low_offset[IPE170_TF_POINTS] = 1;
++		similarity->high_offset[IPE170_TF_POINTS] = 4;
++		similarity->high_scale[IPE170_TF_POINTS] = 16;
++		similarity->shift = 3;
++
++		const auto weight = [&](unsigned int set_, unsigned int i) {
++			const int share = 256 - rounded(v.singleWeight[plane][set_]);
++			return std::clamp<int>((i * 32 * share + 128) >> 8, 0, 255);
++		};
++		for (unsigned int i = 0; i < IPE170_TF_POINTS; i++) {
++			weights->similarity[i] = weight(0, i);
++			weights->similarity2[i] = weight(1, i);
++		}
++		weights->constant = 128;
++	};
++	set(0, &block->luma, &block->luma_weights);
++	set(1, &block->chroma, &block->chroma_weights);
++}
++
++void setFlags(const TemporalStage &v, struct ipe170_params_temporal_filter *block)
++{
++	const struct {
++		float value;
++		uint32_t flag;
++	} flags[] = {
++		{ v.ghost[0], IPE170_TF_GHOST_LUMA },
++		{ v.ghost[1], IPE170_TF_GHOST_CHROMA },
++		{ v.smear, IPE170_TF_SMEAR },
++		{ v.decide[0], IPE170_TF_DECIDE_LUMA },
++		{ v.decide[1], IPE170_TF_DECIDE_CHROMA },
++		{ v.noiseBy[0], IPE170_TF_NOISE_BY_LUMA },
++		{ v.noiseBy[1], IPE170_TF_NOISE_BY_CHROMA },
++		{ rounded(v.reflect[0]) ? v.reflect[1] : 0, IPE170_TF_REFLECT },
++		{ v.compare[1], IPE170_TF_COMPARE_CHROMA },
++		{ v.smooth[0], IPE170_TF_RANK },
++		{ v.smooth[1], IPE170_TF_LOWPASS },
++		{ v.edge, IPE170_TF_EDGE },
++		{ v.invert, IPE170_TF_INVERT },
++		{ v.dither[0], IPE170_TF_DITHER_LUMA },
++		{ v.dither[1], IPE170_TF_DITHER_CB },
++		{ v.dither[2], IPE170_TF_DITHER_CR },
++		{ v.indications, IPE170_TF_INDICATIONS },
++		{ v.indicationsFirst, IPE170_TF_INDICATIONS_FIRST },
++	};
++
++	for (const auto &[value, flag] : flags) {
++		if (rounded(value))
++			block->flags |= flag;
++	}
++}
++
++uint8_t mask(float size)
++{
++	static constexpr uint8_t kMasks[] = {
++		IPE170_TF_MASK_OFF, IPE170_TF_MASK_SMALL, IPE170_TF_MASK_LARGE,
++	};
++
++	return kMasks[std::clamp(rounded(size), 0, 2)];
++}
++
++bool sameWeights(const struct ipe170_tf_weights &weights)
++{
++	return std::equal(std::begin(weights.similarity), std::end(weights.similarity),
++			  std::begin(weights.similarity2));
++}
++
++} /* namespace */
++
++template<>
++std::span<const ValueKey> valueKeys<TemporalStage>()
++{
++	return kKeys;
++}
++
++void temporalFilter(const TemporalStage &v, unsigned int stage, unsigned int width,
++		    unsigned int height, struct ipe170_params_temporal_filter *block)
++{
++	*block = {};
++	if (!v.enabled) {
++		block->flags = IPE170_TF_COPY;
++		return;
++	}
++
++	std::fill_n(block->radial.luma, IPE170_TF_RADII, 128);
++	std::fill_n(block->radial.chroma, IPE170_TF_RADII, 128);
++
++	if (rounded(v.single)) {
++		setSingle(v, block);
++	} else {
++		setFlags(v, block);
++		block->blend_mode = rounded(v.blendMode);
++		block->luma_compare = rounded(v.compare[0]);
++		block->confidence = rounded(v.confidence);
++		block->confidence_loss = rounded(v.confidenceLoss);
++		block->erode = mask(v.erode);
++		block->dilate = mask(v.dilate);
++
++		setNoise(v.lumaNoise, v.lumaSlope, v.lumaLimit, 0, &block->noise);
++		setNoise(v.cbNoise, v.cbSlope, v.cbLimit, 1, &block->noise);
++		setNoise(v.crNoise, v.crSlope, v.crLimit, 2, &block->noise);
++		copyRounded(v.chromaLimit, block->noise.chroma);
++
++		setSimilarity(v.lumaLowOffset, v.lumaLowFactor, v.lumaHighOffset,
++			      v.lumaHighFactor, &block->luma);
++		setSimilarity(v.chromaLowOffset, v.chromaLowFactor, v.chromaHighOffset,
++			      v.chromaHighFactor, &block->chroma);
++		copyRounded(v.edgeLowFactor, block->edge.low_scale);
++		copyRounded(v.edgeHighFactor, block->edge.high_scale);
++		copyRounded(v.edgeLowOffset, block->edge.low_offset);
++		copyRounded(v.edgeHighOffset, block->edge.high_offset);
++
++		setWeights(v.lumaWeight, v.lumaReduced, v.constantWeight[0],
++			   &block->luma_weights);
++		setWeights(v.chromaWeight, v.chromaReduced, v.constantWeight[1],
++			   &block->chroma_weights);
++
++		if (rounded(v.radial))
++			setRadial(v, stage, width, height, block);
++
++		if (stage && rounded(v.blocks)) {
++			block->blocks.num_x = std::clamp(rounded(v.blockCount[0]), 1, 10);
++			block->blocks.num_y = std::clamp(rounded(v.blockCount[1]), 1, 8);
++			block->blocks.dead_zone = rounded(v.blockDeadZone);
++		}
++		block->blocks.threshold = rounded(v.blockThreshold);
++	}
++
++	block->start_weight = std::clamp<int>(v.startWeight, 0, 100);
++	if (rounded(v.sameWeights) || (!(block->flags & IPE170_TF_EDGE) &&
++				       sameWeights(block->luma_weights) &&
++				       sameWeights(block->chroma_weights)))
++		block->flags |= IPE170_TF_SAME_WEIGHTS;
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/ipe_temporal.h b/src/ipa/vfe170/ipe_temporal.h
+new file mode 100644
+index 0000000..6909d4e
+--- /dev/null
++++ b/src/ipa/vfe170/ipe_temporal.h
+@@ -0,0 +1,143 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Temporal filter of the Qualcomm IPE 170
++ */
++
++#pragma once
++
++#include <array>
++#include <linux/media/qcom/ipe170-config.h>
++
++#include "ipe_values.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/*
++ * One stage of the temporal filter. It blends the image in front of the noise
++ * reduction with the result of the frame before, and that with the image behind
++ * the noise reduction. Weights are given in 1/256 and the expected noise in the
++ * units of the image, luma with 12 and chroma with 10 bit.
++ */
++struct TemporalStage {
++	/* If 0 the stage keeps its image only for the next frame */
++	float enabled;
++
++	/*
++	 * Only blend the images in front of and behind the noise reduction, the
++	 * frame before is not used. The share of the latter for both sets of
++	 * weights for luma and chroma, and factors for the noise as the lower and
++	 * the upper threshold for luma and chroma.
++	 */
++	float single;
++	float singleWeight[2][2];
++	float singleThreshold[2][2];
++
++	/* Whether to look for motion in luma and chroma, and for smear */
++	float ghost[2];
++	float smear;
++	/* Whether luma and chroma are compared behind the noise reduction */
++	float decide[2];
++	/* Whether the noise depends on the luma and on the chroma */
++	float noiseBy[2];
++	/* Way to combine the weights */
++	float blendMode;
++	float sameWeights;
++	float invert;
++	/* Whether the image is mirrored at its edges, and which way */
++	float reflect[2];
++
++	/* Use the motion found in the next smaller stage, and first of all */
++	float indications;
++	float indicationsFirst;
++	/* Filters that shrink and that extend the areas without motion */
++	float erode;
++	float dilate;
++	/* Confidence outside of the last frame, and the loss from stage to stage */
++	float confidence;
++	float confidenceLoss;
++
++	/* Pixels of luma and chroma that are compared */
++	float compare[2];
++	/* Rank filter and low pass for the similarity */
++	float smooth[2];
++	/* For luma, Cb and Cr */
++	float dither[3];
++
++	/* Noise at 17 levels of luma, its change by the chroma, and its limits */
++	float lumaNoise[17];
++	float lumaSlope[8];
++	float lumaLimit[2];
++	float cbNoise[17];
++	float cbSlope[8];
++	float cbLimit[2];
++	float crNoise[17];
++	float crSlope[8];
++	float crLimit[2];
++	float chromaLimit[3];
++
++	/*
++	 * Offset and factor of the lower and of the upper threshold for the
++	 * similarity, by the confidence, and outside of the last frame
++	 */
++	float lumaLowOffset[10];
++	float lumaLowFactor[10];
++	float lumaHighOffset[10];
++	float lumaHighFactor[10];
++	float chromaLowOffset[10];
++	float chromaLowFactor[10];
++	float chromaHighOffset[10];
++	float chromaHighFactor[10];
++
++	/* Thresholds for edges, for luma and chroma */
++	float edge;
++	float edgeLowFactor[2];
++	float edgeHighFactor[2];
++	float edgeLowOffset[2];
++	float edgeHighOffset[2];
++
++	/* Weights of the last frame by the similarity, two sets */
++	float lumaWeight[2][9];
++	float chromaWeight[2][9];
++	float constantWeight[2];
++	/* Lowest and highest weight behind the noise reduction, and its slope */
++	float lumaReduced[3];
++	float chromaReduced[3];
++	/* Without a last frame: percentage between the lowest and highest weight */
++	float startWeight;
++
++	/*
++	 * Factors for the noise in 1/128 for luma and chroma by the squared
++	 * distance from the centre, which is given in 1/16384 of the image, and the
++	 * factors for the horizontal and the vertical distance
++	 */
++	float radial;
++	float centre[2];
++	float distance[2];
++	float lumaRadius[16];
++	float chromaRadius[16];
++
++	/* Check of blocks: switch, numbers, threshold and dead zone */
++	float blocks;
++	float blockCount[2];
++	float blockThreshold;
++	float blockDeadZone;
++};
++
++template<>
++std::span<const ValueKey> valueKeys<TemporalStage>();
++
++/* The stage with the full size first */
++using TemporalStages = std::array<TemporalStage, 3>;
++
++/*
++ * Fill in the parameters of @stage, 0 is the one with the full size, which is
++ * @width x @height.
++ */
++void temporalFilter(const TemporalStage &v, unsigned int stage, unsigned int width,
++		    unsigned int height, struct ipe170_params_temporal_filter *block);
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/ipe_tone.cpp b/src/ipa/vfe170/ipe_tone.cpp
+new file mode 100644
+index 0000000..b059b87
+--- /dev/null
++++ b/src/ipa/vfe170/ipe_tone.cpp
+@@ -0,0 +1,212 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Local tone mapping of the Qualcomm IPE 170
++ */
++
++#include "ipe_tone.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++namespace {
++
++constexpr ValueKey kSetupKeys[] = {
++	IPE_KEY(LocalToneSetup, luma),
++	IPE_KEY(LocalToneSetup, smooth),
++	IPE_KEY(LocalToneSetup, smoothMask),
++	IPE_KEY(LocalToneSetup, localContrast),
++	IPE_KEY(LocalToneSetup, contrastThreshold),
++	IPE_KEY(LocalToneSetup, weight),
++	IPE_KEY(LocalToneSetup, average),
++	IPE_KEY(LocalToneSetup, averageScale),
++};
++
++constexpr ValueKey kKeys[] = {
++	IPE_KEY(LocalTone, level),
++	IPE_KEY(LocalTone, contrast),
++	IPE_KEY(LocalTone, contrastFactor),
++	IPE_KEY(LocalTone, contrastScale),
++	IPE_KEY(LocalTone, maxRatio),
++};
++
++constexpr unsigned int kSegments = IPE170_LTM_POINTS - 1;
++constexpr int kMaxLevel = 4095;
++
++using Points = std::array<float, IPE170_LTM_POINTS>;
++
++/* Average each point with its neighbours, from @first on, in place */
++void smooth(Points &points, unsigned int first, unsigned int times)
++{
++	while (times--) {
++		for (unsigned int i = first; i < kSegments; i++)
++			points[i] = (points[i - 1] + points[i] + points[i + 1]) / 3.0f;
++	}
++}
++
++/*
++ * The gain of the dynamic range compression by the averages of the parts of the
++ * image and by the contrast of the pixels to them.
++ */
++struct Compression {
++	Points contrast;
++	Points average;
++};
++
++Compression compress(const ToneCurve::Curve &curve,
++		     std::span<const uint16_t, 64> gamma,
++		     const std::array<uint16_t, IPE170_LTM_POINTS> &inverse)
++{
++	Points gain;
++	Points input;
++	for (unsigned int i = 0; i <= kSegments; i++) {
++		input[i] = i < kSegments ? inverse[i] >> 2 : kMaxLevel;
++		if (i)
++			gain[i] = std::pow(curve.at(input[i] / static_cast<double>(kMaxLevel)),
++					   curve.localShare) * 1024.0;
++	}
++	gain[0] = gain[1];
++
++	const float first = gain[0] / 1024.0f;
++	constexpr float kUnit = 2047.0f / 1024.0f;
++	const float raise = first > kUnit ? std::clamp((first - 1.0f) / kUnit, 1.0f, 3.6f) : 1.0f;
++
++	/* What the gain does to the output of the gamma at equidistant outputs */
++	const auto output = [&](unsigned int i) {
++		return i < kSegments ? gamma[i] * 4.0f : kMaxLevel + 1.0f;
++	};
++	Compression result;
++	Points &contrast = result.contrast;
++	for (unsigned int i = 1; i <= kSegments; i++) {
++		const float x = std::clamp(gain[i] / 1024.0f * input[i] * 64.0f / kMaxLevel, 0.0f, 64.0f);
++		const unsigned int k = x;
++		const float a = k < kSegments ? output(k) : 1023 * 4.0f;
++		const float y = std::clamp(a + (output(k + 1) - a) * (x - k), 0.0f,
++					   static_cast<float>(kMaxLevel));
++		contrast[i] = std::clamp((y / (i * 64.0f) - 1.0f) * 1024.0f / raise, 0.0f,
++					 static_cast<float>(kMaxLevel));
++	}
++	contrast[0] = contrast[1];
++	contrast[kSegments] = contrast[kSegments - 1];
++
++	/* Never rising, and smooth behind the flat part at the start */
++	for (unsigned int i = kSegments; i--;)
++		contrast[i] = std::max(contrast[i], contrast[i + 1]);
++	unsigned int flat = 1;
++	while (flat < 20 && contrast[flat + 1] == contrast[0])
++		flat++;
++	smooth(contrast, flat + 1, 3);
++	for (float &value : contrast)
++		value = std::round(value);
++
++	/* Bright parts are left alone the more the larger the gain is */
++	const unsigned int start = std::min<unsigned int>(64.0f / (first * 3.0f), kSegments);
++	const unsigned int length = kSegments - start;
++	for (unsigned int i = 0; i <= kSegments; i++) {
++		result.average[i] = i * 64 * raise;
++		if (i >= start)
++			result.average[i] *= length ? static_cast<float>(kSegments - i) / length : 0.0f;
++	}
++	smooth(result.average, 1, 4);
++
++	return result;
++}
++
++template<std::size_t N, typename T>
++void copyRounded(const float (&from)[N], float factor, int min, int max, T (&to)[N])
++{
++	for (std::size_t i = 0; i < N; i++)
++		to[i] = quantize(from[i] * factor, min, max);
++}
++
++} /* namespace */
++
++template<>
++std::span<const ValueKey> valueKeys<LocalToneSetup>()
++{
++	return kSetupKeys;
++}
++
++template<>
++std::span<const ValueKey> valueKeys<LocalTone>()
++{
++	return kKeys;
++}
++
++std::array<uint16_t, IPE170_LTM_POINTS> inverseGamma(std::span<const uint16_t, 64> gamma)
++{
++	constexpr unsigned int kSteps = 64;
++	std::array<int, kSegments * kSteps> output;
++	const auto point = [&](unsigned int i) {
++		return i < kSegments ? std::min(gamma[i] * 16, 0x3ffc) : 0x3ffc;
++	};
++
++	/* The curve in between of its points, with one more bit */
++	for (unsigned int i = 0; i < kSegments; i++) {
++		const int rise = point(i + 1) - point(i);
++		for (unsigned int j = 0; j < kSteps; j++)
++			output[i * kSteps + j] = 2 * point(i) +
++						 (((rise * static_cast<int>(j) >> 4) + 1) >> 1);
++	}
++
++	/* The first one of the inputs whose output is the nearest */
++	std::array<uint16_t, IPE170_LTM_POINTS> inverse;
++	for (unsigned int i = 0; i <= kSegments; i++) {
++		const int target = std::min(i << 9, 0x7ff8U);
++		auto it = std::lower_bound(output.begin(), output.end(), target);
++		if (it == output.end())
++			--it;
++		if (it != output.begin() && target - it[-1] <= std::abs(*it - target))
++			it = std::lower_bound(output.begin(), it, it[-1]);
++		inverse[i] = (it - output.begin()) * 4;
++	}
++
++	return inverse;
++}
++
++void localToneMapping(const LocalToneSetup &setup, const LocalTone &v,
++		      std::span<const uint16_t, 64> gamma,
++		      const std::array<uint16_t, IPE170_LTM_POINTS> &inverse,
++		      const std::optional<ToneCurve::Curve> &curve,
++		      struct ipe170_params_local_tone_mapping *block)
++{
++	*block = {};
++
++	for (unsigned int i = 0; i < 4; i++)
++		block->luma[i] = quantize(setup.luma[i] * 64.0f, 0, i < 3 ? 63 : 127);
++	block->mask_enable = setup.smooth > 0.0f;
++	for (int i = 0; i < IPE170_LTM_MASK_COEFFS; i++)
++		block->mask[i] = quantize(setup.smoothMask[i], !i, 6 - i);
++	block->local_contrast = setup.localContrast > 0.0f;
++	block->contrast_threshold = quantize(setup.contrastThreshold, 0, 1023);
++	block->max_ratio = std::clamp<int>(v.maxRatio, 0, 1023);
++
++	for (unsigned int i = 0; i < IPE170_LTM_WEIGHTS; i++)
++		copyRounded(setup.weight[i], 1.0f, 0, 255, block->weight[i]);
++	copyRounded(v.level, 1.0f, 0, kMaxLevel, block->level);
++	copyRounded(v.contrast, v.contrastFactor, -2048, 2047, block->contrast);
++	for (unsigned int i = 0; i < 2; i++)
++		copyRounded(v.contrastScale[i], 1.0f, -2048, 2047, block->contrast_scale[i]);
++	copyRounded(setup.average, 1.0f, 0, kMaxLevel, block->average);
++	copyRounded(setup.averageScale, 1.0f, 0, kMaxLevel, block->average_scale);
++	std::copy(inverse.begin(), inverse.end(), block->inverse_gamma);
++
++	if (!curve)
++		return;
++
++	/* From a gain of 2 on the compression replaces the curves of the tuning */
++	const Compression compression = compress(*curve, gamma, inverse);
++	const float tuned = std::clamp<float>(2.0f - static_cast<float>(curve->gain), 0.0f, 1.0f);
++	const float factor = tuned > 0.0f ? 3.0f : 1.0f;
++	for (unsigned int i = 0; i <= kSegments; i++) {
++		const float average = compression.average[i] * factor;
++		block->contrast[i] = std::min<int>(std::max(block->contrast[i] * tuned,
++							    compression.contrast[i] / factor), 2047);
++		block->average_scale[i] = quantize(average + (block->average_scale[i] - average) * tuned,
++						   0, kMaxLevel);
++	}
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/ipe_tone.h b/src/ipa/vfe170/ipe_tone.h
+new file mode 100644
+index 0000000..2850f52
+--- /dev/null
++++ b/src/ipa/vfe170/ipe_tone.h
+@@ -0,0 +1,67 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Local tone mapping of the Qualcomm IPE 170
++ */
++
++#pragma once
++
++#include <array>
++#include <optional>
++#include <span>
++#include <stdint.h>
++
++#include <linux/media/qcom/ipe170-config.h>
++
++#include "ipe_values.h"
++#include "tone_curve.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/* Values that do not depend on the scene */
++struct LocalToneSetup {
++	/* Weights of red, green, blue and their maximum */
++	float luma[4];
++	float smooth;
++	float smoothMask[IPE170_LTM_MASK_COEFFS];
++	float localContrast;
++	float contrastThreshold;
++	/* Weights of two neighbours by the position, in 1/256 */
++	float weight[IPE170_LTM_WEIGHTS][2];
++	float average[IPE170_LTM_POINTS];
++	float averageScale[IPE170_LTM_POINTS];
++};
++
++struct LocalTone {
++	float level[IPE170_LTM_POINTS];
++	float contrast[IPE170_LTM_POINTS];
++	float contrastFactor;
++	/* For positive and negative differences */
++	float contrastScale[2][IPE170_LTM_SCALE_POINTS];
++	float maxRatio;
++};
++
++template<>
++std::span<const ValueKey> valueKeys<LocalToneSetup>();
++template<>
++std::span<const ValueKey> valueKeys<LocalTone>();
++
++/*
++ * @gamma: tone curve of the VFE at 64 equidistant inputs
++ */
++std::array<uint16_t, IPE170_LTM_POINTS> inverseGamma(std::span<const uint16_t, 64> gamma);
++
++/*
++ * @inverse: result of inverseGamma() for @gamma
++ * @curve: gain of the dynamic range compression, if there is any
++ */
++void localToneMapping(const LocalToneSetup &setup, const LocalTone &v,
++		      std::span<const uint16_t, 64> gamma,
++		      const std::array<uint16_t, IPE170_LTM_POINTS> &inverse,
++		      const std::optional<ToneCurve::Curve> &curve,
++		      struct ipe170_params_local_tone_mapping *block);
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/ipe_values.cpp b/src/ipa/vfe170/ipe_values.cpp
+new file mode 100644
+index 0000000..2202ebf
+--- /dev/null
++++ b/src/ipa/vfe170/ipe_values.cpp
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Rounding and tables for the parameters of the Qualcomm IPE 170
++ */
++
++#include "ipe_values.h"
++
++#include <libcamera/base/log.h>
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(Ipe170Values)
++
++namespace ipa::vfe170 {
++
++bool parseValues(const ValueNode &node, std::span<const ValueKey> keys,
++		 std::span<float> values, bool partial)
++{
++	for (const ValueKey &key : keys) {
++		if (partial && !node.contains(key.name))
++			continue;
++
++		const ValueNode &entry = node[key.name];
++		const auto out = values.subspan(key.offset, key.count);
++
++		if (key.count == 1 && entry.isValue()) {
++			const auto value = entry.get<double>();
++			if (value && std::isfinite(*value)) {
++				out[0] = *value;
++				continue;
++			}
++		} else if (const auto list = parseNumbers(entry, key.count)) {
++			std::copy(list->begin(), list->end(), out.begin());
++			continue;
++		}
++
++		LOG(Ipe170Values, Error)
++			<< "Expected " << key.count << " numbers for " << key.name;
++		return false;
++	}
++
++	return true;
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/ipe_values.h b/src/ipa/vfe170/ipe_values.h
+new file mode 100644
+index 0000000..583c88f
+--- /dev/null
++++ b/src/ipa/vfe170/ipe_values.h
+@@ -0,0 +1,136 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Rounding and tables for the parameters of the Qualcomm IPE 170
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <optional>
++#include <span>
++#include <stdint.h>
++
++#include "libcamera/internal/value_node.h"
++
++#include "use_table.h"
++
++namespace libcamera {
++
++namespace ipa::vfe170 {
++
++/* Rounded to the nearest integer and limited */
++inline int quantize(float value, int min, int max)
++{
++	return std::clamp<int>(std::lround(value), min, max);
++}
++
++/*
++ * The parameters of a block are structures with nothing but floats, so that they
++ * can be mixed as a whole. A member is read from the list of numbers @name, or
++ * from a single number if there is only one. The first @switches of the numbers
++ * are not mixed.
++ */
++struct ValueKey {
++	const char *name;
++	std::size_t offset;
++	std::size_t count;
++	std::size_t switches;
++};
++
++#define IPE_SWITCH_KEY(type, member, switches)					\
++	{ #member, offsetof(type, member) / sizeof(float),			\
++	  sizeof(type::member) / sizeof(float), switches }
++#define IPE_KEY(type, member) IPE_SWITCH_KEY(type, member, 0)
++
++/* Specialized for each structure */
++template<typename T>
++std::span<const ValueKey> valueKeys();
++
++/* Values that are missing are left as they are if @partial, and an error otherwise */
++bool parseValues(const ValueNode &node, std::span<const ValueKey> keys,
++		 std::span<float> values, bool partial);
++
++template<typename T>
++std::span<float> asFloats(T &values)
++{
++	return { reinterpret_cast<float *>(&values), sizeof(T) / sizeof(float) };
++}
++
++template<typename T>
++std::span<const float> asFloats(const T &values)
++{
++	return { reinterpret_cast<const float *>(&values), sizeof(T) / sizeof(float) };
++}
++
++/* With @base only what differs from it is listed */
++template<typename T>
++std::optional<T> parseValues(const ValueNode &node, const T *base = nullptr)
++{
++	T values = base ? *base : T{};
++	if (!parseValues(node, valueKeys<T>(), asFloats(values), base))
++		return std::nullopt;
++
++	return values;
++}
++
++/* A region lists only what differs from the one before in the file */
++template<typename T>
++bool parseTable(const ValueNode &node, UseTable<T> *table, const char *key = "index")
++{
++	std::optional<T> last;
++	return table->parse(node, [&](const ValueNode &region) {
++		return last = parseValues<T>(region, last ? &*last : nullptr);
++	}, key);
++}
++
++/*
++ * Sum of values with weights. In double precision, so that equal values stay what
++ * they are.
++ */
++template<typename T>
++class WeightedSum
++{
++public:
++	/* Only one of the values has got the @switches */
++	void add(const T &values, double weight, bool switches)
++	{
++		const auto in = asFloats(values);
++
++		for (const ValueKey &key : valueKeys<T>()) {
++			for (std::size_t i = key.offset; i < key.offset + key.count; i++) {
++				if (i >= key.offset + key.switches)
++					sum_[i] += weight * in[i];
++				else if (switches)
++					sum_[i] = in[i];
++			}
++		}
++	}
++
++	T value() const
++	{
++		T values;
++		std::copy(sum_.begin(), sum_.end(), asFloats(values).begin());
++		return values;
++	}
++
++private:
++	std::array<double, sizeof(T) / sizeof(float)> sum_{};
++};
++
++/* With the switches from the lower ranges */
++template<typename T>
++T valuesAt(const UseTable<T> &table, const Scene &scene)
++{
++	WeightedSum<T> sum;
++	table.visit(scene, [&](const T &values, const auto &share) {
++		sum.add(values, share.weight, share.lower);
++	});
++
++	return sum.value();
++}
++
++} /* namespace ipa::vfe170 */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/vfe170/meson.build b/src/ipa/vfe170/meson.build
+index e7776d4..b03e45d 100644
+--- a/src/ipa/vfe170/meson.build
++++ b/src/ipa/vfe170/meson.build
+@@ -11,6 +11,12 @@ vfe170_ipa_sources = files([
+     'flash_model.cpp',
+     'focus_model.cpp',
+     'focus_regulator.cpp',
++    'ipe_colour.cpp',
++    'ipe_noise.cpp',
++    'ipe_sharpness.cpp',
++    'ipe_temporal.cpp',
++    'ipe_tone.cpp',
++    'ipe_values.cpp',
+     'light_filter.cpp',
+     'locus_awb.cpp',
+     'phase_data.cpp',
+diff --git a/src/ipa/vfe170/params.h b/src/ipa/vfe170/params.h
+index ac8ea81..cd7071f 100644
+--- a/src/ipa/vfe170/params.h
++++ b/src/ipa/vfe170/params.h
+@@ -1,6 +1,6 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+ /*
+- * Qualcomm VFE 170 ISP parameters and statistics
++ * Parameters and statistics of the Qualcomm VFE 170 and IPE 170
+  */
+ 
+ #pragma once
+@@ -9,6 +9,7 @@
+ #include <stdint.h>
+ #include <string.h>
+ 
++#include <linux/media/qcom/ipe170-config.h>
+ #include <linux/media/qcom/vfe170-config.h>
+ 
+ #include <libipa/v4l2_params.h>
+@@ -36,6 +37,24 @@ enum class ParamsBlock : uint16_t {
+ 	FocusStats,
+ };
+ 
++/* Of the IPE, which processes the images behind the VFE */
++enum class IpeBlock : uint16_t {
++	NoiseReduction,
++	NoiseReductionDs4,
++	NoiseReductionDs16,
++	ChromaticAberration,
++	YuvToRgb,
++	LocalToneMapping,
++	ColorCorrection,
++	Gamma,
++	ColorTable,
++	RgbToYuv,
++	Sharpening,
++	TemporalFilter,
++	TemporalFilterDs4,
++	TemporalFilterDs16,
++};
++
+ enum class StatsBlock : uint16_t {
+ 	Awb,
+ 	Ae,
+@@ -49,6 +68,10 @@ template<ParamsBlock B>
+ struct params_block_type {
+ };
+ 
++template<IpeBlock B>
++struct ipe_block_type {
++};
++
+ template<StatsBlock B>
+ struct stats_block_type {
+ };
+@@ -81,6 +104,35 @@ VFE170_DEFINE_BLOCK_TYPE(stats, StatsBlock, Ae, grid, VFE170_STATS_AE);
+ VFE170_DEFINE_BLOCK_TYPE(stats, StatsBlock, Hist, hist, VFE170_STATS_HIST);
+ VFE170_DEFINE_BLOCK_TYPE(stats, StatsBlock, Focus, focus, VFE170_STATS_FOCUS);
+ 
++#define IPE170_DEFINE_BLOCK_TYPE(id, cfgType, blkType)			\
++template<>								\
++struct ipe_block_type<IpeBlock::id> {					\
++	using type = struct ipe170_params_##cfgType;			\
++	static constexpr ipe170_params_block_type blockType = blkType;	\
++}
++
++IPE170_DEFINE_BLOCK_TYPE(NoiseReduction, noise_reduction, IPE170_PARAMS_NOISE_REDUCTION);
++IPE170_DEFINE_BLOCK_TYPE(NoiseReductionDs4, noise_reduction, IPE170_PARAMS_NOISE_REDUCTION_DS4);
++IPE170_DEFINE_BLOCK_TYPE(NoiseReductionDs16, noise_reduction, IPE170_PARAMS_NOISE_REDUCTION_DS16);
++IPE170_DEFINE_BLOCK_TYPE(ChromaticAberration, chromatic_aberration, IPE170_PARAMS_CHROMATIC_ABERRATION);
++IPE170_DEFINE_BLOCK_TYPE(YuvToRgb, yuv_to_rgb, IPE170_PARAMS_YUV_TO_RGB);
++IPE170_DEFINE_BLOCK_TYPE(LocalToneMapping, local_tone_mapping, IPE170_PARAMS_LOCAL_TONE_MAPPING);
++IPE170_DEFINE_BLOCK_TYPE(ColorCorrection, color_correction, IPE170_PARAMS_COLOR_CORRECTION);
++IPE170_DEFINE_BLOCK_TYPE(Gamma, gamma, IPE170_PARAMS_GAMMA);
++IPE170_DEFINE_BLOCK_TYPE(ColorTable, color_table, IPE170_PARAMS_COLOR_TABLE);
++IPE170_DEFINE_BLOCK_TYPE(RgbToYuv, rgb_to_yuv, IPE170_PARAMS_RGB_TO_YUV);
++IPE170_DEFINE_BLOCK_TYPE(Sharpening, sharpening, IPE170_PARAMS_SHARPENING);
++IPE170_DEFINE_BLOCK_TYPE(TemporalFilter, temporal_filter, IPE170_PARAMS_TEMPORAL_FILTER);
++IPE170_DEFINE_BLOCK_TYPE(TemporalFilterDs4, temporal_filter, IPE170_PARAMS_TEMPORAL_FILTER_DS4);
++IPE170_DEFINE_BLOCK_TYPE(TemporalFilterDs16, temporal_filter, IPE170_PARAMS_TEMPORAL_FILTER_DS16);
++
++struct ipe_traits {
++	using id_type = IpeBlock;
++
++	template<id_type Id>
++	using id_to_details = ipe_block_type<Id>;
++};
++
+ struct params_traits {
+ 	using id_type = ParamsBlock;
+ 
+@@ -100,6 +152,9 @@ struct stats_traits {
+ template<ParamsBlock Id>
+ using ParamsBlockType = typename details::params_block_type<Id>::type;
+ 
++template<IpeBlock Id>
++using IpeBlockType = typename details::ipe_block_type<Id>::type;
++
+ class Vfe170Params : public V4L2Params<details::params_traits>
+ {
+ public:
+@@ -119,6 +174,21 @@ private:
+ 	bool all_;
+ };
+ 
++/* As for the VFE */
++class Ipe170Params : public V4L2Params<details::ipe_traits>
++{
++public:
++	Ipe170Params(std::span<uint8_t> data, bool all)
++		: V4L2Params(data, V4L2_ISP_PARAMS_VERSION_V1), all_(all)
++	{
++	}
++
++	bool all() const { return all_; }
++
++private:
++	bool all_;
++};
++
+ class Vfe170Stats : public V4L2Stats<details::stats_traits>
+ {
+ public:
+@@ -151,14 +221,14 @@ struct ExposureSamples {
+ };
+ 
+ /* Adds a block to the parameters when it differs from the last one sent */
+-template<ParamsBlock Id>
+-class BlockSender
++template<typename Params, auto Id, typename T>
++class ParamsSender
+ {
+ public:
+-	using Type = ParamsBlockType<Id>;
++	using Type = T;
+ 
+ 	/* The header of @value is not used, @flags are those of the driver */
+-	void send(Vfe170Params *params, const Type &value, uint16_t flags = 0)
++	void send(Params *params, const Type &value, uint16_t flags = 0)
+ 	{
+ 		if (!params->all() && last_ && flags == flags_ &&
+ 		    !memcmp(payload(*last_), payload(value), kSize))
+@@ -167,20 +237,20 @@ public:
+ 		last_ = value;
+ 		flags_ = flags;
+ 		disabled_ = false;
+-		auto block = params->block<Id>();
++		auto block = params->template block<Id>();
+ 		block->header.flags |= flags;
+ 		memcpy(reinterpret_cast<uint8_t *>(&*block) + kHeader, payload(value), kSize);
+ 	}
+ 
+ 	/* Back to the state at the start of the stream */
+-	void disable(Vfe170Params *params)
++	void disable(Params *params)
+ 	{
+ 		if (!params->all() && disabled_)
+ 			return;
+ 
+ 		last_.reset();
+ 		disabled_ = true;
+-		params->block<Id>().setEnabled(false);
++		params->template block<Id>().setEnabled(false);
+ 	}
+ 
+ private:
+@@ -197,6 +267,12 @@ private:
+ 	bool disabled_ = true;
+ };
+ 
++template<ParamsBlock Id>
++using BlockSender = ParamsSender<Vfe170Params, Id, ParamsBlockType<Id>>;
++
++template<IpeBlock Id>
++using IpeSender = ParamsSender<Ipe170Params, Id, IpeBlockType<Id>>;
++
+ } /* namespace ipa::vfe170 */
+ 
+ } /* namespace libcamera */
+diff --git a/src/ipa/vfe170/range_table.h b/src/ipa/vfe170/range_table.h
+index 0749f1c..8f23c64 100644
+--- a/src/ipa/vfe170/range_table.h
++++ b/src/ipa/vfe170/range_table.h
+@@ -168,7 +168,8 @@ bool parse(const ValueNode &node, const char *key, RangeTable<ValueTable<N>> *ta
+  * everything. @value turns a dictionary into the value, std::nullopt on error.
+  */
+ template<typename T, typename Func>
+-bool parseRegions(const ValueNode &node, RangeTable<RangeTable<T>> *table, Func value)
++bool parseRegions(const ValueNode &node, RangeTable<RangeTable<T>> *table, Func value,
++		  const char *key = "index")
+ {
+ 	static constexpr std::array<double, 2> kAll{ 0.0, 1e9 };
+ 
+@@ -176,7 +177,7 @@ bool parseRegions(const ValueNode &node, RangeTable<RangeTable<T>> *table, Func
+ 		return false;
+ 
+ 	for (const ValueNode &region : node.asList()) {
+-		const auto index = region.contains("index") ? parseRange(region["index"]) : kAll;
++		const auto index = region.contains(key) ? parseRange(region[key]) : kAll;
+ 		const auto ct = region.contains("ct") ? parseRange(region["ct"]) : kAll;
+ 		std::optional<T> v = value(region);
+ 		if (!index || !ct || !v)
+diff --git a/src/ipa/vfe170/tone_curve.cpp b/src/ipa/vfe170/tone_curve.cpp
+index a4712cb..6e42ecf 100644
+--- a/src/ipa/vfe170/tone_curve.cpp
++++ b/src/ipa/vfe170/tone_curve.cpp
+@@ -58,19 +58,29 @@ float toGain(int steps)
+  * curve raises it by the compression up to a knee and falls smoothly to a gain
+  * of 1 at the highest luminance. The parameters are:
+  *
+- * - knees: rows of [from, to, output, raise] by the exposure index, the output at
+- *   the knee from 0 to 1 and what is added to the further gain for the dark
+- *   pixels, which raises them without any compression as well
++ * - regions: list of the values by the exposure index, see UseTable. "knee" is the
++ *   output at the knee from 0 to 1 and "raise" is added to the further gain for
++ *   the dark pixels, which raises them without any compression as well. "localShare"
++ *   applies instead of share while there is a local tone mapping.
+  * - share: part of the gain on a logarithmic scale for this curve, 0 to 1. The
+- *   rest is left to a local tone mapping behind the ISP, which nothing here
+- *   does, so that anything but 1 makes the image darker.
++ *   rest is left to the local tone mapping behind the ISP. Without this anything
++ *   but 1 makes the image darker.
+  */
+ int ToneCurve::init(const ValueNode &tuningData)
+ {
+-	if (!tuningData.contains("knees"))
++	if (!tuningData.contains("regions"))
+ 		return 0;
+ 
+-	if (!parse(tuningData["knees"], &knees_)) {
++	const auto parse = [](const ValueNode &region) -> std::optional<Knee> {
++		const auto knee = region["knee"].get<double>();
++		const double raise = region["raise"].get<double>(0.0);
++		const double localShare = region["localShare"].get<double>(1.0);
++		if (!knee || *knee <= 0.0 || *knee >= 1.0 || !std::isfinite(raise) ||
++		    localShare < 0.0 || localShare > 1.0)
++			return std::nullopt;
++		return Knee{ *knee, raise, localShare };
++	};
++	if (!regions_.parse(tuningData, parse)) {
+ 		LOG(Vfe170ToneCurve, Error) << "Invalid knees";
+ 		return -EINVAL;
+ 	}
+@@ -84,20 +94,27 @@ int ToneCurve::init(const ValueNode &tuningData)
+ 	return 0;
+ }
+ 
+-ToneCurve::Block ToneCurve::block(double sceneIndex, double compression, double darkGain) const
++ToneCurve::Curve ToneCurve::curve(const Scene &scene, double darkGain, bool local) const
+ {
+-	const auto [output, raise] = interpolate(knees_, sceneIndex);
+-
+-	const float raised = toGain(steps(compression));
++	double output = 0.0;
++	double raise = 0.0;
++	double localShare = 0.0;
++	regions_.forEach(scene, [&](const Knee &value, double weight) {
++		output += weight * value.output;
++		raise += weight * value.raise;
++		localShare += weight * value.localShare;
++	});
++
++	const float raised = toGain(steps(scene.compression));
+ 	float dark = std::clamp(darkGain + raise, 1.0, static_cast<double>(kMaxDarkGain));
+ 	const float gain = raised * dark;
+ 
+-	double share = share_;
++	double share = local ? localShare : share_;
+ 	const int total = steps(gain);
+ 	if (total) {
+-		const double local = std::log(kMaxLocalGain) /
++		const double max = std::log(kMaxLocalGain) /
+ 				     std::log(static_cast<double>(toGain(total)));
+-		share = std::max(share, 1 - local);
++		share = std::max(share, 1 - max);
+ 	}
+ 
+ 	/* The straight part up to the first knee, then a cubic one from the second */
+@@ -123,13 +140,27 @@ ToneCurve::Block ToneCurve::block(double sceneIndex, double compression, double
+ 	const double b = (3 * s3 - 2 * start - end) / h3;
+ 	const double c = (start - 2 * s3 + end) / (h3 * h3);
+ 
++	return { x1, gain, x2, { knee, start, b, c }, share, 1 - share };
++}
++
++/* The gain at the input @x above 0, both the input and the output go up to 1 */
++double ToneCurve::Curve::at(double x) const
++{
++	const double q = x - origin;
++	const double y = x <= start ? x * gain
++				    : coefficients[0] +
++					      q * (coefficients[1] +
++						   q * (coefficients[2] + q * coefficients[3]));
++
++	return std::clamp<double>(std::clamp(y, 0.0, 1.0) / x, 0.0, gain);
++}
++
++ToneCurve::Block ToneCurve::block(const Curve &curve)
++{
+ 	std::array<double, kInputs.size()> values;
+ 	for (unsigned int i = 1; i < kInputs.size(); i++) {
+ 		const double x = static_cast<double>(kInputs[i]) / kInputs.back();
+-		const double q = x - x2;
+-		const double y = x <= x1 ? x * gain : knee + q * (start + q * (b + q * c));
+-		const double value = std::clamp<double>(std::clamp(y, 0.0, 1.0) / x, 0.0, gain);
+-		values[i] = std::pow(value, share) * 4096;
++		values[i] = std::pow(curve.at(x), curve.share) * 4096;
+ 	}
+ 	values[0] = values[1];
+ 
+diff --git a/src/ipa/vfe170/tone_curve.h b/src/ipa/vfe170/tone_curve.h
+index 0fa9773..4e3e3d0 100644
+--- a/src/ipa/vfe170/tone_curve.h
++++ b/src/ipa/vfe170/tone_curve.h
+@@ -11,7 +11,7 @@
+ 
+ #include "libcamera/internal/value_node.h"
+ 
+-#include "range_table.h"
++#include "use_table.h"
+ 
+ namespace libcamera {
+ 
+@@ -23,13 +23,37 @@ public:
+ 	using Block = struct vfe170_params_tone_mapping;
+ 
+ 	int init(const ValueNode &tuningData);
+-	bool empty() const { return knees_.empty(); }
+-
+-	Block block(double sceneIndex, double compression, double darkGain) const;
++	bool empty() const { return regions_.empty(); }
++
++	/* The gain for a scene */
++	struct Curve {
++		/* Input and output up to @start are linear */
++		double start;
++		double gain;
++		/* Cubic polynomial from this input on */
++		double origin;
++		std::array<double, 4> coefficients;
++		/* Parts of the gain on a logarithmic scale, for this curve and the local one */
++		double share;
++		double localShare;
++
++		double at(double x) const;
++	};
++
++	/* @local: a local tone mapping does its part of the gain */
++	Curve curve(const Scene &scene, double darkGain, bool local = false) const;
++	static Block block(const Curve &curve);
+ 
+ private:
+-	/* Output at the knee, what is added to the gain for the dark pixels */
+-	ValueTable<2> knees_;
++	struct Knee {
++		double output;
++		/* What is added to the gain for the dark pixels */
++		double raise;
++		/* Part of the gain with a local tone mapping */
++		double localShare;
++	};
++
++	UseTable<Knee> regions_;
+ 	double share_ = 1.0;
+ };
+ 
+diff --git a/src/ipa/vfe170/use_table.h b/src/ipa/vfe170/use_table.h
+index 7cf198f..b6f4913 100644
+--- a/src/ipa/vfe170/use_table.h
++++ b/src/ipa/vfe170/use_table.h
+@@ -5,8 +5,13 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <map>
+ #include <string>
++#include <utility>
++#include <vector>
++
++#include <libcamera/geometry.h>
+ 
+ #include <libcamera/ipa/vfe170_ipa_interface.h>
+ 
+@@ -19,6 +24,10 @@ namespace ipa::vfe170 {
+ /* What selects the values */
+ struct Scene {
+ 	StreamUse use;
++	/* Of the image the sensor sends */
++	Size size;
++	/* The IPE makes the image smaller by this */
++	double scale;
+ 	/* Gain of the dynamic range compression */
+ 	double compression;
+ 	/* Exposure index, larger is darker */
+@@ -32,88 +41,173 @@ struct Scene {
+  * "regions" lists the values by the exposure index and the colour temperature,
+  * "uses" other ones for "preview", "still" and "video". Instead of a list of
+  * regions there may be a list of dictionaries with a range of the gain of the
+- * dynamic range compression ("compression") and the "regions" for it. "flash" is
+- * such a list for images with the light of the flash.
++ * dynamic range compression ("compression") and the "regions" for it, or with a
++ * range of the factor by which the IPE makes the image smaller ("scale") and the
++ * "regions" for it, which may be such lists again. "sizes" lists dictionaries of
++ * the same kind with the "size" of the image of the sensor they apply to. An empty
++ * list switches the block off where it applies. "flash" is a list as "regions" for
++ * images with the light of the flash, whatever their use.
++ *
++ * Tables that depend on something else than the exposure index give the name for
++ * it to parse() and the value as the index of the scene.
+  */
+ template<typename T>
+ class UseTable
+ {
+ public:
+ 	using Regions = RangeTable<RangeTable<T>>;
+-	using Table = RangeTable<Regions>;
++	using Table = RangeTable<RangeTable<Regions>>;
+ 
+ 	template<typename Func>
+-	bool parse(const ValueNode &node, Func value)
++	bool parse(const ValueNode &node, Func value, const char *key = "index")
+ 	{
+-		static const std::map<std::string, StreamUse> names = {
+-			{ "preview", StreamUse::StreamUsePreview },
+-			{ "still", StreamUse::StreamUseStill },
+-			{ "video", StreamUse::StreamUseVideo },
+-		};
+-
+-		if (!parseTable(node["regions"], &default_, value))
++		if (!parseSet(node, &default_, value, key))
+ 			return false;
+ 
+-		for (const auto &[name, regions] : node["uses"].asDict()) {
+-			const auto it = names.find(std::string(name));
+-			if (it == names.end() ||
+-			    !parseTable(regions, &uses_[it->second], value))
++		for (const ValueNode &entry : node["sizes"].asList()) {
++			const auto size = parseNumbers(entry["size"], 2);
++			Set set;
++			if (!size || !parseSet(entry, &set, value, key))
+ 				return false;
++			sizes_.emplace_back(Size((*size)[0], (*size)[1]), std::move(set));
+ 		}
+ 
+-		return !node.contains("flash") || parseTable(node["flash"], &flash_, value);
++		return true;
+ 	}
+ 
+-	bool empty() const { return default_.empty(); }
++	bool empty() const { return default_.empty() && sizes_.empty(); }
++
++	/* Whether there are values for a scene */
++	bool applies(const Scene &scene) const { return !find(scene).empty(); }
++
++	/*
++	 * What a value counts. Switches cannot be mixed, they come from the nearest
++	 * value or from the one of the lower ranges.
++	 */
++	struct Share {
++		double weight;
++		bool nearest;
++		bool lower;
++	};
++
++	/* Call @func(value, share) for the values that apply */
++	template<typename Func>
++	void visit(const Scene &scene, Func func) const
++	{
++		const Table &table = find(scene);
++
++		if (!table.empty())
++			visitRows(table, Share{ 1.0, true, true }, func, scene.scale, scene.compression,
++				  scene.index, scene.kelvin);
++	}
+ 
+ 	/* Call @func(value, weight) for the values that apply */
+ 	template<typename Func>
+ 	void forEach(const Scene &scene, Func func) const
+ 	{
+-		const auto it = uses_.find(scene.use);
+-		const Table &table = scene.flash && !flash_.empty() ? flash_
+-				     : it == uses_.end()	    ? default_
+-								    : it->second;
+-		const auto mix = table.at(scene.compression);
+-
+-		for (const auto &[row, w] : { std::pair{ mix.a, 1.0 - mix.share },
+-					      std::pair{ mix.b, mix.share } }) {
+-			const double weight = w;
+-			if (weight > 0.0)
+-				forEachRegion(row->value, scene.index, scene.kelvin,
+-					      [&](const T &value, double share) {
+-						      func(value, weight * share);
+-					      });
+-		}
++		visit(scene, [&](const T &value, const Share &share) { func(value, share.weight); });
+ 	}
+ 
+ private:
++	struct Set {
++		Table table;
++		std::map<StreamUse, Table> uses;
++		Table flash;
++
++		bool empty() const { return table.empty() && uses.empty() && flash.empty(); }
++	};
++
++	const Table &find(const Scene &scene) const
++	{
++		const auto entry = std::find_if(sizes_.begin(), sizes_.end(),
++						[&](const auto &e) { return e.first == scene.size; });
++		const Set &set = entry == sizes_.end() ? default_ : entry->second;
++		if (scene.flash && !set.flash.empty())
++			return set.flash;
++
++		const auto it = set.uses.find(scene.use);
++
++		return it == set.uses.end() ? set.table : it->second;
++	}
++
++	template<typename Row, typename Func, typename... Rest>
++	static void visitRows(const RangeTable<Row> &table, const Share &outer, Func &func,
++			      double x, Rest... rest)
++	{
++		const auto mix = table.at(x);
++		const auto visitRow = [&](const Row &row, const Share &inner) {
++			const Share share{ outer.weight * inner.weight,
++					   outer.nearest && inner.nearest,
++					   outer.lower && inner.lower };
++			if (share.weight <= 0.0)
++				return;
++			if constexpr (sizeof...(rest))
++				visitRows(row, share, func, rest...);
++			else
++				func(row, share);
++		};
++
++		visitRow(mix.a->value, { 1.0 - mix.share, mix.share < 0.5, true });
++		visitRow(mix.b->value, { mix.share, mix.share >= 0.5, false });
++	}
++
+ 	template<typename Func>
+-	static bool parseTable(const ValueNode &node, Table *table, Func value)
++	static bool parseSet(const ValueNode &node, Set *set, Func value, const char *key)
++	{
++		static const std::map<std::string, StreamUse> names = {
++			{ "preview", StreamUse::StreamUsePreview },
++			{ "still", StreamUse::StreamUseStill },
++			{ "video", StreamUse::StreamUseVideo },
++		};
++		const auto compressions = [&](const ValueNode &n, RangeTable<Regions> *table) {
++			return parseRows(n, "compression", table, [&](const ValueNode &m, Regions *regions) {
++				return parseRegions(m, regions, value, key);
++			});
++		};
++
++		const auto parseTable = [&](const ValueNode &n, Table *table) {
++			return n.isEmpty() || parseRows(n, "scale", table, compressions);
++		};
++
++		if (!node.contains("regions") || !parseTable(node["regions"], &set->table))
++			return false;
++
++		for (const auto &[name, regions] : node["uses"].asDict()) {
++			const auto it = names.find(std::string(name));
++			if (it == names.end() ||
++			    !parseTable(regions, &set->uses[it->second]))
++				return false;
++		}
++
++		return !node.contains("flash") || parseTable(node["flash"], &set->flash);
++	}
++
++	/* A list of dictionaries with a range under @key, or what @parse takes for any value */
++	template<typename Row, typename Func>
++	static bool parseRows(const ValueNode &node, const char *key, RangeTable<Row> *table,
++			      Func parse)
+ 	{
+ 		if (!node.isList() || !node.size())
+ 			return false;
+ 
+-		if (!node[0].contains("compression")) {
+-			Regions regions;
+-			return parseRegions(node, &regions, value) &&
+-			       table->add(0.0, 1e9, std::move(regions));
++		if (!node[0].contains(key)) {
++			Row row;
++			return parse(node, &row) && table->add(0.0, 1e9, std::move(row));
+ 		}
+ 
+-		for (const ValueNode &row : node.asList()) {
+-			const auto range = parseRange(row["compression"]);
+-			Regions regions;
+-			if (!range || !parseRegions(row["regions"], &regions, value) ||
+-			    !table->add((*range)[0], (*range)[1], std::move(regions)))
++		for (const ValueNode &entry : node.asList()) {
++			const auto range = parseRange(entry[key]);
++			Row row;
++			if (!range || !parse(entry["regions"], &row) ||
++			    !table->add((*range)[0], (*range)[1], std::move(row)))
+ 				return false;
+ 		}
+ 
+ 		return true;
+ 	}
+ 
+-	Table default_;
+-	Table flash_;
+-	std::map<StreamUse, Table> uses_;
++	Set default_;
++	std::vector<std::pair<Size, Set>> sizes_;
+ };
+ 
+ } /* namespace ipa::vfe170 */
+diff --git a/src/ipa/vfe170/vfe170.cpp b/src/ipa/vfe170/vfe170.cpp
+index 28dcbc9..78e5a2f 100644
+--- a/src/ipa/vfe170/vfe170.cpp
++++ b/src/ipa/vfe170/vfe170.cpp
+@@ -43,12 +43,15 @@ using namespace std::literals::chrono_literals;
+ 
+ namespace ipa::vfe170 {
+ 
++/* Frames the IPE may be behind the statistics */
++constexpr uint32_t kIpeDelay = 8;
++
+ class IPAVfe170 : public IPAVfe170Interface, public Module
+ {
+ public:
+ 	int init(const IPASettings &settings, const IPACameraSensorInfo &sensorInfo,
+ 		 const ControlInfoMap &sensorControls, const ControlInfoMap &lensControls,
+-		 bool hasFlash, ControlInfoMap *ipaControls) override;
++		 bool hasFlash, ControlInfoMap *ipaControls, bool *ipeTuned) override;
+ 	int configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaControls,
+ 		      bool *rawPhase) override;
+ 	void start(const ControlList &controls, uint32_t paramsBufferId,
+@@ -62,6 +65,8 @@ public:
+ 	void paramsApplied(uint32_t bufferId, uint32_t sequence) override;
+ 	void processStats(uint32_t sequence, uint32_t bufferId, uint32_t phaseBufferId,
+ 			  const ControlList &sensorControls, FlashLight light) override;
++	void computeIpeParams(uint32_t sequence, uint32_t bufferId,
++			      const ControlList &sensorControls) override;
+ 	void flashLimited(double share) override;
+ 
+ protected:
+@@ -76,6 +81,7 @@ private:
+ 	void sendOutputs();
+ 	uint32_t fillParams(uint32_t bufferId);
+ 	SensorState sensorState(const ControlList &controls) const;
++	IPAFrameContext frameContext(uint32_t sequence, const ControlList &sensorControls) const;
+ 
+ 	std::string sensorModel_;
+ 	ControlInfoMap sensorControls_;
+@@ -88,8 +94,9 @@ private:
+ 	/* The parameters of the frames from a sequence number on */
+ 	std::map<uint32_t, IPAFrameContext> applied_;
+ 	uint32_t sequence_ = 0;
+-	/* The ISP starts without any settings */
++	/* The ISP and the IPE start without any settings */
+ 	bool all_ = true;
++	bool ipeAll_ = true;
+ };
+ 
+ std::string IPAVfe170::logPrefix() const
+@@ -191,7 +198,7 @@ ControlInfoMap IPAVfe170::controlInfo() const
+ 
+ int IPAVfe170::init(const IPASettings &settings, const IPACameraSensorInfo &sensorInfo,
+ 		    const ControlInfoMap &sensorControls, const ControlInfoMap &lensControls,
+-		    bool hasFlash, ControlInfoMap *ipaControls)
++		    bool hasFlash, ControlInfoMap *ipaControls, bool *ipeTuned)
+ {
+ 	sensorModel_ = settings.sensorModel;
+ 	context_.camHelper = CameraSensorHelperFactoryBase::create(sensorModel_);
+@@ -219,6 +226,7 @@ int IPAVfe170::init(const IPASettings &settings, const IPACameraSensorInfo &sens
+ 		LOG(IPAVfe170, Warning)
+ 			<< "The algorithms refuse the calibration, tuning file alone";
+ 		context_.ctrlMap.clear();
++		context_.tuned = {};
+ 		data = loadTuning(settings.configurationFile);
+ 		if (!data)
+ 			return -EINVAL;
+@@ -228,6 +236,7 @@ int IPAVfe170::init(const IPASettings &settings, const IPACameraSensorInfo &sens
+ 		return ret;
+ 
+ 	*ipaControls = controlInfo();
++	*ipeTuned = context_.tuned.noiseReduction;
+ 	return 0;
+ }
+ 
+@@ -242,7 +251,18 @@ int IPAVfe170::configure(const IPAConfigInfo &configInfo, ControlInfoMap *ipaCon
+ 	context_.configuration.rawStride = configInfo.rawStride;
+ 	context_.configuration.rawPhase = false;
+ 	context_.outputs = {};
+-	all_ = true;
++
++	/* The scale is the one of the direction that needs less of it */
++	auto &ipe = context_.configuration.ipe;
++	ipe.size = configInfo.ipeInput;
++	ipe.scale = ipe.size.isNull() ? 1.0
++				      : std::min(static_cast<double>(configInfo.ipeCrop.width) /
++							 configInfo.ipeOutput.width,
++						 static_cast<double>(configInfo.ipeCrop.height) /
++							 configInfo.ipeOutput.height);
++	/* The local tone mapping undoes the flat curve, and works on noise reduced images */
++	ipe.colours = !ipe.size.isNull() && context_.tuned.noiseReduction &&
++		      context_.tuned.localToneMapping && context_.tuned.flatGamma;
+ 
+ 	for (const auto &algo : algorithms()) {
+ 		ret = algo->configure(context_, configInfo);
+@@ -315,6 +335,7 @@ void IPAVfe170::start(const ControlList &controls, uint32_t paramsBufferId,
+ 	applied_.clear();
+ 	sequence_ = 0;
+ 	all_ = true;
++	ipeAll_ = true;
+ 
+ 	IPAFrameContext frameContext;
+ 	for (const auto &algo : algorithms())
+@@ -373,6 +394,7 @@ uint32_t IPAVfe170::fillParams(uint32_t bufferId)
+ 	Vfe170Params params(buffers_.at(bufferId).planes()[0], all_);
+ 	IPAFrameContext &frameContext = queued_[bufferId];
+ 	frameContext = {};
++	frameContext.scene = context_.scene();
+ 	all_ = false;
+ 
+ 	for (const auto &algo : algorithms())
+@@ -427,18 +449,28 @@ SensorState IPAVfe170::sensorState(const ControlList &controls) const
+ 	return state;
+ }
+ 
++/* The parameters applied last up to a frame */
++IPAFrameContext IPAVfe170::frameContext(uint32_t sequence, const ControlList &sensorControls) const
++{
++	const auto next = applied_.upper_bound(sequence);
++	IPAFrameContext result = next == applied_.begin() ? IPAFrameContext{}
++							  : std::prev(next)->second;
++	result.sensor = sensorState(sensorControls);
++
++	return result;
++}
++
+ void IPAVfe170::processStats(uint32_t sequence, uint32_t bufferId, uint32_t phaseBufferId,
+ 			     const ControlList &sensorControls, FlashLight light)
+ {
+ 	sequence_ = sequence;
+ 
+-	/* The parameters applied last up to this frame */
+-	const auto next = applied_.upper_bound(sequence);
++	IPAFrameContext frameContext = this->frameContext(sequence, sensorControls);
++
++	/* The IPE may still need the parameters of the frames before */
++	const auto next = applied_.upper_bound(sequence - std::min(sequence, kIpeDelay));
+ 	if (next != applied_.begin())
+ 		applied_.erase(applied_.begin(), std::prev(next));
+-	IPAFrameContext frameContext =
+-		next == applied_.begin() ? IPAFrameContext{} : applied_.begin()->second;
+-	frameContext.sensor = sensorState(sensorControls);
+ 	frameContext.light = light;
+ 
+ 	const auto phase = buffers_.find(phaseBufferId);
+@@ -462,6 +494,20 @@ void IPAVfe170::processStats(uint32_t sequence, uint32_t bufferId, uint32_t phas
+ 	statsProcessed.emit(sequence, bufferId, metadata);
+ }
+ 
++void IPAVfe170::computeIpeParams(uint32_t sequence, uint32_t bufferId,
++				 const ControlList &sensorControls)
++{
++	const IPAFrameContext frameContext = this->frameContext(sequence, sensorControls);
++	Ipe170Params params(buffers_.at(bufferId).planes()[0], ipeAll_);
++	ipeAll_ = false;
++
++	for (const auto &algo : algorithms())
++		static_cast<vfe170::Algorithm *>(algo.get())
++			->prepareIpe(context_, frameContext, &params);
++
++	ipeParamsComputed.emit(bufferId, params.bytesused());
++}
++
+ } /* namespace ipa::vfe170 */
+ 
+ /*
+diff --git a/src/libcamera/pipeline/camss/camss.cpp b/src/libcamera/pipeline/camss/camss.cpp
+index c27ac0c..d14bea6 100644
+--- a/src/libcamera/pipeline/camss/camss.cpp
++++ b/src/libcamera/pipeline/camss/camss.cpp
+@@ -73,11 +73,16 @@ constexpr unsigned int kIspPadStats = 3;
+ constexpr unsigned int kMinBufferCount = 4;
+ constexpr unsigned int kInternalBufferCount = 4;
+ constexpr unsigned int kMaxQueuedRequests = 16;
++/* Images on their way from the ISP to the IPE, which are large */
++constexpr unsigned int kIpeBufferCount = 4;
+ 
+ /* The scaler only makes the image smaller, up to this factor */
+ constexpr unsigned int kMaxDownscale = 8;
+ /* GPUs and displays want this */
+ constexpr unsigned int kStrideAlignment = 64;
++
++/* The ISP rounds up to this itself, the IPE takes any multiple of 64 bytes */
++constexpr unsigned int kIpeStrideAlignment = 128;
+ constexpr Size kMinSize{ 64, 64 };
+ 
+ /* A mode of the sensor below this frame rate is only taken for its size */
+@@ -151,6 +156,10 @@ public:
+ 		std::optional<uint32_t> sequence;
+ 		uint64_t timestamp = 0;
+ 		bool cancelled = false;
++		/* The end of the raw image, to find the processed one of the same frame */
++		std::optional<uint64_t> rawTimestamp;
++		/* The buffer of the processed image is with the driver */
++		bool imageQueued = false;
+ 	};
+ 
+ 	CamssCameraData(PipelineHandler *pipe)
+@@ -173,6 +182,10 @@ public:
+ 	void statsReady(FrameBuffer *buffer);
+ 	void paramsReady(FrameBuffer *buffer);
+ 	void phaseReady(FrameBuffer *buffer);
++	void ispImageReady(FrameBuffer *buffer);
++	void ipeInputReady(FrameBuffer *buffer);
++	void ipeParamsReady(FrameBuffer *buffer);
++	void processFrames();
+ 	void setLensControls(const ControlList &controls);
+ 	void setFlash(ipa::vfe170::FlashAction action, uint32_t milliamps,
+ 		      uint32_t frameMilliamps, uint32_t exposureTime,
+@@ -196,13 +209,20 @@ public:
+ 	const SensorMode *mode_ = nullptr;
+ 	utils::Duration lineDuration_;
+ 	Rectangle scalerCrop_;
++	/* The tuning has got values for the IPE */
++	bool ipeTuned_ = false;
++	/* The IPE makes the processed images out of the ones of the ISP */
++	bool ipeActive_ = false;
+ 
+ 	std::vector<std::unique_ptr<FrameBuffer>> paramsBuffers_;
+ 	std::vector<std::unique_ptr<FrameBuffer>> statsBuffers_;
+ 	std::vector<std::unique_ptr<FrameBuffer>> phaseBuffers_;
++	std::vector<std::unique_ptr<FrameBuffer>> ispImages_;
++	std::vector<std::unique_ptr<FrameBuffer>> ipeParamsBuffers_;
+ 	std::vector<unsigned int> ipaBufferIds_;
+ 	std::map<unsigned int, FrameBuffer *> buffersById_;
+ 	std::queue<FrameBuffer *> freeParams_;
++	std::queue<FrameBuffer *> freeIpeParams_;
+ 	std::deque<Pending> pending_;
+ 	bool running_ = false;
+ 
+@@ -226,6 +246,7 @@ private:
+ 	void setSensorControls(const ControlList &controls);
+ 	void paramsComputed(uint32_t bufferId, uint32_t bytesused);
+ 	void statsProcessed(uint32_t sequence, uint32_t bufferId, const ControlList &metadata);
++	void ipeParamsComputed(uint32_t bufferId, uint32_t bytesused);
+ 
+ 	/* Parameters are being computed or on their way to the ISP */
+ 	bool paramsInFlight_ = false;
+@@ -242,6 +263,15 @@ private:
+ 	/* The phase in use with statistics */
+ 	std::map<uint32_t, FrameBuffer *> phaseInUse_;
+ 	std::deque<Result> results_;
++
++	/* Images of the ISP for requests to come */
++	std::deque<FrameBuffer *> ispImagesReady_;
++	/* The image and the request for the parameters the IPA computes */
++	struct IpeJob {
++		FrameBuffer *image;
++		Request *request;
++	};
++	std::map<uint32_t, IpeJob> ipeJobs_;
+ };
+ 
+ class CamssCameraConfiguration : public CameraConfiguration
+@@ -291,6 +321,10 @@ public:
+ 	std::unique_ptr<V4L2VideoDevice> params_;
+ 	std::unique_ptr<V4L2VideoDevice> stats_;
+ 	std::unique_ptr<V4L2VideoDevice> phase_;
++	/* Without the IPE or its driver these are not set */
++	std::unique_ptr<V4L2VideoDevice> ipeInput_;
++	std::unique_ptr<V4L2VideoDevice> ipeOutput_;
++	std::unique_ptr<V4L2VideoDevice> ipeParams_;
+ 
+ private:
+ 	CamssCameraData *cameraData(Camera *camera)
+@@ -305,11 +339,14 @@ private:
+ 	bool setupPhase(const CamssCameraData::SensorMode &mode);
+ 	bool setupRawPhase(const CamssCameraData::SensorMode &mode, unsigned int stride);
+ 	unsigned int rawStride(const CamssCameraData::SensorMode &mode);
+-	int setCaptureFormat(V4L2VideoDevice *video, const PixelFormat &pixelFormat,
+-			     const Size &size, unsigned int stride);
++	int setVideoFormat(V4L2VideoDevice *video, const V4L2PixelFormat &fourcc,
++			   const Size &size, unsigned int stride);
++	int setScaling(const CamssCameraData::Scaling &scaling);
++	bool setupIpe(const Size &input, const StreamConfiguration &output);
+ 	int createCamera(MediaEntity *sensor);
+ 	int allocateBuffers(CamssCameraData &data);
+ 	void freeBuffers(CamssCameraData &data);
++	void releaseImages(CamssCameraData &data);
+ 
+ 	void frameStarted(uint32_t sequence);
+ 	void imageReady(FrameBuffer *buffer);
+@@ -317,8 +354,18 @@ private:
+ 	void statsReady(FrameBuffer *buffer);
+ 	void paramsReady(FrameBuffer *buffer);
+ 	void phaseReady(FrameBuffer *buffer);
++	void ipeInputReady(FrameBuffer *buffer);
++	void ipeOutputReady(FrameBuffer *buffer);
++	void ipeParamsReady(FrameBuffer *buffer);
++
++	bool matchIpe(DeviceEnumerator *enumerator);
++	std::vector<V4L2VideoDevice *> ipeNodes() const
++	{
++		return { ipeParams_.get(), ipeInput_.get(), ipeOutput_.get() };
++	}
+ 
+ 	std::shared_ptr<MediaDevice> media_;
++	std::shared_ptr<MediaDevice> ipeMedia_;
+ 	std::unique_ptr<V4L2Subdevice> csid_;
+ 	std::unique_ptr<V4L2Subdevice> isp_;
+ 	std::unique_ptr<V4L2Subdevice> rawSubdev_;
+@@ -425,6 +472,7 @@ int CamssCameraData::loadIPA()
+ 	ipa_->setFlash.connect(this, &CamssCameraData::setFlash);
+ 	ipa_->paramsComputed.connect(this, &CamssCameraData::paramsComputed);
+ 	ipa_->statsProcessed.connect(this, &CamssCameraData::statsProcessed);
++	ipa_->ipeParamsComputed.connect(this, &CamssCameraData::ipeParamsComputed);
+ 
+ 	IPACameraSensorInfo sensorInfo{};
+ 	int ret = sensor_->sensorInfo(&sensorInfo);
+@@ -437,7 +485,7 @@ int CamssCameraData::loadIPA()
+ 
+ 	ret = ipa_->init({ tuning, sensor_->model() }, sensorInfo, sensor_->controls(),
+ 			 lens ? lens->controls() : ControlInfoMap(), flash_->available(),
+-			 &ipaControls_);
++			 &ipaControls_, &ipeTuned_);
+ 	if (ret)
+ 		LOG(Camss, Error) << "Failed to initialise the IPA";
+ 
+@@ -555,6 +603,8 @@ void CamssCameraData::start()
+ 	waitingStats_ = nullptr;
+ 	waitingPhase_ = nullptr;
+ 	phaseInUse_.clear();
++	ispImagesReady_.clear();
++	ipeJobs_.clear();
+ 	delayedControls_->reset();
+ 	/* The parameters for the first frame */
+ 	paramsInFlight_ = true;
+@@ -789,13 +839,125 @@ void CamssCameraData::imageReady(FrameBuffer *buffer)
+ 	if (metadata.status == FrameMetadata::FrameCancelled)
+ 		pending->cancelled = true;
+ 	/* With both images the processed one tells which frame it is */
+-	if (buffer == image)
++	if (buffer == image && !ipeActive_)
+ 		pending->sequence = metadata.sequence;
+-	if (buffer == image || !image)
++	/* The IPE has got a count of its own, use the one of the sensor */
++	else if (buffer == image && pending->sequence)
++		buffer->_d()->metadata().sequence = *pending->sequence;
++	if ((buffer == image && !ipeActive_) || !image)
+ 		pending->timestamp = metadata.timestamp;
++	if (buffer != image)
++		pending->rawTimestamp = metadata.timestamp;
+ 
+ 	pipe()->completeBuffer(request, buffer);
+ 	completeRequests();
++	if (ipeActive_ && running_)
++		processFrames();
++}
++
++/*
++ * With the IPE the ISP writes into buffers of its own all the time. An image that
++ * no request waits for goes back at once.
++ */
++void CamssCameraData::ispImageReady(FrameBuffer *buffer)
++{
++	const FrameMetadata &metadata = buffer->metadata();
++
++	if (!running_ || metadata.status == FrameMetadata::FrameCancelled)
++		return;
++
++	if (metadata.status == FrameMetadata::FrameError) {
++		pipe()->image_->queueBuffer(buffer);
++		return;
++	}
++
++	ispImagesReady_.push_back(buffer);
++	processFrames();
++}
++
++void CamssCameraData::processFrames()
++{
++	for (Pending &pending : pending_) {
++		if (pending.sequence || pending.cancelled ||
++		    !pending.request->findBuffer(&videoStream_))
++			continue;
++
++		if (pending.request->findBuffer(&rawStream_)) {
++			if (!pending.rawTimestamp)
++				break;
++			/* Images of earlier frames than the raw one */
++			while (!ispImagesReady_.empty() &&
++			       ispImagesReady_.front()->metadata().timestamp + kMaxDistanceNs <
++				       *pending.rawTimestamp) {
++				pipe()->image_->queueBuffer(ispImagesReady_.front());
++				ispImagesReady_.pop_front();
++			}
++		}
++
++		if (ispImagesReady_.empty() || freeIpeParams_.empty())
++			break;
++
++		FrameBuffer *image = ispImagesReady_.front();
++		ispImagesReady_.pop_front();
++		FrameBuffer *params = freeIpeParams_.front();
++		freeIpeParams_.pop();
++
++		pending.sequence = image->metadata().sequence;
++		pending.timestamp = image->metadata().timestamp;
++		ipeJobs_[params->cookie()] = { image, pending.request };
++		ipa_->computeIpeParams(*pending.sequence, params->cookie(),
++				       delayedControls_->get(*pending.sequence));
++	}
++
++	/* The raw image of the last frame may still be to come */
++	while (ispImagesReady_.size() > (rawActive_ ? 1 : 0)) {
++		pipe()->image_->queueBuffer(ispImagesReady_.front());
++		ispImagesReady_.pop_front();
++	}
++}
++
++void CamssCameraData::ipeParamsComputed(uint32_t bufferId, uint32_t bytesused)
++{
++	const auto job = ipeJobs_.extract(bufferId);
++	if (!running_ || job.empty())
++		return;
++
++	const auto &[image, request] = job.mapped();
++	FrameBuffer *output = request->findBuffer(&videoStream_);
++	FrameBuffer *params = buffersById_.at(bufferId);
++	params->_d()->metadata().planes()[0].bytesused = bytesused;
++
++	const auto pending = std::find_if(pending_.begin(), pending_.end(),
++					  [&](const Pending &p) { return p.request == request; });
++	ASSERT(pending != pending_.end());
++
++	/* The IPE begins when it has got all three */
++	if (pipe()->ipeParams_->queueBuffer(params) || pipe()->ipeInput_->queueBuffer(image) ||
++	    pipe()->ipeOutput_->queueBuffer(output)) {
++		LOG(Camss, Error) << "Failed to queue an image for the IPE";
++		pending->cancelled = true;
++		output->_d()->cancel();
++		pipe()->completeBuffer(request, output);
++		completeRequests();
++		return;
++	}
++
++	pending->imageQueued = true;
++}
++
++void CamssCameraData::ipeInputReady(FrameBuffer *buffer)
++{
++	if (running_ && buffer->metadata().status != FrameMetadata::FrameCancelled)
++		pipe()->image_->queueBuffer(buffer);
++}
++
++void CamssCameraData::ipeParamsReady(FrameBuffer *buffer)
++{
++	if (!running_ || buffer->metadata().status == FrameMetadata::FrameCancelled)
++		return;
++
++	freeIpeParams_.push(buffer);
++	processFrames();
+ }
+ 
+ /*
+@@ -860,9 +1022,17 @@ void CamssCameraData::completeRequests()
+ /* The requests that wait for the statistics of their frame */
+ void CamssCameraData::cancelRequests()
+ {
+-	for (Pending &pending : pending_)
++	for (Pending &pending : pending_) {
+ 		pending.cancelled = true;
+ 
++		FrameBuffer *image = pending.request->findBuffer(&videoStream_);
++		if (ipeActive_ && image && !pending.imageQueued &&
++		    image->metadata().status != FrameMetadata::FrameCancelled) {
++			image->_d()->cancel();
++			pipe()->completeBuffer(pending.request, image);
++		}
++	}
++
+ 	completeRequests();
+ }
+ 
+@@ -1152,11 +1322,11 @@ bool PipelineHandlerCamss::setupPhase(const CamssCameraData::SensorMode &mode)
+ 	       capture.fourcc == V4L2PixelFormat(V4L2_META_FMT_GENERIC_CSI2_10);
+ }
+ 
+-int PipelineHandlerCamss::setCaptureFormat(V4L2VideoDevice *video, const PixelFormat &pixelFormat,
+-					   const Size &size, unsigned int stride)
++int PipelineHandlerCamss::setVideoFormat(V4L2VideoDevice *video, const V4L2PixelFormat &fourcc,
++					 const Size &size, unsigned int stride)
+ {
+ 	V4L2DeviceFormat format;
+-	format.fourcc = video->toV4L2PixelFormat(pixelFormat);
++	format.fourcc = fourcc;
+ 	format.size = size;
+ 	format.planesCount = 1;
+ 	format.planes[0].bpl = stride;
+@@ -1165,7 +1335,27 @@ int PipelineHandlerCamss::setCaptureFormat(V4L2VideoDevice *video, const PixelFo
+ 	if (ret)
+ 		return ret;
+ 
+-	return format.size == size && format.planes[0].bpl == stride ? 0 : -EINVAL;
++	return format.fourcc == fourcc && format.size == size &&
++			       format.planes[0].bpl == stride
++		       ? 0
++		       : -EINVAL;
++}
++
++/* The IPE takes the whole image in 10 bit, together with smaller copies of it */
++bool PipelineHandlerCamss::setupIpe(const Size &input, const StreamConfiguration &output)
++{
++	const V4L2PixelFormat fourcc(V4L2_PIX_FMT_QCOM_P010_DS);
++	const unsigned int stride = utils::alignUp(input.width * 2, kIpeStrideAlignment);
++
++	if (setVideoFormat(image_.get(), fourcc, input, stride) ||
++	    setVideoFormat(ipeInput_.get(), fourcc, input, stride) ||
++	    setVideoFormat(ipeOutput_.get(), ipeOutput_->toV4L2PixelFormat(output.pixelFormat),
++			   output.size, output.stride)) {
++		LOG(Camss, Warning) << "The IPE does not make " << output.size << " out of " << input;
++		return false;
++	}
++
++	return true;
+ }
+ 
+ unsigned int PipelineHandlerCamss::rawStride(const CamssCameraData::SensorMode &mode)
+@@ -1189,7 +1379,8 @@ bool PipelineHandlerCamss::setupRawPhase(const CamssCameraData::SensorMode &mode
+ 
+ 	if (link("msm_csid0", kCsidPadRaw, "msm_vfe0_rdi0", 0) ||
+ 	    rawSubdev_->setFormat(0, &format) || format.size != mode.format.size ||
+-	    setCaptureFormat(raw_.get(), mode.rawFormat, mode.format.size, stride)) {
++	    setVideoFormat(raw_.get(), raw_->toV4L2PixelFormat(mode.rawFormat), mode.format.size,
++			   stride)) {
+ 		LOG(Camss, Warning) << "No raw image for the autofocus";
+ 		return false;
+ 	}
+@@ -1197,6 +1388,26 @@ bool PipelineHandlerCamss::setupRawPhase(const CamssCameraData::SensorMode &mode
+ 	return true;
+ }
+ 
++int PipelineHandlerCamss::setScaling(const CamssCameraData::Scaling &scaling)
++{
++	Rectangle compose(scaling.compose);
++	Rectangle crop = scaling.crop;
++	int ret = isp_->setSelection(kIspPadSink, V4L2_SEL_TGT_COMPOSE, &compose);
++	if (!ret)
++		ret = isp_->setSelection(kIspPadSource, V4L2_SEL_TGT_CROP, &crop);
++	if (ret)
++		return ret;
++
++	if (compose.size() != scaling.compose || crop != scaling.crop) {
++		LOG(Camss, Error)
++			<< "The scaler set " << compose << " and " << crop << " instead of "
++			<< scaling.compose << " and " << scaling.crop;
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
+ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
+ {
+ 	const CamssCameraConfiguration *config = static_cast<CamssCameraConfiguration *>(c);
+@@ -1233,38 +1444,47 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
+ 
+ 	/* Without a processed stream the ISP still gives the statistics */
+ 	const Size size = video ? video->size : mode.format.size;
+-	const auto scaling = CamssCameraData::scaling(mode.format.size, size);
++	auto scaling = CamssCameraData::scaling(mode.format.size, size);
+ 	if (!scaling)
+ 		return -EINVAL;
+ 
+-	Rectangle compose(scaling->compose);
+-	Rectangle crop = scaling->crop;
+-	ret = isp_->setSelection(kIspPadSink, V4L2_SEL_TGT_COMPOSE, &compose);
+-	if (!ret)
+-		ret = isp_->setSelection(kIspPadSource, V4L2_SEL_TGT_CROP, &crop);
+-	if (ret)
+-		return ret;
+-	if (compose.size() != scaling->compose || crop != scaling->crop) {
+-		LOG(Camss, Error)
+-			<< "The scaler set " << compose << " and " << crop << " instead of "
+-			<< scaling->compose << " and " << scaling->crop;
+-		return -EINVAL;
+-	}
+-
+ 	/* The part of the pixel array the image shows */
+-	data->scalerCrop_ = crop.scaledBy(mode.crop.size(), scaling->compose)
++	data->scalerCrop_ = scaling->crop.scaledBy(mode.crop.size(), scaling->compose)
+ 				    .translatedBy(mode.crop.topLeft());
+ 	data->properties_.set(properties::ScalerCropMaximum, mode.crop);
+ 
+-	const unsigned int stride = video ? video->stride
+-					  : PixelFormatInfo::info(kProcessedFormat)
+-						    .stride(size.width, 0, kStrideAlignment);
+-	ret = setCaptureFormat(image_.get(), kProcessedFormat, size, stride);
+-	if (!ret && raw)
+-		ret = setCaptureFormat(raw_.get(), raw->pixelFormat, raw->size, raw->stride);
++	/* The IPE scales and crops if it takes part, in the same way */
++	data->ipeActive_ = video && ipeInput_ && data->ipeTuned_;
++	if (data->ipeActive_)
++		scaling = CamssCameraData::Scaling{ mode.format.size, Rectangle(mode.format.size) };
++	ret = setScaling(*scaling);
+ 	if (ret)
+ 		return ret;
+ 
++	if (data->ipeActive_ && !setupIpe(mode.format.size, *video)) {
++		data->ipeActive_ = false;
++		scaling = CamssCameraData::scaling(mode.format.size, size);
++		ret = setScaling(*scaling);
++		if (ret)
++			return ret;
++	}
++
++	if (!data->ipeActive_) {
++		const unsigned int stride = video ? video->stride
++						  : PixelFormatInfo::info(kProcessedFormat)
++							    .stride(size.width, 0, kStrideAlignment);
++		ret = setVideoFormat(image_.get(), image_->toV4L2PixelFormat(kProcessedFormat),
++				     size, stride);
++		if (ret)
++			return ret;
++	}
++	if (raw) {
++		ret = setVideoFormat(raw_.get(), raw_->toV4L2PixelFormat(raw->pixelFormat),
++				     raw->size, raw->stride);
++		if (ret)
++			return ret;
++	}
++
+ 	ipa::vfe170::IPAConfigInfo configInfo;
+ 	ret = data->sensor_->sensorInfo(&configInfo.sensorInfo);
+ 	if (ret)
+@@ -1280,6 +1500,11 @@ int PipelineHandlerCamss::configure(Camera *camera, CameraConfiguration *c)
+ 								       : ipa::vfe170::StreamUsePreview;
+ 	configInfo.rec709 = space.ycbcrEncoding == ColorSpace::YcbcrEncoding::Rec709;
+ 	configInfo.limitedRange = space.range == ColorSpace::Range::Limited;
++	if (data->ipeActive_) {
++		configInfo.ipeInput = mode.format.size;
++		configInfo.ipeCrop = mode.format.size.boundedToAspectRatio(size);
++		configInfo.ipeOutput = size;
++	}
+ 
+ 	/* The buffers of the application are not for the IPA */
+ 	configInfo.rawStride = raw ? 0 : rawStride(mode);
+@@ -1306,7 +1531,9 @@ int PipelineHandlerCamss::exportFrameBuffers(Camera *camera, Stream *stream,
+ 					     std::vector<std::unique_ptr<FrameBuffer>> *buffers)
+ {
+ 	const CamssCameraData *data = cameraData(camera);
+-	V4L2VideoDevice *video = stream == &data->rawStream_ ? raw_.get() : image_.get();
++	V4L2VideoDevice *video = stream == &data->rawStream_ ? raw_.get()
++				 : data->ipeActive_	     ? ipeOutput_.get()
++							     : image_.get();
+ 
+ 	return video->exportBuffers(stream->configuration().bufferCount, buffers);
+ }
+@@ -1327,8 +1554,15 @@ int PipelineHandlerCamss::allocateBuffers(CamssCameraData &data)
+ 			return ret;
+ 	}
+ 
++	if (data.ipeActive_) {
++		ret = ipeParams_->allocateBuffers(kInternalBufferCount, &data.ipeParamsBuffers_);
++		if (ret < 0)
++			return ret;
++	}
++
+ 	std::vector<IPABuffer> ipaBuffers;
+-	for (const auto *buffers : { &data.paramsBuffers_, &data.statsBuffers_, &data.phaseBuffers_ }) {
++	for (const auto *buffers : { &data.paramsBuffers_, &data.statsBuffers_, &data.phaseBuffers_,
++				     &data.ipeParamsBuffers_ }) {
+ 		for (const auto &buffer : *buffers) {
+ 			const unsigned int id = ipaBuffers.size() + 1;
+ 			const std::span<const FrameBuffer::Plane> planes = buffer->planes();
+@@ -1344,6 +1578,8 @@ int PipelineHandlerCamss::allocateBuffers(CamssCameraData &data)
+ 
+ 	for (const auto &buffer : data.paramsBuffers_)
+ 		data.freeParams_.push(buffer.get());
++	for (const auto &buffer : data.ipeParamsBuffers_)
++		data.freeIpeParams_.push(buffer.get());
+ 
+ 	return 0;
+ }
+@@ -1354,9 +1590,11 @@ void PipelineHandlerCamss::freeBuffers(CamssCameraData &data)
+ 	data.ipaBufferIds_.clear();
+ 	data.buffersById_.clear();
+ 	data.freeParams_ = {};
++	data.freeIpeParams_ = {};
+ 	data.paramsBuffers_.clear();
+ 	data.statsBuffers_.clear();
+ 	data.phaseBuffers_.clear();
++	data.ipeParamsBuffers_.clear();
+ 
+ 	if (params_->releaseBuffers())
+ 		LOG(Camss, Error) << "Failed to release the parameters buffers";
+@@ -1364,6 +1602,18 @@ void PipelineHandlerCamss::freeBuffers(CamssCameraData &data)
+ 		LOG(Camss, Error) << "Failed to release the statistics buffers";
+ 	if (data.phaseVideo_ && data.phaseVideo_->releaseBuffers())
+ 		LOG(Camss, Error) << "Failed to release the phase buffers";
++	if (data.ipeActive_ && ipeParams_->releaseBuffers())
++		LOG(Camss, Error) << "Failed to release the parameters buffers of the IPE";
++}
++
++void PipelineHandlerCamss::releaseImages(CamssCameraData &data)
++{
++	data.ispImages_.clear();
++	image_->releaseBuffers();
++	if (data.ipeActive_) {
++		ipeInput_->releaseBuffers();
++		ipeOutput_->releaseBuffers();
++	}
+ }
+ 
+ int PipelineHandlerCamss::start(Camera *camera, const ControlList *controls)
+@@ -1376,12 +1626,22 @@ int PipelineHandlerCamss::start(Camera *camera, const ControlList *controls)
+ 		return -EBUSY;
+ 	}
+ 
+-	int ret = image_->importBuffers(data->videoActive_
++	const unsigned int imageCount = data->videoActive_
+ 						? data->videoStream_.configuration().bufferCount
+-						: kMinBufferCount);
++						: kMinBufferCount;
++	int ret = data->ipeActive_ ? image_->allocateBuffers(kIpeBufferCount, &data->ispImages_)
++				   : image_->importBuffers(imageCount);
+ 	if (ret < 0)
+ 		return ret;
+-	cleanup += [&]() { image_->releaseBuffers(); };
++	cleanup += [&]() { releaseImages(*data); };
++
++	if (data->ipeActive_) {
++		ret = ipeInput_->importBuffers(kIpeBufferCount);
++		if (ret >= 0)
++			ret = ipeOutput_->importBuffers(imageCount);
++		if (ret < 0)
++			return ret;
++	}
+ 
+ 	if (data->rawActive_) {
+ 		ret = raw_->importBuffers(data->rawStream_.configuration().bufferCount);
+@@ -1433,8 +1693,26 @@ int PipelineHandlerCamss::start(Camera *camera, const ControlList *controls)
+ 			node->streamOff();
+ 		if (data->phaseVideo_)
+ 			data->phaseVideo_->streamOff();
++		if (data->ipeActive_) {
++			for (V4L2VideoDevice *node : ipeNodes())
++				node->streamOff();
++		}
+ 	};
+ 
++	/* The IPE starts first, its firmware takes a moment */
++	if (data->ipeActive_) {
++		for (V4L2VideoDevice *node : ipeNodes()) {
++			ret = node->streamOn();
++			if (ret)
++				return ret;
++		}
++		for (const auto &buffer : data->ispImages_) {
++			ret = image_->queueBuffer(buffer.get());
++			if (ret)
++				return ret;
++		}
++	}
++
+ 	params->_d()->metadata().planes()[0].bytesused = result.paramsBytes;
+ 	ret = params_->queueBuffer(params);
+ 	if (ret)
+@@ -1507,11 +1785,15 @@ void PipelineHandlerCamss::stopDevice(Camera *camera)
+ 		data->phaseVideo_->streamOff();
+ 	stats_->streamOff();
+ 	params_->streamOff();
++	if (data->ipeActive_) {
++		for (V4L2VideoDevice *node : ipeNodes())
++			node->streamOff();
++	}
+ 
+ 	data->ipa_->stop();
+ 	data->cancelRequests();
+ 
+-	image_->releaseBuffers();
++	releaseImages(*data);
+ 	if (data->rawActive_)
+ 		raw_->releaseBuffers();
+ 	freeBuffers(*data);
+@@ -1531,6 +1813,10 @@ int PipelineHandlerCamss::queueRequestDevice(Camera *camera, Request *request)
+ 	data->pending_.push_back(pending);
+ 
+ 	for (const auto &[stream, buffer] : request->buffers()) {
++		/* The one for the IPE follows when there is an image for it */
++		if (data->ipeActive_ && stream == &data->videoStream_)
++			continue;
++
+ 		V4L2VideoDevice *video = stream == &data->rawStream_ ? raw_.get() : image_.get();
+ 		int ret = video->queueBuffer(buffer);
+ 		if (ret) {
+@@ -1549,11 +1835,35 @@ void PipelineHandlerCamss::frameStarted(uint32_t sequence)
+ }
+ 
+ void PipelineHandlerCamss::imageReady(FrameBuffer *buffer)
++{
++	if (!activeCamera_)
++		return;
++
++	CamssCameraData *data = cameraData(activeCamera_);
++	if (data->ipeActive_)
++		data->ispImageReady(buffer);
++	else
++		data->imageReady(buffer);
++}
++
++void PipelineHandlerCamss::ipeInputReady(FrameBuffer *buffer)
++{
++	if (activeCamera_)
++		cameraData(activeCamera_)->ipeInputReady(buffer);
++}
++
++void PipelineHandlerCamss::ipeOutputReady(FrameBuffer *buffer)
+ {
+ 	if (activeCamera_)
+ 		cameraData(activeCamera_)->imageReady(buffer);
+ }
+ 
++void PipelineHandlerCamss::ipeParamsReady(FrameBuffer *buffer)
++{
++	if (activeCamera_)
++		cameraData(activeCamera_)->ipeParamsReady(buffer);
++}
++
+ void PipelineHandlerCamss::rawReady(FrameBuffer *buffer)
+ {
+ 	if (!activeCamera_)
+@@ -1622,6 +1932,35 @@ int PipelineHandlerCamss::createCamera(MediaEntity *sensor)
+ 	return 0;
+ }
+ 
++/* The driver of the IPE only registers with a firmware it knows */
++bool PipelineHandlerCamss::matchIpe(DeviceEnumerator *enumerator)
++{
++	DeviceMatch dm("qcom-ipe");
++	dm.add("qcom-ipe-input");
++	dm.add("qcom-ipe-output0");
++	dm.add("qcom-ipe-params");
++
++	ipeMedia_ = acquireMediaDevice(enumerator, dm);
++	if (!ipeMedia_)
++		return false;
++
++	ipeInput_ = V4L2VideoDevice::fromEntityName(ipeMedia_.get(), "qcom-ipe-input");
++	ipeOutput_ = V4L2VideoDevice::fromEntityName(ipeMedia_.get(), "qcom-ipe-output0");
++	ipeParams_ = V4L2VideoDevice::fromEntityName(ipeMedia_.get(), "qcom-ipe-params");
++	for (V4L2VideoDevice *node : ipeNodes()) {
++		if (node->open() < 0) {
++			ipeInput_.reset();
++			return false;
++		}
++	}
++
++	ipeInput_->bufferReady.connect(this, &PipelineHandlerCamss::ipeInputReady);
++	ipeOutput_->bufferReady.connect(this, &PipelineHandlerCamss::ipeOutputReady);
++	ipeParams_->bufferReady.connect(this, &PipelineHandlerCamss::ipeParamsReady);
++
++	return true;
++}
++
+ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
+ {
+ 	/*
+@@ -1674,6 +2013,9 @@ bool PipelineHandlerCamss::match(DeviceEnumerator *enumerator)
+ 	stats_->bufferReady.connect(this, &PipelineHandlerCamss::statsReady);
+ 	isp_->frameStart.connect(this, &PipelineHandlerCamss::frameStarted);
+ 
++	if (!matchIpe(enumerator))
++		LOG(Camss, Info) << "No image processing engine, the ISP makes the images alone";
++
+ 	bool registered = false;
+ 	for (MediaEntity *entity : media_->locateEntities(MEDIA_ENT_F_CAM_SENSOR)) {
+ 		if (!createCamera(entity))
+diff --git a/test/vfe170/isp.h b/test/vfe170/isp.h
+index 9bc05cb..2476b6b 100644
+--- a/test/vfe170/isp.h
++++ b/test/vfe170/isp.h
+@@ -91,8 +91,9 @@ public:
+ 										  buffer->planes().end() });
+ 		ipa_->mapBuffers(buffers);
+ 
++		bool ipeTuned;
+ 		return ipa_->init({ tuning_, model_ }, sensorInfo(), sensorControls(), lensControls(),
+-				  hasFlash, &controls);
++				  hasFlash, &controls, &ipeTuned);
+ 	}
+ 
+ 	int configure(libcamera::ipa::vfe170::StreamUse use, const libcamera::Size &size)
+diff --git a/test/vfe170/meson.build b/test/vfe170/meson.build
+index 45133e4..fd75bed 100644
+--- a/test/vfe170/meson.build
++++ b/test/vfe170/meson.build
+@@ -6,7 +6,7 @@ endif
+ 
+ vfe170_ipa_dir = meson.project_source_root() / 'src/ipa/vfe170'
+ 
+-foreach name : ['correction', 'flash', 'focus', 'light', 'regulation', 'tone']
++foreach name : ['correction', 'flash', 'focus', 'light', 'regulation', 'table', 'tone']
+     exe = executable('vfe170-' + name,
+                      [name + '.cpp', vfe170_ipa_sources],
+                      dependencies : [libcamera_private, libipa_dep],
+@@ -34,6 +34,10 @@ test('vfe170-light', vfe170_light,
+      args : meson.current_source_dir() / 'light.yaml',
+      suite : 'vfe170', is_parallel : false)
+ 
++test('vfe170-table', vfe170_table,
++     args : meson.current_source_dir() / 'table.yaml',
++     suite : 'vfe170', is_parallel : false)
++
+ test('vfe170-tone', vfe170_tone,
+      args : meson.current_source_dir() / 'tone.yaml',
+      suite : 'vfe170', is_parallel : false)
+diff --git a/test/vfe170/table.cpp b/test/vfe170/table.cpp
+new file mode 100644
+index 0000000..1a1efe9
+--- /dev/null
++++ b/test/vfe170/table.cpp
+@@ -0,0 +1,109 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * vfe170 IPA: tables by the scene and values for the IPE
++ */
++
++#include <cmath>
++#include <iostream>
++#include <string>
++
++#include <libcamera/base/file.h>
++
++#include "libcamera/internal/yaml_parser.h"
++
++#include "vfe170/ipe_values.h"
++
++#include "test.h"
++
++using namespace libcamera;
++using namespace libcamera::ipa::vfe170;
++
++#define CHECK(condition)                                                                           \
++	do {                                                                                       \
++		if (!(condition)) {                                                                \
++			std::cerr << __func__ << ":" << __LINE__ << ": " #condition << std::endl; \
++			return TestFail;                                                           \
++		}                                                                                  \
++	} while (0)
++
++namespace {
++
++struct Values {
++	float mode[2];
++	float level;
++};
++
++constexpr ValueKey kKeys[] = {
++	IPE_SWITCH_KEY(Values, mode, 1),
++	IPE_KEY(Values, level),
++};
++
++} /* namespace */
++
++template<>
++std::span<const ValueKey> libcamera::ipa::vfe170::valueKeys<Values>()
++{
++	return kKeys;
++}
++
++class TableTest : public Test
++{
++public:
++	TableTest(const std::string &tuning)
++		: tuning_(tuning)
++	{
++	}
++
++protected:
++	int run() override
++	{
++		File file(tuning_);
++		CHECK(file.open(File::OpenModeFlag::ReadOnly));
++		const std::unique_ptr<ValueNode> data = YamlParser::parse(file);
++		CHECK(data);
++
++		UseTable<Values> table;
++		CHECK(parseTable((*data)["table"], &table, "gain") && !table.empty());
++
++		Scene scene{ StreamUse::StreamUsePreview, { 100, 50 }, 1.0, 1.0, 1.0, 5000.0 };
++		Values v = valuesAt(table, scene);
++		CHECK(v.mode[0] == 1 && v.mode[1] == 10 && v.level == 100);
++
++		/* Between two ranges, the second one only lists the difference */
++		scene.index = 3.5;
++		v = valuesAt(table, scene);
++		CHECK(v.mode[0] == 1 && v.mode[1] == 17.5 && v.level == 100);
++		double nearest = 0.0;
++		table.visit(scene, [&](const Values &values, const auto &share) {
++			if (share.nearest)
++				nearest = values.mode[1];
++		});
++		CHECK(nearest == 20);
++
++		/* Between two scales as well */
++		scene.scale = 3.0;
++		v = valuesAt(table, scene);
++		CHECK(v.mode[1] == 17.5 && v.level == 150);
++
++		/* Switched off for a use, and another size of the sensor */
++		scene.use = StreamUse::StreamUseVideo;
++		CHECK(!table.applies(scene));
++		scene.size = { 200, 100 };
++		CHECK(table.applies(scene) && valuesAt(table, scene).level == 300);
++
++		UseTable<Values> wrong;
++		CHECK(!parseTable((*data)["incomplete"], &wrong));
++
++		return TestPass;
++	}
++
++private:
++	std::string tuning_;
++};
++
++int main(int argc, char *argv[])
++{
++	if (argc < 2)
++		return TestFail;
++	return TableTest(argv[1]).execute();
++}
+diff --git a/test/vfe170/table.yaml b/test/vfe170/table.yaml
+new file mode 100644
+index 0000000..3e873b0
+--- /dev/null
++++ b/test/vfe170/table.yaml
+@@ -0,0 +1,24 @@
++# SPDX-License-Identifier: CC0-1.0
++%YAML 1.1
++---
++# Made-up values for the tests, of no camera module
++table:
++  regions:
++    - scale: [ 0, 2 ]
++      regions:
++        - { gain: [ 1, 2 ], mode: [ 1, 10 ], level: 100 }
++        - { gain: [ 4, 8 ], mode: [ 2, 20 ] }
++    - scale: [ 4, 8 ]
++      regions:
++        - { gain: [ 1, 2 ], mode: [ 1, 10 ], level: 200 }
++        - { gain: [ 4, 8 ], mode: [ 2, 20 ] }
++  uses:
++    video: []
++  sizes:
++    - size: [ 200, 100 ]
++      regions:
++        - { level: 300 }
++incomplete:
++  regions:
++    - { level: 300 }
++...
+diff --git a/test/vfe170/tone.cpp b/test/vfe170/tone.cpp
+index 726625a..121dbef 100644
+--- a/test/vfe170/tone.cpp
++++ b/test/vfe170/tone.cpp
+@@ -48,30 +48,30 @@ protected:
+ 		CHECK(!curve.init((*data)["whole"]) && !curve.empty());
+ 
+ 		/* Nothing to compress */
+-		ToneCurve::Block block = curve.block(500, 1.0, 1.0);
++		ToneCurve::Block values = block(curve, 500, 1.0, 1.0);
+ 		for (unsigned int i = 0; i < VFE170_TONE_SEGMENTS; i++)
+-			CHECK(std::abs(block.base[i] - kUnity) <= 1 && std::abs(block.slope[i]) <= 1);
++			CHECK(std::abs(values.base[i] - kUnity) <= 1 && std::abs(values.slope[i]) <= 1);
+ 
+ 		/* The whole gain in the dark, none at the top, no jump and no rise */
+ 		for (double compression : { 1.5, 4.0, 10.0 }) {
+-			block = curve.block(500, compression, 1.0);
+-			std::cout << "compression " << compression << ": " << block.base[0] / kUnity
+-				  << " to " << block.base[VFE170_TONE_SEGMENTS - 1] / kUnity << std::endl;
+-			CHECK(std::abs(block.base[0] / kUnity / compression - 1) < 0.02);
+-			CHECK(block.base[VFE170_TONE_SEGMENTS - 1] / kUnity < 1.1);
++			values = block(curve, 500, compression, 1.0);
++			std::cout << "compression " << compression << ": " << values.base[0] / kUnity
++				  << " to " << values.base[VFE170_TONE_SEGMENTS - 1] / kUnity << std::endl;
++			CHECK(std::abs(values.base[0] / kUnity / compression - 1) < 0.02);
++			CHECK(values.base[VFE170_TONE_SEGMENTS - 1] / kUnity < 1.1);
+ 			for (unsigned int i = 1; i < VFE170_TONE_SEGMENTS; i++)
+-				CHECK(block.base[i] <= block.base[i - 1] && block.slope[i] <= 1);
++				CHECK(values.base[i] <= values.base[i - 1] && values.slope[i] <= 1);
+ 		}
+ 
+ 		/* The dark pixels get more, at a low index even without compression */
+-		CHECK(std::abs(curve.block(500, 2.0, 2.0).base[0] / kUnity - 4.0) < 0.1);
+-		CHECK(std::abs(curve.block(100, 1.0, 1.0).base[0] / kUnity - 1.5) < 0.02);
+-		CHECK(std::abs(curve.block(100, 2.0, 2.0).base[0] / kUnity - 5.0) < 0.1);
++		CHECK(std::abs(block(curve, 500, 2.0, 2.0).base[0] / kUnity - 4.0) < 0.1);
++		CHECK(std::abs(block(curve, 100, 1.0, 1.0).base[0] / kUnity - 1.5) < 0.02);
++		CHECK(std::abs(block(curve, 100, 2.0, 2.0).base[0] / kUnity - 5.0) < 0.1);
+ 
+ 		/* A share of the gain */
+ 		ToneCurve half;
+ 		CHECK(!half.init((*data)["half"]));
+-		CHECK(std::abs(half.block(100, 4.0, 1.0).base[0] / kUnity - 2.0) < 0.05);
++		CHECK(std::abs(block(half, 100, 4.0, 1.0).base[0] / kUnity - 2.0) < 0.05);
+ 
+ 		ToneCurve wrong;
+ 		CHECK(wrong.init((*data)["wrong"]));
+@@ -80,6 +80,13 @@ protected:
+ 	}
+ 
+ private:
++	static ToneCurve::Block block(const ToneCurve &curve, double index, double compression,
++				      double darkGain)
++	{
++		const Scene scene{ StreamUse::StreamUsePreview, {}, 1.0, compression, index, 5000.0 };
++		return ToneCurve::block(curve.curve(scene, darkGain));
++	}
++
+ 	std::string tuning_;
+ };
+ 
+diff --git a/test/vfe170/tone.yaml b/test/vfe170/tone.yaml
+index b5b21d9..08e0d64 100644
+--- a/test/vfe170/tone.yaml
++++ b/test/vfe170/tone.yaml
+@@ -3,11 +3,13 @@
+ ---
+ # Made-up values for the tests, of no camera module
+ whole:
+-  knees: [ [ 0, 200, 0.3, 0.5 ], [ 400, 1000, 0.2, 0 ] ]
++  regions:
++    - { index: [ 0, 200 ], knee: 0.3, raise: 0.5 }
++    - { index: [ 400, 1000 ], knee: 0.2 }
+ half:
+-  knees: [ [ 0, 1000, 0.3, 0 ] ]
++  regions: [ { knee: 0.3 } ]
+   share: 0.5
+ wrong:
+-  knees: [ [ 0, 1000, 0.3, 0 ] ]
++  regions: [ { knee: 0.3 } ]
+   share: 1.5
+ ...

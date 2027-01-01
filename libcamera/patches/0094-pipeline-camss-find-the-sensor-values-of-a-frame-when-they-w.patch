@@ -1,0 +1,305 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 14:00:00 +0100
+Subject: [PATCH] pipeline: camss: Find the sensor values of a frame when they were written late
+Description:
+ The values for a frame have to be in the sensor before the frame ahead of it
+ starts. On a busy system the write may miss that, and the frame is exposed with the
+ values from before while its metadata tells the new ones. The exposure control then
+ corrects the same difference twice, and the images are too bright for a while.
+ .
+ Remember when the values have been written, and take the ones that were in time.
+ Also write the values for the frames whose start events got lost, they were left out
+ until the next change.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/src/libcamera/pipeline/camss/camss.cpp b/src/libcamera/pipeline/camss/camss.cpp
+index c0d527f..9680b06 100644
+--- a/src/libcamera/pipeline/camss/camss.cpp
++++ b/src/libcamera/pipeline/camss/camss.cpp
+@@ -55,6 +55,7 @@
+ 
+ #include "frame_flash.h"
+ #include "motion_search.h"
++#include "sensor_writes.h"
+ #include "still_processor.h"
+ 
+ namespace libcamera {
+@@ -231,6 +232,7 @@ public:
+ 	void stillImageReady(unsigned int id, StillProcessor::Step step, unsigned int index,
+ 			     FrameBuffer *image);
+ 	void setLensControls(const ControlList &controls);
++	void frameStarted(uint32_t sequence);
+ 	void setFlash(ipa::vfe170::FlashAction action, uint32_t milliamps,
+ 		      uint32_t frameMilliamps, uint32_t exposureTime,
+ 		      uint32_t frameDuration);
+@@ -244,6 +246,7 @@ public:
+ 	Size previewSensor_;
+ 	Size previewInput_;
+ 	std::unique_ptr<DelayedControls> delayedControls_;
++	SensorWrites sensorWrites_;
+ 	std::unique_ptr<ipa::vfe170::IPAProxyVfe170> ipa_;
+ 	ControlInfoMap ipaControls_;
+ 
+@@ -312,6 +315,7 @@ private:
+ 	utils::Duration readoutTime() const;
+ 	ipa::vfe170::FlashLight flashLight(const ControlList &sensorControls) const;
+ 
++	ControlList appliedControls(uint32_t sequence);
+ 	void setSensorControls(const ControlList &controls);
+ 	void paramsComputed(uint32_t bufferId, uint32_t bytesused);
+ 	void statsProcessed(uint32_t sequence, uint32_t bufferId, const ControlList &metadata);
+@@ -874,12 +878,34 @@ void CamssCameraData::start()
+ 	motionLost_ = false;
+ 	ipeStopped_ = false;
+ 	delayedControls_->reset();
++	sensorWrites_.reset(readoutTime());
+ 	/* The parameters for the first frame */
+ 	paramsInFlight_ = true;
+ 	paramsFrame_ = 0;
+ 	running_ = true;
+ }
+ 
++/* An event for the start of a frame may be lost, the values for it must not be */
++void CamssCameraData::frameStarted(uint32_t sequence)
++{
++	for (uint32_t frame = std::min(sensorWrites_.next(), sequence); frame <= sequence; frame++) {
++		delayedControls_->applyControls(frame);
++		const std::chrono::nanoseconds now = utils::clock::now().time_since_epoch();
++		sensorWrites_.written(frame, now.count());
++	}
++}
++
++/* The values a frame that has ended was exposed with */
++ControlList CamssCameraData::appliedControls(uint32_t sequence)
++{
++	const uint32_t applied = sensorWrites_.applied(sequence);
++	if (applied != sequence)
++		LOG(Camss, Debug)
++			<< "Frame " << sequence << " has the sensor values for frame " << applied;
++
++	return delayedControls_->get(applied);
++}
++
+ void CamssCameraData::setSensorControls(const ControlList &controls)
+ {
+ 	if (running_)
+@@ -1099,11 +1125,15 @@ void CamssCameraData::processStats(FrameBuffer *buffer, FrameBuffer *phase)
+ 		phaseInUse_[buffer->cookie()] = phase;
+ 	frameEnd_ = utils::time_point(std::chrono::nanoseconds(metadata.timestamp));
+ 
++	sensorWrites_.frameEnded(metadata.sequence, metadata.timestamp);
++
+ 	if (recorder_.isOpen())
+ 		recorder_.write('F', metadata.sequence,
+-				"{\"timestamp\": " + std::to_string(metadata.timestamp) + "}");
++				"{\"timestamp\": " + std::to_string(metadata.timestamp) +
++					", \"sensorValues\": " +
++					std::to_string(sensorWrites_.applied(metadata.sequence)) + "}");
+ 
+-	const ControlList sensorControls = delayedControls_->get(metadata.sequence);
++	const ControlList sensorControls = appliedControls(metadata.sequence);
+ 	ipa_->processStats(metadata.sequence, buffer->cookie(), phase ? phase->cookie() : 0,
+ 			   sensorControls, flashLight(sensorControls));
+ }
+@@ -1243,6 +1273,7 @@ void CamssCameraData::ispImageReady(FrameBuffer *buffer)
+ 		recordImage("vfe", metadata.sequence, pipe()->image_.get(), *buffer,
+ 			    metadata.timestamp);
+ 
++	sensorWrites_.frameEnded(metadata.sequence, metadata.timestamp);
+ 	ispImagesReady_.push_back(buffer);
+ 	processFrames();
+ }
+@@ -1309,7 +1340,7 @@ void CamssCameraData::startIpe(FrameBuffer *image, Request *request, uint32_t se
+ 		return;
+ 	}
+ 
+-	ipa_->computeIpeParams(sequence, params->cookie(), 0, delayedControls_->get(sequence));
++	ipa_->computeIpeParams(sequence, params->cookie(), 0, appliedControls(sequence));
+ }
+ 
+ void CamssCameraData::motionFound(FrameBuffer *image, FrameBuffer *vectors)
+@@ -1329,7 +1360,7 @@ void CamssCameraData::motionFound(FrameBuffer *image, FrameBuffer *vectors)
+ 		recorder_.write('V', sequence, *vectors);
+ 	}
+ 	ipa_->computeIpeParams(sequence, params, vectors ? vectors->cookie() : 0,
+-			       delayedControls_->get(sequence));
++			       appliedControls(sequence));
+ }
+ 
+ /* The ISP may write into an image again when nobody needs it any more */
+@@ -1445,7 +1476,7 @@ void CamssCameraData::stillPlanned(uint32_t id, uint32_t frames)
+ /* A raw image whose frame is known, for the photos to come */
+ void CamssCameraData::offerRaw(FrameBuffer *buffer, const Result &result)
+ {
+-	rawImages_.push_back({ buffer, result, delayedControls_->get(result.sequence) });
++	rawImages_.push_back({ buffer, result, appliedControls(result.sequence) });
+ 	if (recordsImage(result.sequence))
+ 		recordImage("raw", result.sequence, pipe()->raw_.get(), *buffer, result.timestamp);
+ 
+@@ -2670,7 +2701,7 @@ int PipelineHandlerCamss::queueRequestDevice(Camera *camera, Request *request)
+ void PipelineHandlerCamss::frameStarted(uint32_t sequence)
+ {
+ 	if (activeCamera_)
+-		cameraData(activeCamera_)->delayedControls_->applyControls(sequence);
++		cameraData(activeCamera_)->frameStarted(sequence);
+ }
+ 
+ void PipelineHandlerCamss::imageReady(FrameBuffer *buffer)
+diff --git a/src/libcamera/pipeline/camss/meson.build b/src/libcamera/pipeline/camss/meson.build
+index 04e8e37..b5f1583 100644
+--- a/src/libcamera/pipeline/camss/meson.build
++++ b/src/libcamera/pipeline/camss/meson.build
+@@ -4,5 +4,6 @@ libcamera_internal_sources += files([
+     'camss.cpp',
+     'frame_flash.cpp',
+     'motion_search.cpp',
++    'sensor_writes.cpp',
+     'still_processor.cpp',
+ ])
+diff --git a/src/libcamera/pipeline/camss/sensor_writes.cpp b/src/libcamera/pipeline/camss/sensor_writes.cpp
+new file mode 100644
+index 0000000..44f197b
+--- /dev/null
++++ b/src/libcamera/pipeline/camss/sensor_writes.cpp
+@@ -0,0 +1,82 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Which of the values written to the sensor a frame has been exposed with
++ */
++
++#include "sensor_writes.h"
++
++#include <algorithm>
++#include <iterator>
++
++namespace libcamera {
++
++namespace {
++
++/* More than the frames between a write and the last use of its values */
++constexpr size_t kHistory = 64;
++
++} /* namespace */
++
++void SensorWrites::reset(utils::Duration readout)
++{
++	readout_ = readout.get<std::nano>();
++	next_ = 0;
++	writes_.clear();
++	ends_.clear();
++}
++
++void SensorWrites::written(uint32_t sequence, uint64_t time)
++{
++	next_ = sequence + 1;
++	writes_.push_back({ sequence, time });
++	if (writes_.size() > kHistory)
++		writes_.pop_front();
++}
++
++void SensorWrites::frameEnded(uint32_t sequence, uint64_t timestamp)
++{
++	ends_.insert_or_assign(sequence, timestamp);
++	if (ends_.size() > kHistory)
++		ends_.erase(ends_.begin());
++}
++
++/* The start of a frame that has ended, or of a lost one between two others */
++std::optional<uint64_t> SensorWrites::start(uint32_t sequence) const
++{
++	const auto after = ends_.lower_bound(sequence);
++	if (after == ends_.end())
++		return std::nullopt;
++
++	uint64_t end = after->second;
++	if (after->first != sequence) {
++		if (after == ends_.begin())
++			return std::nullopt;
++		const auto before = std::prev(after);
++		end -= (after->second - before->second) / (after->first - before->first) *
++		       (after->first - sequence);
++	}
++
++	return end - std::min(end, readout_);
++}
++
++uint32_t SensorWrites::applied(uint32_t sequence) const
++{
++	if (sequence < kDelay || writes_.empty() ||
++	    writes_.front().sequence + kDelay > sequence)
++		return sequence;
++
++	/* The start of the frame before is the last moment for a write */
++	const std::optional<uint64_t> limit = start(sequence - 1);
++	if (!limit)
++		return sequence;
++
++	for (auto write = writes_.rbegin(); write != writes_.rend(); ++write) {
++		if (write->sequence + kDelay <= sequence && write->time < *limit)
++			return write->sequence + kDelay;
++	}
++
++	/* What applied before the first of the writes */
++	return writes_.front().sequence + kDelay - 1;
++}
++
++} /* namespace libcamera */
+diff --git a/src/libcamera/pipeline/camss/sensor_writes.h b/src/libcamera/pipeline/camss/sensor_writes.h
+new file mode 100644
+index 0000000..ffcf59f
+--- /dev/null
++++ b/src/libcamera/pipeline/camss/sensor_writes.h
+@@ -0,0 +1,51 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Which of the values written to the sensor a frame has been exposed with
++ */
++
++#pragma once
++
++#include <deque>
++#include <map>
++#include <optional>
++#include <stdint.h>
++
++#include <libcamera/base/utils.h>
++
++namespace libcamera {
++
++/*
++ * The values written when a frame starts apply kDelay frames later, as long as the
++ * write comes before the next frame starts. With a busy system it may come later, and
++ * the frame is exposed with the values of an earlier write.
++ */
++class SensorWrites
++{
++public:
++	static constexpr uint32_t kDelay = 2;
++
++	void reset(utils::Duration readout);
++
++	/* The first frame without a write */
++	uint32_t next() const { return next_; }
++	void written(uint32_t sequence, uint64_t time);
++	void frameEnded(uint32_t sequence, uint64_t timestamp);
++
++	/* The frame that the values this one was exposed with were meant for */
++	uint32_t applied(uint32_t sequence) const;
++
++private:
++	struct Write {
++		uint32_t sequence;
++		uint64_t time;
++	};
++
++	std::optional<uint64_t> start(uint32_t sequence) const;
++
++	uint64_t readout_ = 0;
++	uint32_t next_ = 0;
++	std::deque<Write> writes_;
++	std::map<uint32_t, uint64_t> ends_;
++};
++
++} /* namespace libcamera */

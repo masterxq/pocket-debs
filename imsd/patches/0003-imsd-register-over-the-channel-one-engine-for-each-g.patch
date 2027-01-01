@@ -1,0 +1,2432 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 20:47:38 +0100
+Subject: [PATCH] imsd: register over the channel, one engine for each
+ generation
+
+The card, the bearer, its address and the P-CSCF list come from the channel; qmicli, mmcli and ip are not
+run any more. An entry the kernel refuses ends the attempt. A challenge out of sequence is answered with
+the card's AUTS, once. The other P-CSCFs are tried where one does not answer. A stop deregisters. The
+loop sleeps until something is due. Emergency numbers are refused, and never sent as an INVITE to an
+urn:service. The daemon needs CAP_NET_ADMIN and CAP_WAKE_ALARM, not root, and is on the session bus
+only with --session.
+---
+ implementations/main.cpp      | 1423 ++++++++++++++++-----------------
+ interfaces/Imsd-Messages.cppm |   17 +-
+ project.cpp                   |    8 +-
+ 3 files changed, 708 insertions(+), 740 deletions(-)
+
+diff --git a/implementations/main.cpp b/implementations/main.cpp
+index 19187b9..bda5bfc 100644
+--- a/implementations/main.cpp
++++ b/implementations/main.cpp
+@@ -42,6 +42,7 @@ its subscriber set on the main thread too.
+ #include <pthread.h>
+ #include <pwd.h>
+ #include <signal.h>
++#include <sys/prctl.h>
+ #include <sys/socket.h>
+ #include <sys/stat.h>
+ #include <sys/timerfd.h>
+@@ -52,6 +53,8 @@ its subscriber set on the main thread too.
+ import std;
+ import Imsd;
+ import ImsdBus;
++import ImsdHost;
++import ImsdXfrm;
+ 
+ namespace {
+ 
+@@ -73,7 +76,9 @@ std::string EnvOr(const char* k, std::string d) {
+ 
+ std::string SelfDir;  // dir of argv[0], for locating imsd-media
+ 
+-void Log(std::string_view m) { std::println("imsd: {}", m); std::fflush(stdout); }
++// Every line goes through Scrub: no identity, number, address or key in the
++// journal, whoever wrote the line.
++void Log(std::string_view m) { std::println("imsd: {}", imsd::guard::Scrub(m)); std::fflush(stdout); }
+ 
+ bool Is6(std::string_view a) { return a.contains(':'); }
+ 
+@@ -110,49 +115,7 @@ ProcResult RunCapture(const std::vector<std::string>& argv) {
+     return {WIFEXITED(status) ? WEXITSTATUS(status) : -1, std::move(out)};
+ }
+ 
+-// Run argv, discard output, return exit code.
+-int RunCmd(const std::vector<std::string>& argv) { return RunCapture(argv).rc; }
+-
+-// argv as one journal line with key material (the "0x…" tokens) masked.
+-std::string RedactKeys(const std::vector<std::string>& argv) {
+-    std::string s;
+-    for (const auto& a : argv) {
+-        if (!s.empty()) s += ' ';
+-        s += a.starts_with("0x") ? "<key>" : a;
+-    }
+-    return s;
+-}
+-
+-// imsd's own xfrm entries out of the kernel, each by its key (the
+-// OwnXfrmDeleteCommands list — never `ip xfrm … flush`: another IPsec user's
+-// entries, a policy-based VPN's, stay, §12); a delete that fails (an entry
+-// gone between the read and the delete) is logged and the rest go on. At
+-// file scope, as LoadHolds and PersistHolds are: the Engine and main() both
+-// run it (main() through RemoveDeadPair).
+-void RunOwnXfrmDeletes(const std::vector<std::vector<std::string>>& cmds) {
+-    for (auto& cmd : cmds) {
+-        int rc = RunCmd(cmd);
+-        if (rc != 0) Log(std::format("{} -> rc {}", RedactKeys(cmd), rc));
+-    }
+-}
+-
+-// The kernel's SA pair when nothing can resume it and no fresh registration
+-// replaces it, and whatever else of imsd's own is left (a policy-less state
+-// on the UE's address): taken out by exact key, as the SA setup takes imsd's
+-// previous pair out (RunOwnXfrmDeletes — nothing else in the kernel is
+-// touched, §12), so the next bring-up finds nothing to resume. Run by the
+-// no-target bring-up and by main()'s idle before the bus name.
+-void RemoveDeadPair(std::string_view local) {
+-    auto state = RunCapture({"ip", "xfrm", "state"});
+-    auto policy = RunCapture({"ip", "xfrm", "policy"});
+-    auto cmds = imsd::ipsec::OwnXfrmDeleteCommands(state.out, policy.out, local);
+-    if (cmds.empty()) return;
+-    if (auto peer = imsd::ipsec::SaPeer(policy.out)) Log(std::format("the SA pair to {} is nothing to resume: removing it", *peer));
+-    else Log(std::format("{} xfrm entr{} of imsd's own with no pair to resume: removing them", cmds.size(), cmds.size() == 1 ? "y" : "ies"));
+-    RunOwnXfrmDeletes(cmds);
+-}
+-
+-// ---- small text extractors (401 header params, qmicli "completed:") -------
++// ---- small text extractors (401 header params, the state file) ------------
+ 
+ std::optional<std::string> QuotedAfter(std::string_view text, std::string_view key) {
+     std::size_t at = text.find(key);
+@@ -175,142 +138,11 @@ std::optional<long> IntAfter(std::string_view text, std::string_view key) {
+     return v;
+ }
+ 
+-// value after "completed:" — integer or the hex ("AB:CD:..") token
+-std::optional<long> CompletedInt(std::string_view out) {
+-    return IntAfter(out, "completed: ");
+-}
+-std::optional<std::string> CompletedHex(std::string_view out) {
+-    std::size_t at = out.find("completed:");
+-    if (at == std::string_view::npos) return std::nullopt;
+-    std::size_t i = at + 10;
+-    while (i < out.size() && (out[i] == ' ' || out[i] == '\t')) i++;
+-    std::size_t start = i;
+-    auto ok = [](char c) {
+-        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') ||
+-               (c >= 'a' && c <= 'f') || c == ':';
+-    };
+-    while (i < out.size() && ok(out[i])) i++;
+-    if (i == start) return std::nullopt;
+-    std::string s(out.substr(start, i - start));
+-    std::string h;
+-    for (char c : s) if (c != ':') h.push_back(static_cast<char>(std::tolower(c)));
+-    return h;
+-}
+-
+-// ---- the card, through qmicli's UIM logical channels ----------------------
+-
+-// A logical channel to one application of the card: opened on the
+-// application's AID, closed when the object goes. Exchange sends one command
+-// and returns the card's answer to it; Transmit also sends what the card asks
+-// for after it (imsd::aka::ApduFollowUp, for an answer without data: GET
+-// RESPONSE for '61 XX', a command without data again with the length a
+-// '6C XX' names — two follow-ups at most) and returns the last answer.
+-// nullopt when one of the exchanges
+-// brought no answer with a status word back: qmicli printed none, or fewer
+-// than two bytes.
+-class UimChannel {
+-public:
+-    UimChannel(int slot, std::string_view aid) : slot_(slot) {
+-        auto open = RunCapture({"qmicli", "-d", "qrtr://0", std::format("--uim-open-logical-channel={},{}", slot, aid)});
+-        if (auto ch = CompletedInt(open.out)) channel_ = static_cast<int>(*ch);
+-    }
+-    UimChannel(const UimChannel&) = delete;
+-    UimChannel& operator=(const UimChannel&) = delete;
+-    ~UimChannel() {
+-        if (channel_ >= 0) RunCapture({"qmicli", "-d", "qrtr://0", std::format("--uim-close-logical-channel={},{}", slot_, channel_)});
+-    }
+-    bool Open() const { return channel_ >= 0; }
+-    int Number() const { return channel_; }
+-    std::optional<imsd::aka::ApduAnswer> Exchange(std::string_view apdu) const {
+-        auto r = RunCapture({"qmicli", "-d", "qrtr://0", std::format("--uim-send-apdu={},{},{}", slot_, channel_, apdu)});
+-        auto hex = CompletedHex(r.out);
+-        if (!hex) return std::nullopt;
+-        auto bytes = imsd::util::FromHex(*hex);
+-        if (!bytes) return std::nullopt;
+-        return imsd::aka::ParseApduAnswer(*bytes);
+-    }
+-    std::optional<imsd::aka::ApduAnswer> Transmit(std::string apdu) const {
+-        auto answer = Exchange(apdu);
+-        for (int i = 0; answer && i < 2; i++) {
+-            auto next = imsd::aka::ApduFollowUp(channel_, apdu, *answer);
+-            if (!next) break;
+-            apdu = std::move(*next);
+-            answer = Exchange(apdu);
+-        }
+-        return answer;
+-    }
+-private:
+-    int slot_;
+-    int channel_ = -1;
+-};
+-
+ // Whether two identities are the same three names.
+ bool SameNames(const imsd::aka::Identity& a, const imsd::aka::Identity& b) {
+     return a.impi == b.impi && a.domain == b.domain && a.impu == b.impu;
+ }
+ 
+-// The identity the card's ISIM application holds (TS 24.229 5.1.1.1A): the
+-// private identity of EF_IMPI, the home domain of EF_DOMAIN and the public
+-// identity of EF_IMPU's first record (GSMA IR.92 2.2.1), read over a logical
+-// channel on the application with the commands that read two reporters'
+-// cards (AGENTS.md §13); a SELECT's '61 XX' is taken for the file selected
+-// and the control parameters it offers are not fetched, as there. nullopt,
+-// with `why` saying what was missing, when it gives none.
+-std::optional<imsd::aka::Identity> ReadIsimIdentity(int slot, const imsd::aka::IsimApp& app, const imsd::aka::Identity& derived, std::string& why) {
+-    UimChannel ch(slot, app.aid);
+-    if (!ch.Open()) { why = "no logical channel opened on it"; return std::nullopt; }
+-    auto read = [&](std::uint16_t file, std::string_view name, bool record) -> std::optional<std::string> {
+-        auto selected = ch.Exchange(imsd::aka::BuildSelectFileApdu(ch.Number(), file));
+-        if (!selected) { why = std::format("{}: no answer with a status word to the SELECT", name); return std::nullopt; }
+-        if (!imsd::aka::Selected(*selected)) { why = std::format("{}: the SELECT answered {}", name, selected->Status()); return std::nullopt; }
+-        auto got = ch.Transmit(record ? imsd::aka::BuildReadRecordApdu(ch.Number(), 1) : imsd::aka::BuildReadBinaryApdu(ch.Number()));
+-        if (!got) { why = std::format("{}: an exchange of the read brought no answer with a status word", name); return std::nullopt; }
+-        if (!imsd::aka::HoldsRead(*got)) { why = std::format("{}: the read answered {}", name, got->Status()); return std::nullopt; }
+-        auto value = imsd::aka::ParseIsimValue(got->data);
+-        if (!value) why = std::format("{}: no value in the {} bytes read", name, got->data.size());
+-        return value;
+-    };
+-    auto impi = read(imsd::aka::EfImpi, "EF_IMPI", false);
+-    if (!impi) return std::nullopt;
+-    auto domain = read(imsd::aka::EfDomain, "EF_DOMAIN", false);
+-    if (!domain) return std::nullopt;
+-    auto impu = read(imsd::aka::EfImpu, "EF_IMPU record 1", true);
+-    if (!impu) return std::nullopt;
+-    auto id = imsd::aka::IsimIdentity(derived, *impi, *domain, *impu);
+-    if (!id) why = std::format("EF_IMPI '{}', EF_DOMAIN '{}' and EF_IMPU record 1 '{}' are no identity imsd can register", *impi, *domain, *impu);
+-    return id;
+-}
+-
+-// The UE address on the ims PDN when LOCAL is not given: a global IPv6 on
+-// <dev> that is neither temporary nor RA-derived (`dynamic`) — the one
+-// ims-pdn-up.sh assigned from ModemManager — else the first non-temporary
+-// one, else the first. The kernel lists the temporary (privacy) address
+-// first, and registering on it binds Contact, Via and the SAs to an address
+-// that is deprecated after a day and removed after two (ims ledger F18).
+-std::optional<std::string> DetectLocal(const std::string& dev) {
+-    auto r = RunCapture({"ip", "-6", "addr", "show", "dev", dev, "scope", "global"});
+-    std::optional<std::string> first, nonTemporary, assigned;
+-    std::size_t pos = 0;
+-    while ((pos = r.out.find("inet6 ", pos)) != std::string::npos) {
+-        std::size_t start = pos + 6;
+-        pos = start;
+-        std::size_t eol = r.out.find('\n', start);
+-        if (eol == std::string::npos) eol = r.out.size();
+-        std::size_t slash = r.out.find('/', start);
+-        if (slash == std::string::npos || slash > eol) continue;
+-        std::string addr = r.out.substr(start, slash - start);
+-        std::string_view flags = std::string_view(r.out).substr(slash, eol - slash);
+-        bool temporary = flags.contains(" temporary");
+-        bool dynamic = flags.contains(" dynamic");
+-        if (!first) first = addr;
+-        if (!temporary && !nonTemporary) nonTemporary = addr;
+-        if (!temporary && !dynamic && !assigned) assigned = addr;
+-    }
+-    if (assigned) return assigned;
+-    if (nonTemporary) return nonTemporary;
+-    return first;
+-}
+-
+ // Whether `addr` is configured on `dev` now. Compared as bytes, so any
+ // spelling of the address matches; when the interface list cannot be read
+ // the answer is yes — nothing here acts on a guess that it is gone.
+@@ -384,35 +216,10 @@ std::string AudioSessionLine(const AudioSession& s) {
+     return std::format("audio session: none — {}", s.how);
+ }
+ 
+-void LogAudioSession() {
+-    AudioSession s = ResolveAudioSession();
+-    Log(AudioSessionLine(s) + (s.name.empty() ? "; looked up again at each call, set AUDIO_USER to pin one" : ""));
+-}
+-
+-// The P-CSCF a fresh registration goes to, from the environment: PCSCF=
+-// when set (one address, any spelling — a list is left as it came and
+-// refused at bring-up), else the first address of PCSCF_DISCOVERED=, the
+-// list the bring-up read from the PDN's PCO (comma-separated IPv6, PCO
+-// order). `discovered` and `rejected` get the list and what was not an
+-// IPv6 literal, for the caller's log lines.
+-std::string FreshPcscfFromEnv(std::vector<std::string>* discovered = nullptr, std::vector<std::string>* rejected = nullptr) {
+-    std::string configured = imsd::util::CanonicalAddr(EnvOr("PCSCF", ""));
+-    std::vector<std::string> list = imsd::util::ParseAddressList(EnvOr("PCSCF_DISCOVERED", ""), rejected);
+-    if (discovered) *discovered = list;
+-    if (!configured.empty()) return configured;
+-    return list.empty() ? std::string() : list.front();
+-}
+-
+-// The no-target bring-up's two outcomes, told apart by the script's word in
+-// /run/imsd.env (§7.3). The PCO naming no P-CSCF is a fact
+-// (PCSCF_DISCOVERY=none): a daemon with nothing to resume idles on it until
+-// a boot or a start. A reader that did not answer is not
+-// (PCSCF_DISCOVERY=failed): exit 1, and the unit's restart runs discovery
+-// again. Nothing here depends on a configuration file existing — installing
+-// the package and inserting a SIM is the opt-in.
+-bool DiscoveryFailed() { return EnvOr("PCSCF_DISCOVERY", "") == "failed"; }
+-constexpr std::string_view NoPcscfIdleText = "no P-CSCF — none configured (PCSCF=), none discovered (see the ims-pdn-up lines) — and nothing to resume; set PCSCF= in /etc/imsd.env to name one";
+-constexpr std::string_view NoPcscfDiscoveryFailed = "no P-CSCF: discovery failed (see the ims-pdn-up lines) and nothing to resume";
++// The device of the generation that runs, and the descriptor that says when
++// it ends. The engine's thread sets and reads them.
++std::string BearerDevice;
++int ChannelFd = -1;
+ 
+ // ---- sockaddr helper ------------------------------------------------------
+ socklen_t MakeAddr(std::string_view ip, int port, sockaddr_storage& ss) {
+@@ -430,6 +237,13 @@ socklen_t MakeAddr(std::string_view ip, int port, sockaddr_storage& ss) {
+     return sizeof(sockaddr_in);
+ }
+ 
++// Ties a SIP socket to the bearer's device, before its bind: whatever the
++// routes say by then, nothing of it leaves by the WLAN or by another card's
++// bearer. False where the kernel refuses; the caller then has no socket.
++bool OnBearer(int fd) {
++    return setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, BearerDevice.c_str(), static_cast<socklen_t>(BearerDevice.size())) == 0;
++}
++
+ // The port a socket address names.
+ int PortOf(const sockaddr_storage& ss) {
+     return ss.ss_family == AF_INET6 ? ntohs(reinterpret_cast<const sockaddr_in6*>(&ss)->sin6_port) : ntohs(reinterpret_cast<const sockaddr_in*>(&ss)->sin_port);
+@@ -521,6 +335,7 @@ public:
+         if (t == Transport::Udp) {
+             int fd = socket(fam, SOCK_DGRAM, 0);
+             if (fd < 0) return SocketFailed();
++            if (!OnBearer(fd)) { close(fd); return SocketFailed(); }
+             int one = 1;
+             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+             setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+@@ -541,6 +356,7 @@ public:
+             if (tick && attempt > 0) tick();
+             int fd = socket(fam, SOCK_STREAM, 0);
+             if (fd < 0) return SocketFailed();
++            if (!OnBearer(fd)) { close(fd); return SocketFailed(); }
+             int one = 1;
+             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+             // REUSEPORT (paired with the listener's): a reconnect must bind
+@@ -559,7 +375,10 @@ public:
+             int err = localRefusal ? errno : 0;
+             if (rc < 0 && errno == EINPROGRESS) {
+                 pollfd p{fd, POLLOUT, 0};
+-                if (PollTicked(p, 12000, tick) > 0) {
++                int answered = 0;
++                try { answered = PollTicked(p, 12000, tick); }
++                catch (...) { close(fd); throw; }
++                if (answered > 0) {
+                     socklen_t el = sizeof err;
+                     getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el);
+                     connected = (err == 0);
+@@ -586,10 +405,8 @@ public:
+                 return false;
+             }
+             Log(std::format("connect failed; retry in 10s ({}) [{}/{}]", why, attempt + 1, tries));
+-            for (int s = 0; s < 10; s++) {
+-                if (tick) tick();
+-                sleep(1);
+-            }
++            pollfd none{-1, 0, 0};
++            PollTicked(none, 10000, tick);
+         }
+         return false;
+     }
+@@ -600,8 +417,12 @@ public:
+         for (;;) {
+             tick();
+             int piece = std::min(ms, 1000);
+-            int r = poll(&p, 1, piece);
+-            if (r != 0 || (ms -= piece) <= 0) return r;
++            pollfd both[2] = {p, {ChannelFd, POLLIN, 0}};
++            int r = poll(both, 2, piece);
++            p.revents = both[0].revents;
++            if (r < 0 || p.revents) return r < 0 ? r : 1;
++            if (both[1].revents) continue;   // the tick reads it, and ends the wait where the generation is over
++            if ((ms -= piece) <= 0) return 0;
+         }
+     }
+     // socket() failing is ours, not the network's: logged, and a local
+@@ -766,6 +587,7 @@ public:
+         int fam = Is6(local) ? AF_INET6 : AF_INET;
+         for (int port : {PortUc, PortUs}) {
+             int ls = socket(fam, SOCK_STREAM, 0);
++            if (ls >= 0 && !OnBearer(ls)) { close(ls); ls = -1; }
+             if (ls >= 0) {
+                 int one = 1;
+                 setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+@@ -779,6 +601,7 @@ public:
+                 } else { close(ls); }
+             }
+             int us = socket(fam, SOCK_DGRAM, 0);
++            if (us >= 0 && !OnBearer(us)) { close(us); us = -1; }
+             if (us >= 0) {
+                 int one = 1;
+                 setsockopt(us, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+@@ -886,7 +709,11 @@ public:
+                 char buf[65535];
+                 ssize_t n = recv(it->fd, buf, sizeof buf, 0);
+                 if (n == 0) { eof = true; break; }
+-                if (n < 0) break;
++                if (n < 0) {
++                    // a connection that ended in an error is readable for ever
++                    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) eof = true;
++                    break;
++                }
+                 it->fb.Append(std::string_view(buf, static_cast<std::size_t>(n)));
+             }
+             while (auto m = it->fb.TryExtract()) {
+@@ -912,10 +739,22 @@ public:
+         return out;
+     }
+ 
+-    void CloseAll() {
++    // What the loop waits on (Engine::WaitTurn).
++    void Descriptors(std::vector<pollfd>& to) const {
++        for (int f : listeners_) to.push_back({f, POLLIN, 0});
++        for (int f : udp_) to.push_back({f, POLLIN, 0});
++        for (const auto& c : conns_) to.push_back({c.fd, POLLIN, 0});
++    }
++
++    // `abort`: with a reset instead of the FIN's exchange (SipFlow::Abort),
++    // where the SAs that would carry the exchange are about to go.
++    void CloseAll(bool abort = false) {
+         for (int f : listeners_) close(f);
+         for (int f : udp_) close(f);
+-        for (auto& c : conns_) close(c.fd);
++        for (auto& c : conns_) {
++            if (abort) { linger l{1, 0}; setsockopt(c.fd, SOL_SOCKET, SO_LINGER, &l, sizeof l); }
++            close(c.fd);
++        }
+         listeners_.clear(); udp_.clear(); conns_.clear();
+         udpUc_ = udpUs_ = -1;
+     }
+@@ -968,10 +807,6 @@ struct RegState {
+     std::uint32_t spiUc = 0;
+     std::uint32_t spiUs = 0;
+     long expiry = 0;
+-    // The card application the challenge goes to, by its slot and AID: the
+-    // ISIM when the card's identity was read from it, else the USIM.
+-    int slot = 0;
+-    std::string aid;
+     // The identity this registration was made under. Set on the fresh 200
+     // and when a resume takes its state file's (the file's since 1.2.3; the
+     // derived one for an older file, as 1.2.2 wrote it for a registration
+@@ -994,13 +829,19 @@ struct RegState {
+     // still abort (the throttle, an unsupported mechanism), and the
+     // standing registration's state writes must not store it.
+     std::string securityServer;
++    // The generation of the modem's channel it was made in: only that one's
++    // card and bearer can resume it.
++    std::int64_t generation = 0;
+ };
+ 
+ // Writable directory for the daemon's own files: the persisted registration
+-// context, media stats, and optional debug dumps. Root daemon (the packaged
+-// service): /var/lib/imsd; --session/dev runs: the XDG state dir.
++// context, media stats, and optional debug dumps. As a service the one
++// systemd made (RuntimeDirectory=, else StateDirectory=): what is kept names
++// the subscriber and serves no longer than the SAs in the kernel, so it need
++// not outlive the boot. Else the XDG state dir.
+ std::string StateDir() {
+-    if (geteuid() == 0) return "/var/lib/imsd";
++    for (const char* k : {"RUNTIME_DIRECTORY", "STATE_DIRECTORY"})
++        if (const char* d = std::getenv(k); d && *d) return d;
+     if (const char* x = std::getenv("XDG_STATE_HOME")) return std::format("{}/imsd", std::string(x));
+     return std::format("{}/.local/state/imsd", EnvOr("HOME", "/tmp"));
+ }
+@@ -1008,6 +849,10 @@ std::string StateDir() {
+ // tiny JSON reader/writer for the persisted registration context.
+ std::string StatePath() { return EnvOr("STATE_FILE", std::format("{}/imsreg.state", StateDir())); }
+ 
++// The transport the last registration of this process succeeded over: what
++// the state file says of it goes with that file when the phone deregisters.
++std::string LastTransport;
++
+ // The next TP-MR, kept across restarts (TS 23.040 9.2.3.6's intent without
+ // the (U)SIM's EF_SMSS): one decimal number in <state dir>/sms-tpmr.
+ std::string TpMrPath() { return std::format("{}/sms-tpmr", StateDir()); }
+@@ -1042,10 +887,10 @@ void PersistState(const RegState& r, const std::string& route, const std::string
+         "\"aor\": \"{}\", \"contact_user\": \"{}\", \"transport\": \"{}\", "
+         "\"auth_nonce\": \"{}\", \"auth_cnonce\": \"{}\", \"auth_response\": \"{}\", "
+         "\"security_server\": \"{}\", \"pcscf\": \"{}\", "
+-        "\"impi\": \"{}\", \"domain\": \"{}\", \"impu\": \"{}\"}}",
++        "\"impi\": \"{}\", \"domain\": \"{}\", \"impu\": \"{}\", \"generation\": {}}}",
+         r.callid, r.ftag, r.cseq, r.spiUc, r.spiUs, r.expiry, route, ppi, aor,
+         r.contactUser, transport, r.authNonce, r.authCnonce, r.authResponse, ss, pcscf,
+-        r.id.impi, r.id.domain, r.id.impu);
++        r.id.impi, r.id.domain, r.id.impu, r.generation);
+     std::string path = StatePath();
+     std::error_code ec;
+     std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+@@ -1072,7 +917,7 @@ void DumpRaw(std::string_view name, std::string_view msg) {
+ 
+ struct PersistedState {
+     std::optional<std::string> callid, ftag, route, ppi, aor, contactUser, transport, authNonce, authCnonce, authResponse, securityServer, pcscf, impi, domain, impu;
+-    std::optional<long> cseq, spiUc, spiUs, expiry;
++    std::optional<long> cseq, spiUc, spiUs, expiry, generation;
+ };
+ std::optional<PersistedState> LoadState() {
+     std::FILE* f = std::fopen(StatePath().c_str(), "r");
+@@ -1101,6 +946,7 @@ std::optional<PersistedState> LoadState() {
+     ps.spiUc = IntAfter(s, "\"spi_uc\": ");
+     ps.spiUs = IntAfter(s, "\"spi_us\": ");
+     ps.expiry = IntAfter(s, "\"expiry\": ");
++    ps.generation = IntAfter(s, "\"generation\": ");
+     return ps;
+ }
+ 
+@@ -1122,11 +968,10 @@ struct StatusSnapshot {
+ 
+ // engine -> main-loop event
+ struct Event {
+-    enum class Type { Added, State, Deleted, Registration, Status, Fatal, Idle, SmsReceived, SmsState, Work } type;
++    enum class Type { Added, State, Deleted, Registration, Status, SmsReceived, SmsState, Work } type;
+     CallInfo info;                 // Added
+     std::string uni, state, reason;  // State/Deleted; SmsState (uni: the message id); SmsReceived (uni: the id)
+     StatusSnapshot status;         // Registration/Status
+-    std::string text;              // Fatal, Idle
+     imsd::engine::SmsReceived sms; // SmsReceived
+     std::int64_t at = 0;           // SmsReceived: when it arrived (epoch seconds)
+     std::string to;                // SmsReceived: the subscriber it arrived for (the own number the daemon held then)
+@@ -1138,7 +983,9 @@ GDBusConnection* DbusConn = nullptr;
+ std::map<std::string, CallInfo> Calls;   // main thread only
+ StatusSnapshot StatusSnap;                    // main thread only
+ GMainLoop* MainLoop = nullptr;
+-bool FatalExit = false;   // set by an engine-fatal event: main() exits non-zero so systemd restarts us
++imsd::host::Wakeup Wake;                 // ends the engine thread's waits: a command, the stop
++std::atomic<bool> Quit{false};           // the daemon is told to stop
++std::atomic<std::uint64_t> CallSeq{0};   // calls are numbered over all generations: Dial (D-Bus thread) and an inbound INVITE (engine thread) both mint unis
+ 
+ std::int64_t NowEpoch() {
+     return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+@@ -1182,12 +1029,13 @@ double Boot() {
+ 
+ std::string HoldsPath() {
+     if (const char* o = std::getenv("HOLDS_FILE")) return o;
+-    if (geteuid() == 0) return "/run/imsd.holds";
+-    return std::format("{}/imsd.holds", EnvOr("XDG_RUNTIME_DIR", "/tmp"));
++    return std::format("{}/imsd.holds", StateDir());
+ }
+ 
+ void PersistHolds(const imsd::engine::RegRecovery::Held& h, const std::string& pdn) {
+     std::string path = HoldsPath();
++    std::error_code made;
++    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), made);
+     if (!h.Any()) {
+         // nothing to keep: the file goes — when it is ours. A device node or a
+         // link the HOLDS_FILE knob points at (/dev/null switches the file off) is
+@@ -1617,17 +1465,6 @@ gboolean OnIdleEvent(gpointer data) {
+         case Event::Type::Status:
+             StatusSnap = ev->status;
+             break;
+-        case Event::Type::Fatal:
+-            Log(std::format("engine fatal: {} — exiting for systemd restart", ev->text));
+-            FatalExit = true;   // non-zero exit, or Restart=on-failure never fires
+-            g_main_loop_quit(MainLoop);
+-            break;
+-        case Event::Type::Idle:
+-            // nothing to do (§7.3): a clean exit, which Restart=on-failure
+-            // leaves alone
+-            Log(std::format("idle: {} — nothing to do; systemctl start imsd when that changes", ev->text));
+-            g_main_loop_quit(MainLoop);
+-            break;
+         case Event::Type::Work:
+             WorksInFlight = std::max(0, WorksInFlight + (ev->on ? 1 : -1));
+             HoldSleepOff(WorkLock, WorksInFlight > 0);
+@@ -1664,28 +1501,18 @@ void PostEvent(std::unique_ptr<Event> ev) {
+ // ================= engine ==================================================
+ class Engine {
+ public:
+-    Engine() {
+-        // The P-CSCF a fresh registration goes to: PCSCF= when set, else the
+-        // first address the bring-up read from the PDN's PCO
+-        // (PCSCF_DISCOVERED=); no baked-in default — carrier infrastructure.
+-        // A resume follows the kernel's SAs instead (TryResume), whatever
+-        // this says today.
+-        {
+-            std::vector<std::string> rejected;
+-            pcscfTarget_ = FreshPcscfFromEnv(&pcscfCandidates_, &rejected);
+-            pcscf_ = pcscfTarget_;
+-            std::string configured = imsd::util::CanonicalAddr(EnvOr("PCSCF", ""));
+-            std::string list;
+-            for (const std::string& c : pcscfCandidates_) list += (list.empty() ? "" : ", ") + c;
+-            if (!configured.empty())
+-                Log(pcscfCandidates_.empty() ? std::format("pcscf: configured {}", configured)
+-                                             : std::format("pcscf: configured {}; discovery gave {} (ignored: PCSCF= wins)", configured, list));
+-            else if (!pcscfCandidates_.empty())
+-                Log(std::format("pcscf: discovered {} (using {})", list, pcscfTarget_));
+-            for (const std::string& r : rejected) Log(std::format("pcscf: PCSCF_DISCOVERED entry '{}' is not an IPv6 address; ignored", r));
+-        }
++    // One generation of the modem's channel: this card on this bearer. The
++    // next one gets an Engine of its own, so no step, no key and no timer of
++    // the old one can be left in it.
++    Engine(imsd::link::Session session, imsd::host::ModemLink& link) : session_(std::move(session)), link_(link), kernel_(session_.slot) {
++        // the network's list in its order: a fresh registration takes the
++        // next where one does not answer (FreshRegister)
++        pcscfCandidates_ = session_.pcscf;
++        pcscfTarget_ = pcscf_ = pcscfCandidates_.front();
++        local_ = pdnLocal_ = session_.address;
++        dev_ = BearerDevice = session_.dev;
++        emergencyExtra_ = session_.emergency;
+         pcscfPort_ = std::atoi(EnvOr("PCSCF_PORT", "5060").c_str());
+-        dev_ = EnvOr("DEV", "qmapmux0.0");
+         outDir_ = EnvOr("OUT_DIR", StateDir());
+         rtpPort_ = std::atoi(EnvOr("RTP_PORT", "50004").c_str());
+         precond_ = EnvOr("PRECOND", "0") == "1";
+@@ -1760,28 +1587,39 @@ public:
+         }
+     }
+ 
+-    void SetLocal(std::string l) { local_ = imsd::util::CanonicalAddr(l); pdnLocal_ = local_; }
+-    void SetDevMode(bool d) { devMode_ = d; }
+-    const std::string& Local() const { return local_; }
++    ~Engine() {
++        StopMedia();
++        for (int fd : {wakeFd_, loopFd_}) if (fd >= 0) close(fd);
++    }
++    Engine(const Engine&) = delete;
++    Engine& operator=(const Engine&) = delete;
++
++    // Calls can be placed and answered (the session bus of --session). Not
++    // so in the service: nobody there could answer one yet.
++    void SetCallControl(bool on) { callControl_ = on; }
+ 
+     // Dial() runs on the D-Bus thread: allocate the uni, queue the work.
+     std::string Dial(const std::string& number) {
+         std::scoped_lock g(cmdLock_);
+-        std::string uni = std::format("ims-call-{}", ++callSeq_);
++        std::string uni = std::format("ims-call-{}", ++CallSeq);
+         cmds_.push_back({Cmd::Kind::Dial, uni, number});
++        Wake.Wake();
+         return uni;
+     }
+     void HangUp(const std::string& uni) {
+         std::scoped_lock g(cmdLock_);
+         cmds_.push_back({Cmd::Kind::HangUp, uni, {}});
++        Wake.Wake();
+     }
+     void Accept(const std::string& uni) {
+         std::scoped_lock g(cmdLock_);
+         cmds_.push_back({Cmd::Kind::Accept, uni, {}});
++        Wake.Wake();
+     }
+     void SendDtmf(const std::string& uni, const std::string& tones) {
+         std::scoped_lock g(cmdLock_);
+         cmds_.push_back({Cmd::Kind::Dtmf, uni, tones});
++        Wake.Wake();
+     }
+     bool SmsEnabled() const { return smsOverIp_; }
+     // Send() runs on the D-Bus thread: allocate the id, queue the work.
+@@ -1789,14 +1627,30 @@ public:
+         std::scoped_lock g(cmdLock_);
+         std::string id = imsd::engine::SentSmsId(smsRun_, smsStart_, ++smsSeq_);
+         cmds_.push_back({Cmd::Kind::SendSms, id, number, text, statusReport});
++        Wake.Wake();
+         return id;
+     }
+-    void Stop() {
+-        { std::scoped_lock g(cmdLock_); cmds_.push_back({Cmd::Kind::Stop, {}, {}}); }
+-        quit_.store(true);
++    // The generation from its begin to its end, whichever way it ends: the
++    // daemon stops, the owner of the modem ends it, or the channel is lost.
++    void Run() {
++        ChannelFd = link_.Fd();
++        imsd::host::Over over{"imsd stops", true, StopLimit};
++        try {
++            try { Serve(); }
++            catch (const Parked&) { Park(); }
++        }
++        catch (const Stopping&) {}
++        catch (const imsd::host::Over& o) { over = o; }
++        Finish(over);
+     }
+ 
+-    void Run() {
++private:
++    // Nothing more to try in this generation: the card is locked, the
++    // address has left the bearer. Only its owner's next one changes that.
++    struct Parked {};
++    static constexpr int StopLimit = 3500;   // milliseconds: a stop of the daemon has nobody who names a limit
++
++    void Serve() {
+         if (const int n = SweepSmsStore(); n > 0) Log(std::format("sms store: {} stale temporary file(s) removed", n));
+         if (auto h = LoadHolds(pdnLocal_)) {
+             recovery_.Restore(Boot(), *h);
+@@ -1807,47 +1661,33 @@ public:
+                 Log(std::format("the refusal schedule stands at {} min from before this start: a refused or throttled fresh registration waits that long", kept.throttleMinutes));
+             if (kept.oldGone) Log("the old registration was gone before this start: no resume over its SAs, the fresh registration once its wait has run");
+         }
++        Report();
+         for (;;) {
+-        try {
+-            Step step(*this);
+-            BringUp();
+-            break;
+-        } catch (const Stopping&) {
+-            return;
+-        } catch (const ThrottledError& e) {
+-            DeferBringUp(e.what(), imsd::engine::RegRecovery::Failure::Throttled, 0);
+-            if (quit_.load()) return;
+-            continue;
+-        } catch (const RefusedError& e) {
+-            // A refused initial registration (403, 5xx) waits like a
+-            // throttle: a fatal would restart imsd every RestartSec with an
+-            // initial REGISTER each time.
+-            DeferBringUp(e.what(), imsd::engine::RegRecovery::Failure::Refused, e.retryAfter);
+-            if (quit_.load()) return;
+-            continue;
+-        } catch (const std::exception& e) {
+-            if (devMode_) {
+-                // dev/session mode (no modem): keep the ABI up, unregistered,
+-                // so the D-Bus surface can be exercised without a phone.
+-                Log(std::format("bring-up skipped (dev mode): {}", e.what()));
+-                registered_ = false;
+-                EmitStatus(true);
+-                DevLoop();
+-                return;
++            try {
++                WaitForService();
++                Step step(*this);
++                BringUp();
++                break;
++            } catch (const ThrottledError& e) {
++                DeferBringUp(e.what(), imsd::engine::RegRecovery::Failure::Throttled, 0);
++            } catch (const RefusedError& e) {
++                // A refused initial registration (403, 5xx) waits like a
++                // throttle.
++                DeferBringUp(e.what(), imsd::engine::RegRecovery::Failure::Refused, e.retryAfter);
++            } catch (const imsd::kernel::Error& e) {
++                reason_ = "error";   // also before there was an attempt: the guard, the old entries
++                DeferBringUp(e.what(), imsd::engine::RegRecovery::Failure::Silent, 0);
++            } catch (const std::exception& e) {
++                DeferBringUp(e.what(), imsd::engine::RegRecovery::Failure::Silent, 0);
+             }
+-            Log(std::format("bring-up FAILED: {}", e.what()));
+-            auto ev = std::make_unique<Event>();
+-            ev->type = Event::Type::Fatal; ev->text = e.what();
+-            PostEvent(std::move(ev));
+-            return;
+-        }
+         }
+         server_.SetInsideSa([this](const sockaddr_storage& own, const sockaddr_storage& peer) { return InsideSa(own, peer); });
+         try { server_.Open(local_); }
+         catch (...) { Log("server ports unavailable; remote hangup/incoming not seen"); }
+         OnRegistered();
+ 
+-        while (!quit_.load()) {
++        for (;;) {
++            CheckLink();
+             if (auto cmd = PopCmd()) { HandleCmd(*cmd); continue; }
+             for (Inbound& in : server_.Poll()) {
+                 reply_ = in.reply;
+@@ -1885,22 +1725,184 @@ public:
+                 MaybeDropCall();
+             }
+             ArmWake(WakeDue());
+-            if (auto msg = sip_.RecvMsg(0.3)) OnFlowMessage(*msg);
++            WaitTurn(NextDue(), true);
++            while (sip_.Alive()) {
++                auto msg = sip_.RecvReady();
++                if (!msg) break;
++                OnFlowMessage(*msg);
++            }
+         }
+-        // shutdown: release an active call, keep the SA/registration for resume
++    }
++
++    // ---- waiting ----------------------------------------------------------
++    // Nothing here looks around at intervals: a wait ends when a socket, the
++    // modem's channel or a command has something, or when the earliest thing
++    // that is due comes (`due` on the boot clock, 0: nothing is).
++
++    // The owner's word, read before every step that sends: a generation that
++    // is over ends here by a throw, and so does the daemon that is told to
++    // stop. While it ends (Finish), only the time that is left counts.
++    void CheckLink() {
++        if (finishing_) {
++            if (Mono() > finishBy_) throw std::runtime_error("no time left");
++            return;
++        }
++        link_.Poll();
++        ChannelFd = link_.Fd();
++        if (Quit.load()) throw Stopping{};
++        if (waitService_ && link_.LastNetwork().service) {
++            // the owner says it when it changes: no look at intervals
++            waitService_ = noServiceTold_ = false;
++            recovery_.OnDial();
++        }
++    }
++
++    void WaitTurn(double due, bool sockets) {
++        std::vector<pollfd> p{{Wake.Fd(), POLLIN, 0}, {link_.Fd(), POLLIN, 0}};
++        if (sockets) {
++            // a dead flow's socket is readable at every turn
++            if (sip_.Alive()) p.push_back({sip_.Fd(), POLLIN, 0});
++            server_.Descriptors(p);
++        }
++        // a timer on the boot clock, which poll's own timeout is not: what
++        // came due while the phone slept is due when it wakes
++        if (loopFd_ < 0) loopFd_ = timerfd_create(CLOCK_BOOTTIME, TFD_CLOEXEC | TFD_NONBLOCK);
++        itimerspec its{};
++        if (due > 0) {
++            // what is due and was not done by now is not done at once either
++            const double at = std::max(due, Boot() + 0.2);
++            its.it_value.tv_sec = static_cast<time_t>(at);
++            its.it_value.tv_nsec = static_cast<long>((at - std::floor(at)) * 1e9);
++        }
++        timerfd_settime(loopFd_, TFD_TIMER_ABSTIME, &its, nullptr);
++        p.push_back({loopFd_, POLLIN, 0});
++        poll(p.data(), p.size(), -1);
++        Wake.Clear();
++        CheckLink();
++    }
++
++    // When the loop's next turn is due at the latest: the conditions are
++    // those of the Maybe… functions the turn runs.
++    double NextDue() const {
++        const double now = Boot(), mono = Mono();
++        double at = 0;
++        auto boot = [&](double t) { t = std::max(t, now); if (at == 0 || t < at) at = t; };
++        auto steady = [&](double t) { boot(now + (t - mono)); };
++        if (call_ || smsOut_) boot(now + 0.3);   // their waits, the media leg and the wake alarm's hold
++        if (!call_ && !reg_.callid.empty()) {
++            if (sip_.Alive()) boot(lastRefresh_ + RefreshInterval());
++            else if (portPs_ != 0 && !waitService_) boot(recovery_.Next(now).at);
++        }
++        if (!call_ && registered_ && sip_.Alive()) {
++            if (!subCallid_.empty() && !subPending_ && subRenewAt_ > 0) boot(subRenewAt_);
++            if (subRetryAt_ > 0) steady(subRetryAt_);
++        }
++        if (subPending_) steady(subSentAt_ + 32.1);
++        if (crlfKeepalive_ > 0 && !call_ && sip_.Alive()) steady(lastKa_ + static_cast<double>(crlfKeepalive_) + 0.1);
++        if (smsOverIp_) boot(now + 60);   // a concatenated text's age
++        return at;
++    }
++
++    // No registration without packet service: its first REGISTER could not
++    // be answered.
++    void WaitForService() {
++        if (link_.LastNetwork().service) return;
++        Down("no-network");
++        Log("no packet service: the registration waits for it");
++        while (!link_.LastNetwork().service) {
++            if (auto cmd = PopCmd()) { HandleCmd(*cmd); MaybeDropCall(); continue; }
++            ArmWake(0);
++            WaitTurn(0, false);
++        }
++    }
++
++    // ---- the end of a generation ------------------------------------------
++    // Takes the pair out: no flow of it may be open any more.
++    void DropPair() {
++        CloseFlowAfterWait();
++        saPaths_ = {};
++        portPs_ = 0;
++        try { kernel_.RemovePair(); }
++        catch (const std::exception& e) { Log(e.what()); }
++    }
++
++    void Park() {
++        DropPair();
++        recovery_.OldGone();
++        KeepHolds();
++        ArmWake(0);
++        for (;;) {
++            if (auto cmd = PopCmd()) { HandleCmd(*cmd); MaybeDropCall(); continue; }
++            WaitTurn(0, false);
++        }
++    }
++
++    // The registration at the network, the pair, the guard, the route and
++    // the state file go, in this order. What the network is not told in time
++    // it finds out when the binding expires.
++    void Finish(const imsd::host::Over& over) {
++        finishing_ = true;
++        ChannelFd = -1;
++        Log(std::format("the generation ends: {}", over.reason));
++        finishBy_ = Mono() + std::clamp(over.limit / 1000.0 - 0.5, 0.5, 5.0);
+         if (call_) { Execute(call_->OnHangup()); MaybeDropCall(); }
+-        sip_.Close();
+-        Log("engine stopped (SA left up for resume)");
++        if (call_) { Execute(call_->Abandon("the generation ends")); MaybeDropCall(); }
++        if (smsOut_) EndSms();
++        if (over.network) Deregister();
++        registered_ = false;
++        EmitStatus(true);
++        ArmWake(0);
++        sip_.Abort();
++        server_.CloseAll(true);
++        try { kernel_.RemoveAll(); }
++        catch (const std::exception& e) { Log(e.what()); }
++        kernel_.RemoveRoutes();
++        std::remove(StatePath().c_str());
++        link_.Report({"no", "no", "none", 0});
++        if (!Quit.load()) link_.Stopped(session_.generation);
++    }
++
++    // TS 24.229 5.1.1.6: the REGISTER with an expiry of 0, over the pair
++    // that stands. Without one there is no way to say it that is protected,
++    // and none is taken.
++    void Deregister() {
++        if (inFlight_) reg_ = *inFlight_;   // sent and not answered: the network may have taken it
++        else if (unproven_ || !recovery_.Reconnectable()) return;   // the old registration's pair is gone, and nothing was sent over the new
++        if (reg_.callid.empty() || portPs_ == 0) return;
++        if (!OnLink(dev_, local_)) { Log("not deregistered: the address has left the bearer"); return; }
++        try {
++            if (!sip_.Alive() && !sip_.Connect(local_, PortUc, pcscf_, portPs_, transport_, 1, 0, netAlarm_)) { Log("not deregistered: no flow to the P-CSCF"); return; }
++            Reregister(reg_.callid, reg_.ftag, reg_.cseq + 1, 0);
++            Log("deregistered");
++        } catch (const std::exception& e) {
++            Log(std::format("deregistration not confirmed: {}", e.what()));
++        }
++    }
++
++    // ---- the status -------------------------------------------------------
++    // What the owner of the modem hears: registered, or why not; pending
++    // while the generation's first attempt runs.
++    void Report() {
++        imsd::link::Status st;
++        st.registration = registered_ ? "yes" : reason_.empty() ? "pending" : "no";
++        st.voice = registered_ ? voice_ : "no";
++        if (!registered_ && !reason_.empty()) st.reason = reason_;
++        if (registered_ && reg_.expiry > 0) st.until = static_cast<std::int64_t>((lastRefresh_ + static_cast<double>(reg_.expiry)) * 1000);
++        link_.Report(st);
++    }
++    void Down(std::string_view reason) {
++        reason_ = reason;
++        if (registered_) { registered_ = false; EmitStatus(true); }
++        else Report();
+     }
+ 
+-private:
+     struct Cmd {
+-        enum class Kind { Dial, HangUp, Accept, Dtmf, SendSms, Stop } kind;
++        enum class Kind { Dial, HangUp, Accept, Dtmf, SendSms } kind;
+         std::string uni, arg;        // arg: the number to dial, the tones, or a short message's destination
+         std::string text;            // SendSms: the text
+         bool statusReport = false;   // SendSms: ask the SC for a status report
+     };
+-    struct Stopping {};   // the engine was told to stop while a bring-up waited
++    struct Stopping {};   // the daemon was told to stop
+ 
+     // Whether the wait of the message in flight — its MESSAGE's final, its
+     // submit report — has run out by the clock.
+@@ -1933,8 +1935,6 @@ private:
+     void DeferBringUp(std::string_view why, imsd::engine::RegRecovery::Failure f, long retryAfter) {
+         FreshAttemptFailed(f, retryAfter, std::format("bring-up deferred: {}", why));
+         portPs_ = 0;
+-        registered_ = false;
+-        EmitStatus(true);
+         WaitForPolicy();
+     }
+ 
+@@ -1943,24 +1943,24 @@ private:
+     // registration succeeds; with no flow the call collapses to terminated
+     // at once (DevLoop's rule). A wait can be long (an hour on the
+     // schedule), so the REGISTER after one names the access network read
+-    // after it, not before. False when the engine is stopping.
+-    bool WaitForPolicy() {
++    // after it, not before.
++    void WaitForPolicy() {
+         bool waited = false;
+         // No lock under this wait, which can be an hour: nothing is waited
+         // for from the network, and the alarm ends a sleep at its end. For a
+         // step it is called from (the bring-up's) the lock is asked for again after.
+-        const int paused = !quit_.load() && recovery_.Next(Boot()).at > Boot() ? steps_ : 0;
++        const int paused = recovery_.Next(Boot()).at > Boot() ? steps_ : 0;
+         for (int i = 0; i < paused; i++) PostWork(false);
+-        while (!quit_.load() && recovery_.Next(Boot()).at > Boot()) {
++        struct Resumed { Engine& e; int n; ~Resumed() { for (int i = 0; i < n; i++) e.PostWork(true); } } resumed{*this, paused};   // also when the wait ends by a throw: the steps count themselves out
++        while (recovery_.Next(Boot()).at > Boot()) {
+             waited = true;
+             if (auto cmd = PopCmd()) { HandleCmd(*cmd); MaybeDropCall(); continue; }
+-            ArmWake(recovery_.Next(Boot()).at);   // a wait the phone sleeps under ends with the phone awake
+-            std::this_thread::sleep_for(std::chrono::seconds(1));
++            const double at = recovery_.Next(Boot()).at;
++            ArmWake(at);   // a wait the phone sleeps under ends with the phone awake
++            WaitTurn(at, false);
+         }
+-        for (int i = 0; i < paused; i++) PostWork(true);
+         if (waited) netAlarm_();   // the wait's alarm has fired where the phone slept under it
+-        if (waited && !quit_.load()) RefreshPani();
+-        return !quit_.load();
++        if (waited) RefreshPani();
+     }
+ 
+     void KeepHolds() { PersistHolds(recovery_.Holds(Boot()), pdnLocal_); }
+@@ -1979,29 +1979,19 @@ private:
+         return next;
+     }
+ 
+-    // dev/session mode without a modem: process commands so the ABI answers,
+-    // but there is no SIP socket — a Dial collapses to terminated/error.
+-    void DevLoop() {
+-        while (!quit_.load()) {
+-            if (auto cmd = PopCmd()) { HandleCmd(*cmd); MaybeDropCall(); continue; }
+-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+-        }
+-    }
+-
+     // config
++    const imsd::link::Session session_;
++    imsd::host::ModemLink& link_;
++    imsd::kernel::Ipsec kernel_;
+     std::string pcscf_, dev_, outDir_, local_, mediaBin_;
+     long crlfKeepalive_ = 0;               // CRLF_KEEPALIVE=: seconds between pings on the idle TCP flow; 0: none
+     std::vector<std::string> ealgOffer_;   // the ESP ciphers offered, in order
+-    // The P-CSCF a fresh registration goes to (PCSCF=, else the first of
+-    // PCSCF_DISCOVERED=) and the whole discovered list. pcscf_ is the one in
+-    // use: the same, or the kernel's SA peer while a resumed registration
+-    // made to another one lives (TryResume) — the next fresh registration
+-    // moves to the target, and back when it fails before the SA setup
+-    // (FreshRecover), as local_ does against pdnLocal_.
++    // The P-CSCF the next fresh registration begins with, and the network's
++    // whole list. pcscf_ is the one in use: the same, or the kernel's SA peer
++    // while a resumed registration made to another one lives (TryResume).
+     std::string pcscfTarget_;
+     std::vector<std::string> pcscfCandidates_;
+-    static constexpr std::string_view NoFreshPcscf = "no P-CSCF for a fresh registration: none configured (PCSCF=) and none discovered (PCSCF_DISCOVERED empty — see the ims-pdn-up lines)";
+-    // The PDN's own address (LOCAL, else DetectLocal) — every fresh
++    // The PDN's own address, the generation's — every fresh
+     // registration's. local_ differs from it only while a resume runs on the
+     // address an older registration was made on (TryResume).
+     std::string pdnLocal_;
+@@ -2024,18 +2014,16 @@ private:
+     // address: the binding to refresh is the one made under those names.
+     imsd::aka::Identity cardId_;
+     imsd::aka::Identity derivedId_;
+-    // The card's USIM: the challenge goes to it when the identity is not an
+-    // ISIM's, and after an ISIM that gave the identity and gives no result
+-    // for the challenge.
+-    std::string usimAid_;
+-    // The ISIM application that has given no identity since the bring-up:
+-    // asked again at each recovery by a fresh registration later in the
+-    // same run (FreshRecover), which else would go out under the derived
+-    // names.
+-    std::optional<imsd::aka::IsimApp> isimOwed_;
+     std::string route_, ppi_, ss_;
+     std::string simOperator_;   // the SIM's operator id as read at bring-up: MCC then MNC
+     bool registered_ = false;
++    std::string voice_ = "unknown";   // whether the registrar's answer has telephony in it
++    std::string reason_;              // why not registered, in the contract's words; empty: not failed yet
++    bool finishing_ = false;          // the generation ends (Finish)
++    double finishBy_ = 0;
++    bool waitService_ = false;        // the owner said there is no packet service; it says when there is again
++    bool unproven_ = false;           // the pair in the kernel is of an attempt the network has not accepted yet
++    std::optional<RegState> inFlight_;   // that attempt, while its protected REGISTER waits for the answer
+     SipFlow sip_;
+     ServerPorts server_;
+     std::string subCallid_;   // live reg-event subscription dialog (empty: none)
+@@ -2067,10 +2055,10 @@ private:
+     // timers
+     double lastRefresh_ = 0;       // on the boot clock (Boot): the registration's lifetime runs at the network while the phone sleeps
+     double lastKa_ = 0;            // on the steady clock (Mono)
++    int loopFd_ = -1;              // the loop's timer (WaitTurn)
+     int wakeFd_ = -1;              // the wake alarm, a timer on CLOCK_BOOTTIME_ALARM (-2: the kernel gave none)
+     double wakeAt_ = 0;            // the boot-clock time it was last armed for, fired or not (0: not armed)
+-    std::atomic<bool> quit_{false};
+-    bool devMode_ = false;
++    bool callControl_ = false;
+ 
+     // SMS over IP (§7.9)
+     bool smsOverIp_ = false;
+@@ -2097,8 +2085,6 @@ private:
+     // command queue
+     std::mutex cmdLock_;
+     std::deque<Cmd> cmds_;
+-    // atomic: Dial (D-Bus thread) and an inbound INVITE (engine thread) both mint unis
+-    std::atomic<std::uint64_t> callSeq_{0};
+ 
+     static double Mono() {
+         return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+@@ -2180,7 +2166,7 @@ private:
+         Log(at > 0 && ahead >= 2 ? std::format("wake trace: {} ({:.0f} s ahead)", s, ahead) : std::format("wake trace: {}", s));
+     }
+     double WakeDue() const {
+-        bool recovering = portPs_ != 0 && !reg_.callid.empty();   // MaybeReconnect's own condition
++        bool recovering = portPs_ != 0 && !reg_.callid.empty() && !waitService_;   // MaybeReconnect's own condition
+         bool renewal = registered_ && !subCallid_.empty() && !subPending_;   // MaybeResubscribe's own, with the live flow
+         double now = Boot();
+         double at = imsd::engine::WakeAt(now, call_.has_value() || smsOut_.has_value(), !reg_.callid.empty() && sip_.Alive(),
+@@ -2202,12 +2188,11 @@ private:
+     // can outlast the sleep it ended: set every second, it stands again
+     // within a second of that wake, for the sleep that may follow. Where there is an alarm the
+     // sleep ends there, a lock logind had refused is asked for at its end (one held is kept), and the step goes
+-    // on. A wait for a helper program (mmcli, qmicli, ip) has the alarm
+-    // that stood when it began, once. After the step
++    // on. After the step
+     // the loop's own arming takes over again (WakeDue).
+     static constexpr double WakeNet = 30;
+     struct Step {
+-        explicit Step(Engine& engine) : e(engine) { e.steps_++; e.PostWork(true); e.netAlarm_(); }
++        explicit Step(Engine& engine) : e(engine) { e.steps_++; e.PostWork(true); e.ArmWake(Boot() + WakeNet); }
+         ~Step() { e.steps_--; e.PostWork(false); }
+         Step(const Step&) = delete;
+         Step& operator=(const Step&) = delete;
+@@ -2220,11 +2205,12 @@ private:
+     // is in flight (the loop's WakeHold needs setting anew within two
+     // seconds, which a helper program's wait does not give: under a step
+     // the sleep is bounded, not refused).
+-    const std::function<void()> netAlarm_ = [this] { ArmWake(Boot() + WakeNet); };
++    // And the place where a step hears that its generation is over.
++    const std::function<void()> netAlarm_ = [this] { ArmWake(Boot() + WakeNet); CheckLink(); };
+     // The connect for a call's resend is no step: no helper program runs
+     // under it, and the loop arms again at the end of the turn it runs in.
+     // It keeps the loop's hold through its wait, set anew every second.
+-    const std::function<void()> holdAlarm_ = [this] { ArmWake(Boot() + WakeHold); };
++    const std::function<void()> holdAlarm_ = [this] { ArmWake(Boot() + WakeHold); CheckLink(); };
+     void PostWork(bool on) {
+         auto ev = std::make_unique<Event>();
+         ev->type = Event::Type::Work; ev->on = on;
+@@ -2255,38 +2241,31 @@ private:
+         return imsd::ipsec::OnSaPath(saPaths_, HostOf(own), PortOf(own), HostOf(peer), PortOf(peer));
+     }
+ 
+-    // Refresh P-Access-Network-Info from the live serving cell (mmcli 3GPP
+-    // location). Serving cell changes as the phone moves, so this runs
+-    // before every REGISTER/INVITE-carrying step; on failure the previous
+-    // value (possibly empty = header omitted) stays.
+-    void RefreshPani() {
+-        auto loc = RunCapture({"mmcli", "-m", "any", "--location-get"});
+-        if (auto p = imsd::aka::ParsePani(loc.out)) ctx_.panInfo = *p;
+-    }
++    // Refresh P-Access-Network-Info from the serving cell, asked of the
++    // modem's owner. The cell changes as the phone moves, so this runs
++    // before every REGISTER/INVITE-carrying step; without one the header is
++    // left out.
++    void RefreshPani() { ctx_.panInfo = link_.Network(netAlarm_).pani; }
++
++    void RouteTo(const std::string& peer) { kernel_.Route(peer, dev_, local_); }
+ 
+     // ---- bring-up: warm resume if an SA + state file exist, else fresh ----
+     void BringUp() {
+-        if (pcscfTarget_.contains(',')) throw std::runtime_error(std::format("PCSCF='{}' must be one address", pcscfTarget_));
+-        // PCSCF= is accepted in one spelling only: the one `ip` prints (RFC
+-        // 5952 — what the journal and `ip xfrm` show). Another spelling is
+-        // refused with the one to use rather than normalised, so the bring-up
+-        // script, which routes the value as typed, and the daemon agree on it.
+-        if (std::string raw = EnvOr("PCSCF", ""); !raw.empty()) {
+-            auto canon = imsd::util::CanonicalIp6(raw);
+-            if (!canon || *canon != raw) throw std::runtime_error(std::format("PCSCF='{}' is not written as ip prints it; use PCSCF={}", raw, canon.value_or("<one bare IPv6 address, RFC 5952 form>")));
++        // What an earlier run left: a registration of this very generation
++        // is resumed below, anything else of the slot's goes now.
++        const auto stored = LoadState();
++        const bool ours = stored && stored->generation == session_.generation;
++        if (!ours) {
++            const int gone = kernel_.RemoveAll() + kernel_.RemoveRoutes();
++            if (gone) Log(std::format("{} entries of an earlier generation taken out of the kernel", gone));
++            std::remove(StatePath().c_str());
+         }
+-        auto card = RunCapture({"qmicli", "-d", "qrtr://0", "--uim-get-card-status"});
+-        auto sel = imsd::aka::ParseCardStatus(card.out);
+-        if (!sel) throw std::runtime_error("no ready USIM found");
+-        auto modem = RunCapture({"mmcli", "-m", "any"});
+-        auto simPath = imsd::aka::ParsePrimarySimPath(modem.out);
+-        if (!simPath) throw std::runtime_error("no primary SIM path");
+-        auto siminfo = RunCapture({"mmcli", "-i", *simPath});
+-        auto info = imsd::aka::ParseSimInfo(siminfo.out);
+-        if (!info) throw std::runtime_error("SIM IMSI/operator not found");
+-        derivedId_ = imsd::aka::MakeIdentity(info->imsi, info->mcc, info->mnc);
+-        cardId_ = derivedId_;
+-        simOperator_ = info->mcc + info->mnc;
++        // before anything is sent: without IPsec in the kernel it ends here
++        kernel_.Guard(pdnLocal_);
++        derivedId_ = session_.derived;
++        cardId_ = session_.id;
++        simOperator_ = session_.derived.mcc + session_.derived.mnc;
++        reg_.generation = session_.generation;
+         ctx_.local = local_;
+         ctx_.ealgOffer = ealgOffer_;
+         SetTransport(transport_);
+@@ -2301,30 +2280,9 @@ private:
+         // stock firmware's build string gives oracle parity, journal/ims.md
+         // s53); USER_AGENT= (empty) omits the header.
+         ctx_.userAgent = EnvOr("USER_AGENT", std::format("imsd/{}", Version));
+-        if (auto imei = imsd::aka::ParseEquipmentId(modem.out))
+-            if (auto urn = imsd::aka::ImeiUrn(*imei)) ctx_.instanceId = *urn;
+-        reg_.slot = sel->slot;
+-        reg_.aid = usimAid_ = sel->aid;
+-        // The identity so far is the one TS 23.003 derives from the IMSI,
+-        // the names of a UE without an ISIM (TS 24.229 5.1.1.1A). When the
+-        // card's ISIM gives an identity, that one is the card's and the
+-        // challenge goes to the ISIM. The names can be the operator's own: a US
+-        // card on AT&T's network holds <IMSI>@private.att.net and
+-        // one.att.net, and the derived names drew a 480 to the first
+-        // REGISTER there (2026-11-09; the read of the card 2026-11-23,
+-        // AGENTS.md §13). An ISIM that gives none leaves the derived
+-        // identity and the USIM, what 1.2.2 registered with; ISIM=0 asks for
+-        // that.
+-        std::optional<imsd::aka::IsimApp> app;
+-        if (EnvOr("ISIM", "1") == "0") {
+-            Log("identity: derived from the IMSI (ISIM=0)");
+-        } else {
+-            app = imsd::aka::ParseIsimApp(card.out, sel->slot);
+-            if (!app) Log("identity: derived from the IMSI (the card has no ISIM application)");
+-        }
+-        isimOwed_ = app && !TakeIsimIdentity(*app) ? app : std::nullopt;
++        if (auto urn = imsd::aka::ImeiUrn(session_.imei)) ctx_.instanceId = *urn;
+         ctx_.id = cardId_;
+-        Log(std::format("SIM slot={} IMSI={} domain={}", sel->slot, info->imsi, ctx_.id.domain));
++        Log(std::format("slot {}: identity {}, domain {}, {} P-CSCF", session_.slot, session_.app == "isim" ? "of the ISIM" : "derived from the IMSI", ctx_.id.domain, pcscfCandidates_.size()));
+         ctx_.smsOverIp = smsOverIp_;
+         if (smsOverIp_) LoadSmsParameters();
+         RefreshPani();
+@@ -2342,8 +2300,8 @@ private:
+         // one the resume itself earns — a refusal's Retry-After, a binding
+         // a NOTIFY terminated under it.
+         ResumeOutcome outcome = ResumeOutcome::Dead;   // not tried (RESUME=0, or written off before this start): a pair nothing resumes
+-        if (resume != "0") {
+-            if (!WaitForPolicy()) throw Stopping{};
++        if (ours && resume != "0") {
++            WaitForPolicy();
+             // a registration the network wrote off before this start (the
+             // holds carry it) is not resumed: the wait above was the fresh one
+             const std::string next = ResumeFailedNext();
+@@ -2371,44 +2329,18 @@ private:
+             // target the fresh registration follows either way.
+             if (outcome == ResumeOutcome::Failed && (!recovery_.Reconnectable() || (pcscfTarget_.empty() && recovery_.Fresh()))) outcome = ResumeOutcome::Dead;
+         }
+-        if (pcscfTarget_.empty()) {
+-            // No fresh registration follows, so a resumable pair is not written
+-            // off: one whose attempt failed (a silent connect, an
+-            // unanswered or refused refresh — its Retry-After is in the
+-            // holds) stays for the restart to resume (the fatal and the
+-            // retry) — unless the engine's rule wrote the registration off or
+-            // gave the resume up (a 403 once fresh is due, a NOTIFY-terminated
+-            // binding; a 401, a refusal with a Retry-After, the second refusal —
+-            // the count travels in the holds; Dead above); a pair nothing can
+-            // resume (its UE address left the link, no
+-            // state file, the file another attempt's or its identity failing
+-            // the check, written off before this
+-            // start) is written off and taken out of the kernel by exact key
+-            // — the fresh registration that would have replaced it does not
+-            // come — so the next bring-up finds nothing to resume, and the
+-            // daemon idles (RequestIdle: a clean exit, §7.3): the PCO named no
+-            // P-CSCF and nothing is configured, a fact until a boot or a
+-            // start. A discovery that FAILED (the reader did not answer) is
+-            // no fact: the fatal, and the restart runs it again.
+-            if (outcome == ResumeOutcome::Dead) { recovery_.OldGone(); RemoveDeadPair(pdnLocal_); saPaths_ = {}; }
+-            KeepHolds();
+-            if (outcome == ResumeOutcome::Failed || DiscoveryFailed()) throw std::runtime_error(std::string(NoFreshPcscf));
+-            RequestIdle(std::string(NoPcscfIdleText)); throw Stopping{};
+-        }
+         // a resume that failed found the stored SAs unusable (and after a
+         // reboot there are none): nothing to reconnect over while a deferred
+         // fresh registration waits
+         recovery_.OldGone();
+         portPs_ = 0;
++        saPaths_ = {};
++        kernel_.RemovePair();
+         local_ = pdnLocal_; ctx_.local = local_;
+         KeepHolds();
+         pcscf_ = pcscfTarget_;
+-        // the target's host route is imsd's own: the bring-up script routes the
+-        // first address of its own read, not a list set in /etc/imsd.env nor a
+-        // route lost with the PDN — the same idempotent replace as a media peer's
+-        RunCmd({"ip", Is6(pcscf_) ? "-6" : "-4", "route", "replace", pcscf_, "dev", dev_});
+         if (recovery_.Next(Boot()).at > Boot()) Log(std::format("the network's hold stands; {}", NextStep()));
+-        if (!WaitForPolicy()) throw Stopping{};
++        WaitForPolicy();
+         FreshRegister();
+     }
+ 
+@@ -2418,15 +2350,14 @@ private:
+     enum class ResumeOutcome { Done, None, Dead, Failed };
+ 
+     ResumeOutcome TryResume() {
+-        auto state = RunCapture({"ip", "xfrm", "state"});
+-        auto policy = RunCapture({"ip", "xfrm", "policy"});
++        const std::string state = kernel_.StateText(), policy = kernel_.PolicyText();
+         // The registration was made to whatever P-CSCF the kernel's SAs name
+         // (the SA setup takes imsd's previous pair out), whatever PCSCF= says
+         // today: resume there and move at the next fresh registration — a
+         // fresh one now would cost the registration, on KPN with the
+         // 21-minute refusal. A route to it exists while the netdev lives;
+         // the replace covers a target that changed under a running phone.
+-        auto peer = imsd::ipsec::SaPeer(policy.out);
++        auto peer = imsd::ipsec::SaPeer(policy);
+         if (!peer) return ResumeOutcome::None;
+         if (*peer != pcscf_) {
+             bool listed = *peer == pcscfTarget_ || std::ranges::find(pcscfCandidates_, *peer) != pcscfCandidates_.end();
+@@ -2435,7 +2366,7 @@ private:
+                 : std::format("pcscf: resuming on {}, the registration's SA peer; the next fresh registration goes to {}{}", *peer, pcscfTarget_, listed ? "" : " (the peer is not in today's list)"));
+             pcscf_ = *peer;
+         }
+-        auto sa = imsd::ipsec::ParseExistingSa(state.out, policy.out, pcscf_, local_);
++        auto sa = imsd::ipsec::ParseExistingSa(state, policy, pcscf_, local_);
+         // The registration may sit on another address of the link: before
+         // 0.3.10 imsd registered on the kernel's temporary one (ims ledger
+         // F18). Resume there while it is still up — a restart, an upgrade
+@@ -2447,9 +2378,9 @@ private:
+         // carriers' rules are unknown) — and move at the next fresh
+         // registration.
+         if (!sa) {
+-            for (const std::string& other : imsd::ipsec::SaLocals(state.out, pcscf_)) {
++            for (const std::string& other : imsd::ipsec::SaLocals(state, pcscf_)) {
+                 if (other == local_ || !OnLink(dev_, other)) continue;
+-                sa = imsd::ipsec::ParseExistingSa(state.out, policy.out, pcscf_, other);
++                sa = imsd::ipsec::ParseExistingSa(state, policy, pcscf_, other);
+                 if (!sa) continue;
+                 Log(std::format("the registration's SAs are on {}, not the PDN's own address {}: resuming there until the next fresh registration", other, local_));
+                 local_ = other; ctx_.local = other;
+@@ -2460,7 +2391,7 @@ private:
+         // the peer's host route is imsd's own once the SAs are confirmed (a peer
+         // named by a pair that is not ours gets no route into the PDN), whether
+         // or not the bring-up script routed the same address — idempotent
+-        RunCmd({"ip", Is6(pcscf_) ? "-6" : "-4", "route", "replace", pcscf_, "dev", dev_});
++        RouteTo(pcscf_);
+         auto ps = LoadState();
+         if (!ps || !ps->callid) { Log(std::format("no reg state file; {}", ResumeDeadNext())); return ResumeOutcome::Dead; }
+         // A file another attempt left behind — one that got through the SA
+@@ -2577,25 +2508,6 @@ private:
+             Log(std::format("binding: {}", ct));
+     }
+ 
+-    // The ISIM application's identity for the card: when the three files
+-    // read and pass the check it is the card's, and the challenge goes to
+-    // the ISIM. The journal's `identity:` line says which way it went.
+-    bool TakeIsimIdentity(const imsd::aka::IsimApp& app) {
+-        std::string state = app.state.empty() ? "unknown" : app.state;
+-        std::string why;
+-        auto id = ReadIsimIdentity(reg_.slot, app, derivedId_, why);
+-        if (!id) {
+-            Log(std::format("identity: derived from the IMSI: the ISIM application (state {}) gave none — {}", state, why));
+-            return false;
+-        }
+-        cardId_ = *id;
+-        reg_.aid = app.aid;
+-        Log(std::format("identity: the ISIM's (application state {}): private identity {}, home domain {}, public identity {}; {}",
+-                        state, id->impi, id->domain, id->impu,
+-                        SameNames(cardId_, derivedId_) ? "the names the IMSI gives" : std::format("not the names the IMSI gives (home domain {})", derivedId_.domain)));
+-        return true;
+-    }
+-
+     // A fresh registration. The attempt mints its own Contact user-part into
+     // ctx_ for its REGISTERs; on any failure the stored binding's comes back,
+     // so requests over the existing SA meanwhile (a reconnect, a refresh)
+@@ -2603,16 +2515,71 @@ private:
+     // The identity goes the same way: the attempt registers the card's
+     // (cardId_), and on a failure the one ctx_ held before it comes back —
+     // a resumed registration's can be another than the card's (TryResume).
++    // It goes to the network's P-CSCFs one after the other, from the one that
++    // served last: to the next where one does not answer or says that it
++    // cannot serve (TS 24.229 5.1.1.2.1), once to each. The network's refusal
++    // of the subscriber, the card's of the network, and an entry the kernel
++    // does not take are the same at every one of them and end the attempt.
+     void FreshRegister() {
+         saReplaced_ = false;
++        reason_.clear();   // the attempt before this one had it
+         imsd::aka::Identity before = ctx_.id;
+-        try { FreshRegisterAttempt(); }
+-        catch (...) {
+-            ctx_.contactUser = reg_.contactUser;
+-            ctx_.id = before;
+-            throw;
++        const std::size_t n = pcscfCandidates_.size();
++        std::size_t at = static_cast<std::size_t>(std::ranges::find(pcscfCandidates_, pcscfTarget_) - pcscfCandidates_.begin()) % n;
++        for (std::size_t tried = 1;; tried++, at = (at + 1) % n) {
++            pcscf_ = pcscfTarget_ = pcscfCandidates_[at];
++            const bool last = tried == n;
++            std::string why;
++            try {
++                RouteTo(pcscf_);
++                FreshRegisterAttempt();
++                return;
++            }
++            catch (const RefusedError& e) {
++                inFlight_.reset();
++                const bool elsewhere = e.retryAfter == 0 && (e.status == 305 || e.status == 408 || e.status >= 500);
++                if (last || !elsewhere) { Restore(before); throw; }
++                why = e.what();
++            }
++            catch (const ThrottledError&) { Restore(before); throw; }
++            catch (const imsd::kernel::Error&) { reason_ = "error"; Restore(before); throw; }
++            catch (const CardError&) { Restore(before); throw; }
++            catch (const std::exception& e) {
++                inFlight_.reset();
++                if (last) { Restore(before); throw; }
++                why = e.what();
++            }
++            Log(std::format("P-CSCF {} of {}: {}; on to the next", at + 1, n, why));
++            CloseFlowAfterWait();
+         }
+     }
++    void Restore(const imsd::aka::Identity& before) {
++        ctx_.contactUser = reg_.contactUser;
++        ctx_.id = before;
++        // what the attempt reserved and did not use
++        try { kernel_.DropReservations(); }
++        catch (const std::exception& e) { Log(e.what()); }
++    }
++
++    // The card gave no answer this time (busy, too slow): not the network's
++    // doing, and asked again on the short backoff.
++    struct CardError : std::runtime_error { using std::runtime_error::runtime_error; };
++
++    // The unprotected REGISTER (`cseq`, `auth` empty for the first) and its
++    // final, from a socket of its own on the init port.
++    std::string InitialRegister(const std::string& callid, const std::string& ftag, long cseq, std::string_view auth, std::uint32_t spiUc, std::uint32_t spiUs) {
++        int us = socket(Is6(local_) ? AF_INET6 : AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
++        struct Closer { int fd; ~Closer() { if (fd >= 0) close(fd); } } closer{us};
++        int one = 1;
++        setsockopt(us, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
++        sockaddr_storage la; socklen_t ll = MakeAddr(local_, InitPort, la);
++        if (us < 0 || !OnBearer(us) || bind(us, reinterpret_cast<sockaddr*>(&la), ll) != 0) throw std::runtime_error("no socket on the init port");
++        CheckLink();   // nothing leaves for a generation that is over
++        const std::string reg = imsd::msg::BuildRegisterInitial(ctx_, callid, ftag, rng_.Token(16), spiUc, spiUs, cseq, auth);
++        sockaddr_storage pa; socklen_t pl = MakeAddr(pcscf_, pcscfPort_, pa);
++        if (sendto(us, reg.data(), reg.size(), 0, reinterpret_cast<sockaddr*>(&pa), pl) < 0) throw std::runtime_error(std::format("the unprotected REGISTER is not sent: {}", std::strerror(errno)));
++        return AwaitInitialFinal(us, callid, cseq);
++    }
+ 
+     void FreshRegisterAttempt() {
+         Log("FRESH registration");
+@@ -2624,32 +2591,37 @@ private:
+         // both REGISTERs and the stored binding carry the same URI.
+         std::string contactUser = imsd::util::Uuid4(rng_);
+         ctx_.contactUser = contactUser;
+-        Log(std::format("contact user-part: {}", contactUser));
+         std::string callidReg = std::format("{}@{}", rng_.Token(16), local_);
+         std::string ftag = rng_.Token(8);
+-        std::uint32_t spiUc = rng_.UInt(0x10000, 0xFFFFFFF);
+-        std::uint32_t spiUs = rng_.UInt(0x10000, 0xFFFFFFF);
+         ctx_.portUc = PortUc; ctx_.portUs = PortUs; ctx_.initPort = InitPort;
+ 
+-        // reg1 over UDP from the init port -> 401
+-        int fam = Is6(local_) ? AF_INET6 : AF_INET;
+-        int us = socket(fam, SOCK_DGRAM, 0);
+-        int one = 1; setsockopt(us, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+-        sockaddr_storage la; socklen_t ll = MakeAddr(local_, InitPort, la);
+-        if (bind(us, reinterpret_cast<sockaddr*>(&la), ll) != 0) {
+-            close(us); throw std::runtime_error("bind init port failed");
+-        }
+-        std::string reg1 = imsd::msg::BuildRegisterInitial(ctx_, callidReg, ftag, rng_.Token(16), spiUc, spiUs);
+-        sockaddr_storage pa; socklen_t pl = MakeAddr(pcscf_, pcscfPort_, pa);
+-        sendto(us, reg1.data(), reg1.size(), 0, reinterpret_cast<sockaddr*>(&pa), pl);
+-        std::string resp = AwaitInitialFinal(us, callidReg);
++        // reg1 over UDP from the init port -> 401. The SPIs it names are
++        // reserved in the kernel, for 30 s: the pair is installed within
++        // them or not at all. A challenge the card finds out of sequence is
++        // answered with its AUTS, which gives the network the card's count
++        // and brings a second challenge, with new SPIs; one that is out of
++        // sequence again is not answered.
++        long cseq = 1;
++        std::string auth;
++        std::uint32_t spiUc = 0, spiUs = 0;
++        std::string resp;
++        std::optional<std::string> nonceB64;
++        std::optional<imsd::ipsec::SecurityServer> ss;
++        std::string alg, ealg;
++        imsd::link::AkaReply aka;
++        for (;;) {
++        if (StandingPair()) kernel_.DropReservations();
++        else kernel_.RemovePair();
++        spiUc = kernel_.Reserve(local_, pcscf_, imsd::kernel::ReqidClient);
++        spiUs = kernel_.Reserve(local_, pcscf_, imsd::kernel::ReqidServer);
++        resp = InitialRegister(callidReg, ftag, cseq, auth, spiUc, spiUs);
+         if (auto st1 = imsd::sip::Status(resp); st1 != 401) {
+             DumpRaw("imsd-register-fail.raw", resp);
+             std::string what = std::format("expected 401, got {}", imsd::sip::RefusalSummary(resp));
+             if (st1 && *st1 >= 300) throw RefusedError(what, *st1, imsd::sip::RetryAfter(resp).value_or(0));
+             throw std::runtime_error(what);
+         }
+-        auto nonceB64 = QuotedAfter(resp, "nonce=\"");
++        nonceB64 = QuotedAfter(resp, "nonce=\"");
+         if (!nonceB64) throw std::runtime_error("no nonce in 401");
+         auto raw = imsd::util::FromBase64(*nonceB64);
+         if (!raw || raw->size() < 32) throw std::runtime_error("bad nonce");
+@@ -2671,7 +2643,7 @@ private:
+         // six and marks one; ims ledger F11). An answer we cannot use is a
+         // deferral on the throttle schedule, not a fatal: a fatal restarts
+         // imsd every RestartSec, an initial REGISTER each time.
+-        auto ss = imsd::ipsec::ParseSecurityServer(ss_, "hmac-sha-1-96", ealgOffer_);
++        ss = imsd::ipsec::ParseSecurityServer(ss_, "hmac-sha-1-96", ealgOffer_);
+         if (!ss) throw ThrottledError("Security-Server has no ipsec-3gpp mechanism");
+         const imsd::ipsec::SecurityMechanism& mech = ss->Selected();
+         const imsd::ipsec::SecurityMechanism& carrier = ss->Carrier();
+@@ -2679,44 +2651,44 @@ private:
+         if (ss->carrier != ss->selected) Log(std::format("SPIs/ports from mechanism {}: {}", ss->carrier + 1, carrier.text));
+         if (carrier.spiPs == 0u) throw ThrottledError("fresh-SA throttle active (spi-s=0)");
+         if (!carrier.spiPs || !carrier.spiPc || !carrier.portPs || !carrier.portPc) throw ThrottledError("Security-Server carries no spi-c/spi-s/port-c/port-s");
+-        std::string alg = mech.alg.empty() ? "hmac-sha-1-96" : mech.alg;   // absent: what we offered
+-        std::string ealg = imsd::ipsec::NormalizeEalg(mech.ealg);          // absent: the null cipher (RFC 3329)
++        alg = mech.alg.empty() ? "hmac-sha-1-96" : mech.alg;   // absent: what we offered
++        ealg = imsd::ipsec::NormalizeEalg(mech.ealg);          // absent: the null cipher (RFC 3329)
+         if (!imsd::ipsec::KernelAuth(alg)) throw ThrottledError(std::format("Security-Server alg={} unsupported", alg));
+         if (!imsd::ipsec::KnownEalg(ealg)) throw ThrottledError(std::format("Security-Server ealg={} unsupported", ealg));
+         if (!mech.prot.empty() && mech.prot != "esp") throw ThrottledError(std::format("Security-Server prot={} unsupported", mech.prot));
+         if (!mech.mod.empty() && mech.mod != "trans") throw ThrottledError(std::format("Security-Server mod={} unsupported", mech.mod));
+-        std::uint32_t spiPs = *carrier.spiPs;
+-        std::uint32_t spiPc = *carrier.spiPc;
+-        int portPs = *carrier.portPs;
+-        int portPc = *carrier.portPc;
+-        Log(std::format("SA: alg={} ealg={}{} spi-c={} spi-s={} port-c={} port-s={}", alg, ealg, mech.ealg.empty() ? " (absent)" : "", spiPc, spiPs, portPc, portPs));
+-
+-        auto aka = Authenticate(rand16, autn16);
+-        if (!aka) throw std::runtime_error("USIM AKA failed");
++        Log(std::format("SA: alg={} ealg={}{} spi-c={} spi-s={} port-c={} port-s={}", alg, ealg, mech.ealg.empty() ? " (absent)" : "", *carrier.spiPc, *carrier.spiPs, *carrier.portPc, *carrier.portPs));
++
++        aka = Authenticate(rand16, autn16);
++        if (aka.result == imsd::link::AkaReply::Result::Ok) break;
++        // only a synchronisation failure comes back from there
++        if (!auth.empty()) { reason_ = "sim-rejected"; throw RefusedError("the card finds the second challenge out of sequence as well", 0, 0); }
++        Log("AKA: out of sequence; the network gets the card's AUTS");
++        auth = imsd::link::AuthAuts(ctx_.id, *nonceB64, rng_.Token(16), aka.auts);
++        cseq++;
++        }
++        const std::uint32_t spiPs = *ss->Carrier().spiPs, spiPc = *ss->Carrier().spiPc;
++        const int portPs = *ss->Carrier().portPs, portPc = *ss->Carrier().portPc;
+ 
+         // install the IPsec SA pair
+         imsd::ipsec::SaParams sp;
+         sp.local = local_; sp.pcscf = pcscf_;
+-        sp.ik = aka->ik; sp.ck = aka->ck;
++        sp.ik = aka.keys.ik; sp.ck = aka.keys.ck;
++        const std::vector<std::uint8_t> res = aka.keys.res;
++        aka.WipeKeys();
+         sp.spiUc = spiUc; sp.spiUs = spiUs; sp.spiPc = spiPc; sp.spiPs = spiPs;
+         sp.portUc = PortUc; sp.portUs = PortUs; sp.portPs = portPs; sp.portPc = portPc;
+         sp.alg = alg;
+         sp.ealg = ealg;
+-        // imsd's previous pair out first, each entry by its key — not `ip xfrm …
+-        // flush`: another IPsec user's entries (a policy-based VPN's) stay (§12)
++        // The previous pair goes and this one comes, whole or not at all: an
++        // entry the kernel refuses is a throw, and nothing is connected or
++        // sent (the guard would drop it as well).
+         saPaths_ = {};
+-        {
+-            auto state = RunCapture({"ip", "xfrm", "state"});
+-            auto policy = RunCapture({"ip", "xfrm", "policy"});
+-            RunOwnXfrmDeletes(imsd::ipsec::OwnXfrmDeleteCommands(state.out, policy.out, local_));
+-        }
+         saReplaced_ = true;   // from here on the old registration's SAs are gone
+-        bool installed = true;
+-        for (auto& cmd : imsd::ipsec::BuildSetupCommands(sp)) {
+-            int rc = RunCmd(cmd);
+-            if (rc != 0) { Log(std::format("{} -> rc {}", RedactKeys(cmd), rc)); installed = false; }
+-        }
+-        if (installed) saPaths_ = {local_, pcscf_, portPs, portPc};
++        unproven_ = true;
++        struct Wiper { imsd::ipsec::SaParams& p; ~Wiper() { imsd::link::Wipe(p.ik); imsd::link::Wipe(p.ck); } };
++        { Wiper wiper{sp}; kernel_.Install(sp); }
++        saPaths_ = {local_, pcscf_, portPs, portPc};
+ 
+         ctx_.securityServer = ss_;
+         portPs_ = portPs;
+@@ -2726,8 +2698,9 @@ private:
+         // SYNs during a radio gap must not become a second initial REGISTER
+         // (the throttle trigger on KPN).
+         bool tcpKnownGood = false;
+-        if (auto ps = LoadState(); ps && ps->callid.has_value()) {
+-            std::string t = ps->transport.value_or("TCP");
++        std::string t = LastTransport;
++        if (auto ps = LoadState(); t.empty() && ps && ps->callid) t = ps->transport.value_or("TCP");
++        if (!t.empty()) {
+             tcpKnownGood = (t == "TCP");
+             // A phone whose last registration was UDP goes straight to UDP:
+             // a TCP probe on every boot would be a second initial REGISTER
+@@ -2753,16 +2726,23 @@ private:
+         Log(std::format("protected leg over {}", TransportName(transport_)));
+ 
+         std::string cnonce = rng_.Token(16);
+-        std::string response = imsd::aka::DigestAkav1(*nonceB64, aka->res, cnonce, ctx_.id.regUri, ctx_.id.impi, ctx_.id.domain);
+-        std::string auth = imsd::msg::AuthAka(ctx_, *nonceB64, cnonce, response);
+-        std::string reg2 = imsd::msg::BuildRegisterProtected(ctx_, callidReg, ftag, rng_.Token(16), 2, spiUc, spiUs, auth);
++        std::string response = imsd::aka::DigestAkav1(*nonceB64, res, cnonce, ctx_.id.regUri, ctx_.id.impi, ctx_.id.domain);
++        std::string digest = imsd::msg::AuthAka(ctx_, *nonceB64, cnonce, response);
++        std::string reg2 = imsd::msg::BuildRegisterProtected(ctx_, callidReg, ftag, rng_.Token(16), static_cast<int>(++cseq), spiUc, spiUs, digest);
++        CheckLink();
++        inFlight_ = reg_;
++        inFlight_->callid = callidReg; inFlight_->ftag = ftag; inFlight_->cseq = cseq;
++        inFlight_->authNonce = *nonceB64; inFlight_->authCnonce = cnonce; inFlight_->authResponse = response;
+         if (!sip_.Send(reg2)) throw std::runtime_error("send protected REGISTER failed");
+-        std::string ok = AwaitFinal(callidReg, 2, "protected REGISTER");
++        std::string ok = AwaitFinal(callidReg, cseq, "protected REGISTER");
++        inFlight_.reset();
+         if (auto st = imsd::sip::Status(ok); st != 200) {
+             DumpRaw("imsd-register-fail.raw", ok);
+             throw RefusedError(std::format("REGISTER refused: {}", imsd::sip::RefusalSummary(ok)), *st, imsd::sip::RetryAfter(ok).value_or(0));
+         }
+-        reg_.callid = callidReg; reg_.ftag = ftag; reg_.cseq = 2;
++        unproven_ = false;
++        LastTransport = ctx_.transport;
++        reg_.callid = callidReg; reg_.ftag = ftag; reg_.cseq = cseq;
+         reg_.contactUser = contactUser;
+         reg_.id = ctx_.id;
+         reg_.spiUc = spiUc; reg_.spiUs = spiUs;
+@@ -2828,7 +2808,11 @@ private:
+         }
+     }
+ 
+-    // The final of the unprotected REGISTER (callid, CSeq 1) on the init
++    // Whether the pair in the kernel is that of a registration that stands;
++    // else it is an attempt's that failed.
++    bool StandingPair() const { return !unproven_ && !reg_.callid.empty() && recovery_.Reconnectable(); }
++
++    // The final of the unprotected REGISTER (callid, cseq) on the init
+     // socket, within 8 s of the send or of its last provisional. The socket
+     // is bound to the init port, not connected: what else it delivers — a
+     // late final of an earlier attempt, a stray datagram — is skipped,
+@@ -2836,8 +2820,8 @@ private:
+     // holds nothing but line breaks. A datagram is framed as on the other
+     // sockets (RFC 3261 18.3; DatagramMessage), but a request gets no
+     // answer here, whole or cut short: the socket is that REGISTER's own.
+-    // Closes the socket; throws when nothing answers.
+-    std::string AwaitInitialFinal(int us, const std::string& callid) {
++    // Throws when nothing answers.
++    std::string AwaitInitialFinal(int us, const std::string& callid, long cseq) {
+         double deadline = Mono() + 8.0;
+         char buf[65535];
+         for (;;) {
+@@ -2869,18 +2853,17 @@ private:
+                 continue;
+             }
+             std::string m = std::move(*framed);
+-            if (!imsd::sip::ResponseOf(m, callid, "1 REGISTER")) {
++            if (!imsd::sip::ResponseOf(m, callid, std::format("{} REGISTER", cseq))) {
+                 std::string_view sv = m;
+                 Log(std::format("ignoring a datagram on the init port from port {} that is not the unprotected REGISTER's reply: {}", sp, sv.substr(0, sv.find("\r\n"))));
+                 continue;
+             }
+             int st = *imsd::sip::Status(m);
+             recovery_.OnNetworkAnswered();
+-            if (st >= 200) { close(us); return m; }
++            if (st >= 200) return m;
+             Log(std::format("unprotected REGISTER -> {} (provisional); waiting for the final", st));
+             deadline = Mono() + 8.0;
+         }
+-        close(us);
+         throw std::runtime_error("no 401 to unprotected REGISTER");
+     }
+ 
+@@ -2899,13 +2882,15 @@ private:
+     // empty digest, the in-use SPIs — was refused 503 (2026-09-24 under
+     // 0.3.9, 2026-10-08 under 0.3.10) while the fresh registrations that
+     // followed were accepted; KPN accepted both shapes without a challenge.
+-    std::pair<std::string, long> Reregister(const std::string& callid, const std::string& ftag, long cseq) {
++    // `expires` 0: the deregistration.
++    std::pair<std::string, long> Reregister(const std::string& callid, const std::string& ftag, long cseq, long expires = 600000) {
+         std::string auth = reg_.authNonce.empty() ? imsd::msg::AuthEmpty(ctx_)
+                                                   : imsd::msg::AuthAka(ctx_, reg_.authNonce, reg_.authCnonce, reg_.authResponse);
+         std::uint32_t spiUc = 0, spiUs = 0;
+         do spiUc = rng_.UInt(0x10000, 0xFFFFFFF); while (spiUc == reg_.spiUc || spiUc == reg_.spiUs);
+         do spiUs = rng_.UInt(0x10000, 0xFFFFFFF); while (spiUs == reg_.spiUc || spiUs == reg_.spiUs || spiUs == spiUc);
+-        std::string reg = imsd::msg::BuildRegisterProtected(ctx_, callid, ftag, rng_.Token(16), cseq, spiUc, spiUs, auth, PortUcNext);
++        std::string reg = imsd::msg::BuildRegisterProtected(ctx_, callid, ftag, rng_.Token(16), cseq, spiUc, spiUs, auth, PortUcNext, expires);
++        CheckLink();
+         if (!sip_.Send(reg)) throw std::runtime_error("send re-REGISTER failed");
+         // Sent, the number is used, whatever comes back: the next REGISTER
+         // on this Call-ID carries a higher one (RFC 3261 10.2), where a
+@@ -2964,43 +2949,38 @@ private:
+             }
+         }
+         if (ctx_.aor.empty() && !ppi_.empty()) ctx_.aor = ppi_;
++        // Telephony is part of the registration where the registrar's answer
++        // names it: our binding with the feature tag it was made with, or
++        // the network's own (TS 24.229 7.9A). Its silence proves nothing.
++        voice_ = "unknown";
++        for (std::string_view name : {"Contact", "Feature-Caps"})
++            for (auto v : imsd::sip::Headers(okMsg, name))
++                if (v.contains("ims.icsi.mmtel") && (name == "Feature-Caps" || v.contains(imsd::msg::ContactUser(ctx_)))) voice_ = "yes";
+         if (ppi_.empty()) Log("200: no tel: P-Associated-URI — P-Preferred-Identity omitted");
+         Log(std::format("self AOR: {}", ctx_.aor.empty() ? ctx_.id.impu : ctx_.aor));
+     }
+ 
+-    // AKA in the card: the challenge to the application that goes with the
+-    // card's identity (reg_.aid: the ISIM when the identity was read from it,
+-    // else the USIM), over a UIM logical channel. The command is the same in
+-    // both: AUTHENTICATE with P2 '81' is the 3G context of a USIM (TS 31.102
+-    // 7.1.2) and the IMS AKA context of an ISIM (TS 31.103 7.1.2), and both
+-    // answer RES, CK and IK under tag DB.
+-    // An ISIM that gives no result is not the end of the attempt: the same
+-    // card's USIM is asked, where 1.2.2 sent every challenge.
+-    std::optional<imsd::aka::AkaResult> Authenticate(std::span<const std::uint8_t> rand16, std::span<const std::uint8_t> autn16) {
+-        std::string what;
+-        auto result = AkaIn(reg_.aid, rand16, autn16, what);
+-        if (!result && reg_.aid != usimAid_) {
+-            Log(std::format("AKA: the ISIM application gave no result ({}); asking the USIM", what));
+-            result = AkaIn(usimAid_, rand16, autn16, what);
++    // The challenge to the card, through the modem's owner, in the
++    // application the identity came from; an ISIM that is not there after all
++    // is followed by the USIM. Returns the keys (Ok) or the AUTS (Sync); a
++    // card that refuses the network, or is asked in vain, is a throw. A
++    // locked one is not asked again in this generation: each question would
++    // be another wrong one.
++    imsd::link::AkaReply Authenticate(std::span<const std::uint8_t> rand16, std::span<const std::uint8_t> autn16) {
++        using R = imsd::link::AkaReply::Result;
++        auto a = link_.Aka(session_.app, rand16, autn16, netAlarm_);
++        if (a.result == R::NoApp && session_.app == "isim") {
++            Log("AKA: no ISIM; asking the USIM");
++            a = link_.Aka("usim", rand16, autn16, netAlarm_);
+         }
+-        if (!result) Log(std::format("AKA: no result ({})", what));
+-        return result;
+-    }
+-
+-    // One AUTHENTICATE in the application `aid` of the card in reg_.slot;
+-    // `what` says why there is no result.
+-    std::optional<imsd::aka::AkaResult> AkaIn(const std::string& aid, std::span<const std::uint8_t> rand16, std::span<const std::uint8_t> autn16, std::string& what) {
+-        UimChannel ch(reg_.slot, aid);
+-        if (!ch.Open()) { what = "no logical channel opened"; return std::nullopt; }
+-        auto answer = ch.Transmit(imsd::aka::BuildAkaApdu(ch.Number(), rand16, autn16));
+-        if (!answer) { what = "an exchange brought no answer with a status word"; return std::nullopt; }
+-        auto result = imsd::aka::ParseAkaResponse(*answer);
+-        if (!result) {
+-            what = answer->data.empty() ? std::format("status word {}", answer->Status())
+-                 : answer->data[0] == 0xDC ? std::string("a synchronisation failure, tag DC")
+-                 : std::format("{} bytes that are no AKA result, status word {}", answer->data.size(), answer->Status());
++        if (a.result == R::Ok || a.result == R::Sync) return a;
++        const std::string what = std::format("AKA: {}", imsd::link::ResultName(a.result));
++        Log(what);
++        switch (a.result) {
++            case R::Locked: Down("sim-rejected"); throw Parked{};
++            case R::Mac: case R::Refused: case R::NoApp: reason_ = "sim-rejected"; throw RefusedError(what, 0, 0);
++            default: reason_ = a.result == R::Error ? "error" : "timeout"; throw CardError(what);
+         }
+-        return result;
+     }
+ 
+     // ---- keepalive refresh (only while idle) ------------------------------
+@@ -3049,7 +3029,7 @@ private:
+     // the thresholds and the pacing (a dead PDN must not turn this into a
+     // hot loop; a carrier that refuses fresh SAs must not be hammered).
+     void MaybeReconnect() {
+-        if (call_ || sip_.Alive() || portPs_ == 0 || reg_.callid.empty()) return;
++        if (call_ || sip_.Alive() || portPs_ == 0 || reg_.callid.empty() || waitService_) return;
+         auto plan = recovery_.Next(Boot());
+         if (plan.at > Boot()) return;
+         if (plan.step == imsd::engine::RegRecovery::Step::Fresh) FreshRecover();
+@@ -3091,31 +3071,8 @@ private:
+         return std::format("next: {} in {:.0f} s", what, in);
+     }
+ 
+-    // ModemManager's word on the phone's own service, as ims-pdn-up.sh reads
+-    // it (`mmcli -K`). False only when the modem clearly has none: a state
+-    // short of registered, or packet service detached. Anything else —
+-    // ModemManager not answering, a state or packet-service value this
+-    // code does not know — counts as service: the network's silence, not
+-    // the phone's, is the default.
+-    bool PacketServiceUp() {
+-        auto r = RunCapture({"mmcli", "-m", "any", "-K"});
+-        auto field = [&](std::string_view key) -> std::string {
+-            std::size_t at = r.out.find(key);
+-            if (at == std::string::npos) return {};
+-            std::size_t end = r.out.find('\n', at);
+-            if (end == std::string::npos) end = r.out.size();
+-            std::size_t colon = r.out.find(':', at);
+-            if (colon == std::string::npos || colon > end) return {};
+-            std::string v = r.out.substr(colon + 1, end - colon - 1);
+-            while (!v.empty() && v.front() == ' ') v.erase(v.begin());
+-            while (!v.empty() && (v.back() == ' ' || v.back() == '\r')) v.pop_back();
+-            return v;
+-        };
+-        std::string state = field("modem.generic.state "), ps = field("modem.3gpp.packet-service-state ");
+-        for (const char* down : {"failed", "initializing", "locked", "disabled", "disabling", "enabling", "enabled", "searching"})
+-            if (state == down) return false;
+-        return ps != "detached";
+-    }
++    // The word of the modem's owner on the phone's own service.
++    bool PacketServiceUp() { return link_.Network(netAlarm_).service; }
+ 
+     // A cycle that failed while the modem reports no packet service is the
+     // phone's silence, not the network's: not counted, retried on the
+@@ -3123,7 +3080,8 @@ private:
+     // across a refresh must not escalate to a fresh registration, which KPN
+     // refuses while the old one is live, and drops it for.
+     void CoverageGap(std::string_view what) {
+-        if (registered_) { registered_ = false; EmitStatus(true); }
++        Down("no-network");
++        waitService_ = true;
+         recovery_.OnLocalRefusal(Boot(), imsd::engine::RegRecovery::Local::NoService);
+         Log(std::format("{} while the modem reports no packet service: not counted; {}", what, NextStep()));
+     }
+@@ -3132,9 +3090,8 @@ private:
+     // (this is its look before a reconnect cycle and before a fresh
+     // registration of its own; a bring-up does not ask): a reconnect would wait for answers that cannot come (over TCP
+     // two connects of 12 s, over UDP the re-REGISTER's 12 s), and a fresh registration its first REGISTER's 8 s, with the sleep
+-    // lock held. The policy looks again LocalRetry on while the phone is
+-    // awake, and wakes a sleeping one for a look at its slower pace
+-    // (RegRecovery::WakeTime). One line where the modem is found without
++    // lock held. The next look is when the modem's owner says that the
++    // service is back (CheckLink). One line where the modem is found without
+     // service, and again after a look that found it with. The modem's word
+     // does not start the gap's count over: only the network's answer does
+     // (RegRecovery::OnNetworkAnswered: the shell's calls and the policy's
+@@ -3150,7 +3107,8 @@ private:
+         netAlarm_();
+         if (PacketServiceUp()) { noServiceTold_ = false; return false; }
+         sip_.Abort();
+-        if (registered_) { registered_ = false; EmitStatus(true); }
++        Down("no-network");
++        waitService_ = true;
+         recovery_.OnLocalRefusal(Boot(), imsd::engine::RegRecovery::Local::NoService);
+         if (!noServiceTold_) {
+             Log(std::format("the modem reports no packet service: {} waits until it has it again", what));
+@@ -3168,7 +3126,7 @@ private:
+         if (!sip_.Connect(local_, PortUc, pcscf_, portPs_, transport_, /*tries=*/2, 0, netAlarm_)) {
+             if (AddressGone()) return;
+             if (sip_.LastConnectLocal()) {
+-                if (registered_) { registered_ = false; EmitStatus(true); }
++                Down("no-network");
+                 recovery_.OnLocalRefusal(Boot());
+                 return;
+             }
+@@ -3210,7 +3168,7 @@ private:
+     // policy decides whether the next step is another cycle or a fresh
+     // registration, and when.
+     void RecoveryFailed(imsd::engine::RegRecovery::Failure f, long retryAfter, std::string_view what, int status = 0) {
+-        if (registered_) { registered_ = false; EmitStatus(true); }
++        Down(f == imsd::engine::RegRecovery::Failure::Silent ? "timeout" : "registration-rejected");
+         bool wasReconnectable = recovery_.Reconnectable();
+         recovery_.OnReconnectFailure(Boot(), f, retryAfter, status);
+         KeepHolds();
+@@ -3233,6 +3191,7 @@ private:
+         Step step(*this);
+         sip_.Close();
+         saReplaced_ = false;   // this attempt's, whatever fails first
++        reason_.clear();
+         // the subscription dialog is the registration's and goes with the
+         // attempt; a retry the network scheduled (its Retry-After) stands
+         // until a fresh registration replaces the old one; an attempt that
+@@ -3244,7 +3203,6 @@ private:
+         // an attempt that fails before the SA setup leaves that registration
+         // standing, so it moves back to it — the P-CSCF too, once the address
+         // verdict below says the registration still stands
+-        if (pcscfTarget_.empty()) { RequestRestart(std::string(NoFreshPcscf)); return; }
+         std::string fromPcscf = pcscf_;
+         if (pcscf_ != pcscfTarget_) {
+             Log(std::format("the fresh registration moves from P-CSCF {} to {}", pcscf_, pcscfTarget_));
+@@ -3255,14 +3213,9 @@ private:
+             Log(std::format("the fresh registration moves from {} to the PDN's own address {}", local_, pdnLocal_));
+             MoveTo(pdnLocal_);
+         }
+-        // the fresh target's host route, imsd's own (BringUp's fresh path does the same)
+-        RunCmd({"ip", Is6(pcscf_) ? "-6" : "-4", "route", "replace", pcscf_, "dev", dev_});
+         bool ok = false;
+         try {
+             RefreshPani();
+-            // an ISIM that has given no identity since the bring-up is asked
+-            // again: its names can be the only ones the network takes
+-            if (isimOwed_ && TakeIsimIdentity(*isimOwed_)) isimOwed_.reset();
+             FreshRegister();
+             subRetryAt_ = 0;   // a new registration: its subscription starts afresh
+             OnRegistered();
+@@ -3275,7 +3228,7 @@ private:
+         } catch (const std::exception& e) {
+             FreshAttemptFailed(F::Silent, 0, std::format("fresh registration failed: {}", e.what()));
+         }
+-        if (!ok && !quit_.load() && recovery_.Reconnectable() && local_ != from) {
++        if (!ok && recovery_.Reconnectable() && local_ != from) {
+             if (OnLink(dev_, from)) {
+                 Log(std::format("back on {}: the old registration stands until the next fresh attempt", from));
+                 MoveTo(from);
+@@ -3287,7 +3240,7 @@ private:
+         }
+         // after the address verdict: a registration just declared gone has
+         // no P-CSCF to go back to
+-        if (!ok && !quit_.load() && recovery_.Reconnectable() && pcscf_ != fromPcscf) {
++        if (!ok && recovery_.Reconnectable() && pcscf_ != fromPcscf) {
+             Log(std::format("back to P-CSCF {}: the old registration stands until the next fresh attempt", fromPcscf));
+             pcscf_ = fromPcscf;
+         }
+@@ -3307,6 +3260,8 @@ private:
+     void FreshAttemptFailed(imsd::engine::RegRecovery::Failure f, long retryAfter, const std::string& what) {
+         CloseFlowAfterWait();
+         if (!OnLink(dev_, local_)) Log(what);   // said before the address's own line: a refusal is always in the journal
++        // a reason that is there is the attempt's own (the card, the kernel)
++        Down(!reason_.empty() ? std::string(reason_) : f == imsd::engine::RegRecovery::Failure::Silent ? "timeout" : "registration-rejected");
+         if (AddressGone()) return;
+         bool wasReconnectable = recovery_.Reconnectable();
+         recovery_.OnFreshFailure(Boot(), f, retryAfter, saReplaced_);
+@@ -3319,12 +3274,12 @@ private:
+     // expired) takes that registration with it: imsd moves to the PDN's
+     // own address and the policy's fresh step runs there, every wait it
+     // holds included. The PDN's own address leaving means the PDN went
+-    // away — no retry brings it back; a restart runs the PDN bring-up
+-    // again. True when the step that failed has nothing left to do.
++    // away — no retry brings it back: its owner sets up the next one, in a
++    // new generation. True when the step that failed has nothing left to do.
+     bool AddressGone() {
+         if (OnLink(dev_, local_)) return false;
+         if (local_ != pdnLocal_ && OnLink(dev_, pdnLocal_)) {
+-            if (registered_) { registered_ = false; EmitStatus(true); }
++            Down("no-network");
+             std::string from = local_;
+             recovery_.OldGone();
+             MoveTo(pdnLocal_);
+@@ -3332,27 +3287,9 @@ private:
+             Log(std::format("{} is no longer on {}: the registration on it is gone; on the PDN's own address {} now; {}", from, dev_, local_, NextStep()));
+             return true;
+         }
+-        RequestRestart(std::format("{} is no longer on {}", local_, dev_));
+-        return true;
+-    }
+-
+-    // Leave through systemd (Restart=on-failure), which runs ims-pdn-up.sh
+-    // again and registers on the PDN's own address.
+-    void RequestRestart(const std::string& why) {
+-        quit_.store(true);
+-        auto ev = std::make_unique<Event>();
+-        ev->type = Event::Type::Fatal; ev->text = why;
+-        PostEvent(std::move(ev));
+-    }
+-
+-    // Leave cleanly: nothing to do (§7.3); the
+-    // unit stays inactive until the next boot, a `systemctl start imsd` or a
+-    // start of imsd-ofonod (its Wants=imsd.service, the Phosh image).
+-    void RequestIdle(const std::string& why) {
+-        quit_.store(true);
+-        auto ev = std::make_unique<Event>();
+-        ev->type = Event::Type::Idle; ev->text = why;
+-        PostEvent(std::move(ev));
++        Log("the address has left the bearer: waiting for the next one");
++        Down("no-network");
++        throw Parked{};
+     }
+ 
+     // After a registration succeeds — bring-up, a keepalive refresh, a
+@@ -3365,8 +3302,9 @@ private:
+         KeepHolds();
+         bool was = registered_;
+         registered_ = true;
+-        EmitStatus(!was);
++        reason_.clear();
+         lastRefresh_ = Boot(); lastKa_ = Mono();
++        EmitStatus(!was);
+         // a refresh or a reconnect opens no subscription dialog while imsd
+         // holds one for the registration or has a retry scheduled; a fresh
+         // registration (or a start) has none yet, and a fresh attempt drops
+@@ -3463,12 +3401,13 @@ private:
+     // Subscription state is per dialog: only our live dialog's end is ours
+     // to renew, unless the binding went with it.
+     void OnRegEventNotify(const std::string& msg, std::string_view body) {
++        if (finishing_) return;   // what the network says of the deregistration under way
+         using S = imsd::sip::RegInfoContact::State;
+         auto c = imsd::sip::RegInfoContactState(body, imsd::msg::ContactUser(ctx_));
+         bool bindingGone = false;
+         if (c.state == S::Terminated) {
+             bindingGone = true;
+-            if (registered_) { registered_ = false; EmitStatus(true); }
++            Down(c.event == "rejected" || c.event == "unregistered" ? "registration-rejected" : "registration-expired");
+             // a call lives on the client flow: the flow closes when the
+             // call is dropped, not under it — the call goes on, or the
+             // network releases it, and the fresh step follows the call as
+@@ -3536,9 +3475,18 @@ private:
+     }
+ 
+     void HandleCmd(const Cmd& c) {
+-        if (c.kind == Cmd::Kind::Stop) { quit_.store(true); return; }
+         if (c.kind == Cmd::Kind::Dial) {
+-            bool emergency = imsd::msg::IsEmergency(c.arg, emergencyExtra_);
++            // Never over IMS, and whatever call there is goes on: who dialled
++            // has the circuit switched network for it (Execute has the same
++            // for a network that takes a number for one of these).
++            if (imsd::guard::IsEmergency(c.arg, emergencyExtra_)) {
++                Log("dial refused: an emergency number does not go over IMS");
++                PostAdded(CallInfo{c.uni, c.arg, "terminated", "error", NowEpoch(), 0});
++                PostState(c.uni, "terminated", "error");
++                PostDeleted(c.uni);
++                return;
++            }
++            constexpr bool emergency = false;
+             if (!ClearForDial(c, emergency)) return;
+             // a dead client flow fails the INVITE instantly — give the
+             // recovery path one immediate shot first: user action cuts the
+@@ -3554,10 +3502,6 @@ private:
+                 if (!ClearForDial(c, emergency)) return;
+             }
+             RefreshPani();
+-            if (emergency)
+-                Log(std::format("EMERGENCY dial ({}): urn:service:sos over the live registration, "
+-                                "fallback plain INVITE — stage 1, no emergency registration/PDN; "
+-                                "carrier-side behavior UNVERIFIED", c.arg));
+             call_.emplace(ctx_, rng_, c.uni, c.arg, rtpPort_, precond_, emergency, codecs_);
+             CallInfo info{c.uni, c.arg, "dialing", "outgoing", NowEpoch(), 0};
+             PostAdded(info);
+@@ -3598,15 +3542,7 @@ private:
+             else if (!imsd::msg::ScPsi(a->Number(), ctx_.id.domain)) Log(std::format("sms: SMSC='{}' is not an international number (+ and digits); SMS over IP cannot submit", smscOverride_));   // the predicate the MESSAGE's target is built with: a '*' or '#' ForNumber dials is no service centre
+             else { scAddress_ = *lv; smsc_ = a->Number(); Log(std::format("sms: service centre {} (SMSC=)", smsc_)); }
+         } else {
+-            auto r = RunCapture({"qmicli", "-d", "qrtr://0", "--uim-read-record=file=0x3F00-0x7FFF-0x6F42,record-number=1"});
+-            auto p = imsd::sms::ParseSmsp(imsd::sms::ParseQmicliReadResult(r.out));
+-            if (!p) Log("sms: no service centre: EF_SMSP record 1 unreadable or without one; SMS over IP cannot submit (SMSC= in /etc/imsd.env names one)");
+-            else if (!imsd::msg::ScPsi(p->scNumber, ctx_.id.domain)) Log(std::format("sms: EF_SMSP's service centre '{}' is not an international number (+ and digits); SMS over IP cannot submit (SMSC= in /etc/imsd.env names one)", p->scNumber));
+-            else {
+-                scAddress_ = p->scAddress; smsc_ = p->scNumber; smsValidity_ = p->validity;
+-                Log(std::format("sms: service centre {} (EF_SMSP{}){}", smsc_, p->alpha.empty() ? std::string() : std::format(" '{}'", p->alpha),
+-                                p->validity ? std::format(", validity period 0x{:02x}", *p->validity) : std::string()));
+-            }
++            Log("sms: no service centre: SMS over IP cannot submit (SMSC= names one)");
+         }
+         Log("SMS over IP: on (+g.3gpp.smsip advertised: short messages the network delivers over IMS arrive here)");
+     }
+@@ -3696,7 +3632,7 @@ private:
+                 case T::Received: PostSmsReceived(a.received); break;
+                 case T::StatusReport: OnStatusReport(a.report); break;
+                 case T::State: OnSubmissionWord(a.id, a.state, a.reason); break;
+-                case T::Log: Log(a.text); break;
++                case T::Log: Log(std::string_view(a.text).substr(0, a.text.find('\n'))); break;   // a text's words come after the first line
+             }
+         }
+         if (inFlightFailed && smsOut_) ExecuteSms(smsOut_->OnSendFailed());   // carries no send of its own
+@@ -3846,7 +3782,7 @@ private:
+         if (method == "NOTIFY") {
+             std::string_view body = imsd::sip::Body(msg);
+             if (auto ev = imsd::sip::Header(msg, "Event"); ev && ev->starts_with("reg")) {
+-                Log(std::format("reg-event NOTIFY ({} bytes):\n{}", body.size(), body));
++                Log(std::format("reg-event NOTIFY ({} bytes)", body.size()));   // its content names the subscriber
+                 if (reply_) reply_(imsd::msg::BuildResponse200(ctx_, msg));
+                 OnRegEventNotify(msg, body);
+                 return;
+@@ -3864,12 +3800,19 @@ private:
+ 
+     // An out-of-dialog INVITE: a terminating (incoming) call.
+     void OnIncomingInvite(const std::string& msg) {
++        if (!callControl_) {
++            // nobody could answer it: the network is told at once and can
++            // try the phone elsewhere
++            Log("incoming INVITE without call control: 480");
++            if (reply_) reply_(imsd::msg::BuildInviteResponse(ctx_, msg, 480, "Temporarily Unavailable", rng_.Token(10)));
++            return;
++        }
+         if (call_) {
+             Log("incoming INVITE while a call exists: 486");
+             if (reply_) reply_(imsd::msg::BuildInviteResponse(ctx_, msg, 486, "Busy Here", rng_.Token(10)));
+             return;
+         }
+-        std::string uni = std::format("ims-call-{}", ++callSeq_);
++        std::string uni = std::format("ims-call-{}", ++CallSeq);
+         DumpRaw("imsd-invite-in.raw", msg);
+         call_.emplace(ctx_, rng_, uni, imsd::engine::IncomingInvite{msg}, rtpPort_, codecs_);
+         callReply_ = reply_;
+@@ -3902,9 +3845,12 @@ private:
+     bool Execute(const std::vector<imsd::engine::Action>& actions, bool announce = true) {
+         using T = imsd::engine::Action::Type;
+         bool sendOk = true;
++        bool emergency = false;
+         for (const auto& a : actions) {
+             switch (a.type) {
+                 case T::SendClient:
++                    // the engine's answer to a 380 that names an emergency
++                    if (a.text.starts_with("INVITE urn:")) { emergency = true; sendOk = false; Log("an emergency call does not go over IMS: not sent"); break; }
+                     // the outgoing INVITE is the one request a field log could
+                     // never show (DUMP_SIP dumped inbound messages only)
+                     if (a.text.starts_with("INVITE ")) DumpRaw("imsd-invite-out.raw", a.text);
+@@ -3928,6 +3874,7 @@ private:
+                 case T::Log: Log(a.text); break;
+             }
+         }
++        if (emergency && call_ && !call_->Terminated()) Execute(call_->Fail("error"));
+         return sendOk;
+     }
+ 
+@@ -3946,9 +3893,8 @@ private:
+         Log(std::format("media {} pt={} octet={} -> [{}]:{}, telephone-event pt {}{}", leg.codec, leg.payloadType, leg.octetAlign, leg.remoteIp, leg.remotePort,
+                         leg.dtmfPt ? std::to_string(*leg.dtmfPt) : std::string("none"),
+                         leg.dtmfRxPt && leg.dtmfRxPt != leg.dtmfPt ? std::format(" (theirs {})", *leg.dtmfRxPt) : std::string()));
+-        if (Is6(leg.remoteIp)) RunCmd({"ip", "-6", "route", "replace", leg.remoteIp, "dev", dev_});
+-        else
+-            RunCmd({"ip", "route", "replace", leg.remoteIp, "dev", dev_});
++        try { RouteTo(leg.remoteIp); }
++        catch (const std::exception& e) { Log(e.what()); }
+         std::string outBase = std::format("{}/dialer_{}", outDir_, call_ ? call_->Uni() : std::string("x"));
+         std::vector<std::string> argv = {
+             mediaBin_, local_, std::to_string(rtpPort_), leg.remoteIp,
+@@ -4054,6 +4000,7 @@ private:
+         ev->type = registrationSignal ? Event::Type::Registration : Event::Type::Status;
+         ev->status = StatusSnapshot{registered_, local_, pcscf_, ppi_, reg_.expiry, reg_.cseq, smsc_, simOperator_};
+         PostEvent(std::move(ev));
++        Report();
+     }
+     void PostAdded(const CallInfo& info) {
+         auto ev = std::make_unique<Event>(); ev->type = Event::Type::Added; ev->info = info;
+@@ -4070,7 +4017,18 @@ private:
+     }
+ };
+ 
+-Engine* TheEngine = nullptr;
++// The Engine of the generation that runs, for the D-Bus thread; none between
++// two of them.
++std::mutex EngineLock;
++std::shared_ptr<Engine> CurrentEngine;
++std::shared_ptr<Engine> TheEngine() {
++    std::scoped_lock g(EngineLock);
++    return CurrentEngine;
++}
++void SetEngine(std::shared_ptr<Engine> e) {
++    std::scoped_lock g(EngineLock);
++    std::swap(CurrentEngine, e);
++}
+ 
+ // ================= GDBus ===================================================
+ constexpr const char* IntrospectionXml = R"xml(
+@@ -4115,24 +4073,29 @@ constexpr const char* IntrospectionXml = R"xml(
+ 
+ void HandleMethodCall(GDBusConnection*, const gchar*, const gchar*, const gchar*, const gchar* method, GVariant* params, GDBusMethodInvocation* inv, gpointer) {
+     std::string_view m = method;
++    const auto engine = TheEngine();
++    if (!engine && !m.starts_with("Get")) {
++        g_dbus_method_invocation_return_dbus_error(inv, "org.freedesktop.DBus.Error.Failed", "no card and bearer to call with");
++        return;
++    }
+     if (m == "Dial") {
+         const gchar* number = nullptr;
+         g_variant_get(params, "(&s)", &number);
+-        std::string uni = TheEngine->Dial(number ? number : "");
++        std::string uni = engine->Dial(number ? number : "");
+         g_dbus_method_invocation_return_value(inv, g_variant_new("(s)", uni.c_str()));
+         return;
+     }
+     if (m == "HangUp") {
+         const gchar* uni = nullptr;
+         g_variant_get(params, "(&s)", &uni);
+-        TheEngine->HangUp(uni ? uni : "");
++        engine->HangUp(uni ? uni : "");
+         g_dbus_method_invocation_return_value(inv, nullptr);
+         return;
+     }
+     if (m == "Accept") {
+         const gchar* uni = nullptr;
+         g_variant_get(params, "(&s)", &uni);
+-        TheEngine->Accept(uni ? uni : "");
++        engine->Accept(uni ? uni : "");
+         g_dbus_method_invocation_return_value(inv, nullptr);
+         return;
+     }
+@@ -4140,7 +4103,7 @@ void HandleMethodCall(GDBusConnection*, const gchar*, const gchar*, const gchar*
+         const gchar* uni = nullptr;
+         const gchar* tones = nullptr;
+         g_variant_get(params, "(&s&s)", &uni, &tones);
+-        TheEngine->SendDtmf(uni ? uni : "", tones ? tones : "");
++        engine->SendDtmf(uni ? uni : "", tones ? tones : "");
+         g_dbus_method_invocation_return_value(inv, nullptr);
+         return;
+     }
+@@ -4171,6 +4134,11 @@ void HandleMethodCall(GDBusConnection*, const gchar*, const gchar*, const gchar*
+ // action; GetStatus is a read.
+ void HandleMessagingMethod(GDBusConnection* conn, const gchar*, const gchar*, const gchar*, const gchar* method, GVariant* params, GDBusMethodInvocation* inv, gpointer) {
+     std::string_view m = method;
++    const auto engine = TheEngine();
++    if (!engine && (m == "Send" || m == "GetStatus")) {
++        g_dbus_method_invocation_return_dbus_error(inv, "org.freedesktop.DBus.Error.Failed", "no card and bearer to send with");
++        return;
++    }
+     if (m == "Send") {
+         const gchar* number = nullptr;
+         const gchar* text = nullptr;
+@@ -4178,11 +4146,11 @@ void HandleMessagingMethod(GDBusConnection* conn, const gchar*, const gchar*, co
+         g_variant_get(params, "(&s&s@a{sv})", &number, &text, &options);
+         gboolean statusReport = FALSE;
+         if (options) { g_variant_lookup(options, "status-report", "b", &statusReport); g_variant_unref(options); }
+-        if (!TheEngine->SmsEnabled()) {
+-            g_dbus_method_invocation_return_dbus_error(inv, "org.freedesktop.DBus.Error.NotSupported", "SMS over IP is off (SMS_OVER_IMS=1 in /etc/imsd.env enables it)");
++        if (!engine->SmsEnabled()) {
++            g_dbus_method_invocation_return_dbus_error(inv, "org.freedesktop.DBus.Error.NotSupported", "SMS over IP is off (SMS_OVER_IMS=1 in the environment enables it)");
+             return;
+         }
+-        std::string id = TheEngine->SendSms(number ? number : "", text ? text : "", statusReport == TRUE);
++        std::string id = engine->SendSms(number ? number : "", text ? text : "", statusReport == TRUE);
+         SendOrigins[id] = g_dbus_method_invocation_get_sender(inv);
+         g_dbus_method_invocation_return_value(inv, g_variant_new("(s)", id.c_str()));
+         return;
+@@ -4198,7 +4166,7 @@ void HandleMessagingMethod(GDBusConnection* conn, const gchar*, const gchar*, co
+         // the configuration, not the registration snapshot: an asker before
+         // the first registration (a script at login, an app at start) reads
+         // the truth
+-        g_variant_builder_add(&b, "{sv}", "enabled", g_variant_new_boolean(TheEngine->SmsEnabled() ? TRUE : FALSE));
++        g_variant_builder_add(&b, "{sv}", "enabled", g_variant_new_boolean(engine->SmsEnabled() ? TRUE : FALSE));
+         g_variant_builder_add(&b, "{sv}", "smsc", g_variant_new_string(StatusSnap.smsc.c_str()));
+         g_variant_builder_add(&b, "{sv}", "ppi", g_variant_new_take_string(g_utf8_make_valid(StatusSnap.ppi.c_str(), -1)));   // from a header, as `to`
+         g_variant_builder_add(&b, "{sv}", "operator", g_variant_new_string(StatusSnap.simOperator.c_str()));
+@@ -4277,20 +4245,67 @@ void OnBusAcquired(GDBusConnection* conn, const gchar*, gpointer) {
+     Log(std::format("object registered at {}", ObjPath));
+ }
+ 
+-gboolean OnTerm(gpointer loop) {
+-    Log("SIGTERM — stopping engine (SA kept)");
+-    if (TheEngine) TheEngine->Stop();
+-    g_timeout_add_seconds(2, [](gpointer l) -> gboolean {
+-        g_main_loop_quit(static_cast<GMainLoop*>(l)); return G_SOURCE_REMOVE; }, loop);
++gboolean OnTerm(gpointer) {
++    Log("told to stop");
++    Quit.store(true);
++    Wake.Wake();   // the engine's thread deregisters and ends the main loop
+     return G_SOURCE_REMOVE;
+ }
+ 
++// The service on the system bus: a client of logind's inhibitor and nothing
++// else. Its registration goes over the modem's channel, and calls are
++// ModemManager's to offer.
++void OnSystemBus(GObject*, GAsyncResult* res, gpointer) {
++    GError* err = nullptr;
++    GDBusConnection* conn = g_bus_get_finish(res, &err);
++    if (!conn) { Log(std::format("no system bus ({}): sleep is not held off", err->message)); g_error_free(err); return; }
++    g_dbus_connection_set_exit_on_close(conn, FALSE);
++    DbusConn = conn;
++    g_dbus_connection_signal_subscribe(conn, "org.freedesktop.login1", "org.freedesktop.login1.Manager", "PrepareForSleep",
++                                       "/org/freedesktop/login1", nullptr, G_DBUS_SIGNAL_FLAGS_NONE, OnPrepareForSleep, nullptr, nullptr);
++    HoldSleepOff(CallLock, CallLock.want);
++    HoldSleepOff(WorkLock, WorkLock.want);
++}
++
++struct EngineArgs { int slot; std::string directory; bool session; };
++
++void* EngineThread(void* p) {
++    const auto& a = *static_cast<EngineArgs*>(p);
++    {
++        imsd::host::ModemLink link(a.slot, a.directory, a.session ? getuid() : 0, Wake, Log);
++        bool served = false;
++        while (auto session = link.Await(Quit)) {
++            served = true;
++            auto engine = std::make_shared<Engine>(std::move(*session), link);
++            engine->SetCallControl(a.session);
++            SetEngine(engine);
++            engine->Run();
++            SetEngine(nullptr);
++        }
++        if (!served) {
++            // A run before this one may have been killed, and no generation
++            // came that its entries could be resumed or taken out for.
++            imsd::kernel::Ipsec left(a.slot);
++            try { left.RemoveAll(); }
++            catch (const std::exception& e) { Log(e.what()); }
++            left.RemoveRoutes();
++        }
++    }
++    g_idle_add([](gpointer) -> gboolean { g_main_loop_quit(MainLoop); return G_SOURCE_REMOVE; }, nullptr);
++    return nullptr;
++}
++
+ }  // namespace
+ 
+ int main(int argc, char** argv) {
+-    bool session = false;
+-    for (int i = 1; i < argc; i++)
+-        if (std::string_view(argv[i]) == "--session") session = true;
++    EngineArgs args{1, EnvOr("IMSD_CHANNEL_DIR", "/run/imsd-modem"), false};
++    for (int i = 1; i < argc; i++) {
++        std::string_view a(argv[i]);
++        if (a == "--session") args.session = true;
++        else if (a == "--slot" && i + 1 < argc && argv[i + 1][0] >= '1' && argv[i + 1][0] <= '7' && !argv[i + 1][1]) args.slot = argv[++i][0] - '0';
++        else { std::println(std::cerr, "usage: imsd [--slot <n>] [--session]"); return 2; }
++    }
++    const bool session = args.session;
+ 
+     if (argv[0]) {
+         std::string p = argv[0];
+@@ -4298,79 +4313,26 @@ int main(int argc, char** argv) {
+         if (slash != std::string::npos) SelfDir = p.substr(0, slash);
+     }
+ 
+-    if (!session && geteuid() != 0) {
+-        std::println(std::cerr, "imsd: must run as root (xfrm / qmicli)");
+-        return 1;
+-    }
++    // What is written names the subscriber, and the memory has the keys: for
++    // no other account, and in no core dump.
++    umask(0077);
++    if (!session) prctl(PR_SET_DUMPABLE, 0);
+     // A write to the media leg's control pipe after the leg died must fail
+     // with EPIPE, not end the daemon (the client flow's sends carry
+     // MSG_NOSIGNAL; an inbound connection's reply is a plain write and is
+     // covered by this too).
+     signal(SIGPIPE, SIG_IGN);
+ 
+-    // The bring-up found nothing to do (IMSD_IDLE= in /run/imsd.env — the
+-    // script's arms: no SIM, a refused ims PDN): say so and
+-    // leave cleanly. Restart=on-failure leaves a clean exit alone, so the
+-    // unit stays inactive until the next boot, a manual start or a start of
+-    // imsd-ofonod (its Wants=imsd.service).
+-    if (std::string idle = EnvOr("IMSD_IDLE", ""); !idle.empty()) {
+-        Log(std::format("idle: {} — nothing to do; systemctl start imsd when that changes",
+-                        idle == "no-sim" ? "no SIM" : idle == "no-ims-pdn" ? "no ims PDN from the network" : idle));
+-        return 0;
+-    }
+-
+-    std::string dev = EnvOr("DEV", "qmapmux0.0");
+-    std::string local = EnvOr("LOCAL", "");
+-    if (local.empty()) {
+-        if (auto l = DetectLocal(dev)) local = *l;
+-    }
+-    if (local.empty() && !session) {
+-        std::println(std::cerr, "imsd: no global IPv6 on {} — is the ims PDN up?", dev);
+-        return 1;
+-    }
+-    local = imsd::util::CanonicalAddr(local);
+-    std::string freshPcscf = FreshPcscfFromEnv();
+-    Log(std::format("LOCAL={} P-CSCF=[{}]:{}", local, freshPcscf.empty() ? "(none)" : freshPcscf, EnvOr("PCSCF_PORT", "5060")));
+-    // The daemon's own dead end, decided here, before the bus name, so the
+-    // exit is clean and the unit stays inactive (§7.3): nothing to register
+-    // to — no PCSCF=, nothing discovered — and no registration of its own to
+-    // resume (SaPeer finds no pair, or the holds' write-off for this PDN and
+-    // boot says it cannot). The script decides the dead ends only it can see
+-    // (no SIM, a refused ims PDN). A discovery that failed is no dead end:
+-    // exit 1, and the unit's restart runs it again.
+-    if (!session && freshPcscf.empty()) {
+-        auto policy = RunCapture({"ip", "xfrm", "policy"});
+-        auto holds = LoadHolds(local);
+-        auto peer = imsd::ipsec::SaPeer(policy.out);
+-        const bool writtenOff = holds && holds->oldGone;
+-        if (!peer || writtenOff) {
+-            // a pair the holds wrote off before this start is nothing to
+-            // resume: taken out of the kernel here, as the no-target bring-up
+-            // takes a dead pair out (§7.2 step 1), so no start of this boot
+-            // finds it — the holds keep the write-off
+-            if (peer && writtenOff) RemoveDeadPair(local);
+-            if (DiscoveryFailed()) { Log(std::format("{} — exiting for systemd restart", NoPcscfDiscoveryFailed)); return 1; }
+-            Log(std::format("idle: {} — nothing to do; systemctl start imsd when that changes", NoPcscfIdleText)); return 0;
+-        }
+-    }
+-    if (!session) LogAudioSession();
+     imsd::bus::AuthorizeCalls = !session;
+-
+-    Engine engine;
+-    engine.SetLocal(local);
+-    engine.SetDevMode(session);
+-    TheEngine = &engine;
+-
+     MainLoop = g_main_loop_new(nullptr, FALSE);
+-    guint owner = g_bus_own_name(
+-        session ? G_BUS_TYPE_SESSION : G_BUS_TYPE_SYSTEM, BusName,
+-        G_BUS_NAME_OWNER_FLAGS_NONE, OnBusAcquired,
+-        [](GDBusConnection*, const gchar* name, gpointer) { Log(std::format("owning {}", name)); },
+-        [](GDBusConnection*, const gchar* name, gpointer lp) {
+-            Log(std::format("lost {} — exiting", name));
+-            g_main_loop_quit(static_cast<GMainLoop*>(lp));
+-        },
+-        MainLoop, nullptr);
++    guint owner = 0;
++    if (session)
++        owner = g_bus_own_name(
++            G_BUS_TYPE_SESSION, BusName, G_BUS_NAME_OWNER_FLAGS_NONE, OnBusAcquired,
++            [](GDBusConnection*, const gchar* name, gpointer) { Log(std::format("owning {}", name)); },
++            [](GDBusConnection*, const gchar* name, gpointer) { Log(std::format("lost {} — exiting", name)); OnTerm(nullptr); }, nullptr, nullptr);
++    else
++        g_bus_get(G_BUS_TYPE_SYSTEM, nullptr, OnSystemBus, nullptr);
+ 
+     g_unix_signal_add(SIGTERM, OnTerm, MainLoop);
+     g_unix_signal_add(SIGINT, OnTerm, MainLoop);
+@@ -4383,15 +4345,14 @@ int main(int argc, char** argv) {
+     pthread_attr_t attr;
+     pthread_attr_init(&attr);
+     pthread_attr_setstacksize(&attr, 8 * 1024 * 1024);
+-    pthread_create(&engineTid, &attr, [](void*) -> void* { TheEngine->Run(); return nullptr; }, nullptr);
++    pthread_create(&engineTid, &attr, EngineThread, &args);
+     pthread_attr_destroy(&attr);
+ 
+-    Log(std::format("starting on the {} bus", session ? "session" : "system"));
++    Log(std::format("slot {}{}", args.slot, session ? ", on the session bus" : ""));
+     g_main_loop_run(MainLoop);
+ 
+-    engine.Stop();
+     pthread_join(engineTid, nullptr);
+-    g_bus_unown_name(owner);
++    if (owner) g_bus_unown_name(owner);
+     g_main_loop_unref(MainLoop);
+-    return FatalExit ? 1 : 0;
++    return 0;
+ }
+diff --git a/interfaces/Imsd-Messages.cppm b/interfaces/Imsd-Messages.cppm
+index 92ef390..d078037 100644
+--- a/interfaces/Imsd-Messages.cppm
++++ b/interfaces/Imsd-Messages.cppm
+@@ -250,7 +250,9 @@ export namespace imsd::msg {
+ 
+     // The first, unprotected REGISTER (UDP from the init port, CSeq 1, empty
+     // digest, Supported: path). Triggers the 401 that carries the AKA nonce.
+-    std::string BuildRegisterInitial(const Context& c, std::string_view callid, std::string_view ftag, std::string_view branch, std::uint32_t spiUc, std::uint32_t spiUs) {
++    // Sent again with the next CSeq and the AUTS in `authLine`
++    // (imsd::link::AuthAuts) when the card found that challenge out of sequence.
++    std::string BuildRegisterInitial(const Context& c, std::string_view callid, std::string_view ftag, std::string_view branch, std::uint32_t spiUc, std::uint32_t spiUs, long cseq = 1, std::string_view authLine = {}) {
+         std::vector<std::string> l = {
+             std::format("REGISTER {} SIP/2.0", c.id.regUri),
+             ViaLine(c, "UDP", c.initPort, branch),
+@@ -258,10 +260,10 @@ export namespace imsd::msg {
+             std::format("From: <{}>;tag={}", c.id.impu, ftag),
+             std::format("To: <{}>", c.id.impu),
+             std::format("Call-ID: {}", callid),
+-            "CSeq: 1 REGISTER",
++            std::format("CSeq: {} REGISTER", cseq),
+             std::format("Contact: <sip:{}@{}>{};expires=600000", ContactUser(c), imsd::util::HostPort(c.local, c.initPort), ContactFeatures(c)),
+             "Allow: INVITE, ACK, BYE, CANCEL, OPTIONS, NOTIFY, PRACK, UPDATE, MESSAGE, REFER",
+-            AuthEmpty(c),
++            authLine.empty() ? AuthEmpty(c) : std::string(authLine),
+             "Require: sec-agree",
+             "Proxy-Require: sec-agree",
+             SecurityClient(c, spiUc, spiUs),
+@@ -290,8 +292,9 @@ export namespace imsd::msg {
+     // reregistration also passes NEW SPIs and the client port it proposes
+     // for a re-authentication's SA pairs (`portUc`, TS 33.203 7.4.0: the
+     // server port stays); 0 offers the in-use client port, the initial
+-    // registration's case.
+-    std::string BuildRegisterProtected(const Context& c, std::string_view callid, std::string_view ftag, std::string_view branch, int cseq, std::uint32_t spiUc, std::uint32_t spiUs, std::string_view authLine, int portUc = 0) {
++    // registration's case. `expires` 0 takes the binding out (TS 24.229
++    // 5.1.1.6).
++    std::string BuildRegisterProtected(const Context& c, std::string_view callid, std::string_view ftag, std::string_view branch, int cseq, std::uint32_t spiUc, std::uint32_t spiUs, std::string_view authLine, int portUc = 0, long expires = 600000) {
+         std::vector<std::string> l = {
+             std::format("REGISTER {} SIP/2.0", c.id.regUri),
+             ViaLine(c, c.transport, c.portUs, branch),
+@@ -300,7 +303,7 @@ export namespace imsd::msg {
+             std::format("To: <{}>", c.id.impu),
+             std::format("Call-ID: {}", callid),
+             std::format("CSeq: {} REGISTER", cseq),
+-            std::format("Contact: <sip:{}@{}>{};expires=600000", ContactUser(c), imsd::util::HostPort(c.local, c.portUs), ContactFeatures(c)),
++            std::format("Contact: <sip:{}@{}>{};expires={}", ContactUser(c), imsd::util::HostPort(c.local, c.portUs), ContactFeatures(c), expires),
+             "Allow: INVITE, ACK, BYE, CANCEL, OPTIONS, NOTIFY, PRACK, UPDATE, MESSAGE, REFER",
+             std::string(authLine),
+             "Require: sec-agree",
+@@ -309,7 +312,7 @@ export namespace imsd::msg {
+             std::format("Security-Verify: {}", c.securityServer),
+         };
+         l.push_back("Supported: sec-agree, path");
+-        l.push_back("Expires: 600000");
++        l.push_back(std::format("Expires: {}", expires));
+         if (!c.panInfo.empty()) l.push_back(std::format("P-Access-Network-Info: {}", c.panInfo));
+         if (!c.userAgent.empty()) l.push_back(std::format("User-Agent: {}", c.userAgent));
+         l.push_back("Content-Length: 0");
+diff --git a/project.cpp b/project.cpp
+index 45a1aaf..9e55a1d 100644
+--- a/project.cpp
++++ b/project.cpp
+@@ -161,7 +161,7 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
+     ApplyStandardArgs(*Core, args);
+     Core->type = ConfigurationType::LibraryStatic;
+     {
+-        std::array<fs::path, 10> ifaces = {
++        std::array<fs::path, 12> ifaces = {
+             "interfaces/Imsd",
+             "interfaces/Imsd-Util",
+             "interfaces/Imsd-Aka",
+@@ -172,6 +172,8 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
+             "interfaces/Imsd-Sms",
+             "interfaces/Imsd-Messages",
+             "interfaces/Imsd-Engine",
++            "interfaces/Imsd-Guard",
++            "interfaces/Imsd-Link",
+         };
+         std::array<fs::path, 0> impls = {};
+         Core->GetInterfacesAndImplementations(ifaces, impls);
+@@ -204,7 +206,7 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
+     static auto Bus = BusLibrary(args);
+     cfg.dependencies = { Core.get(), Bus.get() };
+     {
+-        std::array<fs::path, 0> ifaces = {};
++        std::array<fs::path, 2> ifaces = { "interfaces/ImsdHost", "interfaces/ImsdXfrm" };
+         std::array<fs::path, 1> impls = { "implementations/main" };
+         cfg.GetInterfacesAndImplementations(ifaces, impls);
+     }
+@@ -221,6 +223,8 @@ extern "C" Configuration CrafterBuildProject(std::span<const std::string_view> a
+     cfg.AddTest("Sip").Dependencies({ Core.get() });
+     cfg.AddTest("Sdp").Dependencies({ Core.get() });
+     cfg.AddTest("Sms").Dependencies({ Core.get() });
++    cfg.AddTest("Guard").Dependencies({ Core.get() });
++    cfg.AddTest("Link").Dependencies({ Core.get() });
+ 
+     return cfg;
+ }

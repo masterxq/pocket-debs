@@ -1,0 +1,197 @@
+From: pocket-debs
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Fire the flash with an unfinished measurement
+Description:
+ A flash that was requested during the measurement with little light threw
+ away what was measured, and the frame got no flash. This happened whenever
+ the application did not wait for FlashReady, or for less time than the
+ search of the focus in the dark takes.
+ .
+ Finish the metering of the exposure first and fire then. A search of the
+ focus that is still running ends where it is. Do the same when the
+ measurement is stopped for the still image.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
+index a692c6e..1ca52df 100644
+--- a/src/ipa/vfe170/algorithms/agc.cpp
++++ b/src/ipa/vfe170/algorithms/agc.cpp
+@@ -574,6 +574,17 @@ void Agc::startMetering(IPAContext &context)
+ 	};
+ }
+ 
++/* Turn off the light for metering when there is a result already, and keep that */
++void Agc::concludeMetering(IPAContext &context)
++{
++	if (!flashSequence_.lightOn() || !flashSequence_.conclude())
++		return;
++
++	context.activeState.flash.metering = false;
++	context.outputs.flash = Outputs::Flash{};
++	setExposures(context, regulated_->exposures);
++}
++
+ /* Take the exposure for the flash, the light follows when a frame shows it */
+ void Agc::fire(IPAContext &context)
+ {
+@@ -582,6 +593,14 @@ void Agc::fire(IPAContext &context)
+ 	if (flash.firing)
+ 		return;
+ 
++	/* The measurement goes on to its end or limit, the autofocus is not waited for */
++	if (startMetering_ || flashSequence_.state() == FlashSequence::State::Metering) {
++		fireWaiting_ = true;
++		return;
++	}
++	fireWaiting_ = false;
++	concludeMetering(context);
++
+ 	const std::optional<FlashModel::Result> &result = flashSequence_.result();
+ 	if (flashSequence_.state() != FlashSequence::State::Ready || !result) {
+ 		LOG(Vfe170Agc, Warning) << "No flash without a precapture sequence before";
+@@ -616,6 +635,7 @@ void Agc::endFlash(IPAContext &context)
+ 	flash.metering = false;
+ 	flash.firing = false;
+ 	startMetering_ = false;
++	fireWaiting_ = false;
+ 	flashSequence_.reset();
+ 	if (!flash.active)
+ 		return;
+@@ -628,6 +648,7 @@ void Agc::endFlash(IPAContext &context)
+ void Agc::stop(IPAContext &context)
+ {
+ 	/* A result is for the next session */
++	concludeMetering(context);
+ 	if (startMetering_ || flashSequence_.lightOn() || context.activeState.flash.firing)
+ 		endFlash(context);
+ 	else
+@@ -691,6 +712,8 @@ bool Agc::measureFlash(IPAContext &context, const IPAFrameContext &frameContext,
+ 			flash.metering = flashSequence_.state() == FlashSequence::State::Metering;
+ 			if (next)
+ 				setExposures(context, *next);
++			if (fireWaiting_ && !flash.metering)
++				fire(context);
+ 			return false;
+ 		}
+ 
+@@ -698,6 +721,8 @@ bool Agc::measureFlash(IPAContext &context, const IPAFrameContext &frameContext,
+ 		flash.metering = false;
+ 		context.outputs.flash = Outputs::Flash{};
+ 		setExposures(context, regulated_->exposures);
++		if (fireWaiting_)
++			fire(context);
+ 		return false;
+ 	}
+ 
+diff --git a/src/ipa/vfe170/algorithms/agc.h b/src/ipa/vfe170/algorithms/agc.h
+index d65d8b4..e328708 100644
+--- a/src/ipa/vfe170/algorithms/agc.h
++++ b/src/ipa/vfe170/algorithms/agc.h
+@@ -46,6 +46,7 @@ private:
+ 	ExposureModel::Exposures taken(double measured, double compression) const;
+ 	bool measureFlash(IPAContext &context, const IPAFrameContext &frameContext,
+ 			  const ExposureModel::Measurement &measurement, double measured);
++	void concludeMetering(IPAContext &context);
+ 	void startMetering(IPAContext &context);
+ 	void endFlash(IPAContext &context);
+ 	void fire(IPAContext &context);
+@@ -109,6 +110,8 @@ private:
+ 	bool flashRequired_ = false;
+ 	/* The measurement starts after the next frame */
+ 	bool startMetering_ = false;
++	/* The flash was asked for before the end of the measurement */
++	bool fireWaiting_ = false;
+ 	/* Frames since the flash has been fired, 0 before */
+ 	unsigned int fired_ = 0;
+ 	/* The last frame has got some light from it */
+diff --git a/src/ipa/vfe170/flash_model.cpp b/src/ipa/vfe170/flash_model.cpp
+index c0b0318..ec9a2ed 100644
+--- a/src/ipa/vfe170/flash_model.cpp
++++ b/src/ipa/vfe170/flash_model.cpp
+@@ -266,6 +266,17 @@ void FlashSequence::reset()
+ 	settled_ = 0;
+ }
+ 
++bool FlashSequence::conclude()
++{
++	if (state_ == State::Focusing) {
++		LOG(Vfe170Flash, Debug) << "Autofocus cut short after " << frames_ << " frames";
++		state_ = State::Ready;
++		frames_ = 0;
++	}
++
++	return state_ == State::Ready;
++}
++
+ std::optional<ExposureModel::Exposures>
+ FlashSequence::process(const Frame &frame, const FlashModel &model, const ExposureModel &exposure,
+ 		       const ExposureRegulator &regulator)
+diff --git a/src/ipa/vfe170/flash_model.h b/src/ipa/vfe170/flash_model.h
+index 2c1899a..84f3e57 100644
+--- a/src/ipa/vfe170/flash_model.h
++++ b/src/ipa/vfe170/flash_model.h
+@@ -129,6 +129,8 @@ public:
+ 
+ 	void start(const FlashModel::Reference &reference);
+ 	void reset();
++	/* Do not wait for the autofocus any longer. False without a result so far. */
++	bool conclude();
+ 	/* The exposures for the next frame, none when the last ones stay */
+ 	std::optional<ExposureModel::Exposures> process(const Frame &frame, const FlashModel &model,
+ 							const ExposureModel &exposure,
+diff --git a/src/libcamera/control_ids_draft.yaml b/src/libcamera/control_ids_draft.yaml
+index bed2d49..44a1522 100644
+--- a/src/libcamera/control_ids_draft.yaml
++++ b/src/libcamera/control_ids_draft.yaml
+@@ -317,8 +317,9 @@ controls:
+           description: |
+             Fire the flash for one frame, with the exposure and the white
+             balance adapted to its light. The camera works them out in a
+-            precapture sequence, which has to end before, see
+-            AePrecaptureTrigger. The results of the sequence are valid for one
++            precapture sequence, see AePrecaptureTrigger. When the sequence is
++            still measuring the flash follows it, an autofocus scan in the
++            light is not waited for. The results of the sequence are valid for one
+             frame, including one of a new configuration of the same camera.
+ 
+             The flash is fired once the exposure is in use, a few frames after
+diff --git a/test/vfe170/flash.cpp b/test/vfe170/flash.cpp
+index 2cea2b2..adf0f3c 100644
+--- a/test/vfe170/flash.cpp
++++ b/test/vfe170/flash.cpp
+@@ -289,6 +289,33 @@ protected:
+ 		if (ret)
+ 			return ret;
+ 
++		/* The application does not wait for the autofocus, the result is kept */
++		isp_.scene.lens = 300;
++		request(controls::draft::AePrecaptureTriggerStart, true);
++		settle(12);
++		CHECK(isp_.flashOn() && measuring());
++		ret = photo(exposure, 40);
++		if (ret)
++			return ret;
++
++		/* Nor for the measurement, the flash follows it */
++		settle();
++		request(controls::draft::AePrecaptureTriggerStart);
++		settle(3);
++		CHECK(isp_.flashOn() && measuring());
++		const unsigned int early = isp_.pulses;
++		ControlList now(controls::controls);
++		now.set(controls::draft::FlashMode, controls::draft::FlashModeFlash);
++		isp_.queue(now);
++		unsigned int shots = 0;
++		for (unsigned int i = 0; i < 40; i++) {
++			isp_.run();
++			shots += isp_.metadata.get(controls::draft::FlashMode) ==
++				 controls::draft::FlashModeFlash;
++		}
++		CHECK(shots == 1 && isp_.pulses == early + 1 && !isp_.flashOn());
++		CHECK(std::abs(isp_.exposure / exposure - 1) < 0.05);
++
+ 		/* Close by, the light for metering saturates the image */
+ 		isp_.scene.flash = { 18, 30, 18 };
+ 		frames = measure();

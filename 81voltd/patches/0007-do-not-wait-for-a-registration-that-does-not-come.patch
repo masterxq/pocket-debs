@@ -1,0 +1,141 @@
+From: pocket-debs
+Date: Fri, 1 Jan 2027 17:30:00 +0100
+Subject: [PATCH] modem: do not wait for a registration that does not come
+Description:
+ After a restart of ModemManager without a mobile network the modem firmware makes
+ its tunnel over the WLAN again, but asks for a connection over LTE. It waited for
+ the registration in the mobile network for good, and the phone could not be called.
+ .
+ ModemManager reads the registration right after it has enabled the modem. Without
+ one after 3 seconds go on as for a connection over WLAN. If there is no way, the
+ bearer fails, and the firmware is told.
+Forwarded: no
+License: GPL-2.0-or-later
+Last-Update: 2027-01-01
+---
+diff --git a/qvd-modem.c b/qvd-modem.c
+index cc40d25..c884c1c 100644
+--- a/qvd-modem.c
++++ b/qvd-modem.c
+@@ -22,12 +22,24 @@ enum {
+ /* Subscription IDs of the modem firmware count from one. */
+ #define N_SUBSCRIPTIONS 2
+ 
++/* ModemManager reads the registration right after it has enabled the modem. */
++#define REGISTRATION_WAIT_SECS 3
++
++/* A modem that is enabled, but not registered */
++struct qvd_registration_wait {
++	QVDModem *ctx;
++	guint32 sub_id;
++	guint timeout_id;
++	gboolean over;
++};
++
+ struct _QVDModem {
+ 	GObject parent_instance;
+ 
+ 	GDBusConnection *dbus;
+ 	MMManager *manager;
+ 	MMModem *modems[N_SUBSCRIPTIONS];
++	struct qvd_registration_wait waits[N_SUBSCRIPTIONS];
+ 	GHashTable *bearers;
+ 	GPtrArray *pending_bearers;
+ };
+@@ -169,14 +181,17 @@ static gboolean is_bearer_listed(QVDConnection *conn, GVariant *bearers)
+  * for connections while ModemManager has not enabled the modem yet. A bearer
+  * connected then leaves the modem object in a connected state without being
+  * enabled, so wait for the registration. A connection over WLAN needs no mobile
+- * network, there it is enough that the modem is enabled.
++ * network, there it is enough that the modem is enabled. The firmware does not
++ * always say that it means one: it can ask for LTE and have a tunnel over the
++ * WLAN. So without a registration the wait is short.
+  */
+ static gboolean modem_is_ready(QVDModem *ctx, guint32 sub_id, gboolean over_wlan)
+ {
+ 	MMModem *modem = ctx->modems[sub_id - 1];
+ 
+-	return modem != NULL && mm_modem_get_state(modem) >= (over_wlan ? MM_MODEM_STATE_ENABLED
+-								       : MM_MODEM_STATE_REGISTERED);
++	return modem != NULL &&
++	       mm_modem_get_state(modem) >= (over_wlan || ctx->waits[sub_id - 1].over
++					     ? MM_MODEM_STATE_ENABLED : MM_MODEM_STATE_REGISTERED);
+ }
+ 
+ static void start_pending_bearers(QVDModem *ctx, guint32 sub_id)
+@@ -198,6 +213,41 @@ static void start_pending_bearers(QVDModem *ctx, guint32 sub_id)
+ 	}
+ }
+ 
++static void stop_registration_wait(QVDModem *ctx, guint32 sub_id)
++{
++	struct qvd_registration_wait *wait = &ctx->waits[sub_id - 1];
++
++	if (wait->timeout_id != 0)
++		g_source_remove(wait->timeout_id);
++	wait->timeout_id = 0;
++	wait->over = FALSE;
++}
++
++static gboolean on_registration_wait_over(gpointer data)
++{
++	struct qvd_registration_wait *wait = data;
++
++	wait->timeout_id = 0;
++	wait->over = TRUE;
++	start_pending_bearers(wait->ctx, wait->sub_id);
++	return G_SOURCE_REMOVE;
++}
++
++static void modem_state_changed(QVDModem *ctx, guint32 sub_id)
++{
++	struct qvd_registration_wait *wait = &ctx->waits[sub_id - 1];
++	MMModemState state = mm_modem_get_state(ctx->modems[sub_id - 1]);
++
++	if (state < MM_MODEM_STATE_ENABLED || state >= MM_MODEM_STATE_REGISTERED) {
++		stop_registration_wait(ctx, sub_id);
++	} else if (wait->timeout_id == 0 && !wait->over) {
++		wait->ctx = ctx;
++		wait->sub_id = sub_id;
++		wait->timeout_id = g_timeout_add_seconds(REGISTRATION_WAIT_SECS, on_registration_wait_over, wait);
++	}
++	start_pending_bearers(ctx, sub_id);
++}
++
+ static void on_modem_state_changed(MMModem *modem, GParamSpec *pspec, gpointer data)
+ {
+ 	QVDModem *ctx = QVD_MODEM(data);
+@@ -205,7 +255,7 @@ static void on_modem_state_changed(MMModem *modem, GParamSpec *pspec, gpointer d
+ 
+ 	for (i = 0; i < N_SUBSCRIPTIONS; i++) {
+ 		if (ctx->modems[i] == modem)
+-			start_pending_bearers(ctx, i + 1);
++			modem_state_changed(ctx, i + 1);
+ 	}
+ }
+ 
+@@ -353,7 +403,7 @@ static void add_modem(QVDModem *ctx, MMObject *object)
+ 			 G_CALLBACK(on_modem_state_changed), ctx);
+ 	mm_modem_list_bearers(modem, NULL, list_stale_bearers_ready, g_object_ref(ctx));
+ 
+-	start_pending_bearers(ctx, sub_id);
++	modem_state_changed(ctx, sub_id);
+ }
+ 
+ static void on_object_added(GDBusObjectManager *manager,
+@@ -383,6 +433,7 @@ static void remove_modem(QVDModem *ctx, guint32 sub_id)
+ 		g_hash_table_iter_remove(&iter);
+ 	}
+ 
++	stop_registration_wait(ctx, sub_id);
+ 	g_signal_handlers_disconnect_by_data(ctx->modems[sub_id - 1], ctx);
+ 	g_clear_object(&ctx->modems[sub_id - 1]);
+ }
+@@ -468,6 +519,7 @@ static void qvd_modem_dispose(GObject *obj)
+ 		g_signal_handlers_disconnect_by_data(ctx->manager, ctx);
+ 
+ 	for (i = 0; i < N_SUBSCRIPTIONS; i++) {
++		stop_registration_wait(ctx, i + 1);
+ 		if (ctx->modems[i] != NULL)
+ 			g_signal_handlers_disconnect_by_data(ctx->modems[i], ctx);
+ 		g_clear_object(&ctx->modems[i]);

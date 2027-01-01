@@ -1,0 +1,184 @@
+From: pocket-debs
+Date: Wed, 30 Dec 2026 08:43:48 +0100
+Subject: [PATCH] ipa: vfe170: af: Focus nearer by hand than the autofocus goes
+Description:
+ The motor of a lens may move farther to the near end than the travel the
+ autofocus is tuned for. A calibration can name this position now as "nearest"
+ of the travel. Only the range of LensPosition grows, with the distances
+ continued from the last ones in the map, and a position outside of it stops
+ there.
+ .
+ The autofocus does not know positions beyond its travel. When it takes over from
+ one of them it moves the lens to the near end of its own range first, otherwise
+ the way to the next position would be wrong, and with it what is learned about
+ the phase.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-30
+---
+diff --git a/src/ipa/libipa/contrast_af.cpp b/src/ipa/libipa/contrast_af.cpp
+index ff2513b..cae4c2c 100644
+--- a/src/ipa/libipa/contrast_af.cpp
++++ b/src/ipa/libipa/contrast_af.cpp
+@@ -111,6 +111,10 @@ int ContrastAf::init(const ValueNode &tuningData, const IPACameraSensorInfo &sen
+ 		rangeMin_ = map_.front().first;
+ 		rangeMax_ = map_.back().first;
+ 	}
++	if (nearest_) {
++		lensMax_ = std::min(lensMax_, *nearest_);
++		rangeMax_ = toDioptres(lensMax_);
++	}
+ 	step_ = tuningData["step"].get<double>(1.0);
+ 	climbStep_ = tuningData["climbStep"].get<double>(step_);
+ 	climb_ = tuningData["search"].get<std::string>("climb") != "scan";
+diff --git a/src/ipa/libipa/contrast_af.h b/src/ipa/libipa/contrast_af.h
+index 8db13ef..9e06945 100644
+--- a/src/ipa/libipa/contrast_af.h
++++ b/src/ipa/libipa/contrast_af.h
+@@ -98,6 +98,8 @@ protected:
+ 	std::optional<int32_t> lensCode_;
+ 	uint32_t frame_ = 0;
+ 	std::vector<std::pair<double, double>> map_;	/* dioptres, lens units */
++	/* The nearest lens position to set by hand, beyond the map */
++	std::optional<int32_t> nearest_;
+ 
+ private:
+ 	Rectangle toOutputFrame(const Rectangle &window) const;
+diff --git a/src/ipa/vfe170/focus_model.cpp b/src/ipa/vfe170/focus_model.cpp
+index 476212e..c7359cf 100644
+--- a/src/ipa/vfe170/focus_model.cpp
++++ b/src/ipa/vfe170/focus_model.cpp
+@@ -105,6 +105,9 @@ double PointTable::operator()(double x) const
+  * ("margin") and the highest position of the motor ("limit"). "dioptres" lists
+  * [position, dioptres] from the near to the far end. They are typical values of
+  * the design, a single module may differ by some tenths of a dioptre.
++ *
++ * "nearest" is a position of the motor beyond the ones above that the lens still
++ * reaches. It is for the focus by hand only, the autofocus does not go there.
+  */
+ int LensTravel::init(const ValueNode &tuningData)
+ {
+@@ -133,6 +136,10 @@ int LensTravel::init(const ValueNode &tuningData)
+ 	}
+ 	stepsPerCode_ = static_cast<double>(count) / (codes_.front() - codes_.back());
+ 
++	nearest_ = node["nearest"].get<int32_t>();
++	if (nearest_ ? *nearest_ < codes_.front() : node.contains("nearest"))
++		return invalid("nearest position of the lens");
++
+ 	distances_.clear();
+ 	int nearer = -1;
+ 	for (const ValueNode &row : node["dioptres"].asList()) {
+diff --git a/src/ipa/vfe170/focus_model.h b/src/ipa/vfe170/focus_model.h
+index c39e0d9..9c2518c 100644
+--- a/src/ipa/vfe170/focus_model.h
++++ b/src/ipa/vfe170/focus_model.h
+@@ -44,6 +44,8 @@ public:
+ 	/* From a distance in units of the motor to positions */
+ 	int steps(int codes) const { return codes * stepsPerCode_; }
+ 	double stepsPerCode() const { return stepsPerCode_; }
++	/* The highest code to set by hand, none without "nearest" */
++	std::optional<int> nearest() const { return nearest_; }
+ 	/* 1 at the far end up to 2 at the near one */
+ 	double depth(int position) const;
+ 	/* Pairs of dioptres and codes, ascending, empty without "dioptres" */
+@@ -52,6 +54,7 @@ public:
+ private:
+ 	std::vector<int> codes_;
+ 	std::vector<std::pair<double, double>> distances_;
++	std::optional<int> nearest_;
+ 	double stepsPerCode_ = 0.0;
+ };
+ 
+diff --git a/src/ipa/vfe170/focus_regulator.cpp b/src/ipa/vfe170/focus_regulator.cpp
+index 347333e..a768cd7 100644
+--- a/src/ipa/vfe170/focus_regulator.cpp
++++ b/src/ipa/vfe170/focus_regulator.cpp
+@@ -114,6 +114,7 @@ int FocusRegulator::parseMap(const ValueNode &tuningData)
+ 	if (ret)
+ 		return ret;
+ 
++	nearest_ = travel_.nearest();
+ 	if (travel_.distances().empty())
+ 		return ContrastAf::parseMap(tuningData);
+ 
+@@ -122,8 +123,16 @@ int FocusRegulator::parseMap(const ValueNode &tuningData)
+ 	return 0;
+ }
+ 
++/* Beyond its travel the autofocus does not know where the lens is */
++void FocusRegulator::leaveNearRange()
++{
++	if (lensCode_ && *lensCode_ > travel_.code(0))
++		moveLens(travel_.code(0));
++}
++
+ void FocusRegulator::startWait()
+ {
++	leaveNearRange();
+ 	phase_ = Phase::Wait;
+ 	waited_ = 0;
+ 	motionMonitor_.reset();
+@@ -132,6 +141,7 @@ void FocusRegulator::startWait()
+ /* The first measurement decides about the way to search */
+ void FocusRegulator::startScan()
+ {
++	leaveNearRange();
+ 	phase_ = Phase::Scan;
+ 	state_ = controls::AfStateScanning;
+ 	stage_ = Stage::Start;
+diff --git a/src/ipa/vfe170/focus_regulator.h b/src/ipa/vfe170/focus_regulator.h
+index f5258e7..d3f57cb 100644
+--- a/src/ipa/vfe170/focus_regulator.h
++++ b/src/ipa/vfe170/focus_regulator.h
+@@ -69,6 +69,7 @@ private:
+ 	void compare(int position);
+ 	void begin();
+ 	void moveTo(int position);
++	void leaveNearRange();
+ 	void finish(int position, bool found);
+ 	void track();
+ 	std::optional<int> steadyTarget(const PhaseModel::Step &step);
+diff --git a/test/vfe170/focus.cpp b/test/vfe170/focus.cpp
+index a2aae12..7804201 100644
+--- a/test/vfe170/focus.cpp
++++ b/test/vfe170/focus.cpp
+@@ -333,6 +333,26 @@ protected:
+ 		isp_.run();
+ 		CHECK(std::abs(isp_.lensPosition - 550) <= 1);
+ 
++		/* Nearer than the autofocus goes, but not any farther than that */
++		const ControlInfo &range = isp_.controls.at(controls::LensPosition.id());
++		CHECK(std::abs(range.max().get<float>() - (990 - 200) / 70.0) < 1e-3);
++		for (float position : { range.max().get<float>(), 20.0f }) {
++			request.set(controls::LensPosition, position);
++			isp_.queue(request);
++			isp_.run();
++			CHECK(isp_.lensPosition == 990);
++		}
++
++		/* The autofocus goes on from the end of its own range */
++		isp_.scene.confidence = 400;
++		isp_.scene.lens = 750;
++		request.clear();
++		request.set(controls::AfMode, controls::AfModeContinuous);
++		isp_.queue(request);
++		isp_.run();
++		CHECK(isp_.lensPosition == 967);
++		CHECK(until(controls::AfStateFocused) < 60 && sharp());
++
+ 		return TestPass;
+ 	}
+ 
+diff --git a/test/vfe170/focus.yaml b/test/vfe170/focus.yaml
+index f1929ec..1cad752 100644
+--- a/test/vfe170/focus.yaml
++++ b/test/vfe170/focus.yaml
+@@ -19,6 +19,7 @@ algorithms:
+         positions: 300
+         margin: [ 0.05, 0.1 ]
+         limit: 1000
++        nearest: 990
+       phaseMap: [ 40, 40, 40, 40, 40, 40, 40, 40,
+                   40, 40, 40, 40, 40, 40, 40, 40,
+                   40, 40, 40, 40, 40, 40, 40, 40,

@@ -49,6 +49,8 @@
 #   ./bau.sh liste                                Pakete, Fassungen, Stand im Repo
 #   ./bau.sh namen alle|image                     Namen der Pakete (ohne Docker)
 #   ./bau.sh schluessel <quelle>                  Eingabeschluessel und seine Bestandteile (ohne Docker)
+#   ./bau.sh source <quelle>                      fetch and check the upstream source and print the path of its .orig tarball
+#                                                  (without Docker; for the tests, see tests/telephony/)
 #
 # alle = Pakete mit STATUS=aktiv, image = Pakete mit IMAGE_AN=1 (die ein Rootfs-Bau installiert). Mehrere Pakete
 # werden so gebaut, dass jedes nach den Paketen kommt, auf denen es baut (BAUT_AUF in paket.conf: Quellpakete dieses
@@ -956,6 +958,18 @@ case "$CMD" in
 	anlegen) [ $# -ge 1 ] || hilfe; anlegen "$@" ;;
 	namen) [ $# = 1 ] || hilfe; alle_pakete "$1" ;;
 	schluessel) lade_conf "${1:?quelle}"; schluessel_teile; echo "fassung=$FASSUNG"; echo "schluessel=$(schluessel)" ;;
+	source)
+		lade_conf "${1:?quelle}"
+		if [ "$ART" = debian ]; then
+			quelle_holen >&2
+			ls "$O/dl/$QUELLE/$OHNE_EPOCHE/${QUELLE}_"*.orig.tar.?z* | grep -v '\.asc$'
+		else
+			mkdir -p "$O/dl/$QUELLE/$FASSUNG_DATEI"
+			f=$O/dl/$QUELLE/$FASSUNG_DATEI/${QUELLE}_$UPSTREAM_FASSUNG.orig.tar.xz
+			[ -f "$f" ] || git_holen "${f%/*}" >&2
+			echo "$f"
+		fi
+		;;
 	*) hilfe ;;
 esac
 exit

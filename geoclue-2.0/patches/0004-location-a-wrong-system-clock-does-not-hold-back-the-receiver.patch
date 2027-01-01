@@ -1,0 +1,144 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 08:00:00 +0100
+Subject: [PATCH] location: a wrong system clock does not hold back the GPS receiver
+Description:
+ A location older than the current one is ignored. One from the network has the
+ system time, one from a GPS receiver the time of the satellites with the date
+ of the system. With a wrong system clock the two cannot be compared: a fast
+ clock made every fix older than the location of the network, a clock more
+ than a minute late put it on the day before. Applications stayed at the
+ location of the network, although the receiver knew better.
+ .
+ An NMEA sentence arrives right after the measurement. If its time differs from
+ the system time by more than 5 seconds, the location gets the system time as
+ those of the other sources. Around midnight the nearest day is taken.
+ .
+ When the clock is set back later, the current location is ahead of the time,
+ and all following ones were ignored until the time had caught up. Such a
+ location no longer holds back a new one.
+Forwarded: no
+License: GPL-2.0-or-later (as the patched files)
+Last-Update: 2026-12-30
+---
+diff --git a/src/gclue-location.c b/src/gclue-location.c
+index e293d5d..a0034b5 100644
+--- a/src/gclue-location.c
++++ b/src/gclue-location.c
+@@ -29,7 +29,7 @@
+ #include <string.h>
+ #include <stdlib.h>
+ 
+-#define TIME_DIFF_THRESHOLD (60 * G_USEC_PER_SEC) /* 60 seconds */
++#define TIME_DIFF_THRESHOLD (5 * G_USEC_PER_SEC) /* 5 seconds */
+ #define EARTH_RADIUS_KM 6372.795
+ #define KNOTS_IN_METERS_PER_SECOND 0.51444
+ #define RMC_TIME_DIFF_THRESHOLD 5 /* 5 seconds */
+@@ -511,8 +511,9 @@ parse_altitude_string (const char *altitude,
+  * seconds since epoch.
+  * If system time cannot be retrieved, return 0.
+  * If timestamp parsing fails, return system time.
+- * If the parsed time is in the future when compared to the system time,
+- * return the parsed time yesterday.
++ * The sentences arrive right after the measurement. If the parsed time is not
++ * close to the system time, one of the clocks is wrong: return system time,
++ * the one of all other sources, so that locations can be compared.
+  */
+ static gint64
+ parse_nmea_timestamp (const char *nmea_ts)
+@@ -520,7 +521,7 @@ parse_nmea_timestamp (const char *nmea_ts)
+         g_autoptr(GDateTime) now = NULL;
+         g_autoptr(GDateTime) midnight = NULL;
+         g_autoptr(GDateTime) ts = NULL;
+-        GTimeSpan timespan;
++        GTimeSpan timespan, difference;
+ 
+         now = g_date_time_new_now_utc ();
+         if (now == NULL) {
+@@ -546,16 +547,43 @@ parse_nmea_timestamp (const char *nmea_ts)
+                                         0);
+         ts = g_date_time_add (midnight, timespan);
+ 
+-        if (g_date_time_difference (ts, now) > TIME_DIFF_THRESHOLD) {
+-                g_debug ("NMEA timestamp '%s' in future. Assuming yesterday's.",
++        difference = g_date_time_difference (ts, now);
++        /* Measured before midnight, or the system clock is a bit late */
++        if (difference > G_TIME_SPAN_DAY / 2)
++                difference -= G_TIME_SPAN_DAY;
++        else if (difference < -G_TIME_SPAN_DAY / 2)
++                difference += G_TIME_SPAN_DAY;
++
++        if (ABS (difference) > TIME_DIFF_THRESHOLD) {
++                g_debug ("NMEA timestamp '%s' differs from the system time.",
+                          nmea_ts);
+-                g_clear_pointer (&ts, g_date_time_unref);
+-                ts = g_date_time_add (midnight, timespan - G_TIME_SPAN_DAY);
++                return g_date_time_to_unix (now);
+         }
+ 
++        g_clear_pointer (&ts, g_date_time_unref);
++        ts = g_date_time_add (now, difference);
++
+         return g_date_time_to_unix (ts);
+ }
+ 
++/**
++ * gclue_location_is_from_future:
++ * @loc: a #GClueLocation
++ *
++ * The system clock was set back after a location if its timestamp is still to
++ * come. Such a timestamp says nothing about which location is newer.
++ *
++ * Returns: whether the timestamp of @loc is ahead of the system time.
++ **/
++gboolean
++gclue_location_is_from_future (GClueLocation *loc)
++{
++        g_return_val_if_fail (GCLUE_IS_LOCATION (loc), FALSE);
++
++        return (gint64) loc->priv->timestamp * G_USEC_PER_SEC >
++                g_get_real_time () + 2 * TIME_DIFF_THRESHOLD;
++}
++
+ /**
+  * gclue_location_new:
+  * @latitude: a valid latitude
+@@ -713,7 +741,8 @@ gclue_location_create_from_rmc (const char     *rmc,
+ 
+         accuracy = RMC_DEFAULT_ACCURACY;
+         altitude = GCLUE_LOCATION_ALTITUDE_UNKNOWN;
+-        if (prev_location != NULL) {
++        if (prev_location != NULL &&
++            !gclue_location_is_from_future (prev_location)) {
+                 guint64 prev_loc_timestamp;
+ 
+                 prev_loc_timestamp = gclue_location_get_timestamp (prev_location);
+diff --git a/src/gclue-location.h b/src/gclue-location.h
+index 57a6e4a..7bd8152 100644
+--- a/src/gclue-location.h
++++ b/src/gclue-location.h
+@@ -183,6 +183,8 @@ gdouble gclue_location_get_accuracy
+                                   (GClueLocation *loc);
+ guint64 gclue_location_get_timestamp
+                                   (GClueLocation *loc);
++gboolean gclue_location_is_from_future
++                                  (GClueLocation *loc);
+ void gclue_location_set_speed     (GClueLocation *loc,
+                                    gdouble        speed);
+ 
+diff --git a/src/gclue-locator.c b/src/gclue-locator.c
+index 3b9ef8b..0f65853 100644
+--- a/src/gclue-locator.c
++++ b/src/gclue-locator.c
+@@ -132,6 +132,12 @@ set_location (GClueLocator  *locator,
+         cur_location = gclue_location_source_get_location
+                         (GCLUE_LOCATION_SOURCE (locator));
+ 
++        if (cur_location != NULL && gclue_location_is_from_future (cur_location)) {
++                g_debug ("Clock was set back, taking new %s location", src_name);
++                cur_location = NULL;
++                locator->priv->priority_source_lock = FALSE;
++        }
++
+         if (cur_location != NULL) {
+             guint64 cur_timestamp, new_timestamp;
+             double dist, speed;

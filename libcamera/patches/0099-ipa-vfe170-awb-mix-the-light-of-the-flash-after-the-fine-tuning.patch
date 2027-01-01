@@ -1,0 +1,230 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 18:45:00 +0100
+Subject: [PATCH] ipa: vfe170: awb: Mix the light of the flash after the fine tuning
+Description:
+ The colour of the LEDs was mixed with the colour of the scene before the fine
+ tuning of the gains, and the mix got that tuning as well. The shares and the
+ colour of the flash are made for the final gains. The gains were up to several
+ percent off, and images with the flash in the light of lamps got too yellow.
+ .
+ Mix with the colour the last gains stand for and use the result as it is. The
+ factors for the mix also belong to the exposure index of the images with the
+ light for metering, not to the one of the image with the flash.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-29
+---
+diff --git a/src/ipa/vfe170/algorithms/agc.cpp b/src/ipa/vfe170/algorithms/agc.cpp
+index 27753f2..7a833d4 100644
+--- a/src/ipa/vfe170/algorithms/agc.cpp
++++ b/src/ipa/vfe170/algorithms/agc.cpp
+@@ -712,6 +712,7 @@ void Agc::fire(IPAContext &context)
+ 	flash.active = true;
+ 	flash.influence = result->influence;
+ 	flash.index = result->sceneIndex;
++	flash.meteringIndex = result->meteringIndex;
+ 	context.activeState.agc.index = result->sceneIndex;
+ 	fired_ = 0;
+ 	setExposures(context, { limit(exposures.sensor), limit(exposures.shadows),
+diff --git a/src/ipa/vfe170/algorithms/awb.cpp b/src/ipa/vfe170/algorithms/awb.cpp
+index 56decce..3e7c7ca 100644
+--- a/src/ipa/vfe170/algorithms/awb.cpp
++++ b/src/ipa/vfe170/algorithms/awb.cpp
+@@ -149,17 +149,20 @@ void Awb::reset(const IPAContext &context)
+ }
+ 
+ void Awb::setPoint(IPAContext &context, const ColourPoint &point, double index)
++{
++	setExactPoint(context, point);
++	if (calibrated_)
++		context.activeState.awb.gains = awb_.gains(point, index);
++}
++
++/* Without the fine correction of the gains */
++void Awb::setExactPoint(IPAContext &context, const ColourPoint &point)
+ {
+ 	auto &state = context.activeState.awb;
+ 
+ 	state.point = point;
+-	if (calibrated_) {
+-		state.kelvin = awb_.temperature(point).kelvin;
+-		state.gains = awb_.gains(point, index);
+-		return;
+-	}
+-
+-	state.kelvin = estimateCCT({ { point.rg, 1.0, point.bg } });
++	state.kelvin = calibrated_ ? awb_.temperature(point).kelvin
++				   : estimateCCT({ { point.rg, 1.0, point.bg } });
+ 	state.gains = { 1.0 / point.rg, 1.0, 1.0 / point.bg };
+ 	const double min = *std::min_element(state.gains.begin(), state.gains.end());
+ 	for (double &gain : state.gains)
+@@ -180,9 +183,14 @@ void Awb::updateFlash(IPAContext &context)
+ 
+ 	if (flash.firing && !withoutFlash_ && flash_ && enabled_) {
+ 		withoutFlash_ = state.point;
+-		setPoint(context, flash_->point(awb_, state.point, state.kelvin, flash.index,
+-						flash.influence),
+-			 flash.index);
++		/*
++		 * The colour of the flash belongs to the final gains, the fine
++		 * correction of gains() is not for the mix
++		 */
++		const auto &gains = state.gains;
++		const ColourPoint unlit{ gains[1] / gains[0], gains[1] / gains[2] };
++		setExactPoint(context, flash_->point(awb_, unlit, flash.meteringIndex,
++						     flash.influence));
+ 		LOG(Vfe170Awb, Debug)
+ 			<< "Flash: " << withoutFlash_->rg << " " << withoutFlash_->bg << " -> "
+ 			<< state.point.rg << " " << state.point.bg << ", " << state.kelvin << " K";
+diff --git a/src/ipa/vfe170/algorithms/awb.h b/src/ipa/vfe170/algorithms/awb.h
+index 14c860c..fb55d3f 100644
+--- a/src/ipa/vfe170/algorithms/awb.h
++++ b/src/ipa/vfe170/algorithms/awb.h
+@@ -60,6 +60,7 @@ private:
+ 	void estimate(Frame *frame);
+ 	void finish(IPAContext &context);
+ 	void setPoint(IPAContext &context, const ColourPoint &point, double index);
++	void setExactPoint(IPAContext &context, const ColourPoint &point);
+ 	void setKelvin(IPAContext &context, double kelvin);
+ 	void updateFlash(IPAContext &context);
+ 
+diff --git a/src/ipa/vfe170/data/README.rst b/src/ipa/vfe170/data/README.rst
+index 6f9790a..26acb65 100644
+--- a/src/ipa/vfe170/data/README.rst
++++ b/src/ipa/vfe170/data/README.rst
+@@ -303,4 +303,9 @@ the flash in the same way.
+   the light without the flash
+ ``factors``
+   factors for R/G and B/G of the mix by ``1 / influence``: a list of dictionaries with
+-  an ``index`` range and ``temperatures``, a list with a ``ct`` range and the ``rows``
++  an ``index`` range and ``temperatures``, a list with a ``ct`` range and the ``rows``.
++  The index is the one of the scene with the light for metering, the temperature the
++  one of the light without the flash.
++
++The mix starts from the gains without the flash, after their fine correction, and its
++gains do not get that correction again.
+diff --git a/src/ipa/vfe170/flash_model.cpp b/src/ipa/vfe170/flash_model.cpp
+index ec9a2ed..9caf78f 100644
+--- a/src/ipa/vfe170/flash_model.cpp
++++ b/src/ipa/vfe170/flash_model.cpp
+@@ -220,6 +220,7 @@ FlashModel::Result FlashModel::estimate(const Reference &reference, const Image
+ 	result.influence = level / without;
+ 	result.sceneIndex = std::min(std::max(unlit.index + ExposureModel::steps(kSceneLevel / mean), 0.0),
+ 				     reference.sceneIndex);
++	result.meteringIndex = lit.index + ExposureModel::steps(kSceneLevel / std::max(lit.mean, 0.1));
+ 
+ 	/* From the target for the scene without the flash to the one with it */
+ 	double low = reference.target * without / reference.luma;
+@@ -373,8 +374,8 @@ int FlashWhite::init(const ValueNode &data)
+ 	return 0;
+ }
+ 
+-ColourPoint FlashWhite::point(const LocusAwb &awb, const ColourPoint &unlit, double kelvin,
+-			      double sceneIndex, double influence) const
++ColourPoint FlashWhite::point(const LocusAwb &awb, const ColourPoint &unlit,
++			      double meteringIndex, double influence) const
+ {
+ 	const ColourPoint flash = reference_ ? awb.scale(colour_) : colour_;
+ 	const double rest = 1.0 / influence;
+@@ -383,7 +384,7 @@ ColourPoint FlashWhite::point(const LocusAwb &awb, const ColourPoint &unlit, dou
+ 
+ 	if (!factors_.empty()) {
+ 		factors = {};
+-		forEachRegion(factors_, std::floor(sceneIndex), kelvin,
++		forEachRegion(factors_, std::floor(meteringIndex), awb.temperature(unlit).kelvin,
+ 			      [&](const ValueTable<2> &table, double weight) {
+ 				      const auto f = interpolate(table, rest);
+ 				      factors[0] += weight * f[0];
+diff --git a/src/ipa/vfe170/flash_model.h b/src/ipa/vfe170/flash_model.h
+index 84f3e57..1d1099f 100644
+--- a/src/ipa/vfe170/flash_model.h
++++ b/src/ipa/vfe170/flash_model.h
+@@ -54,6 +54,8 @@ public:
+ 		Exposures exposures;
+ 		/* Of the scene with the light of the flash */
+ 		double sceneIndex;
++		/* The same with the light for metering */
++		double meteringIndex;
+ 		/* The brightness in relation to the one without the flash */
+ 		double influence;
+ 	};
+@@ -153,8 +155,9 @@ class FlashWhite
+ public:
+ 	int init(const ValueNode &data);
+ 
+-	ColourPoint point(const LocusAwb &awb, const ColourPoint &unlit, double kelvin,
+-			  double sceneIndex, double influence) const;
++	/* unlit: as the gains show it, meteringIndex: of the scene with the light for metering */
++	ColourPoint point(const LocusAwb &awb, const ColourPoint &unlit, double meteringIndex,
++			  double influence) const;
+ 
+ private:
+ 	ColourPoint colour_;
+diff --git a/src/ipa/vfe170/ipa_context.h b/src/ipa/vfe170/ipa_context.h
+index c99fe6e..7f62f1c 100644
+--- a/src/ipa/vfe170/ipa_context.h
++++ b/src/ipa/vfe170/ipa_context.h
+@@ -148,6 +148,8 @@ struct IPAActiveState {
+ 		/* Brightness and exposure index of the scene with the flash */
+ 		double influence = 1.0;
+ 		double index = 0.0;
++		/* The index with the light for metering */
++		double meteringIndex = 0.0;
+ 		/* The light of the flash to the one for metering, less than 1 when limited */
+ 		double share = 1.0;
+ 	} flash;
+diff --git a/test/vfe170/flash.cpp b/test/vfe170/flash.cpp
+index adf0f3c..356680f 100644
+--- a/test/vfe170/flash.cpp
++++ b/test/vfe170/flash.cpp
+@@ -88,6 +88,7 @@ protected:
+ 		result = flash.estimate(reference, image(400, 60), 1.0, model);
+ 		CHECK(near(result.influence, 21.0, 0.1));
+ 		CHECK(near(result.sceneIndex, 400 + ExposureModel::steps(50.0 / 210), 1e-6));
++		CHECK(near(result.meteringIndex, 400 + ExposureModel::steps(50.0 / 60), 1e-6));
+ 		CHECK(near(ExposureModel::ratio(result.exposures.sensor - 400), 40.0 / 210, 1e-4));
+ 		CHECK(near(result.exposures.normal, result.exposures.sensor));
+ 
+@@ -136,11 +137,11 @@ protected:
+ 		CHECK(!white.init(tuning["flash"]));
+ 
+ 		const ColourPoint unlit{ 0.8, 0.4 };
+-		ColourPoint p = white.point(awb, unlit, 3000, 100, 1.0);
++		ColourPoint p = white.point(awb, unlit, 100, 1.0);
+ 		CHECK(near(p.rg, 0.8) && near(p.bg, 0.4));
+-		p = white.point(awb, unlit, 3000, 100, 2.0);
++		p = white.point(awb, unlit, 100, 2.0);
+ 		CHECK(near(p.rg, 0.7) && near(p.bg, 0.5));
+-		p = white.point(awb, unlit, 3000, 100, 20.0);
++		p = white.point(awb, unlit, 100, 20.0);
+ 		CHECK(near(p.rg, 0.54) && near(p.bg, 0.66));
+ 
+ 		return TestPass;
+@@ -214,6 +215,9 @@ protected:
+ 		CHECK(got > level * 0.8 && got < level * 1.2);
+ 		/* The light of the flash is that of 5000 K */
+ 		CHECK(std::abs(lit[0] / lit[1] - 1.0) < 0.3);
++		/* With nearly all light from the LEDs exactly, without the fine tuning */
++		if (current == 400)
++			CHECK(near(lit[0], 1 / 0.54, 0.01) && near(lit[1], 1 / 0.66, 0.01));
+ 
+ 		/* The preview goes on as before the flash */
+ 		isp_.stop();
+diff --git a/test/vfe170/flash.yaml b/test/vfe170/flash.yaml
+index e22694e..7d74f3a 100644
+--- a/test/vfe170/flash.yaml
++++ b/test/vfe170/flash.yaml
+@@ -23,6 +23,13 @@ algorithms:
+             - { ct: [ 1000, 9000 ], rows: [ [ -9, 9, 1 ] ] }
+       speed: [ 0.5, 4, 0.25 ]
+       skip: [ [ 0, 2, 3 ], [ 4, 100, 1 ] ]
++      fineTuning:
++        vertices:
++          - { point: [ 0, 0 ], gains: [ [ 0, 1000, 1.1, 1, 1 ] ] }
++          - { point: [ 9, 0 ], gains: [ [ 0, 1000, 1.1, 1, 1 ] ] }
++          - { point: [ 0, 9 ], gains: [ [ 0, 1000, 1.1, 1, 1 ] ] }
++        triangles: [ [ 0, 1, 2, -1, -1, -1 ] ]
++        starts: [ 0 ]
+       flash:
+         colour: [ 0.6, 0.6 ]
+         share: [ [ 0, 0.2, 1 ], [ 0.8, 1, 0 ] ]

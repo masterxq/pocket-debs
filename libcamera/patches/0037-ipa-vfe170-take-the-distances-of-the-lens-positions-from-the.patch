@@ -1,0 +1,272 @@
+From: pocket-debs
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] ipa: vfe170: Take the distances of the lens positions from the tuning
+Description:
+ LensPosition spread 0 to 10 dioptres evenly between the far and the near
+ end from the calibration of the module. These ends are not at 0 and 10
+ dioptres, and the lens reaches beyond both of them.
+ .
+ Let the tuning list the dioptres of positions of the lens. The nominal map
+ stays for modules without such a list.
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/src/ipa/libipa/contrast_af.cpp b/src/ipa/libipa/contrast_af.cpp
+index 03ec05f..76bc101 100644
+--- a/src/ipa/libipa/contrast_af.cpp
++++ b/src/ipa/libipa/contrast_af.cpp
+@@ -98,35 +98,9 @@ int ContrastAf::init(const ValueNode &tuningData, const IPACameraSensorInfo &sen
+ 	lensMin_ = lens->second.min().get<int32_t>();
+ 	lensMax_ = lens->second.max().get<int32_t>();
+ 
+-	auto map = tuningData["map"].get<std::vector<double>>();
+-	if (!map || map->size() < 4 || map->size() % 2) {
+-		LOG(ContrastAfAlgo, Error) << "Af needs a map of dioptres and lens positions";
+-		return -EINVAL;
+-	}
+-
+-	map_.clear();
+-	for (unsigned int i = 0; i < map->size(); i += 2) {
+-		if (!map_.empty() && ((*map)[i] <= map_.back().first ||
+-				      (*map)[i + 1] <= map_.back().second)) {
+-			LOG(ContrastAfAlgo, Error) << "Af map must be ascending";
+-			return -EINVAL;
+-		}
+-		map_.emplace_back((*map)[i], (*map)[i + 1]);
+-	}
+-
+-	/* The end positions of the module */
+-	const auto lensRange = tuningData["lens"].get<std::vector<double>>();
+-	if (lensRange) {
+-		if (lensRange->size() != 2 || (*lensRange)[0] >= (*lensRange)[1]) {
+-			LOG(ContrastAfAlgo, Error) << "Invalid lens positions of the module";
+-			return -EINVAL;
+-		}
+-		const double first = map_.front().second;
+-		const double scale = ((*lensRange)[1] - (*lensRange)[0]) /
+-				     (map_.back().second - first);
+-		for (auto &[dioptres, code] : map_)
+-			code = (*lensRange)[0] + (code - first) * scale;
+-	}
++	int ret = parseMap(tuningData);
++	if (ret)
++		return ret;
+ 
+ 	defaultDioptres_ = tuningData["default"].get<double>(0.0);
+ 	auto range = tuningData["range"].get<std::vector<double>>();
+@@ -202,6 +176,41 @@ int ContrastAf::init(const ValueNode &tuningData, const IPACameraSensorInfo &sen
+ 	return 0;
+ }
+ 
++int ContrastAf::parseMap(const ValueNode &tuningData)
++{
++	auto map = tuningData["map"].get<std::vector<double>>();
++	if (!map || map->size() < 4 || map->size() % 2) {
++		LOG(ContrastAfAlgo, Error) << "Af needs a map of dioptres and lens positions";
++		return -EINVAL;
++	}
++
++	map_.clear();
++	for (unsigned int i = 0; i < map->size(); i += 2) {
++		if (!map_.empty() && ((*map)[i] <= map_.back().first ||
++				      (*map)[i + 1] <= map_.back().second)) {
++			LOG(ContrastAfAlgo, Error) << "Af map must be ascending";
++			return -EINVAL;
++		}
++		map_.emplace_back((*map)[i], (*map)[i + 1]);
++	}
++
++	/* The end positions of the module */
++	const auto lensRange = tuningData["lens"].get<std::vector<double>>();
++	if (lensRange) {
++		if (lensRange->size() != 2 || (*lensRange)[0] >= (*lensRange)[1]) {
++			LOG(ContrastAfAlgo, Error) << "Invalid lens positions of the module";
++			return -EINVAL;
++		}
++		const double first = map_.front().second;
++		const double scale = ((*lensRange)[1] - (*lensRange)[0]) /
++				     (map_.back().second - first);
++		for (auto &[dioptres, code] : map_)
++			code = (*lensRange)[0] + (code - first) * scale;
++	}
++
++	return 0;
++}
++
+ /* Piecewise linear, extrapolated from the end segments */
+ static double interpolate(const std::vector<std::pair<double, double>> &map,
+ 			  double x, bool inverse)
+diff --git a/src/ipa/libipa/contrast_af.h b/src/ipa/libipa/contrast_af.h
+index b2fa031..1abc639 100644
+--- a/src/ipa/libipa/contrast_af.h
++++ b/src/ipa/libipa/contrast_af.h
+@@ -76,6 +76,9 @@ protected:
+ 
+ 	virtual bool comparing() const { return busy(); }
+ 
++	/* The pairs of dioptres and lens positions, both ascending */
++	virtual int parseMap(const ValueNode &tuningData);
++
+ 	/* Wait for a steady scene and search then, search now, watch the scene */
+ 	virtual void startWait();
+ 	virtual void startScan();
+@@ -92,6 +95,7 @@ protected:
+ 	controls::AfStateEnum state_ = controls::AfStateIdle;
+ 	std::optional<int32_t> lensCode_;
+ 	uint32_t frame_ = 0;
++	std::vector<std::pair<double, double>> map_;	/* dioptres, lens units */
+ 
+ private:
+ 	Rectangle toOutputFrame(const Rectangle &window) const;
+@@ -101,7 +105,6 @@ private:
+ 	bool enabled_ = false;
+ 
+ 	/* Tuning */
+-	std::vector<std::pair<double, double>> map_;	/* dioptres, lens units */
+ 	double defaultDioptres_ = 0.0;
+ 	double rangeMin_ = 0.0;
+ 	double rangeMax_ = 0.0;
+diff --git a/src/ipa/vfe170/focus_model.cpp b/src/ipa/vfe170/focus_model.cpp
+index d580178..476212e 100644
+--- a/src/ipa/vfe170/focus_model.cpp
++++ b/src/ipa/vfe170/focus_model.cpp
+@@ -102,7 +102,9 @@ double PointTable::operator()(double x) const
+  * "lens" holds the positions of the motor for the far and the near end from the
+  * calibration of the module. "travel" gives the number of positions in between
+  * ("positions"), the part of the travel to add at the far and the near end
+- * ("margin") and the highest position of the motor ("limit").
++ * ("margin") and the highest position of the motor ("limit"). "dioptres" lists
++ * [position, dioptres] from the near to the far end. They are typical values of
++ * the design, a single module may differ by some tenths of a dioptre.
+  */
+ int LensTravel::init(const ValueNode &tuningData)
+ {
+@@ -131,6 +133,24 @@ int LensTravel::init(const ValueNode &tuningData)
+ 	}
+ 	stepsPerCode_ = static_cast<double>(count) / (codes_.front() - codes_.back());
+ 
++	distances_.clear();
++	int nearer = -1;
++	for (const ValueNode &row : node["dioptres"].asList()) {
++		const auto v = parseNumbers(row, 2);
++		if (!v || (*v)[0] <= nearer || (*v)[0] > last() || (*v)[1] < 0 ||
++		    (!distances_.empty() && (*v)[1] >= distances_.back().first))
++			return invalid("dioptres of the lens");
++		nearer = (*v)[0];
++		/* At the limit of the motor only the farthest one counts */
++		const double motor = codes_[nearer];
++		if (!distances_.empty() && distances_.back().second <= motor)
++			distances_.pop_back();
++		distances_.emplace_back((*v)[1], motor);
++	}
++	if (distances_.size() == 1)
++		return invalid("dioptres of the lens");
++	std::reverse(distances_.begin(), distances_.end());
++
+ 	return 0;
+ }
+ 
+diff --git a/src/ipa/vfe170/focus_model.h b/src/ipa/vfe170/focus_model.h
+index d464a82..c39e0d9 100644
+--- a/src/ipa/vfe170/focus_model.h
++++ b/src/ipa/vfe170/focus_model.h
+@@ -46,9 +46,12 @@ public:
+ 	double stepsPerCode() const { return stepsPerCode_; }
+ 	/* 1 at the far end up to 2 at the near one */
+ 	double depth(int position) const;
++	/* Pairs of dioptres and codes, ascending, empty without "dioptres" */
++	const std::vector<std::pair<double, double>> &distances() const { return distances_; }
+ 
+ private:
+ 	std::vector<int> codes_;
++	std::vector<std::pair<double, double>> distances_;
+ 	double stepsPerCode_ = 0.0;
+ };
+ 
+diff --git a/src/ipa/vfe170/focus_regulator.cpp b/src/ipa/vfe170/focus_regulator.cpp
+index 8f39e79..fa3231e 100644
+--- a/src/ipa/vfe170/focus_regulator.cpp
++++ b/src/ipa/vfe170/focus_regulator.cpp
+@@ -86,9 +86,7 @@ int FocusRegulator::init(const ValueNode &tuningData, const IPACameraSensorInfo
+ 	if (ret || !enabled())
+ 		return ret;
+ 
+-	ret = travel_.init(tuningData);
+-	if (!ret)
+-		ret = scan_.init(tuningData, &travel_);
++	ret = scan_.init(tuningData, &travel_);
+ 
+ 	hasPhase_ = tuningData.contains("phase") && tuningData.contains("phaseMap");
+ 	if (!ret && hasPhase_)
+@@ -109,6 +107,21 @@ int FocusRegulator::init(const ValueNode &tuningData, const IPACameraSensorInfo
+ 	return ret;
+ }
+ 
++/* The distances of the lens positions go before the nominal map */
++int FocusRegulator::parseMap(const ValueNode &tuningData)
++{
++	int ret = travel_.init(tuningData);
++	if (ret)
++		return ret;
++
++	if (travel_.distances().empty())
++		return ContrastAf::parseMap(tuningData);
++
++	map_ = travel_.distances();
++
++	return 0;
++}
++
+ void FocusRegulator::startWait()
+ {
+ 	phase_ = Phase::Wait;
+diff --git a/src/ipa/vfe170/focus_regulator.h b/src/ipa/vfe170/focus_regulator.h
+index 7d1e432..f47550a 100644
+--- a/src/ipa/vfe170/focus_regulator.h
++++ b/src/ipa/vfe170/focus_regulator.h
+@@ -43,6 +43,7 @@ public:
+ 	void setInput(const Input &input) { input_ = input; }
+ 
+ protected:
++	int parseMap(const ValueNode &tuningData) override;
+ 	bool comparing() const override
+ 	{
+ 		return phase_ == Phase::Scan && stage_ != Stage::Start && stage_ != Stage::Track;
+diff --git a/test/vfe170/correction.cpp b/test/vfe170/correction.cpp
+index 914cd33..1081393 100644
+--- a/test/vfe170/correction.cpp
++++ b/test/vfe170/correction.cpp
+@@ -6,6 +6,8 @@
+ #include <cmath>
+ #include <iostream>
+ #include <string>
++#include <utility>
++#include <vector>
+ 
+ #include <libcamera/base/file.h>
+ 
+@@ -101,6 +103,12 @@ protected:
+ 		CHECK(travel.code(19) == 999 && travel.code(18) == 1000 && travel.code(0) == 1000);
+ 		CHECK(std::abs(travel.stepsPerCode() - 400.0 / 770) < 1e-9);
+ 
++		/* From the far to the near end */
++		const std::vector<std::pair<double, double>> distances{
++			{ 0.5, travel.code(319) }, { 1.0, 432 }, { 8.0, 837 }, { 12.0, 1000 }
++		};
++		CHECK(travel.distances() == distances);
++
+ 		return TestPass;
+ 	}
+ 
+diff --git a/test/vfe170/travel.yaml b/test/vfe170/travel.yaml
+index fc4dfc1..00a59c0 100644
+--- a/test/vfe170/travel.yaml
++++ b/test/vfe170/travel.yaml
+@@ -7,4 +7,6 @@ travel:
+   positions: 400
+   margin: [ 0.05, 0.3 ]
+   limit: 1000
++  # The two nearest ones are at the limit of the motor
++  dioptres: [ [ 5, 14 ], [ 15, 12 ], [ 99, 8 ], [ 299, 1 ], [ 319, 0.5 ] ]
+ ...

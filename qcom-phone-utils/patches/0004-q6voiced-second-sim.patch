@@ -1,0 +1,420 @@
+From: pocket-debs
+Date: Tue, 29 Dec 2026 12:00:00 +0100
+Subject: [PATCH] q6voiced: open the voice session of the SIM a call is on
+Description:
+ A modem with two active subscriptions runs each of them in a voice session of
+ its own, and the kernel has a PCM for each (VoiceMMode1, VoiceMMode2). A call
+ on the second SIM stayed silent, because only the first PCM was opened.
+ .
+ Ask ModemManager for the modem object of the call. With one object for each
+ SIM, a call on the object of slot 2 opens VoiceMMode2, which is found by its
+ name. A single object uses the first session whatever slot it reports.
+ .
+ Keep track of the calls with audio instead of acting on every single change:
+ the PCM of the latest one is open. A held or ended call no longer closes the
+ PCM another call uses, whichever change is reported first.
+Forwarded: no
+License: MIT (as the patched file)
+Last-Update: 2026-12-29
+---
+--- a/subprojects/q6voiced/README.md
++++ b/subprojects/q6voiced/README.md
+@@ -74,3 +74,11 @@ voicemmode1-dai-link {
+ ```
+ 
+ In this case, the values are `$CARD=0` and `$DEVICE=12`.
++
++### Two SIM cards
++A modem with two active subscriptions runs a call on the second one in a voice
++session of its own (`VoiceMMode2`). q6voiced uses it for a call on a modem
++object of ModemManager with the primary SIM slot 2, if there is another object
++with slot 1. The PCM device is found by its name on the same card; without one
++the device of the first SIM is used. A second argument sets it:
++`q6voiced hw:0,6 hw:0,17`.
+--- a/subprojects/q6voiced/q6voiced.c
++++ b/subprojects/q6voiced/q6voiced.c
+@@ -1,13 +1,43 @@
+ // SPDX-License-Identifier: MIT
+ #include <stdbool.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <dbus/dbus.h>
+ #include <string.h>
+ #include <alsa/asoundlib.h>
+ 
++#define MM_SERVICE	"org.freedesktop.ModemManager1"
++#define MM_PATH		"/org/freedesktop/ModemManager1"
++#define MM_MODEM	MM_SERVICE ".Modem"
++#define MM_VOICE	MM_MODEM ".Voice"
++#define MM_CALL		MM_SERVICE ".Call"
++
++/* Time for ModemManager to answer; the call is silent until then */
++#define MM_TIMEOUT_MS	1000
++
++/* Name of the voice call PCM of the second subscription */
++#define SIM2_PCM_ID	"VoiceMMode2"
++
++enum sim {
++	SIM_NONE,
++	SIM_1,
++	SIM_2,
++};
++
++/* A call with audio: dialing or active, not held or ringing */
++struct call {
++	struct call *next;
++	enum sim sim;
++	char path[];
++};
++
+ struct q6voiced {
+-	char card[64];
++	DBusConnection *conn;
++	char card[64];		/* PCM of the first (or only) SIM */
++	char card2[64];		/* PCM of the second SIM, empty: look for it */
+ 	snd_pcm_t *tx, *rx;
++	enum sim open;		/* SIM the PCM devices are open for */
++	struct call *calls;	/* the latest one first */
+ };
+ 
+ /*
+@@ -40,29 +70,77 @@ static int q6voiced_start(snd_pcm_t *pcm)
+ 	return snd_pcm_start(pcm);
+ }
+ 
+-static void q6voiced_open(struct q6voiced *v)
++/*
++ * The modem has one voice session for each subscription, and the kernel a PCM
++ * for each session. The one of the second subscription is on the same card.
++ */
++static bool q6voiced_find_sim2(struct q6voiced *v, char *name, size_t size)
+ {
+-	if (v->tx)
+-		return; /* Already active */
++	char card[sizeof(v->card)];
++	snd_pcm_info_t *info;
++	bool found = false;
++	int device = -1;
++	snd_ctl_t *ctl;
++
++	if (v->card2[0]) {
++		strlcpy(name, v->card2, size);
++		return true;
++	}
++
++	strlcpy(card, v->card, sizeof(card));
++	card[strcspn(card, ",")] = '\0';
++
++	if (snd_ctl_open(&ctl, card, SND_CTL_READONLY) < 0)
++		return false;
++
++	snd_pcm_info_alloca(&info);
++	while (!found && !snd_ctl_pcm_next_device(ctl, &device) && device >= 0) {
++		snd_pcm_info_set_device(info, device);
++		snd_pcm_info_set_subdevice(info, 0);
++		snd_pcm_info_set_stream(info, SND_PCM_STREAM_PLAYBACK);
++		if (snd_ctl_pcm_info(ctl, info) < 0)
++			continue;
++		/* The kernel appends " (*)" to the name of a front end */
++		found = !strncmp(snd_pcm_info_get_id(info), SIM2_PCM_ID,
++				 strlen(SIM2_PCM_ID));
++	}
++	snd_ctl_close(ctl);
++
++	if (found)
++		snprintf(name, size, "%s,%d", card, device);
++	return found;
++}
++
++static void q6voiced_open(struct q6voiced *v, enum sim sim)
++{
++	char card[sizeof(v->card) + 16];
++
++	if (sim != SIM_2) {
++		strlcpy(card, v->card, sizeof(card));
++	} else if (!q6voiced_find_sim2(v, card, sizeof(card))) {
++		fprintf(stderr, "No PCM device for the second SIM, using the first one\n");
++		strlcpy(card, v->card, sizeof(card));
++	}
+ 
+ 	/*
+ 	 * Opening and starting the PCM devices starts the stream.
+ 	 * This should be replaced by a codec2codec link probably.
+ 	 */
+-	if (snd_pcm_open(&v->tx, v->card, SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK) < 0 ||
++	if (snd_pcm_open(&v->tx, card, SND_PCM_STREAM_CAPTURE, SND_PCM_NONBLOCK) < 0 ||
+ 	    snd_pcm_set_params(v->tx, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 0, 500000) < 0 ||
+ 	    q6voiced_start(v->tx) < 0) {
+ 		perror("Failed to open tx");
+ 		goto error;
+ 	}
+-	if (snd_pcm_open(&v->rx, v->card, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0 ||
++	if (snd_pcm_open(&v->rx, card, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK) < 0 ||
+ 	    snd_pcm_set_params(v->rx, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED, 1, 8000, 0, 500000) < 0 ||
+ 	    q6voiced_start(v->rx) < 0) {
+ 		perror("Failed to open rx");
+ 		goto error;
+ 	}
+ 
+-	printf("PCM devices were opened.\n");
++	v->open = sim;
++	printf("PCM devices were opened (SIM %d, %s).\n", sim, card);
+ 	return;
+ 
+ error:
+@@ -84,6 +162,7 @@ static void q6voiced_close(struct q6voiced *v)
+ 	snd_pcm_close(v->tx);
+ 	snd_pcm_close(v->rx);
+ 	v->rx = v->tx = NULL;
++	v->open = SIM_NONE;
+ 
+ 	printf("PCM devices were closed.\n");
+ }
+@@ -111,15 +190,184 @@ static bool mm_state_is_active(int state)
+ 	}
+ }
+ 
++/* Enter the variant of property @name of an a{sv} at @props */
++static bool find_property(DBusMessageIter *props, const char *name,
++			  DBusMessageIter *value)
++{
++	DBusMessageIter dict, entry;
++	const char *key;
++
++	for (dbus_message_iter_recurse(props, &dict);
++	     dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY;
++	     dbus_message_iter_next(&dict)) {
++		dbus_message_iter_recurse(&dict, &entry);
++		dbus_message_iter_get_basic(&entry, &key);
++		if (strcmp(key, name))
++			continue;
++		dbus_message_iter_next(&entry);
++		dbus_message_iter_recurse(&entry, value);
++		return true;
++	}
++
++	return false;
++}
++
++/* The interfaces (a{sa{sv}}) of one modem: its SIM slot, and whether it has the call */
++static void parse_modem(DBusMessageIter *ifaces, const char *call,
++			dbus_uint32_t *slot, bool *has_call)
++{
++	DBusMessageIter dict, entry, value, paths;
++	const char *iface, *path;
++
++	*slot = 0;
++	*has_call = false;
++
++	for (dbus_message_iter_recurse(ifaces, &dict);
++	     dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY;
++	     dbus_message_iter_next(&dict)) {
++		dbus_message_iter_recurse(&dict, &entry);
++		dbus_message_iter_get_basic(&entry, &iface);
++		dbus_message_iter_next(&entry);
++
++		if (!strcmp(iface, MM_MODEM)) {
++			if (find_property(&entry, "PrimarySimSlot", &value) &&
++			    dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_UINT32)
++				dbus_message_iter_get_basic(&value, slot);
++		} else if (!strcmp(iface, MM_VOICE)) {
++			if (!find_property(&entry, "Calls", &value) ||
++			    dbus_message_iter_get_arg_type(&value) != DBUS_TYPE_ARRAY)
++				continue;
++			for (dbus_message_iter_recurse(&value, &paths);
++			     dbus_message_iter_get_arg_type(&paths) == DBUS_TYPE_OBJECT_PATH;
++			     dbus_message_iter_next(&paths)) {
++				dbus_message_iter_get_basic(&paths, &path);
++				if (!strcmp(path, call))
++					*has_call = true;
++			}
++		}
++	}
++}
++
++/*
++ * The SIM a call of ModemManager is on.
++ *
++ * A modem with both SIMs in use has two modem objects, one for each slot, and
++ * the voice session of the modem follows the slot. A single object may report
++ * slot 2 as well: it says which card the only subscription uses, its calls run
++ * in the first voice session. So the second one is taken only if there is an
++ * object for the first slot besides.
++ */
++static enum sim mm_call_sim(struct q6voiced *v, const char *call)
++{
++	DBusMessage *msg, *reply;
++	DBusMessageIter iter, objects, entry;
++	dbus_uint32_t slot, call_slot = 0;
++	bool has_call, have_slot1 = false;
++	DBusError err;
++
++	msg = dbus_message_new_method_call(MM_SERVICE, MM_PATH,
++					   "org.freedesktop.DBus.ObjectManager",
++					   "GetManagedObjects");
++	if (!msg)
++		return SIM_1;
++	dbus_message_set_auto_start(msg, FALSE);
++
++	dbus_error_init(&err);
++	reply = dbus_connection_send_with_reply_and_block(v->conn, msg,
++							  MM_TIMEOUT_MS, &err);
++	dbus_message_unref(msg);
++	if (!reply) {
++		fprintf(stderr, "Failed to get the modems: %s\n", err.message);
++		dbus_error_free(&err);
++		return SIM_1;
++	}
++
++	if (!dbus_message_has_signature(reply, "a{oa{sa{sv}}}"))
++		goto out;
++
++	dbus_message_iter_init(reply, &iter);
++	for (dbus_message_iter_recurse(&iter, &objects);
++	     dbus_message_iter_get_arg_type(&objects) == DBUS_TYPE_DICT_ENTRY;
++	     dbus_message_iter_next(&objects)) {
++		dbus_message_iter_recurse(&objects, &entry);
++		dbus_message_iter_next(&entry);
++		parse_modem(&entry, call, &slot, &has_call);
++		if (has_call)
++			call_slot = slot;
++		if (slot == 1)
++			have_slot1 = true;
++	}
++
++out:
++	dbus_message_unref(reply);
++	return call_slot == 2 && have_slot1 ? SIM_2 : SIM_1;
++}
++
++static struct call **find_call(struct q6voiced *v, const char *path)
++{
++	struct call **c;
++
++	for (c = &v->calls; *c; c = &(*c)->next)
++		if (!strcmp((*c)->path, path))
++			break;
++	return c;
++}
++
++/* Open the PCM devices of the latest call, close them after the last one */
++static void q6voiced_update(struct q6voiced *v)
++{
++	enum sim sim = v->calls ? v->calls->sim : SIM_NONE;
++
++	if (v->open == sim)
++		return;
++
++	q6voiced_close(v);
++	if (sim != SIM_NONE)
++		q6voiced_open(v, sim);
++}
++
++static void call_start(struct q6voiced *v, const char *path, bool mm)
++{
++	struct call *c;
++
++	if (!*find_call(v, path)) {
++		c = malloc(sizeof(*c) + strlen(path) + 1);
++		if (!c)
++			return;
++		strcpy(c->path, path);
++		c->sim = mm ? mm_call_sim(v, path) : SIM_1;
++		c->next = v->calls;
++		v->calls = c;
++	}
++	q6voiced_update(v);
++}
++
++static void call_stop(struct q6voiced *v, const char *path)
++{
++	struct call **p = find_call(v, path), *c = *p;
++
++	if (c) {
++		*p = c->next;
++		free(c);
++	}
++	q6voiced_update(v);
++}
++
+ static void handle_signal(struct q6voiced *v, DBusMessage *msg, DBusError *err)
+ {
++	const char *path = dbus_message_get_path(msg);
++
+ 	// Check if the message is a signal from the correct interface and with the correct name
+ 	// TODO: Should we also check the call state for oFono?
+ 	if (dbus_message_is_signal(msg, "org.ofono.VoiceCallManager", "CallAdded")) {
+-		q6voiced_open(v);
++		if (dbus_message_get_args(msg, err, DBUS_TYPE_OBJECT_PATH, &path,
++					  DBUS_TYPE_INVALID))
++			call_start(v, path, false);
+ 	} else if (dbus_message_is_signal(msg, "org.ofono.VoiceCallManager", "CallRemoved")) {
+-		q6voiced_close(v);
+-	} else if (dbus_message_is_signal(msg, "org.freedesktop.ModemManager1.Call", "StateChanged")) {
++		if (dbus_message_get_args(msg, err, DBUS_TYPE_OBJECT_PATH, &path,
++					  DBUS_TYPE_INVALID))
++			call_stop(v, path);
++	} else if (dbus_message_is_signal(msg, MM_CALL, "StateChanged")) {
+ 		/*
+ 		 * For ModemManager call objects are created in advance
+ 		 * and not necessarily immediately started.
+@@ -137,9 +385,21 @@ static void handle_signal(struct q6voiced *v, DBusMessage *msg, DBusError *err)
+ 			return; /* No change */
+ 
+ 		if (mm_state_is_active(new_state))
+-			q6voiced_open(v);
++			call_start(v, path, true);
+ 		else if (mm_state_is_active(old_state) && !mm_state_is_active(new_state))
+-			q6voiced_close(v);
++			call_stop(v, path);
++	} else if (dbus_message_is_signal(msg, DBUS_INTERFACE_DBUS, "NameOwnerChanged")) {
++		/*
++		 * ModemManager went away without ending its calls, they will
++		 * not be heard of again. A call may go on in the modem, so
++		 * leave the PCM devices open until the next change.
++		 */
++		while (v->calls) {
++			struct call *c = v->calls;
++
++			v->calls = c->next;
++			free(c);
++		}
+ 	}
+ }
+ 
+@@ -151,12 +411,17 @@ int main(int argc, char **argv)
+ 	DBusConnection *conn;
+ 	DBusError err;
+ 
+-	if (argc != 2) {
+-		fprintf(stderr, "Usage: q6voiced hw:<card>,<device>\n");
++	if (argc != 2 && argc != 3) {
++		fprintf(stderr, "Usage: q6voiced hw:<card>,<device> [hw:<card>,<device of the second SIM>]\n");
+ 		return 1;
+ 	}
+ 
+-	strlcpy(v.card, argv[1], sizeof(v.card) - 1);
++	strlcpy(v.card, argv[1], sizeof(v.card));
++	if (argc == 3)
++		strlcpy(v.card2, argv[2], sizeof(v.card2));
++
++	/* The journal is no terminal, show the messages at once */
++	setvbuf(stdout, NULL, _IOLBF, 0);
+ 
+ 	// See: http://web.archive.org/web/20100309103206/http://dbus.freedesktop.org/doc/dbus/libdbus-tutorial.html
+ 	// "Receiving a Signal"
+@@ -171,9 +436,13 @@ int main(int argc, char **argv)
+ 	}
+ 	if (!conn)
+ 		return 1;
++	v.conn = conn;
+ 
+ 	dbus_bus_add_match(conn, "type='signal',interface='org.ofono.VoiceCallManager'", &err);
+-	dbus_bus_add_match(conn, "type='signal',interface='org.freedesktop.ModemManager1.Call'", &err);
++	dbus_bus_add_match(conn, "type='signal',interface='" MM_CALL "'", &err);
++	dbus_bus_add_match(conn, "type='signal',sender='" DBUS_SERVICE_DBUS "',"
++				 "interface='" DBUS_INTERFACE_DBUS "',member='NameOwnerChanged',"
++				 "arg0='" MM_SERVICE "'", &err);
+ 	dbus_connection_flush(conn);
+ 	if (dbus_error_is_set(&err)) {
+ 		fprintf(stderr, "Match error: %s\n", err.message);

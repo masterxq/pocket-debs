@@ -1,0 +1,3262 @@
+From: pocket-debs
+Date: Mon, 28 Dec 2026 15:00:00 +0100
+Subject: [PATCH] ipa: libipa: Share the contrast autofocus
+Description:
+ The software ISP and mtkisp50 IPAs had copies of the focus search that
+ drifted apart, and the software ISP the only regulation around it. Move
+ both to libipa for IPAs whose hardware measures the sharpness.
+ .
+ The regulation keeps the lens over a new configuration. Right after the
+ last session, as between a preview and a still image, the focus still
+ fits: only the scene is watched. Later the search starts from there
+ instead of the default position. New are the positions of the lens for
+ the single module ("lens") and the limits of the search ("peakDrop",
+ "minContrast").
+Forwarded: no
+License: LGPL-2.1-or-later (as the patched files)
+Last-Update: 2026-12-28
+---
+diff --git a/src/ipa/libipa/af_search.cpp b/src/ipa/libipa/af_search.cpp
+new file mode 100644
+index 0000000..c619100
+--- /dev/null
++++ b/src/ipa/libipa/af_search.cpp
+@@ -0,0 +1,372 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Contrast detect focus search
++ */
++
++#include "af_search.h"
++
++#include <algorithm>
++#include <cmath>
++
++namespace libcamera {
++
++namespace ipa {
++
++AfMeasurement afMeasure(const uint32_t *grid, unsigned int width,
++			unsigned int height, unsigned int cellSamples,
++			double blackLevel, double fraction)
++{
++	const unsigned int w = std::clamp<unsigned int>(width * fraction, 0, width);
++	const unsigned int h = std::clamp<unsigned int>(height * fraction, 0, height);
++
++	if (w < 3 || h < 3 || !cellSamples)
++		return { -1.0, 0.0 };
++
++	const unsigned int x0 = (width - w) / 2;
++	const unsigned int y0 = (height - h) / 2;
++	double sum = 0.0;
++	double diff = 0.0;
++
++	for (unsigned int y = y0; y < y0 + h; y++) {
++		const uint32_t *row = grid + y * width;
++
++		for (unsigned int x = x0; x < x0 + w; x++) {
++			const double v = row[x];
++
++			sum += v;
++			if (x + 1 < x0 + w) {
++				const double d = v - row[x + 1];
++				diff += d * d;
++			}
++			if (y + 1 < y0 + h) {
++				const double d = v - row[x + width];
++				diff += d * d;
++			}
++		}
++	}
++
++	const double pairs = 2.0 * w * h - w - h;
++	const double meanCell = sum / (w * h);
++	const double level = meanCell / cellSamples - blackLevel;
++
++	/* Below about 1/256 of the range there is nothing but noise. */
++	if (level < 1.0)
++		return { -1.0, level };
++
++	const double meanAboveBlack = level * cellSamples;
++
++	return { diff / pairs / (meanAboveBlack * meanAboveBlack), level };
++}
++
++/*
++ * Temporal noise of a focus grid, see the header. Cells as in afMeasure()
++ * (sums of cellSamples samples of the black level and above).
++ */
++double afTemporalNoise(const uint32_t *a, const uint32_t *b, unsigned int cells,
++		       unsigned int cellSamples, double blackLevel)
++{
++	if (cells < 16 || !cellSamples)
++		return -1.0;
++
++	const double black = blackLevel * cellSamples;
++	double sumA = 0.0, sumB = 0.0;
++	for (unsigned int i = 0; i < cells; i++) {
++		sumA += a[i];
++		sumB += b[i];
++	}
++	const double meanA = sumA / cells - black;
++	const double meanB = sumB / cells - black;
++	if (meanA <= 0.0 || meanB <= 0.0)
++		return -1.0;
++
++	const double scale = meanA / meanB;
++	std::vector<double> squares(cells);
++	for (unsigned int i = 0; i < cells; i++) {
++		const double d = (a[i] - black) - scale * (b[i] - black);
++		squares[i] = d * d;
++	}
++	auto mid = squares.begin() + cells / 2;
++	std::nth_element(squares.begin(), mid, squares.end());
++
++	/* The median of the square of a normal variable is 0.455 of its variance */
++	const double variance = *mid / 0.4549;
++
++	/*
++	 * Var(a - s b) = Var(a) + s^2 Var(b), and with the noise of the light
++	 * Var(b) = Var(a) / s: the variance of a cell of @a
++	 */
++	return variance / (1.0 + scale);
++}
++
++/* A side sample counts as better or worse with this relative difference */
++static constexpr double kProbeMargin = 0.05;
++
++/*
++ * With the noise known: a sample counts as better or worse than another only
++ * if it also differs by this fraction of the noise share of the measure (the
++ * measure of a frame scatters by a few percent of it)
++ */
++static constexpr double kNoiseMargin = 0.1;
++
++/*
++ * With the noise known: the samples of a search must differ by this fraction
++ * of the noise share of the best one for a result. Less is a scene too dark or
++ * too plain to focus on: the lens goes to the rest position.
++ */
++static constexpr double kMinSignal = 0.2;
++
++/* Sample @a better than @b by @factor, and by more than the noise */
++bool AfSearch::above(const Sample &a, const Sample &b, double factor)
++{
++	return a.sharpness > b.sharpness * factor &&
++	       a.sharpness - b.sharpness > kNoiseMargin * std::max(a.noise, b.noise);
++}
++
++/* Sample @a below @factor of @b, and by more than the noise */
++bool AfSearch::below(const Sample &a, const Sample &b, double factor)
++{
++	return a.sharpness < b.sharpness * factor &&
++	       b.sharpness - a.sharpness > kNoiseMargin * std::max(a.noise, b.noise);
++}
++
++/* A sample of the climb compares with the scan within this relative level */
++static constexpr double kLevelMatch = 0.05;
++
++void AfSearch::start(const Config &config)
++{
++	config_ = config;
++	if (config_.step < 1)
++		config_.step = 1;
++	if (config_.max < config_.min)
++		config_.max = config_.min;
++
++	samples_.clear();
++	earlier_.clear();
++	best_ = 0;
++	peak_ = 0.0;
++	dir_ = 1;
++
++	if (config_.climb) {
++		phase_ = Phase::Probe;
++		target_ = std::clamp(config_.start, config_.min, config_.max);
++	} else {
++		phase_ = Phase::Coarse;
++		target_ = config_.min;
++	}
++}
++
++AfSearch::Result AfSearch::startFullScan()
++{
++	/*
++	 * The samples of the climb are measurements as good as those of the
++	 * scan: they take part in the result, not in the end of the scan. In
++	 * a dark scene the noise of the measure rises towards the macro end
++	 * (the level falls with the lens position), a sample near the peak
++	 * from the climb keeps the scan from ending up there.
++	 */
++	earlier_.insert(earlier_.end(), samples_.begin(), samples_.end());
++	phase_ = Phase::Coarse;
++	samples_.clear();
++	best_ = 0;
++	target_ = config_.min;
++	return Result::Move;
++}
++
++AfSearch::Result AfSearch::moveTo(int32_t position)
++{
++	target_ = position;
++	return Result::Move;
++}
++
++/* The last two samples lie past the best one and below peakDrop of it */
++bool AfSearch::scanEnded() const
++{
++	const unsigned int n = samples_.size();
++
++	if (n < best_ + 3)
++		return false;
++
++	return below(samples_[n - 1], samples_[best_], config_.peakDrop) &&
++	       below(samples_[n - 2], samples_[best_], config_.peakDrop);
++}
++
++AfSearch::Result AfSearch::finishScan(bool knownPeak)
++{
++	/*
++	 * The samples in the order of their position, one per position. A
++	 * sample of the climb counts where its level matches the scan sample
++	 * nearest to it: at another level (the exposure still moved) the
++	 * noise share of the measure differs and the samples do not compare.
++	 */
++	std::vector<Sample> sorted = samples_;
++	for (const Sample &e : earlier_) {
++		const Sample *near = nullptr;
++		for (const Sample &c : samples_) {
++			if (!near || std::abs(c.position - e.position) < std::abs(near->position - e.position))
++				near = &c;
++		}
++		if (near && (e.level <= 0.0 || near->level <= 0.0 ||
++			     std::abs(e.level / near->level - 1.0) > kLevelMatch))
++			continue;
++		sorted.push_back(e);
++	}
++	std::sort(sorted.begin(), sorted.end(),
++		  [](const Sample &a, const Sample &b) { return a.position < b.position; });
++	sorted.erase(std::unique(sorted.begin(), sorted.end(),
++				 [](const Sample &a, const Sample &b) { return a.position == b.position; }),
++		     sorted.end());
++
++	unsigned int best = 0;
++	double worst = sorted[0].sharpness;
++	for (unsigned int i = 0; i < sorted.size(); i++) {
++		if (sorted[i].sharpness > sorted[best].sharpness)
++			best = i;
++		worst = std::min(worst, sorted[i].sharpness);
++	}
++
++	const Sample b = sorted[best];
++
++	/*
++	 * No peak: the best sample not clearly above the worst, or (with the
++	 * noise known) not by a part of the noise
++	 */
++	if (b.sharpness <= 0.0 ||
++	    (!knownPeak && (b.sharpness < worst * config_.minContrast ||
++			    b.sharpness - worst < kMinSignal * b.noise))) {
++		/* A climb over a few samples proves little: scan the range */
++		if (phase_ == Phase::Probe || phase_ == Phase::Climb)
++			return startFullScan();
++
++		target_ = b.position;
++		return Result::Failed;
++	}
++
++	double position = b.position;
++
++	/*
++	 * Fit through the best sample and its neighbours. At either end of the
++	 * range take the two next samples inwards, the peak may then lie
++	 * between the end and the best sample.
++	 */
++	if (sorted.size() >= 3) {
++		const unsigned int mid = std::clamp<unsigned int>(best, 1, sorted.size() - 2);
++		const Sample &l = sorted[mid - 1];
++		const Sample &m = sorted[mid];
++		const Sample &r = sorted[mid + 1];
++		const double lo = best == 0 ? config_.min : l.position;
++		const double hi = best == sorted.size() - 1 ? config_.max : r.position;
++
++		if (l.sharpness > 0.0 && m.sharpness > 0.0 && r.sharpness > 0.0) {
++			/* Vertex of the parabola through the three log values. */
++			const double x0 = l.position, x1 = m.position, x2 = r.position;
++			const double y0 = std::log(l.sharpness);
++			const double y1 = std::log(m.sharpness);
++			const double y2 = std::log(r.sharpness);
++			const double num = (x1 - x0) * (x1 - x0) * (y1 - y2) -
++					   (x1 - x2) * (x1 - x2) * (y1 - y0);
++			const double den = (x1 - x0) * (y1 - y2) -
++					   (x1 - x2) * (y1 - y0);
++
++			/* Only a maximum (den > 0 for a concave fit) counts. */
++			if (den > 0.0) {
++				const double v = x1 - 0.5 * num / den;
++				const double step = config_.step;
++
++				position = std::clamp(v, std::max(lo, b.position - step),
++						      std::min(hi, b.position + step));
++			}
++		}
++	}
++
++	target_ = std::lround(position);
++	peak_ = b.sharpness;
++	checkBest_ = b;
++
++	if (target_ == b.position)
++		return Result::Done;
++
++	phase_ = Phase::Check;
++	return Result::Move;
++}
++
++AfSearch::Result AfSearch::update(double sharpness, double level, double noise)
++{
++	const Sample sample{ target_, sharpness, level, noise };
++
++	if (phase_ == Phase::Check) {
++		/*
++		 * Keep the interpolated position unless it measured clearly
++		 * worse than the best scan sample, which happens with noise or
++		 * when the scene changed during the scan.
++		 */
++		const Sample &b = checkBest_;
++		if (below(sample, b, 0.8))
++			target_ = b.position;
++		else
++			peak_ = sharpness;
++
++		return Result::Done;
++	}
++
++	samples_.push_back(sample);
++	if (sharpness > samples_[best_].sharpness)
++		best_ = samples_.size() - 1;
++
++	const int32_t start = samples_[0].position;
++	const double s0 = samples_[0].sharpness;
++	const int32_t step = config_.step;
++
++	switch (phase_) {
++	case Phase::Probe:
++		if (samples_.size() == 1) {
++			/* First side: towards the larger part of the range */
++			dir_ = config_.max - start >= start - config_.min ? 1 : -1;
++			return moveTo(std::clamp(start + dir_ * step, config_.min, config_.max));
++		}
++
++		if (above(sample, samples_[0], 1.0 + kProbeMargin)) {
++			/* This side is better: climb on */
++			dir_ = target_ > start ? 1 : -1;
++			phase_ = Phase::Climb;
++			if ((dir_ > 0 && target_ >= config_.max) || (dir_ < 0 && target_ <= config_.min))
++				return finishScan();
++			return moveTo(std::clamp(target_ + dir_ * step, config_.min, config_.max));
++		}
++
++		if (samples_.size() == 2) {
++			const int32_t other = std::clamp(start - (target_ - start), config_.min, config_.max);
++			if (other != start && other != target_)
++				return moveTo(other);
++		}
++
++		/* Neither side better: a peak at the start, or a flat curve */
++		{
++			bool lower = true;
++			for (unsigned int i = 1; i < samples_.size(); i++)
++				lower &= below(samples_[i], samples_[0], 1.0 - 2.0 * kProbeMargin);
++			if ((lower || config_.near) && s0 > 0.0)
++				return finishScan(true);
++		}
++		return startFullScan();
++
++	case Phase::Climb:
++		if (below(sample, samples_[best_], config_.peakDrop) ||
++		    (dir_ > 0 && target_ >= config_.max) || (dir_ < 0 && target_ <= config_.min))
++			return finishScan();
++		return moveTo(std::clamp(target_ + dir_ * step, config_.min, config_.max));
++
++	case Phase::Coarse:
++	case Phase::Check:
++		break;
++	}
++
++	if (scanEnded() || target_ >= config_.max)
++		return finishScan();
++
++	target_ = std::min(target_ + config_.step, config_.max);
++	return Result::Move;
++}
++
++} /* namespace ipa */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/libipa/af_search.h b/src/ipa/libipa/af_search.h
+new file mode 100644
+index 0000000..605f06e
+--- /dev/null
++++ b/src/ipa/libipa/af_search.h
+@@ -0,0 +1,137 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Contrast detect focus search
++ */
++
++#pragma once
++
++#include <stdint.h>
++#include <vector>
++
++namespace libcamera {
++
++namespace ipa {
++
++/*
++ * Sharpness measure of a focus grid: mean squared difference between
++ * horizontally and vertically neighbouring cells, divided by the squared mean
++ * cell level after black level subtraction, so that it does not depend on
++ * exposure and gain. The region is the central fraction of the grid in each
++ * direction. Returns a negative value when the region is too small or too
++ * dark to measure.
++ */
++struct AfMeasurement {
++	double sharpness;
++	double level;	/* mean green level per sample, black level removed */
++};
++
++AfMeasurement afMeasure(const uint32_t *grid, unsigned int width,
++			unsigned int height, unsigned int cellSamples,
++			double blackLevel, double fraction);
++
++/*
++ * Temporal noise of a focus grid: the variance of one cell of grid @a, from
++ * the differences to grid @b of the same scene at the same lens position
++ * (another frame), @b scaled to the mean of @a. The median of the squared
++ * differences keeps cells that changed (a moving subject, a shaking hand)
++ * out. Returns a negative value when it cannot be measured.
++ */
++double afTemporalNoise(const uint32_t *a, const uint32_t *b, unsigned int cells,
++		       unsigned int cellSamples, double blackLevel);
++
++/*
++ * Two strategies, both ending with a move to the peak interpolated from the
++ * best sample and its neighbours in position (parabola through the
++ * logarithms, i.e. a Gaussian fit) and one check measurement there:
++ * - climb (default): measure at the current position, probe one step to
++ *   either side, then climb in the better direction until the sharpness
++ *   drops below peakDrop of the best value. A flat start (no side clearly
++ *   better or worse) falls back to the full scan.
++ * - full scan: coarse steps over the whole range from its lower end, with
++ *   an early end two samples past a clear peak.
++ *
++ * A sample may come with the share of the noise in its sharpness (0: not
++ * known). The sharpness is then the measure less that share, and a sample
++ * counts as better or worse than another only by more than a fraction of
++ * the noise as well; a search whose samples do not differ by a part of the
++ * noise found nothing (a scene too dark or too plain to focus on).
++ */
++class AfSearch
++{
++public:
++	struct Config {
++		int32_t min;
++		int32_t max;
++		int32_t step;
++		/* End the scan after two samples below this fraction of the best. */
++		double peakDrop;
++		/* Fail when the best sample is not this much above the worst. */
++		double minContrast;
++		/* Climb from this position instead of scanning the whole range */
++		bool climb = false;
++		int32_t start = 0;
++		/*
++		 * The start is known to be close to the peak (phase detection):
++		 * a probe with no side better ends at the start
++		 */
++		bool near = false;
++	};
++
++	enum class Result {
++		Move,
++		Done,
++		Failed,
++	};
++
++	void start(const Config &config);
++	/*
++	 * The sharpness measured at target(), the level of the measurement
++	 * (0: not known) and the share of the noise in the measure that the
++	 * sharpness is net of (0: not known)
++	 */
++	Result update(double sharpness, double level = 0.0, double noise = 0.0);
++
++	/* The position to measure next (Move) or the result (Done) */
++	int32_t target() const { return target_; }
++	/* Sharpness at the result, valid after Done */
++	double peak() const { return peak_; }
++
++private:
++	struct Sample {
++		int32_t position;
++		double sharpness;
++		double level;
++		double noise;
++	};
++
++	static bool above(const Sample &a, const Sample &b, double factor);
++	static bool below(const Sample &a, const Sample &b, double factor);
++
++	enum class Phase {
++		Probe,
++		Climb,
++		Coarse,
++		Check,
++	};
++
++	bool scanEnded() const;
++	Result finishScan(bool knownPeak = false);
++	Result startFullScan();
++	Result moveTo(int32_t position);
++
++	Config config_;
++	Phase phase_;
++	std::vector<Sample> samples_;
++	/* Samples of the climb before a full scan */
++	std::vector<Sample> earlier_;
++	/* The best sample of the result, for the check measurement */
++	Sample checkBest_{};
++	unsigned int best_;
++	int32_t target_;
++	double peak_;
++	int dir_ = 1;
++};
++
++} /* namespace ipa */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/libipa/contrast_af.cpp b/src/ipa/libipa/contrast_af.cpp
+new file mode 100644
+index 0000000..4cb2bbe
+--- /dev/null
++++ b/src/ipa/libipa/contrast_af.cpp
+@@ -0,0 +1,697 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Contrast detect autofocus
++ */
++
++#include "contrast_af.h"
++
++#include <span>
++#include <algorithm>
++#include <cmath>
++#include <errno.h>
++
++#include <linux/v4l2-controls.h>
++
++#include <libcamera/base/log.h>
++
++namespace libcamera {
++
++LOG_DEFINE_CATEGORY(ContrastAfAlgo)
++
++using namespace std::literals::chrono_literals;
++
++namespace ipa {
++
++/*
++ * Continuous mode: focus grid samples (one per frame while waiting) to wait
++ * for a steady scene at most before scanning anyway
++ */
++static constexpr unsigned int kMaxWait = 15;
++
++/* Wait for a drifting exposure at most this many focus grid samples */
++static constexpr unsigned int kMaxExposureWait = 45;
++
++/* Steady scene: relative change of level and sharpness between samples */
++static constexpr double kSteadyLevel = 0.08;
++static constexpr double kSteadySharpness = 0.2;
++
++/* A result of the last session counts for this long */
++static constexpr utils::Duration kKeepFocus = 3s;
++
++/**
++ * \class ContrastAf
++ * \brief Contrast detect autofocus with a voice coil lens
++ *
++ * The lens is driven through the lens controls the pipeline handler passes to
++ * the IPA (V4L2_CID_FOCUS_ABSOLUTE). Without a lens the algorithm does nothing
++ * and registers no controls.
++ *
++ * Tuning parameters:
++ * - map: pairs of dioptres and lens positions (driver units), at least two,
++ *   ascending; positions outside are extrapolated from the end segments
++ * - default: lens position in dioptres used in manual mode until a
++ *   LensPosition is set, at start and when a scan fails (default 0)
++ * - range: dioptres scanned by the search, [min, max]; min may be negative
++ *   to cover module tolerances beyond infinity (default the map ends)
++ * - step: coarse scan step in dioptres (default 1.0)
++ * - search: "climb" (default) from the current position with a probe to
++ *   either side, or "scan" of the whole range; climbStep: its step in
++ *   dioptres (default step)
++ * - region: centred fraction of the image in each direction that the focus
++ *   grid covers and the measurement uses (default 1/3; the older key
++ *   "window", a fraction of the central half, is still read)
++ * - settleFrames: frames after the last frame received when the lens was
++ *   moved, before the focus grid is used again (default 2)
++ * - monitorInterval: focus grid in every n-th frame with statistics while
++ *   watching for a scene change (default 1)
++ * - sceneChangeFrames: frames a scene change must last before a new search
++ *   (default 0: two samples in a row); changeLevel, changeSharpnessDrop,
++ *   changeSharpnessRise: its thresholds (defaults 0.3, 0.6, 1.8)
++ * - peakDrop: a search ends behind a peak when the sharpness drops to this
++ *   share of it (default 0.85); minContrast: ratio of the best to the worst
++ *   sharpness a search needs for a result (default 1.15)
++ * - lens: lens positions of the first and the last pair of map for the single
++ *   camera module, the others follow in proportion
++ * - mode: initial AfMode, "manual", "auto" or "continuous" (default
++ *   continuous)
++ *
++ * While waiting for a steady scene and while searching a measurement is
++ * requested on every frame. AfMetering Windows
++ * with AfWindows moves the region to the first rectangle, otherwise it is
++ * centred. The rectangles are in coordinates of the pixel array active area
++ * (the simple pipeline has no ScalerCropMaximum); they are mapped through the
++ * analogue crop of the sensor onto its output frame and bounded to it. An
++ * empty list, or a rectangle outside the frame, centres the region again.
++ * AfWindows is taken as a list or as a single rectangle; a value of another
++ * type is ignored with a warning.
++ */
++
++int ContrastAf::init(const ValueNode &tuningData, const IPACameraSensorInfo &sensorInfo,
++		     const ControlInfoMap &lensControls, ControlInfoMap::Map &ctrlMap)
++{
++	const auto lens = lensControls.find(V4L2_CID_FOCUS_ABSOLUTE);
++	if (lens == lensControls.end()) {
++		LOG(ContrastAfAlgo, Info) << "No focus lens, autofocus disabled";
++		return 0;
++	}
++
++	lensMin_ = lens->second.min().get<int32_t>();
++	lensMax_ = lens->second.max().get<int32_t>();
++
++	auto map = tuningData["map"].get<std::vector<double>>();
++	if (!map || map->size() < 4 || map->size() % 2) {
++		LOG(ContrastAfAlgo, Error) << "Af needs a map of dioptres and lens positions";
++		return -EINVAL;
++	}
++
++	map_.clear();
++	for (unsigned int i = 0; i < map->size(); i += 2) {
++		if (!map_.empty() && ((*map)[i] <= map_.back().first ||
++				      (*map)[i + 1] <= map_.back().second)) {
++			LOG(ContrastAfAlgo, Error) << "Af map must be ascending";
++			return -EINVAL;
++		}
++		map_.emplace_back((*map)[i], (*map)[i + 1]);
++	}
++
++	/* The end positions of the module */
++	const auto lensRange = tuningData["lens"].get<std::vector<double>>();
++	if (lensRange) {
++		if (lensRange->size() != 2 || (*lensRange)[0] >= (*lensRange)[1]) {
++			LOG(ContrastAfAlgo, Error) << "Invalid lens positions of the module";
++			return -EINVAL;
++		}
++		const double first = map_.front().second;
++		const double scale = ((*lensRange)[1] - (*lensRange)[0]) /
++				     (map_.back().second - first);
++		for (auto &[dioptres, code] : map_)
++			code = (*lensRange)[0] + (code - first) * scale;
++	}
++
++	defaultDioptres_ = tuningData["default"].get<double>(0.0);
++	auto range = tuningData["range"].get<std::vector<double>>();
++	if (range && range->size() == 2 && (*range)[0] < (*range)[1]) {
++		rangeMin_ = (*range)[0];
++		rangeMax_ = (*range)[1];
++	} else {
++		rangeMin_ = map_.front().first;
++		rangeMax_ = map_.back().first;
++	}
++	step_ = tuningData["step"].get<double>(1.0);
++	climbStep_ = tuningData["climbStep"].get<double>(step_);
++	climb_ = tuningData["search"].get<std::string>("climb") != "scan";
++	if (tuningData.contains("region"))
++		region_ = tuningData["region"].get<double>(1.0 / 3.0);
++	else
++		region_ = 0.5 * tuningData["window"].get<double>(2.0 / 3.0);
++	settleFrames_ = std::clamp(tuningData["settleFrames"].get<unsigned int>(2), 1u, 16u);
++	sceneChangeFrames_ = tuningData["sceneChangeFrames"].get<unsigned int>(0);
++	changeLevel_ = tuningData["changeLevel"].get<double>(0.3);
++	changeSharpnessDrop_ = tuningData["changeSharpnessDrop"].get<double>(0.6);
++	changeSharpnessRise_ = tuningData["changeSharpnessRise"].get<double>(1.8);
++	peakDrop_ = tuningData["peakDrop"].get<double>(peakDrop_);
++	minContrast_ = tuningData["minContrast"].get<double>(minContrast_);
++	monitorInterval_ = std::clamp(tuningData["monitorInterval"].get<unsigned int>(1), 1u, 255u);
++
++	std::string mode = tuningData["mode"].get<std::string>("continuous");
++	if (mode == "manual")
++		initialMode_ = controls::AfModeManual;
++	else if (mode == "auto")
++		initialMode_ = controls::AfModeAuto;
++	else if (mode == "continuous")
++		initialMode_ = controls::AfModeContinuous;
++	else {
++		LOG(ContrastAfAlgo, Error) << "Unknown Af mode " << mode;
++		return -EINVAL;
++	}
++
++	if (step_ <= 0.0 || climbStep_ <= 0.0 || region_ <= 0.0 || region_ > 1.0) {
++		LOG(ContrastAfAlgo, Error) << "Invalid Af tuning parameters";
++		return -EINVAL;
++	}
++
++	sensorSize_ = sensorInfo.outputSize;
++	analogCrop_ = sensorInfo.analogCrop;
++	if (analogCrop_.isNull())
++		analogCrop_ = Rectangle(sensorSize_);
++
++	const double maxDioptres = std::max(std::min(toDioptres(lensMax_), rangeMax_), 0.0);
++	const double defDioptres = std::clamp(defaultDioptres_, 0.0, maxDioptres);
++
++	ctrlMap[&controls::AfMode] =
++		ControlInfo(controls::AfModeValues, ControlValue(static_cast<int32_t>(initialMode_)));
++	ctrlMap[&controls::AfTrigger] = ControlInfo(controls::AfTriggerValues);
++	ctrlMap[&controls::AfMetering] = ControlInfo(controls::AfMeteringValues);
++	ctrlMap[&controls::AfWindows] =
++		ControlInfo(Rectangle{},
++			    Rectangle(0, 0, analogCrop_.x + analogCrop_.width,
++				      analogCrop_.y + analogCrop_.height),
++			    Rectangle{});
++	ctrlMap[&controls::LensPosition] =
++		ControlInfo(0.0f, static_cast<float>(maxDioptres),
++			    static_cast<float>(defDioptres));
++
++	enabled_ = true;
++	mode_ = initialMode_;
++
++	LOG(ContrastAfAlgo, Info)
++		<< "Af: lens " << lensMin_ << "-" << lensMax_
++		<< ", scan " << toCode(rangeMin_) << "-" << toCode(rangeMax_)
++		<< " step " << step_ << " dpt, default " << toCode(defaultDioptres_);
++
++	return 0;
++}
++
++/* Piecewise linear, extrapolated from the end segments */
++static double interpolate(const std::vector<std::pair<double, double>> &map,
++			  double x, bool inverse)
++{
++	auto key = [&](unsigned int i) { return inverse ? map[i].second : map[i].first; };
++	auto val = [&](unsigned int i) { return inverse ? map[i].first : map[i].second; };
++
++	unsigned int i = 1;
++	while (i + 1 < map.size() && x > key(i))
++		i++;
++
++	const double x0 = key(i - 1), x1 = key(i);
++	return val(i - 1) + (x - x0) * (val(i) - val(i - 1)) / (x1 - x0);
++}
++
++int32_t ContrastAf::toCode(double dioptres) const
++{
++	const double code = interpolate(map_, dioptres, false);
++
++	return std::clamp<int32_t>(std::lround(code), lensMin_, lensMax_);
++}
++
++double ContrastAf::toDioptres(int32_t code) const
++{
++	return interpolate(map_, code, true);
++}
++
++/**
++ * \brief Start a session
++ *
++ * The lens stays where the last session left it. Right after it, as between the
++ * preview and a still image, the focus still fits and the scene is only watched
++ * for changes. Later the search starts from there.
++ */
++void ContrastAf::configure(const IPACameraSensorInfo &sensorInfo)
++{
++	sensorSize_ = sensorInfo.outputSize;
++	analogCrop_ = sensorInfo.analogCrop;
++	if (analogCrop_.isNull())
++		analogCrop_ = Rectangle(sensorSize_);
++
++	if (!enabled_)
++		return;
++
++	const bool recent = lastFrame_ && utils::clock::now() - *lastFrame_ < kKeepFocus;
++	const bool focused = recent && lensCode_ && mode_ == controls::AfModeContinuous &&
++			     state_ == controls::AfStateFocused;
++
++	if (!lensCode_)
++		lensCode_ = toCode(defaultDioptres_);
++
++	/* The lens may have lost its position with its supply */
++	update_ = true;
++	moved_ = false;
++	frame_ = 0;
++	moveFrame_ = 0;
++	lastPrepared_ = 0;
++
++	/* The controls start over, except for the position of the lens */
++	mode_ = initialMode_;
++	focusedWindow_ = focused && meteringWindows_ ? requestedWindow_ : Rectangle{};
++	meteringWindows_ = false;
++	afWindow_ = {};
++	requestedWindow_ = {};
++	changeCount_ = 0;
++	lastSharpness_ = 0.0;
++	lastLevel_ = 0.0;
++	levelRebase_ = false;
++	rebase_ = false;
++
++	if (mode_ != controls::AfModeContinuous) {
++		state_ = controls::AfStateIdle;
++		phase_ = Phase::Idle;
++	} else if (focused) {
++		startMonitor();
++	} else {
++		state_ = controls::AfStateScanning;
++		startWait();
++	}
++}
++
++std::optional<int32_t> ContrastAf::takeMove()
++{
++	if (!enabled_ || !update_)
++		return std::nullopt;
++
++	update_ = false;
++	return lensCode_;
++}
++
++/* Wait for a steady scene, then search */
++void ContrastAf::startWait()
++{
++	phase_ = Phase::Wait;
++	levelIndex_ = 0;
++	exposureWait_ = 0;
++	waitCount_ = 0;
++	steadyCount_ = 0;
++}
++
++/* Watch for changes against the next measurement */
++void ContrastAf::startMonitor()
++{
++	/* The measure depends on the mode of the sensor */
++	rebase_ = true;
++	phase_ = Phase::Monitor;
++}
++
++void ContrastAf::moveLens(int32_t code)
++{
++	code = std::clamp(code, lensMin_, lensMax_);
++	if (code == lensCode_ && !update_)
++		return;
++
++	lensCode_ = code;
++	update_ = true;
++	/*
++	 * The move acts during the frames after the last one received; the
++	 * statistics of the frame being processed may lag behind that.
++	 */
++	moveFrame_ = std::max(frame_, lastPrepared_);
++	moved_ = true;
++}
++
++void ContrastAf::startScan()
++{
++	AfSearch::Config config;
++
++	config.min = toCode(rangeMin_);
++	config.max = toCode(rangeMax_);
++	config.climb = climb_;
++	config.start = *lensCode_;
++	const double step = climb_ ? climbStep_ : step_;
++	config.step = std::max<int32_t>(1, std::lround(toCode(rangeMin_ + step) -
++						       toCode(rangeMin_)));
++	config.peakDrop = peakDrop_;
++	config.minContrast = minContrast_;
++
++	search_.start(config);
++	phase_ = Phase::Scan;
++	state_ = controls::AfStateScanning;
++	scanStart_ = frame_;
++	moveLens(search_.target());
++
++	LOG(ContrastAfAlgo, Debug) << "Scan " << config.min << "-" << config.max
++			      << " step " << config.step;
++}
++
++void ContrastAf::endScan(AfSearch::Result result, const AfMeasurement &m)
++{
++	if (result == AfSearch::Result::Done) {
++		state_ = controls::AfStateFocused;
++		moveLens(search_.target());
++		baseSharpness_ = search_.peak();
++		rebase_ = false;
++	} else {
++		state_ = controls::AfStateFailed;
++		moveLens(toCode(defaultDioptres_));
++		/* The first measurement at the default position is the reference. */
++		rebase_ = true;
++	}
++
++	baseLevel_ = m.level;
++	changeCount_ = 0;
++	phase_ = mode_ == controls::AfModeContinuous ? Phase::Monitor : Phase::Idle;
++
++	LOG(ContrastAfAlgo, Info)
++		<< (result == AfSearch::Result::Done ? "Focused" : "Focus failed")
++		<< " at " << *lensCode_ << " (" << toDioptres(*lensCode_)
++		<< " dpt) after " << frame_ - scanStart_ << " frames";
++}
++
++void ContrastAf::monitor(const AfMeasurement &m, bool exposureSteady)
++{
++	/*
++	 * While the exposure moves, level and (at low levels, through the
++	 * noise) sharpness move with it: no scene change is counted. The level
++	 * after the exposure has settled is the new reference, the sharpness
++	 * stays comparable.
++	 */
++	if (!exposureSteady) {
++		changeCount_ = 0;
++		levelRebase_ = true;
++		return;
++	}
++
++	/*
++	 * After a failed scan a dark or flat scene may gain light or texture;
++	 * after a successful one the subject may move. Both show up as a
++	 * change of level or sharpness against the end of the scan.
++	 */
++	if (rebase_) {
++		baseSharpness_ = m.sharpness;
++		baseLevel_ = m.level;
++		rebase_ = false;
++		levelRebase_ = false;
++		return;
++	}
++
++	if (levelRebase_) {
++		baseLevel_ = m.level;
++		levelRebase_ = false;
++	}
++
++	/* Below a level of 1 the level is mostly noise, only a valid measurement counts. */
++	const bool levelChange = baseLevel_ >= 1.0 &&
++				 std::abs(m.level / baseLevel_ - 1.0) > changeLevel_;
++	const bool sharpnessChange = m.sharpness >= 0.0 && baseSharpness_ > 0.0 &&
++				     (m.sharpness < baseSharpness_ * changeSharpnessDrop_ ||
++				      m.sharpness > baseSharpness_ * changeSharpnessRise_);
++	const bool invalidChange = (m.sharpness < 0.0) != (baseSharpness_ < 0.0);
++
++	if (levelChange || sharpnessChange || invalidChange) {
++		if (!changeCount_++)
++			changeSince_ = frame_;
++	} else {
++		changeCount_ = 0;
++		/* Follow slow drifts of the scene. */
++		if (m.sharpness > 0.0 && baseSharpness_ > 0.0)
++			baseSharpness_ = 0.9 * baseSharpness_ + 0.1 * m.sharpness;
++	}
++
++	/* A change that lasts: two samples in a row and sceneChangeFrames */
++	if (changeCount_ >= 2 && frame_ - changeSince_ >= sceneChangeFrames_) {
++		LOG(ContrastAfAlgo, Debug) << "Scene change, refocus";
++		startWait();
++	}
++}
++
++/*
++ * The first rectangle of an AfWindows value, which applications send as a
++ * list (the type of the control) or as a single rectangle. An empty list
++ * gives a null rectangle (centred region). Returns false for a value that is
++ * not a rectangle.
++ */
++bool ContrastAf::readWindow(const ControlValue &value, Rectangle *window)
++{
++	*window = {};
++	if (value.type() != ControlTypeRectangle) {
++		LOG(ContrastAfAlgo, Warning)
++			<< "AfWindows of type " << value.type() << " ignored";
++		return false;
++	}
++	if (!value.isArray()) {
++		*window = value.get<Rectangle>();
++		return true;
++	}
++	const auto list = value.get<std::span<const Rectangle>>();
++	if (!list.empty())
++		*window = list[0];
++
++	return true;
++}
++
++/*
++ * A rectangle in active area coordinates in pixels of the sensor output frame,
++ * bounded to the frame; null when nothing of it lies inside the frame.
++ */
++Rectangle ContrastAf::toOutputFrame(const Rectangle &window) const
++{
++	if (window.isNull() || analogCrop_.isNull() || sensorSize_.isNull())
++		return {};
++
++	auto map = [](int64_t v, int64_t origin, int64_t cropSize, int64_t outSize) {
++		return std::clamp<int64_t>((v - origin) * outSize / cropSize, 0, outSize);
++	};
++	const int64_t x0 = map(window.x, analogCrop_.x, analogCrop_.width, sensorSize_.width);
++	const int64_t y0 = map(window.y, analogCrop_.y, analogCrop_.height, sensorSize_.height);
++	const int64_t x1 = map(static_cast<int64_t>(window.x) + window.width, analogCrop_.x,
++			       analogCrop_.width, sensorSize_.width);
++	const int64_t y1 = map(static_cast<int64_t>(window.y) + window.height, analogCrop_.y,
++			       analogCrop_.height, sensorSize_.height);
++	if (x1 <= x0 || y1 <= y0) {
++		LOG(ContrastAfAlgo, Debug) << "AfWindows " << window << " outside the frame, centred region";
++		return {};
++	}
++
++	return Rectangle(x0, y0, x1 - x0, y1 - y0);
++}
++
++void ContrastAf::queueRequest(const ControlList &controls)
++{
++	if (!enabled_)
++		return;
++
++	const auto &mode = controls.get(controls::AfMode);
++	if (mode && *mode != mode_) {
++		mode_ = static_cast<controls::AfModeEnum>(*mode);
++		state_ = controls::AfStateIdle;
++		if (mode_ == controls::AfModeContinuous) {
++			startWait();
++		} else {
++			phase_ = Phase::Idle;
++		}
++	}
++
++	if (mode_ == controls::AfModeManual) {
++		const auto &position = controls.get(controls::LensPosition);
++		if (position)
++			moveLens(toCode(*position));
++	}
++
++	/* Focus region: the first AfWindows rectangle with AfMetering Windows */
++	const auto &metering = controls.get(controls::AfMetering);
++	const bool windows = controls.contains(controls::AfWindows.id());
++	if (metering || windows) {
++		const bool wasWindows = meteringWindows_;
++		const Rectangle oldWindow = afWindow_;
++		if (metering)
++			meteringWindows_ = *metering == controls::AfMeteringWindows;
++		if (windows) {
++			Rectangle window;
++			if (readWindow(controls.get(controls::AfWindows.id()), &window))
++				afWindow_ = toOutputFrame(window);
++			requestedWindow_ = window;
++		}
++		const bool useWindows = meteringWindows_ && !afWindow_.isNull();
++		bool changed = useWindows != (wasWindows && !oldWindow.isNull()) ||
++			       (useWindows && afWindow_ != oldWindow);
++
++		/* The window of the last session again, with its focus kept */
++		if (useWindows && !focusedWindow_.isNull()) {
++			changed = changed && requestedWindow_ != focusedWindow_;
++			focusedWindow_ = {};
++		}
++
++		/* A new region in continuous mode: focus again */
++		if (changed && mode_ == controls::AfModeContinuous && phase_ != Phase::Idle) {
++			startWait();
++			state_ = controls::AfStateScanning;
++		}
++	}
++
++	if (mode_ == controls::AfModeAuto) {
++		const auto &trigger = controls.get(controls::AfTrigger);
++		if (trigger && *trigger == controls::AfTriggerStart) {
++			startScan();
++		} else if (trigger && *trigger == controls::AfTriggerCancel &&
++			   phase_ == Phase::Scan) {
++			phase_ = Phase::Idle;
++			state_ = controls::AfStateIdle;
++		}
++	}
++}
++
++/**
++ * \brief The statistics needed for a frame
++ *
++ * A measurement is requested in every frame while waiting for a steady scene and
++ * while scanning, in every monitorInterval-th one while watching for a scene
++ * change, and not at all otherwise.
++ */
++ContrastAf::Request ContrastAf::prepare(uint32_t frame)
++{
++	Request request{};
++
++	if (!enabled_)
++		return request;
++
++	lastPrepared_ = std::max(lastPrepared_, frame);
++
++	request.busy = busy();
++	request.interval = request.busy ? 1 : phase_ == Phase::Monitor ? monitorInterval_ : 0;
++
++	if (meteringWindows_ && !afWindow_.isNull()) {
++		request.window = true;
++		request.region = afWindow_;
++	} else {
++		const Size size(std::lround(sensorSize_.width * region_),
++				std::lround(sensorSize_.height * region_));
++		request.region = size.centeredTo(Rectangle(sensorSize_).center());
++	}
++
++	return request;
++}
++
++/**
++ * \brief Process the statistics of a frame
++ * \param[in] frame The frame number
++ * \param[in] measurement The sharpness of the region, if it was measured
++ * \param[in] exposureSteady The regulation of the exposure has settled
++ * \param[out] metadata The metadata of the frame
++ */
++void ContrastAf::process(uint32_t frame, const std::optional<AfMeasurement> &measurement,
++			 bool exposureSteady, ControlList &metadata)
++{
++	if (!enabled_)
++		return;
++
++	frame_ = frame;
++	lastFrame_ = utils::clock::now();
++
++	metadata.set(controls::AfMode, mode_);
++	metadata.set(controls::AfState, state_);
++	metadata.set(controls::LensPosition,
++		     static_cast<float>(std::max(toDioptres(*lensCode_), 0.0)));
++
++	if (phase_ == Phase::Idle || !measurement)
++		return;
++
++	/* Statistics exposed while the lens was still moving */
++	if (moved_ && frame < moveFrame_ + settleFrames_)
++		return;
++
++	const AfMeasurement &m = *measurement;
++
++	LOG(ContrastAfAlgo, Debug)
++		<< "frame " << frame << " lens " << *lensCode_
++		<< " sharpness " << m.sharpness << " level " << m.level
++		<< (exposureSteady ? "" : " (exposure moving)");
++
++	update(m, exposureSteady);
++}
++
++void ContrastAf::update(const AfMeasurement &m, bool exposureSteady)
++{
++	switch (phase_) {
++	case Phase::Idle:
++		break;
++
++	case Phase::Wait: {
++		/*
++		 * Let exposure settle and the scene calm down before a scan. A
++		 * scene too dark to measure keeps the lens where it is. While
++		 * the exposure still moves the sharpness measure is not
++		 * comparable between frames (noise at low levels), the scan
++		 * waits for it, but not forever (flicker may keep it moving).
++		 */
++		if (m.sharpness < 0.0) {
++			steadyCount_ = 0;
++			waitCount_ = 0;
++			break;
++		}
++
++		/*
++		 * No separate wait for the exposure: while it moves much the
++		 * level is not steady from frame to frame anyway, small moves
++		 * do not change the sharpness measure (it is normalised to the
++		 * level).
++		 */
++		/*
++		 * While the exposure moves, the level must also be steady over
++		 * the last kLevelHistory samples: a slow ramp passes the check
++		 * between neighbouring frames.
++		 */
++		const double oldLevel = levelHistory_[levelIndex_ % kLevelHistory];
++		const bool drifting = !exposureSteady && levelIndex_ >= kLevelHistory &&
++				      oldLevel > 0.0 && std::abs(m.level / oldLevel - 1.0) >= kSteadyLevel;
++		levelHistory_[levelIndex_++ % kLevelHistory] = m.level;
++
++		const bool steady = m.sharpness >= 0.0 && lastLevel_ > 0.0 &&
++				    lastSharpness_ > 0.0 && !drifting &&
++				    std::abs(m.level / lastLevel_ - 1.0) < kSteadyLevel &&
++				    std::abs(m.sharpness / lastSharpness_ - 1.0) < kSteadySharpness;
++
++		steadyCount_ = steady ? steadyCount_ + 1 : 0;
++		lastLevel_ = m.level;
++		lastSharpness_ = m.sharpness;
++
++		if (drifting) {
++			/* Not forever: flicker may keep the exposure moving */
++			if (++exposureWait_ >= kMaxExposureWait)
++				startScan();
++		} else if (steadyCount_ >= 2 || ++waitCount_ >= kMaxWait) {
++			startScan();
++		}
++		break;
++	}
++
++	case Phase::Scan: {
++		if (m.sharpness < 0.0) {
++			/* Too dark to measure */
++			endScan(AfSearch::Result::Failed, m);
++			break;
++		}
++
++		const AfSearch::Result result = search_.update(m.sharpness);
++		if (result == AfSearch::Result::Move)
++			moveLens(search_.target());
++		else
++			endScan(result, m);
++		break;
++	}
++
++	case Phase::Monitor:
++		monitor(m, exposureSteady);
++		break;
++	}
++}
++
++} /* namespace ipa */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/libipa/contrast_af.h b/src/ipa/libipa/contrast_af.h
+new file mode 100644
+index 0000000..11a01a0
+--- /dev/null
++++ b/src/ipa/libipa/contrast_af.h
+@@ -0,0 +1,158 @@
++/* SPDX-License-Identifier: LGPL-2.1-or-later */
++/*
++ * Contrast detect autofocus
++ */
++
++#pragma once
++
++#include <array>
++#include <optional>
++#include <stdint.h>
++#include <utility>
++#include <vector>
++
++#include <libcamera/base/utils.h>
++
++#include <libcamera/control_ids.h>
++#include <libcamera/controls.h>
++#include <libcamera/geometry.h>
++
++#include <libcamera/ipa/core_ipa_interface.h>
++
++#include "libcamera/internal/value_node.h"
++
++#include "af_search.h"
++
++namespace libcamera {
++
++namespace ipa {
++
++class ContrastAf
++{
++public:
++	virtual ~ContrastAf() = default;
++
++	/* The statistics the algorithm needs */
++	struct Request {
++		/* Every frame matters: waiting for a steady scene or searching */
++		bool busy;
++		/* Measure in every n-th frame, 0 for no measurement */
++		unsigned int interval;
++		/* Region to measure in pixels of the sensor output */
++		Rectangle region;
++		/* The region is a window set by the application */
++		bool window;
++	};
++
++	int init(const ValueNode &tuningData, const IPACameraSensorInfo &sensorInfo,
++		 const ControlInfoMap &lensControls, ControlInfoMap::Map &ctrlMap);
++	void configure(const IPACameraSensorInfo &sensorInfo);
++	void queueRequest(const ControlList &controls);
++	Request prepare(uint32_t frame);
++	void process(uint32_t frame, const std::optional<AfMeasurement> &measurement,
++		     bool exposureSteady, ControlList &metadata);
++
++	bool enabled() const { return enabled_; }
++	void disable() { enabled_ = false; }
++	bool busy() const
++	{
++		return enabled_ && (phase_ == Phase::Wait || phase_ == Phase::Scan);
++	}
++
++	/* The new position of the lens in driver units when it has to move */
++	std::optional<int32_t> takeMove();
++
++	static bool readWindow(const ControlValue &value, Rectangle *window);
++
++protected:
++	enum class Phase {
++		Idle,		/* manual position, or auto mode without a scan */
++		Wait,		/* continuous: wait for a steady scene, then scan */
++		Scan,
++		Monitor,	/* continuous: watch for a scene change */
++	};
++
++	/* Wait for a steady scene and search then, search now, watch the scene */
++	virtual void startWait();
++	virtual void startScan();
++	virtual void startMonitor();
++	/* A measurement with the lens at its position */
++	virtual void update(const AfMeasurement &m, bool exposureSteady);
++
++	int32_t toCode(double dioptres) const;
++	double toDioptres(int32_t code) const;
++	void moveLens(int32_t code);
++
++	Phase phase_ = Phase::Idle;
++	controls::AfModeEnum mode_ = controls::AfModeContinuous;
++	controls::AfStateEnum state_ = controls::AfStateIdle;
++	std::optional<int32_t> lensCode_;
++	uint32_t frame_ = 0;
++
++private:
++	Rectangle toOutputFrame(const Rectangle &window) const;
++	void endScan(AfSearch::Result result, const AfMeasurement &m);
++	void monitor(const AfMeasurement &m, bool exposureSteady);
++
++	bool enabled_ = false;
++
++	/* Tuning */
++	std::vector<std::pair<double, double>> map_;	/* dioptres, lens units */
++	double defaultDioptres_ = 0.0;
++	double rangeMin_ = 0.0;
++	double rangeMax_ = 0.0;
++	double step_ = 1.0;
++	double climbStep_ = 1.0;
++	bool climb_ = true;
++	/* Focus region: centred fraction of the image in each direction */
++	double region_ = 1.0 / 3.0;
++	unsigned int monitorInterval_ = 1;
++	unsigned int settleFrames_ = 2;
++	unsigned int sceneChangeFrames_ = 0;
++	double changeLevel_ = 0.3;
++	double changeSharpnessDrop_ = 0.6;
++	double changeSharpnessRise_ = 1.8;
++	double peakDrop_ = 0.85;
++	double minContrast_ = 1.15;
++	controls::AfModeEnum initialMode_ = controls::AfModeContinuous;
++
++	Size sensorSize_;
++	/* Analogue crop of the sensor in active area coordinates */
++	Rectangle analogCrop_;
++	int32_t lensMin_ = 0;
++	int32_t lensMax_ = 0;
++
++	/* State */
++	AfSearch search_;
++	bool update_ = false;
++	uint32_t moveFrame_ = 0;
++	uint32_t lastPrepared_ = 0;
++	uint32_t changeSince_ = 0;
++	bool moved_ = false;
++	/* When the last frame of a session was processed */
++	std::optional<utils::time_point> lastFrame_;
++	/* AfMetering Windows with a valid AfWindows rectangle */
++	bool meteringWindows_ = false;
++	Rectangle afWindow_;
++	/* The window as the application set it, and the one still in focus */
++	Rectangle requestedWindow_;
++	Rectangle focusedWindow_;
++	unsigned int waitCount_ = 0;
++	unsigned int exposureWait_ = 0;
++	static constexpr unsigned int kLevelHistory = 4;
++	std::array<double, kLevelHistory> levelHistory_{};
++	unsigned int levelIndex_ = 0;
++	unsigned int steadyCount_ = 0;
++	unsigned int changeCount_ = 0;
++	double lastSharpness_ = 0.0;
++	double lastLevel_ = 0.0;
++	double baseSharpness_ = 0.0;
++	double baseLevel_ = 0.0;
++	bool rebase_ = false;
++	bool levelRebase_ = false;
++	uint32_t scanStart_ = 0;
++};
++
++} /* namespace ipa */
++
++} /* namespace libcamera */
+diff --git a/src/ipa/libipa/meson.build b/src/ipa/libipa/meson.build
+index a38d5d5..8c20167 100644
+--- a/src/ipa/libipa/meson.build
++++ b/src/ipa/libipa/meson.build
+@@ -4,6 +4,7 @@ libipa_headers = files([
+     'agc.h',
+     'agc_mean_luminance.h',
+     'agc_msv.h',
++    'af_search.h',
+     'algorithm.h',
+     'awb_bayes.h',
+     'awb_grey.h',
+@@ -11,6 +12,7 @@ libipa_headers = files([
+     'camera_sensor_helper.h',
+     'ccm.h',
+     'colours.h',
++    'contrast_af.h',
+     'exposure_mode_helper.h',
+     'fc_queue.h',
+     'fixedpoint.h',
+@@ -33,6 +35,7 @@ libipa_sources = files([
+     'agc.cpp',
+     'agc_mean_luminance.cpp',
+     'agc_msv.cpp',
++    'af_search.cpp',
+     'algorithm.cpp',
+     'awb_bayes.cpp',
+     'awb_grey.cpp',
+@@ -40,6 +43,7 @@ libipa_sources = files([
+     'camera_sensor_helper.cpp',
+     'ccm.cpp',
+     'colours.cpp',
++    'contrast_af.cpp',
+     'exposure_mode_helper.cpp',
+     'fc_queue.cpp',
+     'fixedpoint.cpp',
+diff --git a/src/ipa/mtkisp50/algorithms/af.h b/src/ipa/mtkisp50/algorithms/af.h
+index 298e432..b7015af 100644
+--- a/src/ipa/mtkisp50/algorithms/af.h
++++ b/src/ipa/mtkisp50/algorithms/af.h
+@@ -14,7 +14,8 @@
+ 
+ #include <libcamera/geometry.h>
+ 
+-#include "af_search.h"
++#include <libipa/af_search.h>
++
+ #include "algorithm.h"
+ 
+ namespace libcamera {
+diff --git a/src/ipa/mtkisp50/algorithms/af_search.cpp b/src/ipa/mtkisp50/algorithms/af_search.cpp
+deleted file mode 100644
+index 5d7646d..0000000
+--- a/src/ipa/mtkisp50/algorithms/af_search.cpp
++++ /dev/null
+@@ -1,372 +0,0 @@
+-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+-/*
+- * Contrast detect focus search
+- */
+-
+-#include "af_search.h"
+-
+-#include <algorithm>
+-#include <cmath>
+-
+-namespace libcamera {
+-
+-namespace ipa::mtkisp50::algorithms {
+-
+-AfMeasurement afMeasure(const uint32_t *grid, unsigned int width,
+-			unsigned int height, unsigned int cellSamples,
+-			double blackLevel, double fraction)
+-{
+-	const unsigned int w = std::clamp<unsigned int>(width * fraction, 0, width);
+-	const unsigned int h = std::clamp<unsigned int>(height * fraction, 0, height);
+-
+-	if (w < 3 || h < 3 || !cellSamples)
+-		return { -1.0, 0.0 };
+-
+-	const unsigned int x0 = (width - w) / 2;
+-	const unsigned int y0 = (height - h) / 2;
+-	double sum = 0.0;
+-	double diff = 0.0;
+-
+-	for (unsigned int y = y0; y < y0 + h; y++) {
+-		const uint32_t *row = grid + y * width;
+-
+-		for (unsigned int x = x0; x < x0 + w; x++) {
+-			const double v = row[x];
+-
+-			sum += v;
+-			if (x + 1 < x0 + w) {
+-				const double d = v - row[x + 1];
+-				diff += d * d;
+-			}
+-			if (y + 1 < y0 + h) {
+-				const double d = v - row[x + width];
+-				diff += d * d;
+-			}
+-		}
+-	}
+-
+-	const double pairs = 2.0 * w * h - w - h;
+-	const double meanCell = sum / (w * h);
+-	const double level = meanCell / cellSamples - blackLevel;
+-
+-	/* Below about 1/256 of the range there is nothing but noise. */
+-	if (level < 1.0)
+-		return { -1.0, level };
+-
+-	const double meanAboveBlack = level * cellSamples;
+-
+-	return { diff / pairs / (meanAboveBlack * meanAboveBlack), level };
+-}
+-
+-/*
+- * Temporal noise of a focus grid, see the header. Cells as in afMeasure()
+- * (sums of cellSamples samples of the black level and above).
+- */
+-double afTemporalNoise(const uint32_t *a, const uint32_t *b, unsigned int cells,
+-		       unsigned int cellSamples, double blackLevel)
+-{
+-	if (cells < 16 || !cellSamples)
+-		return -1.0;
+-
+-	const double black = blackLevel * cellSamples;
+-	double sumA = 0.0, sumB = 0.0;
+-	for (unsigned int i = 0; i < cells; i++) {
+-		sumA += a[i];
+-		sumB += b[i];
+-	}
+-	const double meanA = sumA / cells - black;
+-	const double meanB = sumB / cells - black;
+-	if (meanA <= 0.0 || meanB <= 0.0)
+-		return -1.0;
+-
+-	const double scale = meanA / meanB;
+-	std::vector<double> squares(cells);
+-	for (unsigned int i = 0; i < cells; i++) {
+-		const double d = (a[i] - black) - scale * (b[i] - black);
+-		squares[i] = d * d;
+-	}
+-	auto mid = squares.begin() + cells / 2;
+-	std::nth_element(squares.begin(), mid, squares.end());
+-
+-	/* The median of the square of a normal variable is 0.455 of its variance */
+-	const double variance = *mid / 0.4549;
+-
+-	/*
+-	 * Var(a - s b) = Var(a) + s^2 Var(b), and with the noise of the light
+-	 * Var(b) = Var(a) / s: the variance of a cell of @a
+-	 */
+-	return variance / (1.0 + scale);
+-}
+-
+-/* A side sample counts as better or worse with this relative difference */
+-static constexpr double kProbeMargin = 0.05;
+-
+-/*
+- * With the noise known: a sample counts as better or worse than another only
+- * if it also differs by this fraction of the noise share of the measure (the
+- * measure of a frame scatters by a few percent of it)
+- */
+-static constexpr double kNoiseMargin = 0.1;
+-
+-/*
+- * With the noise known: the samples of a search must differ by this fraction
+- * of the noise share of the best one for a result. Less is a scene too dark or
+- * too plain to focus on: the lens goes to the rest position.
+- */
+-static constexpr double kMinSignal = 0.2;
+-
+-/* Sample @a better than @b by @factor, and by more than the noise */
+-bool AfSearch::above(const Sample &a, const Sample &b, double factor)
+-{
+-	return a.sharpness > b.sharpness * factor &&
+-	       a.sharpness - b.sharpness > kNoiseMargin * std::max(a.noise, b.noise);
+-}
+-
+-/* Sample @a below @factor of @b, and by more than the noise */
+-bool AfSearch::below(const Sample &a, const Sample &b, double factor)
+-{
+-	return a.sharpness < b.sharpness * factor &&
+-	       b.sharpness - a.sharpness > kNoiseMargin * std::max(a.noise, b.noise);
+-}
+-
+-/* A sample of the climb compares with the scan within this relative level */
+-static constexpr double kLevelMatch = 0.05;
+-
+-void AfSearch::start(const Config &config)
+-{
+-	config_ = config;
+-	if (config_.step < 1)
+-		config_.step = 1;
+-	if (config_.max < config_.min)
+-		config_.max = config_.min;
+-
+-	samples_.clear();
+-	earlier_.clear();
+-	best_ = 0;
+-	peak_ = 0.0;
+-	dir_ = 1;
+-
+-	if (config_.climb) {
+-		phase_ = Phase::Probe;
+-		target_ = std::clamp(config_.start, config_.min, config_.max);
+-	} else {
+-		phase_ = Phase::Coarse;
+-		target_ = config_.min;
+-	}
+-}
+-
+-AfSearch::Result AfSearch::startFullScan()
+-{
+-	/*
+-	 * The samples of the climb are measurements as good as those of the
+-	 * scan: they take part in the result, not in the end of the scan. In
+-	 * a dark scene the noise of the measure rises towards the macro end
+-	 * (the level falls with the lens position), a sample near the peak
+-	 * from the climb keeps the scan from ending up there.
+-	 */
+-	earlier_.insert(earlier_.end(), samples_.begin(), samples_.end());
+-	phase_ = Phase::Coarse;
+-	samples_.clear();
+-	best_ = 0;
+-	target_ = config_.min;
+-	return Result::Move;
+-}
+-
+-AfSearch::Result AfSearch::moveTo(int32_t position)
+-{
+-	target_ = position;
+-	return Result::Move;
+-}
+-
+-/* The last two samples lie past the best one and below peakDrop of it */
+-bool AfSearch::scanEnded() const
+-{
+-	const unsigned int n = samples_.size();
+-
+-	if (n < best_ + 3)
+-		return false;
+-
+-	return below(samples_[n - 1], samples_[best_], config_.peakDrop) &&
+-	       below(samples_[n - 2], samples_[best_], config_.peakDrop);
+-}
+-
+-AfSearch::Result AfSearch::finishScan(bool knownPeak)
+-{
+-	/*
+-	 * The samples in the order of their position, one per position. A
+-	 * sample of the climb counts where its level matches the scan sample
+-	 * nearest to it: at another level (the exposure still moved) the
+-	 * noise share of the measure differs and the samples do not compare.
+-	 */
+-	std::vector<Sample> sorted = samples_;
+-	for (const Sample &e : earlier_) {
+-		const Sample *near = nullptr;
+-		for (const Sample &c : samples_) {
+-			if (!near || std::abs(c.position - e.position) < std::abs(near->position - e.position))
+-				near = &c;
+-		}
+-		if (near && (e.level <= 0.0 || near->level <= 0.0 ||
+-			     std::abs(e.level / near->level - 1.0) > kLevelMatch))
+-			continue;
+-		sorted.push_back(e);
+-	}
+-	std::sort(sorted.begin(), sorted.end(),
+-		  [](const Sample &a, const Sample &b) { return a.position < b.position; });
+-	sorted.erase(std::unique(sorted.begin(), sorted.end(),
+-				 [](const Sample &a, const Sample &b) { return a.position == b.position; }),
+-		     sorted.end());
+-
+-	unsigned int best = 0;
+-	double worst = sorted[0].sharpness;
+-	for (unsigned int i = 0; i < sorted.size(); i++) {
+-		if (sorted[i].sharpness > sorted[best].sharpness)
+-			best = i;
+-		worst = std::min(worst, sorted[i].sharpness);
+-	}
+-
+-	const Sample b = sorted[best];
+-
+-	/*
+-	 * No peak: the best sample not clearly above the worst, or (with the
+-	 * noise known) not by a part of the noise
+-	 */
+-	if (b.sharpness <= 0.0 ||
+-	    (!knownPeak && (b.sharpness < worst * config_.minContrast ||
+-			    b.sharpness - worst < kMinSignal * b.noise))) {
+-		/* A climb over a few samples proves little: scan the range */
+-		if (phase_ == Phase::Probe || phase_ == Phase::Climb)
+-			return startFullScan();
+-
+-		target_ = b.position;
+-		return Result::Failed;
+-	}
+-
+-	double position = b.position;
+-
+-	/*
+-	 * Fit through the best sample and its neighbours. At either end of the
+-	 * range take the two next samples inwards, the peak may then lie
+-	 * between the end and the best sample.
+-	 */
+-	if (sorted.size() >= 3) {
+-		const unsigned int mid = std::clamp<unsigned int>(best, 1, sorted.size() - 2);
+-		const Sample &l = sorted[mid - 1];
+-		const Sample &m = sorted[mid];
+-		const Sample &r = sorted[mid + 1];
+-		const double lo = best == 0 ? config_.min : l.position;
+-		const double hi = best == sorted.size() - 1 ? config_.max : r.position;
+-
+-		if (l.sharpness > 0.0 && m.sharpness > 0.0 && r.sharpness > 0.0) {
+-			/* Vertex of the parabola through the three log values. */
+-			const double x0 = l.position, x1 = m.position, x2 = r.position;
+-			const double y0 = std::log(l.sharpness);
+-			const double y1 = std::log(m.sharpness);
+-			const double y2 = std::log(r.sharpness);
+-			const double num = (x1 - x0) * (x1 - x0) * (y1 - y2) -
+-					   (x1 - x2) * (x1 - x2) * (y1 - y0);
+-			const double den = (x1 - x0) * (y1 - y2) -
+-					   (x1 - x2) * (y1 - y0);
+-
+-			/* Only a maximum (den > 0 for a concave fit) counts. */
+-			if (den > 0.0) {
+-				const double v = x1 - 0.5 * num / den;
+-				const double step = config_.step;
+-
+-				position = std::clamp(v, std::max(lo, b.position - step),
+-						      std::min(hi, b.position + step));
+-			}
+-		}
+-	}
+-
+-	target_ = std::lround(position);
+-	peak_ = b.sharpness;
+-	checkBest_ = b;
+-
+-	if (target_ == b.position)
+-		return Result::Done;
+-
+-	phase_ = Phase::Check;
+-	return Result::Move;
+-}
+-
+-AfSearch::Result AfSearch::update(double sharpness, double level, double noise)
+-{
+-	const Sample sample{ target_, sharpness, level, noise };
+-
+-	if (phase_ == Phase::Check) {
+-		/*
+-		 * Keep the interpolated position unless it measured clearly
+-		 * worse than the best scan sample, which happens with noise or
+-		 * when the scene changed during the scan.
+-		 */
+-		const Sample &b = checkBest_;
+-		if (below(sample, b, 0.8))
+-			target_ = b.position;
+-		else
+-			peak_ = sharpness;
+-
+-		return Result::Done;
+-	}
+-
+-	samples_.push_back(sample);
+-	if (sharpness > samples_[best_].sharpness)
+-		best_ = samples_.size() - 1;
+-
+-	const int32_t start = samples_[0].position;
+-	const double s0 = samples_[0].sharpness;
+-	const int32_t step = config_.step;
+-
+-	switch (phase_) {
+-	case Phase::Probe:
+-		if (samples_.size() == 1) {
+-			/* First side: towards the larger part of the range */
+-			dir_ = config_.max - start >= start - config_.min ? 1 : -1;
+-			return moveTo(std::clamp(start + dir_ * step, config_.min, config_.max));
+-		}
+-
+-		if (above(sample, samples_[0], 1.0 + kProbeMargin)) {
+-			/* This side is better: climb on */
+-			dir_ = target_ > start ? 1 : -1;
+-			phase_ = Phase::Climb;
+-			if ((dir_ > 0 && target_ >= config_.max) || (dir_ < 0 && target_ <= config_.min))
+-				return finishScan();
+-			return moveTo(std::clamp(target_ + dir_ * step, config_.min, config_.max));
+-		}
+-
+-		if (samples_.size() == 2) {
+-			const int32_t other = std::clamp(start - (target_ - start), config_.min, config_.max);
+-			if (other != start && other != target_)
+-				return moveTo(other);
+-		}
+-
+-		/* Neither side better: a peak at the start, or a flat curve */
+-		{
+-			bool lower = true;
+-			for (unsigned int i = 1; i < samples_.size(); i++)
+-				lower &= below(samples_[i], samples_[0], 1.0 - 2.0 * kProbeMargin);
+-			if ((lower || config_.near) && s0 > 0.0)
+-				return finishScan(true);
+-		}
+-		return startFullScan();
+-
+-	case Phase::Climb:
+-		if (below(sample, samples_[best_], config_.peakDrop) ||
+-		    (dir_ > 0 && target_ >= config_.max) || (dir_ < 0 && target_ <= config_.min))
+-			return finishScan();
+-		return moveTo(std::clamp(target_ + dir_ * step, config_.min, config_.max));
+-
+-	case Phase::Coarse:
+-	case Phase::Check:
+-		break;
+-	}
+-
+-	if (scanEnded() || target_ >= config_.max)
+-		return finishScan();
+-
+-	target_ = std::min(target_ + config_.step, config_.max);
+-	return Result::Move;
+-}
+-
+-} /* namespace ipa::mtkisp50::algorithms */
+-
+-} /* namespace libcamera */
+diff --git a/src/ipa/mtkisp50/algorithms/af_search.h b/src/ipa/mtkisp50/algorithms/af_search.h
+deleted file mode 100644
+index 12f0160..0000000
+--- a/src/ipa/mtkisp50/algorithms/af_search.h
++++ /dev/null
+@@ -1,137 +0,0 @@
+-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+-/*
+- * Contrast detect focus search
+- */
+-
+-#pragma once
+-
+-#include <stdint.h>
+-#include <vector>
+-
+-namespace libcamera {
+-
+-namespace ipa::mtkisp50::algorithms {
+-
+-/*
+- * Sharpness measure of a focus grid: mean squared difference between
+- * horizontally and vertically neighbouring cells, divided by the squared mean
+- * cell level after black level subtraction, so that it does not depend on
+- * exposure and gain. The region is the central fraction of the grid in each
+- * direction. Returns a negative value when the region is too small or too
+- * dark to measure.
+- */
+-struct AfMeasurement {
+-	double sharpness;
+-	double level;	/* mean green level per sample, black level removed */
+-};
+-
+-AfMeasurement afMeasure(const uint32_t *grid, unsigned int width,
+-			unsigned int height, unsigned int cellSamples,
+-			double blackLevel, double fraction);
+-
+-/*
+- * Temporal noise of a focus grid: the variance of one cell of grid @a, from
+- * the differences to grid @b of the same scene at the same lens position
+- * (another frame), @b scaled to the mean of @a. The median of the squared
+- * differences keeps cells that changed (a moving subject, a shaking hand)
+- * out. Returns a negative value when it cannot be measured.
+- */
+-double afTemporalNoise(const uint32_t *a, const uint32_t *b, unsigned int cells,
+-		       unsigned int cellSamples, double blackLevel);
+-
+-/*
+- * Two strategies, both ending with a move to the peak interpolated from the
+- * best sample and its neighbours in position (parabola through the
+- * logarithms, i.e. a Gaussian fit) and one check measurement there:
+- * - climb (default): measure at the current position, probe one step to
+- *   either side, then climb in the better direction until the sharpness
+- *   drops below peakDrop of the best value. A flat start (no side clearly
+- *   better or worse) falls back to the full scan.
+- * - full scan: coarse steps over the whole range from its lower end, with
+- *   an early end two samples past a clear peak.
+- *
+- * A sample may come with the share of the noise in its sharpness (0: not
+- * known). The sharpness is then the measure less that share, and a sample
+- * counts as better or worse than another only by more than a fraction of
+- * the noise as well; a search whose samples do not differ by a part of the
+- * noise found nothing (a scene too dark or too plain to focus on).
+- */
+-class AfSearch
+-{
+-public:
+-	struct Config {
+-		int32_t min;
+-		int32_t max;
+-		int32_t step;
+-		/* End the scan after two samples below this fraction of the best. */
+-		double peakDrop;
+-		/* Fail when the best sample is not this much above the worst. */
+-		double minContrast;
+-		/* Climb from this position instead of scanning the whole range */
+-		bool climb = false;
+-		int32_t start = 0;
+-		/*
+-		 * The start is known to be close to the peak (phase detection):
+-		 * a probe with no side better ends at the start
+-		 */
+-		bool near = false;
+-	};
+-
+-	enum class Result {
+-		Move,
+-		Done,
+-		Failed,
+-	};
+-
+-	void start(const Config &config);
+-	/*
+-	 * The sharpness measured at target(), the level of the measurement
+-	 * (0: not known) and the share of the noise in the measure that the
+-	 * sharpness is net of (0: not known)
+-	 */
+-	Result update(double sharpness, double level = 0.0, double noise = 0.0);
+-
+-	/* The position to measure next (Move) or the result (Done) */
+-	int32_t target() const { return target_; }
+-	/* Sharpness at the result, valid after Done */
+-	double peak() const { return peak_; }
+-
+-private:
+-	struct Sample {
+-		int32_t position;
+-		double sharpness;
+-		double level;
+-		double noise;
+-	};
+-
+-	static bool above(const Sample &a, const Sample &b, double factor);
+-	static bool below(const Sample &a, const Sample &b, double factor);
+-
+-	enum class Phase {
+-		Probe,
+-		Climb,
+-		Coarse,
+-		Check,
+-	};
+-
+-	bool scanEnded() const;
+-	Result finishScan(bool knownPeak = false);
+-	Result startFullScan();
+-	Result moveTo(int32_t position);
+-
+-	Config config_;
+-	Phase phase_;
+-	std::vector<Sample> samples_;
+-	/* Samples of the climb before a full scan */
+-	std::vector<Sample> earlier_;
+-	/* The best sample of the result, for the check measurement */
+-	Sample checkBest_{};
+-	unsigned int best_;
+-	int32_t target_;
+-	double peak_;
+-	int dir_ = 1;
+-};
+-
+-} /* namespace ipa::mtkisp50::algorithms */
+-
+-} /* namespace libcamera */
+diff --git a/src/ipa/mtkisp50/algorithms/meson.build b/src/ipa/mtkisp50/algorithms/meson.build
+index 18e3716..0533b07 100644
+--- a/src/ipa/mtkisp50/algorithms/meson.build
++++ b/src/ipa/mtkisp50/algorithms/meson.build
+@@ -3,7 +3,6 @@
+ mtkisp50_ipa_algorithms = files([
+     'adjust.cpp',
+     'af.cpp',
+-    'af_search.cpp',
+     'agc.cpp',
+     'awb.cpp',
+     'blc.cpp',
+diff --git a/src/ipa/softisp/algorithms/af.cpp b/src/ipa/softisp/algorithms/af.cpp
+index 025bd33..3b76335 100644
+--- a/src/ipa/softisp/algorithms/af.cpp
++++ b/src/ipa/softisp/algorithms/af.cpp
+@@ -5,12 +5,7 @@
+ 
+ #include "af.h"
+ 
+-#include <span>
+ #include <algorithm>
+-#include <cmath>
+-#include <errno.h>
+-
+-#include <linux/v4l2-controls.h>
+ 
+ #include <libcamera/base/log.h>
+ 
+@@ -24,396 +19,39 @@ LOG_DEFINE_CATEGORY(IPASoftIspAf)
+ 
+ namespace ipa::softisp::algorithms {
+ 
+-/*
+- * Continuous mode: focus grid samples (one per frame while waiting) to wait
+- * for a steady scene at most before scanning anyway
+- */
+-static constexpr unsigned int kMaxWait = 15;
+-
+-/* Wait for a drifting exposure at most this many focus grid samples */
+-static constexpr unsigned int kMaxExposureWait = 45;
+-
+-/* Steady scene: relative change of level and sharpness between samples */
+-static constexpr double kSteadyLevel = 0.08;
+-static constexpr double kSteadySharpness = 0.2;
+-
+ /**
+  * \class Af
+  * \brief Contrast detect autofocus with a voice coil lens
+  *
+- * The lens is driven through the lens controls the pipeline handler passes to
+- * the IPA (V4L2_CID_FOCUS_ABSOLUTE). Without a lens, or without an Af entry
+- * in the tuning file, the algorithm does nothing and registers no controls.
+- *
+- * Tuning parameters:
+- * - map: pairs of dioptres and lens positions (driver units), at least two,
+- *   ascending; positions outside are extrapolated from the end segments
+- * - default: lens position in dioptres used in manual mode until a
+- *   LensPosition is set, at start and when a scan fails (default 0)
+- * - range: dioptres scanned by the search, [min, max]; min may be negative
+- *   to cover module tolerances beyond infinity (default the map ends)
+- * - step: coarse scan step in dioptres (default 1.0)
+- * - search: "climb" (default) from the current position with a probe to
+- *   either side, or "scan" of the whole range; climbStep: its step in
+- *   dioptres (default step)
+- * - region: centred fraction of the image in each direction that the focus
+- *   grid covers and the measurement uses (default 1/3; the older key
+- *   "window", a fraction of the central half, is still read)
+- * - settleFrames: frames after the last frame received when the lens was
+- *   moved, before the focus grid is used again (default 2)
+- * - monitorInterval: focus grid in every n-th frame with statistics while
+- *   watching for a scene change (default 1)
+- * - sceneChangeFrames: frames a scene change must last before a new search
+- *   (default 0: two samples in a row); changeLevel, changeSharpnessDrop,
+- *   changeSharpnessRise: its thresholds (defaults 0.3, 0.6, 1.8)
+- * - mode: initial AfMode, "manual", "auto" or "continuous" (default
+- *   continuous)
+- *
+- * While waiting for a steady scene and while searching the focus grid is
+- * requested on every frame (DebayerParams::afEveryFrame). AfMetering Windows
+- * with AfWindows moves the region to the first rectangle, otherwise it is
+- * centred. The rectangles are in coordinates of the pixel array active area
+- * (the simple pipeline has no ScalerCropMaximum); they are mapped through the
+- * analogue crop of the sensor onto its output frame and bounded to it. An
+- * empty list, or a rectangle outside the frame, centres the region again.
+- * AfWindows is taken as a list or as a single rectangle; a value of another
+- * type is ignored with a warning.
++ * The algorithm is the one of libipa, with the focus grid of the software ISP
++ * statistics as the measure of the sharpness. See ContrastAf for the tuning
++ * parameters. The grid costs CPU time, it is only gathered when it is needed.
+  */
+ 
+ int Af::init(IPAContext &context, const ValueNode &tuningData)
+ {
+-	const auto lens = context.lensControls.find(V4L2_CID_FOCUS_ABSOLUTE);
+-	if (lens == context.lensControls.end()) {
+-		LOG(IPASoftIspAf, Info) << "No focus lens, autofocus disabled";
+-		return 0;
+-	}
+-
+-	lensMin_ = lens->second.min().get<int32_t>();
+-	lensMax_ = lens->second.max().get<int32_t>();
+-
+-	auto map = tuningData["map"].get<std::vector<double>>();
+-	if (!map || map->size() < 4 || map->size() % 2) {
+-		LOG(IPASoftIspAf, Error) << "Af needs a map of dioptres and lens positions";
+-		return -EINVAL;
+-	}
+-
+-	map_.clear();
+-	for (unsigned int i = 0; i < map->size(); i += 2) {
+-		if (!map_.empty() && ((*map)[i] <= map_.back().first ||
+-				      (*map)[i + 1] <= map_.back().second)) {
+-			LOG(IPASoftIspAf, Error) << "Af map must be ascending";
+-			return -EINVAL;
+-		}
+-		map_.emplace_back((*map)[i], (*map)[i + 1]);
+-	}
+-
+-	defaultDioptres_ = tuningData["default"].get<double>(0.0);
+-	auto range = tuningData["range"].get<std::vector<double>>();
+-	if (range && range->size() == 2 && (*range)[0] < (*range)[1]) {
+-		rangeMin_ = (*range)[0];
+-		rangeMax_ = (*range)[1];
+-	} else {
+-		rangeMin_ = map_.front().first;
+-		rangeMax_ = map_.back().first;
+-	}
+-	step_ = tuningData["step"].get<double>(1.0);
+-	climbStep_ = tuningData["climbStep"].get<double>(step_);
+-	climb_ = tuningData["search"].get<std::string>("climb") != "scan";
+-	if (tuningData.contains("region"))
+-		region_ = tuningData["region"].get<double>(1.0 / 3.0);
+-	else
+-		region_ = 0.5 * tuningData["window"].get<double>(2.0 / 3.0);
+-	settleFrames_ = std::clamp(tuningData["settleFrames"].get<unsigned int>(2), 1u, 16u);
+-	sceneChangeFrames_ = tuningData["sceneChangeFrames"].get<unsigned int>(0);
+-	changeLevel_ = tuningData["changeLevel"].get<double>(0.3);
+-	changeSharpnessDrop_ = tuningData["changeSharpnessDrop"].get<double>(0.6);
+-	changeSharpnessRise_ = tuningData["changeSharpnessRise"].get<double>(1.8);
+-	sensorSize_ = context.sensorInfo.outputSize;
+-	analogCrop_ = context.sensorInfo.analogCrop;
+-	if (analogCrop_.isNull())
+-		analogCrop_ = Rectangle(sensorSize_);
+-	monitorInterval_ = std::clamp(tuningData["monitorInterval"].get<unsigned int>(1), 1u, 255u);
+-
+-	std::string mode = tuningData["mode"].get<std::string>("continuous");
+-	if (mode == "manual")
+-		initialMode_ = controls::AfModeManual;
+-	else if (mode == "auto")
+-		initialMode_ = controls::AfModeAuto;
+-	else if (mode == "continuous")
+-		initialMode_ = controls::AfModeContinuous;
+-	else {
+-		LOG(IPASoftIspAf, Error) << "Unknown Af mode " << mode;
+-		return -EINVAL;
+-	}
+-
+-	if (step_ <= 0.0 || climbStep_ <= 0.0 || region_ <= 0.0 || region_ > 1.0) {
+-		LOG(IPASoftIspAf, Error) << "Invalid Af tuning parameters";
+-		return -EINVAL;
+-	}
+-
+-	const double maxDioptres = std::max(std::min(toDioptres(lensMax_), rangeMax_), 0.0);
+-	const double defDioptres = std::clamp(defaultDioptres_, 0.0, maxDioptres);
+-
+-	context.ctrlMap[&controls::AfMode] =
+-		ControlInfo(controls::AfModeValues, ControlValue(static_cast<int32_t>(initialMode_)));
+-	context.ctrlMap[&controls::AfTrigger] = ControlInfo(controls::AfTriggerValues);
+-	context.ctrlMap[&controls::AfMetering] = ControlInfo(controls::AfMeteringValues);
+-	context.ctrlMap[&controls::AfWindows] =
+-		ControlInfo(Rectangle{},
+-			    Rectangle(0, 0, analogCrop_.x + analogCrop_.width,
+-				      analogCrop_.y + analogCrop_.height),
+-			    Rectangle{});
+-	context.ctrlMap[&controls::LensPosition] =
+-		ControlInfo(0.0f, static_cast<float>(maxDioptres),
+-			    static_cast<float>(defDioptres));
+-
+-	enabled_ = true;
+-	mode_ = initialMode_;
+-
+-	LOG(IPASoftIspAf, Info)
+-		<< "Af: lens " << lensMin_ << "-" << lensMax_
+-		<< ", scan " << toCode(rangeMin_) << "-" << toCode(rangeMax_)
+-		<< " step " << step_ << " dpt, default " << toCode(defaultDioptres_);
+-
+-	return 0;
+-}
+-
+-/* Piecewise linear, extrapolated from the end segments */
+-static double interpolate(const std::vector<std::pair<double, double>> &map,
+-			  double x, bool inverse)
+-{
+-	auto key = [&](unsigned int i) { return inverse ? map[i].second : map[i].first; };
+-	auto val = [&](unsigned int i) { return inverse ? map[i].first : map[i].second; };
+-
+-	unsigned int i = 1;
+-	while (i + 1 < map.size() && x > key(i))
+-		i++;
+-
+-	const double x0 = key(i - 1), x1 = key(i);
+-	return val(i - 1) + (x - x0) * (val(i) - val(i - 1)) / (x1 - x0);
+-}
+-
+-int32_t Af::toCode(double dioptres) const
+-{
+-	const double code = interpolate(map_, dioptres, false);
+-
+-	return std::clamp<int32_t>(std::lround(code), lensMin_, lensMax_);
+-}
+-
+-double Af::toDioptres(int32_t code) const
+-{
+-	return interpolate(map_, code, true);
++	return af_.init(tuningData, context.sensorInfo, context.lensControls, context.ctrlMap);
+ }
+ 
+-int Af::configure(IPAContext &context,
+-		  [[maybe_unused]] const IPAConfigInfo &configInfo)
++int Af::configure(IPAContext &context, [[maybe_unused]] const IPAConfigInfo &configInfo)
+ {
+-	if (!enabled_)
+-		return 0;
+-
+-	if (mode_ != controls::AfModeManual)
+-		lensCode_ = toCode(defaultDioptres_);
+-	else if (!lensCode_)
+-		lensCode_ = toCode(defaultDioptres_);
+-
+-	/* Send the position with the first statistics of the session. */
+-	context.activeState.af.lensPosition = lensCode_;
+-	context.activeState.af.update = true;
+-	moved_ = false;
+-
+-	state_ = controls::AfStateIdle;
+-	phase_ = mode_ == controls::AfModeContinuous ? Phase::Wait : Phase::Idle;
+-	levelIndex_ = 0;
+-	context.activeState.af.busy = phase_ == Phase::Wait;
+-	waitCount_ = 0;
+-	steadyCount_ = 0;
+-	changeCount_ = 0;
+-	lastSharpness_ = 0.0;
+-	lastLevel_ = 0.0;
+-	rebase_ = false;
+-	levelRebase_ = false;
+-	exposureWait_ = 0;
++	af_.configure(context.sensorInfo);
++	sensorSize_ = context.sensorInfo.outputSize;
++	updateState(context);
+ 
+ 	return 0;
+ }
+ 
+-void Af::moveLens(IPAContext &context, int32_t code)
++/* Hand over the position of the lens and the need for statistics */
++void Af::updateState(IPAContext &context)
+ {
+-	code = std::clamp(code, lensMin_, lensMax_);
+-	if (code == lensCode_ && !context.activeState.af.update)
+-		return;
+-
+-	lensCode_ = code;
+-	context.activeState.af.lensPosition = code;
+-	context.activeState.af.update = true;
+-	/*
+-	 * The move acts during the frames after the last one received; the
+-	 * statistics of the frame being processed may lag behind that.
+-	 */
+-	moveFrame_ = std::max(frame_, lastPrepared_);
+-	moved_ = true;
+-}
++	context.activeState.af.busy = af_.busy();
+ 
+-void Af::startScan(IPAContext &context)
+-{
+-	AfSearch::Config config;
+-
+-	config.min = toCode(rangeMin_);
+-	config.max = toCode(rangeMax_);
+-	config.climb = climb_;
+-	config.start = lensCode_;
+-	const double step = climb_ ? climbStep_ : step_;
+-	config.step = std::max<int32_t>(1, std::lround(toCode(rangeMin_ + step) -
+-						       toCode(rangeMin_)));
+-	config.peakDrop = 0.85;
+-	config.minContrast = 1.15;
+-
+-	search_.start(config);
+-	phase_ = Phase::Scan;
+-	state_ = controls::AfStateScanning;
+-	scanStart_ = frame_;
+-	moveLens(context, search_.target());
+-
+-	LOG(IPASoftIspAf, Debug) << "Scan " << config.min << "-" << config.max
+-			      << " step " << config.step;
+-}
+-
+-void Af::endScan(IPAContext &context, AfSearch::Result result,
+-		 const AfMeasurement &m)
+-{
+-	if (result == AfSearch::Result::Done) {
+-		state_ = controls::AfStateFocused;
+-		moveLens(context, search_.target());
+-		baseSharpness_ = search_.peak();
+-		rebase_ = false;
+-	} else {
+-		state_ = controls::AfStateFailed;
+-		moveLens(context, toCode(defaultDioptres_));
+-		/* The first measurement at the default position is the reference. */
+-		rebase_ = true;
++	const std::optional<int32_t> position = af_.takeMove();
++	if (position) {
++		context.activeState.af.lensPosition = *position;
++		context.activeState.af.update = true;
+ 	}
+-
+-	baseLevel_ = m.level;
+-	changeCount_ = 0;
+-	phase_ = mode_ == controls::AfModeContinuous ? Phase::Monitor : Phase::Idle;
+-
+-	LOG(IPASoftIspAf, Info)
+-		<< (result == AfSearch::Result::Done ? "Focused" : "Focus failed")
+-		<< " at " << lensCode_ << " (" << toDioptres(lensCode_)
+-		<< " dpt) after " << frame_ - scanStart_ << " frames";
+-}
+-
+-void Af::monitor(const AfMeasurement &m, bool exposureSteady)
+-{
+-	/*
+-	 * While the exposure moves, level and (at low levels, through the
+-	 * noise) sharpness move with it: no scene change is counted. The level
+-	 * after the exposure has settled is the new reference, the sharpness
+-	 * stays comparable.
+-	 */
+-	if (!exposureSteady) {
+-		changeCount_ = 0;
+-		levelRebase_ = true;
+-		return;
+-	}
+-
+-	/*
+-	 * After a failed scan a dark or flat scene may gain light or texture;
+-	 * after a successful one the subject may move. Both show up as a
+-	 * change of level or sharpness against the end of the scan.
+-	 */
+-	if (rebase_) {
+-		baseSharpness_ = m.sharpness;
+-		baseLevel_ = m.level;
+-		rebase_ = false;
+-		levelRebase_ = false;
+-		return;
+-	}
+-
+-	if (levelRebase_) {
+-		baseLevel_ = m.level;
+-		levelRebase_ = false;
+-	}
+-
+-	/* Below a level of 1 the level is mostly noise, only a valid measurement counts. */
+-	const bool levelChange = baseLevel_ >= 1.0 &&
+-				 std::abs(m.level / baseLevel_ - 1.0) > changeLevel_;
+-	const bool sharpnessChange = m.sharpness >= 0.0 && baseSharpness_ > 0.0 &&
+-				     (m.sharpness < baseSharpness_ * changeSharpnessDrop_ ||
+-				      m.sharpness > baseSharpness_ * changeSharpnessRise_);
+-	const bool invalidChange = (m.sharpness < 0.0) != (baseSharpness_ < 0.0);
+-
+-	if (levelChange || sharpnessChange || invalidChange) {
+-		if (!changeCount_++)
+-			changeSince_ = frame_;
+-	} else {
+-		changeCount_ = 0;
+-		/* Follow slow drifts of the scene. */
+-		if (m.sharpness > 0.0 && baseSharpness_ > 0.0)
+-			baseSharpness_ = 0.9 * baseSharpness_ + 0.1 * m.sharpness;
+-	}
+-
+-	/* A change that lasts: two samples in a row and sceneChangeFrames */
+-	if (changeCount_ >= 2 && frame_ - changeSince_ >= sceneChangeFrames_) {
+-		LOG(IPASoftIspAf, Debug) << "Scene change, refocus";
+-		phase_ = Phase::Wait;
+-		levelIndex_ = 0;
+-		exposureWait_ = 0;
+-		waitCount_ = 0;
+-		steadyCount_ = 0;
+-		exposureWait_ = 0;
+-	}
+-}
+-
+-/*
+- * The first rectangle of an AfWindows value, which applications send as a
+- * list (the type of the control) or as a single rectangle. An empty list
+- * gives a null rectangle (centred region). Returns false for a value that is
+- * not a rectangle.
+- */
+-bool Af::readWindow(const ControlValue &value, Rectangle *window)
+-{
+-	*window = {};
+-	if (value.type() != ControlTypeRectangle) {
+-		LOG(IPASoftIspAf, Warning)
+-			<< "AfWindows of type " << value.type() << " ignored";
+-		return false;
+-	}
+-	if (!value.isArray()) {
+-		*window = value.get<Rectangle>();
+-		return true;
+-	}
+-	const auto list = value.get<std::span<const Rectangle>>();
+-	if (!list.empty())
+-		*window = list[0];
+-
+-	return true;
+-}
+-
+-/*
+- * A rectangle in active area coordinates in pixels of the sensor output frame,
+- * bounded to the frame; null when nothing of it lies inside the frame.
+- */
+-Rectangle Af::toOutputFrame(const Rectangle &window) const
+-{
+-	if (window.isNull() || analogCrop_.isNull() || sensorSize_.isNull())
+-		return {};
+-
+-	auto map = [](int64_t v, int64_t origin, int64_t cropSize, int64_t outSize) {
+-		return std::clamp<int64_t>((v - origin) * outSize / cropSize, 0, outSize);
+-	};
+-	const int64_t x0 = map(window.x, analogCrop_.x, analogCrop_.width, sensorSize_.width);
+-	const int64_t y0 = map(window.y, analogCrop_.y, analogCrop_.height, sensorSize_.height);
+-	const int64_t x1 = map(static_cast<int64_t>(window.x) + window.width, analogCrop_.x,
+-			       analogCrop_.width, sensorSize_.width);
+-	const int64_t y1 = map(static_cast<int64_t>(window.y) + window.height, analogCrop_.y,
+-			       analogCrop_.height, sensorSize_.height);
+-	if (x1 <= x0 || y1 <= y0) {
+-		LOG(IPASoftIspAf, Debug) << "AfWindows " << window << " outside the frame, centred region";
+-		return {};
+-	}
+-
+-	return Rectangle(x0, y0, x1 - x0, y1 - y0);
+ }
+ 
+ void Af::queueRequest(IPAContext &context,
+@@ -421,103 +59,36 @@ void Af::queueRequest(IPAContext &context,
+ 		      [[maybe_unused]] IPAFrameContext &frameContext,
+ 		      const ControlList &controls)
+ {
+-	if (!enabled_)
++	if (!af_.enabled())
+ 		return;
+ 
+-	const auto &mode = controls.get(controls::AfMode);
+-	if (mode && *mode != mode_) {
+-		mode_ = static_cast<controls::AfModeEnum>(*mode);
+-		state_ = controls::AfStateIdle;
+-		if (mode_ == controls::AfModeContinuous) {
+-			phase_ = Phase::Wait;
+-			levelIndex_ = 0;
+-			exposureWait_ = 0;
+-			waitCount_ = 0;
+-			steadyCount_ = 0;
+-			exposureWait_ = 0;
+-		} else {
+-			phase_ = Phase::Idle;
+-		}
+-	}
+-
+-	if (mode_ == controls::AfModeManual) {
+-		const auto &position = controls.get(controls::LensPosition);
+-		if (position)
+-			moveLens(context, toCode(*position));
+-	}
+-
+-	/* Focus region: the first AfWindows rectangle with AfMetering Windows */
+-	const auto &metering = controls.get(controls::AfMetering);
+-	const bool windows = controls.contains(controls::AfWindows.id());
+-	if (metering || windows) {
+-		const bool wasWindows = meteringWindows_;
+-		const Rectangle oldWindow = afWindow_;
+-		if (metering)
+-			meteringWindows_ = *metering == controls::AfMeteringWindows;
+-		if (windows) {
+-			Rectangle window;
+-			if (readWindow(controls.get(controls::AfWindows.id()), &window))
+-				afWindow_ = toOutputFrame(window);
+-		}
+-		const bool useWindows = meteringWindows_ && !afWindow_.isNull();
+-		const bool changed = useWindows != (wasWindows && !oldWindow.isNull()) ||
+-				     (useWindows && afWindow_ != oldWindow);
+-
+-		/* A new region in continuous mode: focus again */
+-		if (changed && mode_ == controls::AfModeContinuous && phase_ != Phase::Idle) {
+-			phase_ = Phase::Wait;
+-			levelIndex_ = 0;
+-			exposureWait_ = 0;
+-			waitCount_ = 0;
+-			steadyCount_ = 0;
+-			state_ = controls::AfStateScanning;
+-		}
+-	}
+-
+-	if (mode_ == controls::AfModeAuto) {
+-		const auto &trigger = controls.get(controls::AfTrigger);
+-		if (trigger && *trigger == controls::AfTriggerStart) {
+-			startScan(context);
+-		} else if (trigger && *trigger == controls::AfTriggerCancel &&
+-			   phase_ == Phase::Scan) {
+-			phase_ = Phase::Idle;
+-			state_ = controls::AfStateIdle;
+-		}
+-	}
++	af_.queueRequest(controls);
++	updateState(context);
+ }
+ 
+-/*
+- * The focus grid costs CPU time: it is gathered in every frame with
+- * statistics while waiting for a steady scene and while scanning, in every
+- * monitorInterval-th one while watching for a scene change, and not at all
+- * otherwise.
+- */
+-void Af::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
++void Af::prepare(IPAContext &context, const uint32_t frame,
+ 		 [[maybe_unused]] IPAFrameContext &frameContext, DebayerParams *params)
+ {
+-	if (!enabled_)
++	if (!af_.enabled())
+ 		return;
+ 
+-	lastPrepared_ = std::max(lastPrepared_, frame);
+-
+-	const bool busy = phase_ == Phase::Wait || phase_ == Phase::Scan;
+-	context.activeState.af.busy = busy;
+-	params->afStatsInterval = busy ? 1 : phase_ == Phase::Monitor ? monitorInterval_ : 0;
+-	params->afEveryFrame = busy;
++	const ContrastAf::Request request = af_.prepare(frame);
++	context.activeState.af.busy = request.busy;
++	params->afStatsInterval = request.interval;
++	params->afEveryFrame = request.busy;
+ 
+-	if (meteringWindows_ && !afWindow_.isNull() && sensorSize_.width && sensorSize_.height) {
+-		auto frac = [](int64_t v, unsigned int size) {
+-			return static_cast<uint16_t>(std::clamp<int64_t>(v * 65535 / size, 0, 65535));
+-		};
+-		params->afRegionMode = 1;
+-		params->afRegion = { frac(afWindow_.x, sensorSize_.width), frac(afWindow_.y, sensorSize_.height),
+-				     frac(afWindow_.width, sensorSize_.width),
+-				     frac(afWindow_.height, sensorSize_.height) };
+-	} else {
+-		const uint16_t r = static_cast<uint16_t>(std::lround(region_ * 65535));
+-		params->afRegionMode = 0;
+-		params->afRegion = { 0, 0, r, r };
+-	}
++	auto fraction = [](int64_t v, unsigned int size) {
++		return static_cast<uint16_t>(std::clamp<int64_t>(size ? v * 65535 / size : 0, 0, 65535));
++	};
++	const uint16_t width = fraction(request.region.width, sensorSize_.width);
++	const uint16_t height = fraction(request.region.height, sensorSize_.height);
++	params->afRegionMode = request.window;
++	if (request.window)
++		params->afRegion = { fraction(request.region.x, sensorSize_.width),
++				     fraction(request.region.y, sensorSize_.height),
++				     width, height };
++	else
++		params->afRegion = { 0, 0, width, height };
+ }
+ 
+ void Af::process(IPAContext &context, const uint32_t frame,
+@@ -525,117 +96,24 @@ void Af::process(IPAContext &context, const uint32_t frame,
+ 		 const SwIspStats *stats,
+ 		 ControlList &metadata)
+ {
+-	if (!enabled_)
++	if (!af_.enabled())
+ 		return;
+ 
+-	frame_ = frame;
+-
+-	metadata.set(controls::AfMode, mode_);
+-	metadata.set(controls::AfState, state_);
+-	metadata.set(controls::LensPosition,
+-		     static_cast<float>(std::max(toDioptres(lensCode_), 0.0)));
+-
+-	if (phase_ == Phase::Idle)
+-		return;
+-
+-	if (stats->valid && (!stats->afGridWidth || !stats->afGridHeight)) {
++	if (af_.busy() && stats->valid && (!stats->afGridWidth || !stats->afGridHeight)) {
+ 		LOG(IPASoftIspAf, Warning) << "No focus statistics, autofocus off";
+-		enabled_ = false;
+-		return;
+-	}
+-
+-	/* Frame without the focus grid (not requested, see prepare()) */
+-	if (!stats->afGridValid || !stats->afGridWidth || !stats->afGridHeight)
+-		return;
+-
+-	/* Statistics exposed while the lens was still moving */
+-	if (moved_ && frame < moveFrame_ + settleFrames_)
++		af_.disable();
+ 		return;
+-
+-	/* The grid covers the focus region: measure all of it */
+-	const AfMeasurement m = afMeasure(stats->afGrid.data(), stats->afGridWidth,
+-					  stats->afGridHeight, stats->afCellSamples,
+-					  context.activeState.blc.level, 1.0);
+-
+-	const bool exposureSteady = !context.activeState.agc.converging;
+-
+-	LOG(IPASoftIspAf, Debug)
+-		<< "frame " << frame << " lens " << lensCode_
+-		<< " sharpness " << m.sharpness << " level " << m.level
+-		<< (exposureSteady ? "" : " (exposure moving)");
+-
+-	switch (phase_) {
+-	case Phase::Idle:
+-		break;
+-
+-	case Phase::Wait: {
+-		/*
+-		 * Let exposure settle and the scene calm down before a scan. A
+-		 * scene too dark to measure keeps the lens where it is. While
+-		 * the exposure still moves the sharpness measure is not
+-		 * comparable between frames (noise at low levels), the scan
+-		 * waits for it, but not forever (flicker may keep it moving).
+-		 */
+-		if (m.sharpness < 0.0) {
+-			steadyCount_ = 0;
+-			waitCount_ = 0;
+-			break;
+-		}
+-
+-		/*
+-		 * No separate wait for the exposure: while it moves much the
+-		 * level is not steady from frame to frame anyway, small moves
+-		 * do not change the sharpness measure (it is normalised to the
+-		 * level).
+-		 */
+-		/*
+-		 * While the exposure moves, the level must also be steady over
+-		 * the last kLevelHistory samples: a slow ramp passes the check
+-		 * between neighbouring frames.
+-		 */
+-		const double oldLevel = levelHistory_[levelIndex_ % kLevelHistory];
+-		const bool drifting = !exposureSteady && levelIndex_ >= kLevelHistory &&
+-				      oldLevel > 0.0 && std::abs(m.level / oldLevel - 1.0) >= kSteadyLevel;
+-		levelHistory_[levelIndex_++ % kLevelHistory] = m.level;
+-
+-		const bool steady = m.sharpness >= 0.0 && lastLevel_ > 0.0 &&
+-				    lastSharpness_ > 0.0 && !drifting &&
+-				    std::abs(m.level / lastLevel_ - 1.0) < kSteadyLevel &&
+-				    std::abs(m.sharpness / lastSharpness_ - 1.0) < kSteadySharpness;
+-
+-		steadyCount_ = steady ? steadyCount_ + 1 : 0;
+-		lastLevel_ = m.level;
+-		lastSharpness_ = m.sharpness;
+-
+-		if (drifting) {
+-			/* Not forever: flicker may keep the exposure moving */
+-			if (++exposureWait_ >= kMaxExposureWait)
+-				startScan(context);
+-		} else if (steadyCount_ >= 2 || ++waitCount_ >= kMaxWait) {
+-			startScan(context);
+-		}
+-		break;
+ 	}
+ 
+-	case Phase::Scan: {
+-		if (m.sharpness < 0.0) {
+-			/* Too dark to measure */
+-			endScan(context, AfSearch::Result::Failed, m);
+-			break;
+-		}
++	/* A frame may lack the focus grid, see prepare() */
++	std::optional<AfMeasurement> measurement;
++	if (stats->afGridValid && stats->afGridWidth && stats->afGridHeight)
++		measurement = afMeasure(stats->afGrid.data(), stats->afGridWidth,
++					stats->afGridHeight, stats->afCellSamples,
++					context.activeState.blc.level, 1.0);
+ 
+-		const AfSearch::Result result = search_.update(m.sharpness);
+-		if (result == AfSearch::Result::Move)
+-			moveLens(context, search_.target());
+-		else
+-			endScan(context, result, m);
+-		break;
+-	}
+-
+-	case Phase::Monitor:
+-		monitor(m, exposureSteady);
+-		break;
+-	}
++	af_.process(frame, measurement, !context.activeState.agc.converging, metadata);
++	updateState(context);
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Af, "Af")
+diff --git a/src/ipa/softisp/algorithms/af.h b/src/ipa/softisp/algorithms/af.h
+index c4a18c1..4a94b97 100644
+--- a/src/ipa/softisp/algorithms/af.h
++++ b/src/ipa/softisp/algorithms/af.h
+@@ -5,15 +5,8 @@
+ 
+ #pragma once
+ 
+-#include <stdint.h>
+-#include <utility>
+-#include <vector>
++#include <libipa/contrast_af.h>
+ 
+-#include <libcamera/control_ids.h>
+-
+-#include <libcamera/geometry.h>
+-
+-#include "af_search.h"
+ #include "algorithm.h"
+ 
+ namespace libcamera {
+@@ -40,77 +33,10 @@ public:
+ 		     ControlList &metadata) override;
+ 
+ private:
+-	enum class Phase {
+-		Idle,		/* manual position, or auto mode without a scan */
+-		Wait,		/* continuous: wait for a steady scene, then scan */
+-		Scan,
+-		Monitor,	/* continuous: watch for a scene change */
+-	};
+-
+-	int32_t toCode(double dioptres) const;
+-	static bool readWindow(const ControlValue &value, Rectangle *window);
+-	Rectangle toOutputFrame(const Rectangle &window) const;
+-	double toDioptres(int32_t code) const;
+-	void moveLens(IPAContext &context, int32_t code);
+-	void startScan(IPAContext &context);
+-	void endScan(IPAContext &context, AfSearch::Result result,
+-		     const AfMeasurement &m);
+-	void monitor(const AfMeasurement &m, bool exposureSteady);
++	void updateState(IPAContext &context);
+ 
+-	bool enabled_ = false;
+-
+-	/* Tuning */
+-	std::vector<std::pair<double, double>> map_;	/* dioptres, lens units */
+-	double defaultDioptres_ = 0.0;
+-	double rangeMin_ = 0.0;
+-	double rangeMax_ = 0.0;
+-	double step_ = 1.0;
+-	double climbStep_ = 1.0;
+-	bool climb_ = true;
+-	/* Focus region: centred fraction of the image in each direction */
+-	double region_ = 1.0 / 3.0;
+-	unsigned int monitorInterval_ = 1;
+-	unsigned int settleFrames_ = 2;
+-	unsigned int sceneChangeFrames_ = 0;
+-	double changeLevel_ = 0.3;
+-	double changeSharpnessDrop_ = 0.6;
+-	double changeSharpnessRise_ = 1.8;
++	ContrastAf af_;
+ 	Size sensorSize_;
+-	/* Analogue crop of the sensor in active area coordinates */
+-	Rectangle analogCrop_;
+-	controls::AfModeEnum initialMode_ = controls::AfModeContinuous;
+-
+-	int32_t lensMin_ = 0;
+-	int32_t lensMax_ = 0;
+-
+-	/* State */
+-	controls::AfModeEnum mode_ = controls::AfModeContinuous;
+-	controls::AfStateEnum state_ = controls::AfStateIdle;
+-	Phase phase_ = Phase::Idle;
+-	AfSearch search_;
+-	int32_t lensCode_ = 0;
+-	uint32_t frame_ = 0;
+-	uint32_t moveFrame_ = 0;
+-	uint32_t lastPrepared_ = 0;
+-	uint32_t changeSince_ = 0;
+-	bool moved_ = false;
+-	/* AfMetering Windows with a valid AfWindows rectangle */
+-	bool meteringWindows_ = false;
+-	Rectangle afWindow_;
+-	unsigned int waitCount_ = 0;
+-	unsigned int exposureWait_ = 0;
+-	static constexpr unsigned int kLevelHistory = 4;
+-	std::array<double, kLevelHistory> levelHistory_{};
+-	unsigned int levelIndex_ = 0;
+-	unsigned int steadyCount_ = 0;
+-	unsigned int changeCount_ = 0;
+-	double lastSharpness_ = 0.0;
+-	double lastLevel_ = 0.0;
+-	double baseSharpness_ = 0.0;
+-	double baseLevel_ = 0.0;
+-	bool rebase_ = false;
+-	bool levelRebase_ = false;
+-	uint32_t scanStart_ = 0;
+ };
+ 
+ } /* namespace ipa::softisp::algorithms */
+diff --git a/src/ipa/softisp/algorithms/af_search.cpp b/src/ipa/softisp/algorithms/af_search.cpp
+deleted file mode 100644
+index d45b5e8..0000000
+--- a/src/ipa/softisp/algorithms/af_search.cpp
++++ /dev/null
+@@ -1,270 +0,0 @@
+-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+-/*
+- * Contrast detect focus search
+- */
+-
+-#include "af_search.h"
+-
+-#include <algorithm>
+-#include <cmath>
+-
+-namespace libcamera {
+-
+-namespace ipa::softisp::algorithms {
+-
+-AfMeasurement afMeasure(const uint32_t *grid, unsigned int width,
+-			unsigned int height, unsigned int cellSamples,
+-			double blackLevel, double fraction)
+-{
+-	const unsigned int w = std::clamp<unsigned int>(width * fraction, 0, width);
+-	const unsigned int h = std::clamp<unsigned int>(height * fraction, 0, height);
+-
+-	if (w < 3 || h < 3 || !cellSamples)
+-		return { -1.0, 0.0 };
+-
+-	const unsigned int x0 = (width - w) / 2;
+-	const unsigned int y0 = (height - h) / 2;
+-	double sum = 0.0;
+-	double diff = 0.0;
+-
+-	for (unsigned int y = y0; y < y0 + h; y++) {
+-		const uint32_t *row = grid + y * width;
+-
+-		for (unsigned int x = x0; x < x0 + w; x++) {
+-			const double v = row[x];
+-
+-			sum += v;
+-			if (x + 1 < x0 + w) {
+-				const double d = v - row[x + 1];
+-				diff += d * d;
+-			}
+-			if (y + 1 < y0 + h) {
+-				const double d = v - row[x + width];
+-				diff += d * d;
+-			}
+-		}
+-	}
+-
+-	const double pairs = 2.0 * w * h - w - h;
+-	const double meanCell = sum / (w * h);
+-	const double level = meanCell / cellSamples - blackLevel;
+-
+-	/* Below about 1/256 of the range there is nothing but noise. */
+-	if (level < 1.0)
+-		return { -1.0, level };
+-
+-	const double meanAboveBlack = level * cellSamples;
+-
+-	return { diff / pairs / (meanAboveBlack * meanAboveBlack), level };
+-}
+-
+-/* A side sample counts as better or worse with this relative difference */
+-static constexpr double kProbeMargin = 0.05;
+-
+-void AfSearch::start(const Config &config)
+-{
+-	config_ = config;
+-	if (config_.step < 1)
+-		config_.step = 1;
+-	if (config_.max < config_.min)
+-		config_.max = config_.min;
+-
+-	samples_.clear();
+-	best_ = 0;
+-	peak_ = 0.0;
+-	dir_ = 1;
+-
+-	if (config_.climb) {
+-		phase_ = Phase::Probe;
+-		target_ = std::clamp(config_.start, config_.min, config_.max);
+-	} else {
+-		phase_ = Phase::Coarse;
+-		target_ = config_.min;
+-	}
+-}
+-
+-AfSearch::Result AfSearch::startFullScan()
+-{
+-	phase_ = Phase::Coarse;
+-	samples_.clear();
+-	best_ = 0;
+-	target_ = config_.min;
+-	return Result::Move;
+-}
+-
+-AfSearch::Result AfSearch::moveTo(int32_t position)
+-{
+-	target_ = position;
+-	return Result::Move;
+-}
+-
+-/* The last two samples lie past the best one and below peakDrop of it */
+-bool AfSearch::scanEnded() const
+-{
+-	const unsigned int n = samples_.size();
+-
+-	if (n < best_ + 3)
+-		return false;
+-
+-	const double limit = samples_[best_].sharpness * config_.peakDrop;
+-
+-	return samples_[n - 1].sharpness < limit &&
+-	       samples_[n - 2].sharpness < limit;
+-}
+-
+-AfSearch::Result AfSearch::finishScan(bool knownPeak)
+-{
+-	/* The samples in the order of their position, one per position */
+-	std::vector<Sample> sorted = samples_;
+-	std::sort(sorted.begin(), sorted.end(),
+-		  [](const Sample &a, const Sample &b) { return a.position < b.position; });
+-	sorted.erase(std::unique(sorted.begin(), sorted.end(),
+-				 [](const Sample &a, const Sample &b) { return a.position == b.position; }),
+-		     sorted.end());
+-
+-	unsigned int best = 0;
+-	double worst = sorted[0].sharpness;
+-	for (unsigned int i = 0; i < sorted.size(); i++) {
+-		if (sorted[i].sharpness > sorted[best].sharpness)
+-			best = i;
+-		worst = std::min(worst, sorted[i].sharpness);
+-	}
+-
+-	const Sample b = sorted[best];
+-
+-	if (b.sharpness <= 0.0 ||
+-	    (!knownPeak && b.sharpness < worst * config_.minContrast)) {
+-		/* A climb over a few samples proves little: scan the range */
+-		if (phase_ == Phase::Probe || phase_ == Phase::Climb)
+-			return startFullScan();
+-
+-		target_ = b.position;
+-		return Result::Failed;
+-	}
+-
+-	double position = b.position;
+-
+-	/*
+-	 * Fit through the best sample and its neighbours. At either end of the
+-	 * range take the two next samples inwards, the peak may then lie
+-	 * between the end and the best sample.
+-	 */
+-	if (sorted.size() >= 3) {
+-		const unsigned int mid = std::clamp<unsigned int>(best, 1, sorted.size() - 2);
+-		const Sample &l = sorted[mid - 1];
+-		const Sample &m = sorted[mid];
+-		const Sample &r = sorted[mid + 1];
+-		const double lo = best == 0 ? config_.min : l.position;
+-		const double hi = best == sorted.size() - 1 ? config_.max : r.position;
+-
+-		if (l.sharpness > 0.0 && m.sharpness > 0.0 && r.sharpness > 0.0) {
+-			/* Vertex of the parabola through the three log values. */
+-			const double x0 = l.position, x1 = m.position, x2 = r.position;
+-			const double y0 = std::log(l.sharpness);
+-			const double y1 = std::log(m.sharpness);
+-			const double y2 = std::log(r.sharpness);
+-			const double num = (x1 - x0) * (x1 - x0) * (y1 - y2) -
+-					   (x1 - x2) * (x1 - x2) * (y1 - y0);
+-			const double den = (x1 - x0) * (y1 - y2) -
+-					   (x1 - x2) * (y1 - y0);
+-
+-			/* Only a maximum (den > 0 for a concave fit) counts. */
+-			if (den > 0.0) {
+-				const double v = x1 - 0.5 * num / den;
+-				const double step = config_.step;
+-
+-				position = std::clamp(v, std::max(lo, b.position - step),
+-						      std::min(hi, b.position + step));
+-			}
+-		}
+-	}
+-
+-	target_ = std::lround(position);
+-	peak_ = b.sharpness;
+-
+-	if (target_ == b.position)
+-		return Result::Done;
+-
+-	phase_ = Phase::Check;
+-	return Result::Move;
+-}
+-
+-AfSearch::Result AfSearch::update(double sharpness)
+-{
+-	if (phase_ == Phase::Check) {
+-		/*
+-		 * Keep the interpolated position unless it measured clearly
+-		 * worse than the best scan sample, which happens with noise or
+-		 * when the scene changed during the scan.
+-		 */
+-		const Sample &b = samples_[best_];
+-		if (sharpness < b.sharpness * 0.8)
+-			target_ = b.position;
+-		else
+-			peak_ = sharpness;
+-
+-		return Result::Done;
+-	}
+-
+-	samples_.push_back({ target_, sharpness });
+-	if (sharpness > samples_[best_].sharpness)
+-		best_ = samples_.size() - 1;
+-
+-	const int32_t start = samples_[0].position;
+-	const double s0 = samples_[0].sharpness;
+-	const int32_t step = config_.step;
+-
+-	switch (phase_) {
+-	case Phase::Probe:
+-		if (samples_.size() == 1) {
+-			/* First side: towards the larger part of the range */
+-			dir_ = config_.max - start >= start - config_.min ? 1 : -1;
+-			return moveTo(std::clamp(start + dir_ * step, config_.min, config_.max));
+-		}
+-
+-		if (sharpness > s0 * (1.0 + kProbeMargin)) {
+-			/* This side is better: climb on */
+-			dir_ = target_ > start ? 1 : -1;
+-			phase_ = Phase::Climb;
+-			if ((dir_ > 0 && target_ >= config_.max) || (dir_ < 0 && target_ <= config_.min))
+-				return finishScan();
+-			return moveTo(std::clamp(target_ + dir_ * step, config_.min, config_.max));
+-		}
+-
+-		if (samples_.size() == 2) {
+-			const int32_t other = std::clamp(start - (target_ - start), config_.min, config_.max);
+-			if (other != start && other != target_)
+-				return moveTo(other);
+-		}
+-
+-		/* Neither side better: a peak at the start, or a flat curve */
+-		{
+-			bool lower = true;
+-			for (unsigned int i = 1; i < samples_.size(); i++)
+-				lower &= samples_[i].sharpness < s0 * (1.0 - 2.0 * kProbeMargin);
+-			if (lower && s0 > 0.0)
+-				return finishScan(true);
+-		}
+-		return startFullScan();
+-
+-	case Phase::Climb:
+-		if (sharpness < samples_[best_].sharpness * config_.peakDrop ||
+-		    (dir_ > 0 && target_ >= config_.max) || (dir_ < 0 && target_ <= config_.min))
+-			return finishScan();
+-		return moveTo(std::clamp(target_ + dir_ * step, config_.min, config_.max));
+-
+-	case Phase::Coarse:
+-	case Phase::Check:
+-		break;
+-	}
+-
+-	if (scanEnded() || target_ >= config_.max)
+-		return finishScan();
+-
+-	target_ = std::min(target_ + config_.step, config_.max);
+-	return Result::Move;
+-}
+-
+-} /* namespace ipa::softisp::algorithms */
+-
+-} /* namespace libcamera */
+diff --git a/src/ipa/softisp/algorithms/af_search.h b/src/ipa/softisp/algorithms/af_search.h
+deleted file mode 100644
+index 99f480c..0000000
+--- a/src/ipa/softisp/algorithms/af_search.h
++++ /dev/null
+@@ -1,102 +0,0 @@
+-/* SPDX-License-Identifier: LGPL-2.1-or-later */
+-/*
+- * Contrast detect focus search
+- */
+-
+-#pragma once
+-
+-#include <stdint.h>
+-#include <vector>
+-
+-namespace libcamera {
+-
+-namespace ipa::softisp::algorithms {
+-
+-/*
+- * Sharpness measure of a focus grid: mean squared difference between
+- * horizontally and vertically neighbouring cells, divided by the squared mean
+- * cell level after black level subtraction, so that it does not depend on
+- * exposure and gain. The region is the central fraction of the grid in each
+- * direction. Returns a negative value when the region is too small or too
+- * dark to measure.
+- */
+-struct AfMeasurement {
+-	double sharpness;
+-	double level;	/* mean green level per sample, black level removed */
+-};
+-
+-AfMeasurement afMeasure(const uint32_t *grid, unsigned int width,
+-			unsigned int height, unsigned int cellSamples,
+-			double blackLevel, double fraction);
+-
+-/*
+- * Two strategies, both ending with a move to the peak interpolated from the
+- * best sample and its neighbours in position (parabola through the
+- * logarithms, i.e. a Gaussian fit) and one check measurement there:
+- * - climb (default): measure at the current position, probe one step to
+- *   either side, then climb in the better direction until the sharpness
+- *   drops below peakDrop of the best value. A flat start (no side clearly
+- *   better or worse) falls back to the full scan.
+- * - full scan: coarse steps over the whole range from its lower end, with
+- *   an early end two samples past a clear peak.
+- */
+-class AfSearch
+-{
+-public:
+-	struct Config {
+-		int32_t min;
+-		int32_t max;
+-		int32_t step;
+-		/* End the scan after two samples below this fraction of the best. */
+-		double peakDrop;
+-		/* Fail when the best sample is not this much above the worst. */
+-		double minContrast;
+-		/* Climb from this position instead of scanning the whole range */
+-		bool climb = false;
+-		int32_t start = 0;
+-	};
+-
+-	enum class Result {
+-		Move,
+-		Done,
+-		Failed,
+-	};
+-
+-	void start(const Config &config);
+-	Result update(double sharpness);
+-
+-	/* The position to measure next (Move) or the result (Done) */
+-	int32_t target() const { return target_; }
+-	/* Sharpness at the result, valid after Done */
+-	double peak() const { return peak_; }
+-
+-private:
+-	struct Sample {
+-		int32_t position;
+-		double sharpness;
+-	};
+-
+-	enum class Phase {
+-		Probe,
+-		Climb,
+-		Coarse,
+-		Check,
+-	};
+-
+-	bool scanEnded() const;
+-	Result finishScan(bool knownPeak = false);
+-	Result startFullScan();
+-	Result moveTo(int32_t position);
+-
+-	Config config_;
+-	Phase phase_;
+-	std::vector<Sample> samples_;
+-	unsigned int best_;
+-	int32_t target_;
+-	double peak_;
+-	int dir_ = 1;
+-};
+-
+-} /* namespace ipa::softisp::algorithms */
+-
+-} /* namespace libcamera */
+diff --git a/src/ipa/softisp/algorithms/meson.build b/src/ipa/softisp/algorithms/meson.build
+index cf1b9d9..7d10771 100644
+--- a/src/ipa/softisp/algorithms/meson.build
++++ b/src/ipa/softisp/algorithms/meson.build
+@@ -3,7 +3,6 @@
+ softisp_ipa_algorithms = files([
+     'adjust.cpp',
+     'af.cpp',
+-    'af_search.cpp',
+     'awb.cpp',
+     'agc.cpp',
+     'blc.cpp',
+diff --git a/test/mtkisp50/af.cpp b/test/mtkisp50/af.cpp
+index b637743..616f100 100644
+--- a/test/mtkisp50/af.cpp
++++ b/test/mtkisp50/af.cpp
+@@ -23,7 +23,6 @@
+ #include "libcamera/internal/yaml_parser.h"
+ 
+ #include "mtkisp50/algorithms/af.h"
+-#include "mtkisp50/algorithms/af_search.h"
+ #include "mtkisp50/ipa_context.h"
+ 
+ #include "test.h"
+@@ -244,8 +243,8 @@ protected:
+ 			return curve.back().second;
+ 		};
+ 
+-		algorithms::AfSearch search;
+-		algorithms::AfSearch::Config config{};
++		ipa::AfSearch search;
++		ipa::AfSearch::Config config{};
+ 		config.min = 440;
+ 		config.max = 791;
+ 		config.step = 50;
+@@ -255,12 +254,12 @@ protected:
+ 		config.start = 477;
+ 		search.start(config);
+ 
+-		algorithms::AfSearch::Result result = algorithms::AfSearch::Result::Move;
++		ipa::AfSearch::Result result = ipa::AfSearch::Result::Move;
+ 		/* The level falls by 13 % towards the macro end */
+ 		auto level = [](int32_t pos) { return 10.4 - 1.3 * (pos - 477) / 314.0; };
+-		for (unsigned int i = 0; i < 40 && result == algorithms::AfSearch::Result::Move; i++)
++		for (unsigned int i = 0; i < 40 && result == ipa::AfSearch::Result::Move; i++)
+ 			result = search.update(measure(search.target()), level(search.target()));
+-		if (result != algorithms::AfSearch::Result::Done ||
++		if (result != ipa::AfSearch::Result::Done ||
+ 		    search.target() < 480 || search.target() > 550)
+ 			return fail("dark scan: " + std::to_string(static_cast<int>(result)) +
+ 				    " at " + std::to_string(search.target()));
+@@ -278,7 +277,7 @@ protected:
+ 		};
+ 		search.start(config);
+ 		result = search.update(0.00424, 9.5);
+-		for (unsigned int i = 0; i < 40 && result == algorithms::AfSearch::Result::Move; i++) {
++		for (unsigned int i = 0; i < 40 && result == ipa::AfSearch::Result::Move; i++) {
+ 			const int32_t pos = search.target();
+ 			double v = curve2.back().second;
+ 			for (unsigned int k = 1; k < curve2.size(); k++) {
+@@ -290,7 +289,7 @@ protected:
+ 			}
+ 			result = search.update(v, 13.0);
+ 		}
+-		if (result != algorithms::AfSearch::Result::Done ||
++		if (result != ipa::AfSearch::Result::Done ||
+ 		    search.target() < 485 || search.target() > 530)
+ 			return fail("dark scan, early sample: " + std::to_string(static_cast<int>(result)) +
+ 				    " at " + std::to_string(search.target()));
+diff --git a/test/mtkisp50/meson.build b/test/mtkisp50/meson.build
+index 375f6b2..2425dca 100644
+--- a/test/mtkisp50/meson.build
++++ b/test/mtkisp50/meson.build
+@@ -30,7 +30,6 @@ mtkisp50_tests += {
+     'sources': [
+         'af.cpp',
+         '../../src/ipa/mtkisp50/algorithms/af.cpp',
+-        '../../src/ipa/mtkisp50/algorithms/af_search.cpp',
+         '../../src/ipa/mtkisp50/ipa_context.cpp',
+     ],
+     'ipa': true,
+@@ -42,7 +41,6 @@ mtkisp50_tests += {
+     'sources': [
+         'af_pd.cpp',
+         '../../src/ipa/mtkisp50/algorithms/af.cpp',
+-        '../../src/ipa/mtkisp50/algorithms/af_search.cpp',
+         '../../src/ipa/mtkisp50/ipa_context.cpp',
+     ],
+     'ipa': true,
+@@ -60,7 +58,6 @@ mtkisp50_tests += {
+     'sources': [
+         'agc.cpp',
+         '../../src/ipa/mtkisp50/algorithms/af.cpp',
+-        '../../src/ipa/mtkisp50/algorithms/af_search.cpp',
+         '../../src/ipa/mtkisp50/algorithms/agc.cpp',
+         '../../src/ipa/mtkisp50/exposure_program.cpp',
+         '../../src/ipa/mtkisp50/ipa_context.cpp',
+@@ -74,7 +71,6 @@ mtkisp50_tests += {
+     'sources': [
+         'program.cpp',
+         '../../src/ipa/mtkisp50/algorithms/af.cpp',
+-        '../../src/ipa/mtkisp50/algorithms/af_search.cpp',
+         '../../src/ipa/mtkisp50/algorithms/agc.cpp',
+         '../../src/ipa/mtkisp50/exposure_program.cpp',
+         '../../src/ipa/mtkisp50/ipa_context.cpp',
