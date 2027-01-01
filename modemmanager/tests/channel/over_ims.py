@@ -715,6 +715,7 @@ def calls_other_sim_after(b):
     n = s.ring()
     b.expect(call1="ringing-in")
     s.ended(n, "media-failed", "cs")
+    pause(0.3)                  # the modem has a way of its own: its call must not come before this message
     b.use(2)
     b.modem.primary = "1"
     c = announce(b, B)
