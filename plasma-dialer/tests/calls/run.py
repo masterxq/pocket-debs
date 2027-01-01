@@ -21,6 +21,7 @@ import concurrent.futures
 import os
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -257,6 +258,11 @@ class Test:
     def log(self, text):
         self.lines.append("%6.2f %s" % (time.monotonic() - self.begin, text))
 
+    def listens(self, bus):
+        """The file of the socket is there a moment before."""
+        with socket.socket(socket.AF_UNIX) as s:
+            return s.connect_ex(self.path(bus)) == 0
+
     def spawn(self, name, *command):
         env = {"PATH": os.environ["PATH"], "LANG": "C.UTF-8", "HOME": self.dir, "XDG_RUNTIME_DIR": self.dir,
                "QT_QPA_PLATFORM": "offscreen", "QT_FORCE_STDERR_LOGGING": "1",
@@ -333,7 +339,7 @@ class Test:
             with open(self.path(bus + ".conf"), "w") as config:
                 config.write(BUS % self.path(bus))
             self.spawn("dbus-" + bus, "dbus-daemon", "--nofork", "--config-file=" + self.path(bus + ".conf"))
-        yield lambda: os.path.exists(self.path("system")) and os.path.exists(self.path("session"))
+        yield lambda: self.listens("system") and self.listens("session")
         self.session = dbus.bus.BusConnection("unix:path=" + self.path("session"))
         self.notifications = Notifications(self, self.session)
         self.notifications_name = dbus.service.BusName(NOTES, self.session)
