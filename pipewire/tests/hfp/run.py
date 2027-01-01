@@ -251,6 +251,24 @@ def slow_network(t):
     t.expect("started", t.starts, [A])
 
 
+def no_network(t):
+    """The modem is not registered in a network: ModemManager decides about the call, as for one dialled at the phone."""
+    t.mm.modem.PropertiesChanged(calls.MODEM, {"State": dbus.Int32(7)}, [])     # searching
+    yield 0.2
+    t.expect("indicator of the network", t.received, ["+CIEV: 1,0"])
+    for number, text in enumerate(("ATD%s;" % A, "AT+BLDN"), 1):
+        yield from t.command(text)
+        t.expect("answer to " + text[:7], t.answer(), "OK")
+        t.expect("started", t.starts, [A] * number)
+        yield 0.2
+        yield from t.command("AT+CHUP")
+        t.expect("hung up", t.answer(), "OK")
+        yield 0.2
+    t.no_service = True
+    yield from t.command("ATD%s;" % A)
+    t.expect("answer when ModemManager refuses", t.answer(), "+CME ERROR: 0")
+
+
 def refused(t):
     """ModemManager does not place the call, e.g. for lack of a SIM card: the device shows the error."""
     t.no_service = True
@@ -318,7 +336,7 @@ def device_lost(t):
     t.expect("state", t.states(), [DIALING])
 
 
-SCENARIOS = [dial, dial_emergency, redial, slow_network, refused, no_call, not_started, other_starts, other_starts_first, service_lost,
+SCENARIOS = [dial, dial_emergency, redial, slow_network, no_network, refused, no_call, not_started, other_starts, other_starts_first, service_lost,
              device_lost]
 
 
