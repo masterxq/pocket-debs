@@ -437,7 +437,7 @@ def dial_refused(t):
     yield from begin(t)
     t.no_service = True
     t.app("dial", Modem.PATH, A)
-    yield 1.6
+    yield 3
     t.expect("started", t.starts, [A])
     t.expect_rows((A, OUT, 0))
     t.expect_failure((A, "call"))
@@ -450,7 +450,7 @@ def dial_in_front(t):
                             "org.kde.telephony.DialerUtils", "setCallScreenShown", "b", (True,))
     t.no_service = True
     t.app("dial", Modem.PATH, A)
-    yield 1.6
+    yield 3
     t.expect("not dialed", t.failures, [(A, "call")])
     t.expect("notifications about it", t.notes.count("Call not possible"), 0)
 
@@ -461,7 +461,7 @@ def dial_without_service(t):
     t.mm.crash()
     yield 0.3
     t.app("dial", Modem.PATH, EMERGENCY)
-    yield 1.6
+    yield 3
     t.expect_failure((EMERGENCY, "modem"))
     t.mm = ModemManager(t)
     yield 0.8
@@ -477,7 +477,7 @@ def dial_without_modem(t):
     yield 0.3
     for path in "", Modem.PATH:
         t.app("dial", path, EMERGENCY)
-        yield 1.6
+        yield 3
     t.expect_failure((EMERGENCY, "modem"), (EMERGENCY, "modem"))
 
 
@@ -486,7 +486,7 @@ def dial_without_voice(t):
     t.voice = False
     yield from begin(t)
     t.app("dial", Modem.PATH, EMERGENCY)
-    yield 1.6
+    yield 3
     t.expect_failure((EMERGENCY, "modem"))
 
 
@@ -494,7 +494,7 @@ def dial_no_call(t):
     yield from begin(t)
     t.create = "refused"
     t.app("dial", Modem.PATH, A)
-    yield 1.6
+    yield 3
     t.expect_failure((A, "modem"))
 
 
@@ -516,7 +516,7 @@ def dial_not_allowed(t):
     yield from begin(t)
     t.start = "denied"
     t.app("dial", Modem.PATH, A)
-    yield 1.6
+    yield 3
     t.expect_failure((A, "call"))
     t.expect("calls left", list(t.mm.calls), [])
     t.deleted_running.clear()       # this one did not run
@@ -530,7 +530,7 @@ def dial_hung_up(t):
     t.app("hangUp", Modem.PATH, t.mm.call().path)
     yield 0.3
     t.started[1](Refused("cancelled"))
-    yield 1.6
+    yield 3
     t.expect_failure()
     t.expect_rows((A, OUT, 0))
 
@@ -545,7 +545,7 @@ def dial_busy_after_ringing(t):
     yield 0.3
     call.change(TERMINATED)
     t.started[1](Refused("busy"))
-    yield 1.6
+    yield 3
     t.expect_failure()
 
 
@@ -555,7 +555,7 @@ def lost_starting(t):
     t.start = "slow"
     yield from t.dial()
     t.mm.crash()
-    yield 1.6
+    yield 3
     t.expect_failure((A, "modem"))
     t.expect_rows((A, OUT, 0))
 

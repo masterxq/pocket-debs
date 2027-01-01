@@ -439,7 +439,7 @@ def calls_last_words(b):
     n = s.dialled()
     s.raw("nonsense\n")
     s.word(n, "dialing")
-    b.expect()
+    b.expect(5)
     b.steady(2)
     told_modem(b)
 

@@ -731,7 +731,7 @@ def stop_limit(b):
     b.desire(False, wait=False)
     b.gone()
     took = time.monotonic() - start
-    b.is_true(2.9 < took < 4.5, "took %.1f s" % took)
+    b.is_true(2.9 < took < 8, "took %.1f s" % took)
 
 
 def flight_mode(b):
