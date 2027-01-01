@@ -1,0 +1,462 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 16:34:22 +0100
+Subject: [PATCH] telephony: tell when a dialed number can not be called
+Description:
+ A call that could not be created or started only left a debug message: the
+ modem or ModemManager restarts, the modem has no voice, it refuses the call.
+ The user saw nothing, also with an emergency number.
+ .
+ - modem-daemon: signal dialFailed of CallUtils for every number given to dial
+   that is not called, not when the user hangs up or the other side rang. The
+   call is created and started without blocking the daemon, after 10 s without
+   an answer of ModemManager it has failed.
+ - dialer: a dialog, also when the modem daemon is not there.
+ - telephony daemon: a notification when the dialer is not in front; it leads
+   to the dial pad with the number.
+ - A call in the state unknown, created but not dialed, no longer opens the
+   call screen.
+Forwarded: no
+License: LicenseRef-KDE-Accepted-GPL (as the patched files)
+Last-Update: 2027-01-01
+---
+diff --git a/kde-telephony-daemon/src/notification-manager.cpp b/kde-telephony-daemon/src/notification-manager.cpp
+index a1980aa..002fe9c 100644
+--- a/kde-telephony-daemon/src/notification-manager.cpp
++++ b/kde-telephony-daemon/src/notification-manager.cpp
+@@ -81,6 +81,15 @@ void NotificationManager::setCallUtils(org::kde::telephony::CallUtils *callUtils
+         }
+     });
+ 
++    connect(m_callUtils, &org::kde::telephony::CallUtils::dialFailed, this, [this](const QString &number, const QString &reason) {
++        // Over the lock screen the dialer quits with the call: wait for that.
++        QTimer::singleShot(1000, this, [this, number, reason] {
++            if (!m_dialerUtils->callScreenShown()) {
++                onDialFailed(number, reason);
++            }
++        });
++    });
++
+     // two beeps now and then, like the networks do it
+     m_waitingToneTimer.setInterval(5000);
+     connect(&m_waitingToneTimer, &QTimer::timeout, &m_waitingTone, &CallTone::play);
+@@ -197,6 +206,26 @@ void NotificationManager::onCallStateChanged(const DialerTypes::CallData &callDa
+     }
+ }
+ 
++void NotificationManager::onDialFailed(const QString &number, const QString &reason)
++{
++    auto notification = new KNotification(QStringLiteral("callFailed"), KNotification::CloseOnTimeout, this);
++    notification->setComponentName(QStringLiteral("plasma-dialer"));
++    notification->setIconName(QStringLiteral("dialog-warning"));
++    notification->setTitle(i18n("Call not possible"));
++    notification->setText(callerDisplay(number) + QStringLiteral("<br>")
++                          + (reason == QLatin1String("modem") ? i18n("The modem is not ready. Try again in a moment.")
++                                                              : i18n("The modem or the network did not accept the call.")));
++    notification->setHint(QStringLiteral("category"), QStringLiteral("call"));
++    // the user waits for this call: also in do not disturb mode
++    notification->setUrgency(KNotification::CriticalUrgency);
++    // the number on the dial pad, to try again
++    auto showAction = notification->addDefaultAction(i18nc("@action show the number that could not be called", "Show"));
++    connect(showAction, &KNotificationAction::activated, this, [notification, number] {
++        launchPlasmaDialer(QStringLiteral("tel:") + number, notification->xdgActivationToken());
++    });
++    notification->sendEvent();
++}
++
+ void NotificationManager::openMissedCallNotification(const QString &number, const QString &callerDisplay)
+ {
+     // The popup times out, the notification stays in the list of the shell
+diff --git a/kde-telephony-daemon/src/notification-manager.h b/kde-telephony-daemon/src/notification-manager.h
+index 410210a..8b2ec5f 100644
+--- a/kde-telephony-daemon/src/notification-manager.h
++++ b/kde-telephony-daemon/src/notification-manager.h
+@@ -44,6 +44,9 @@ private:
+     void openRingingNotification(const QString &deviceUni, const QString &callUni, const QString callerDisplay, const QString notificationEvent);
+     void closeRingingNotification();
+ 
++    // a dialed number could not be called, and the dialer is not in front to tell it
++    void onDialFailed(const QString &number, const QString &reason);
++
+     void openMissedCallNotification(const QString &number, const QString &callerDisplay);
+     void closeMissedCallNotifications();
+     // incoming calls that rang and were neither answered nor hung up here yet, by call path
+diff --git a/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallUtils.xml b/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallUtils.xml
+index 70aa1fb..56c6682 100644
+--- a/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallUtils.xml
++++ b/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallUtils.xml
+@@ -47,6 +47,12 @@
+       <arg name="callUni" type="s" direction="out"/>
+       <arg name="error" type="s" direction="out"/>
+     </signal>
++    <!-- A number given to dial can not be called. reason: "modem", ModemManager or the modem is not ready; "call", it
++         did not accept the call. Not sent when the other side does not answer, or when the user hangs up. -->
++    <signal name="dialFailed">
++      <arg name="number" type="s" direction="out"/>
++      <arg name="reason" type="s" direction="out"/>
++    </signal>
+     <method name="formatNumber">
+       <arg type="s" direction="out"/>
+       <arg name="number" type="s" direction="in"/>
+diff --git a/kde-telephony-plugin-declarative/src/active-call-model.cpp b/kde-telephony-plugin-declarative/src/active-call-model.cpp
+index 690b828..2d7bf36 100644
+--- a/kde-telephony-plugin-declarative/src/active-call-model.cpp
++++ b/kde-telephony-plugin-declarative/src/active-call-model.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "active-call-model.h"
+ 
++#include <algorithm>
++
+ constexpr int CALL_DURATION_UPDATE_DELAY = 1000;
+ // longer than the modem daemon waits for the modem, in case it is gone
+ constexpr int SWITCHING_TIMEOUT = 95 * 1000;
+@@ -391,7 +393,11 @@ void ActiveCallModel::updateOtherCalls(const DialerTypes::CallData &shownCall)
+ 
+ void ActiveCallModel::updateActiveCallProps()
+ {
+-    if (m_calls.size() == 0) {
++    // a call in the state unknown was created, but nobody dialed yet
++    const bool noCall = std::all_of(m_calls.cbegin(), m_calls.cend(), [](const DialerTypes::CallData &call) {
++        return call.state == DialerTypes::CallState::Unknown;
++    });
++    if (noCall) {
+         setActive(false);
+         setInCall(false);
+         setIncoming(false);
+diff --git a/kde-telephony-plugin-declarative/src/declarative-call-utils.cpp b/kde-telephony-plugin-declarative/src/declarative-call-utils.cpp
+index ffdada3..1d4e4e1 100644
+--- a/kde-telephony-plugin-declarative/src/declarative-call-utils.cpp
++++ b/kde-telephony-plugin-declarative/src/declarative-call-utils.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include "declarative-call-utils.h"
+ 
++#include <QDBusPendingCallWatcher>
++
+ DeclarativeCallUtils::DeclarativeCallUtils(QObject *parent)
+     : org::kde::telephony::CallUtils(QString::fromLatin1(staticInterfaceName()),
+                                      QStringLiteral("/org/kde/telephony/CallUtils/tel/mm"),
+@@ -36,11 +38,15 @@ void DeclarativeCallUtils::hangUpAndAccept(const QString &deviceUni, const QStri
+ 
+ void DeclarativeCallUtils::dial(const QString &deviceUni, const QString &number)
+ {
+-    if (!isValid()) {
+-        qDebug() << Q_FUNC_INFO << "CallUtils is not initiated";
+-        return;
+-    }
+-    org::kde::telephony::CallUtils::dial(deviceUni, number);
++    // tried in any case: the modem daemon may have come up meanwhile, and without it the user has to know
++    auto watcher = new QDBusPendingCallWatcher(org::kde::telephony::CallUtils::dial(deviceUni, number), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, number](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        if (watcher->isError()) {
++            qWarning() << "the modem daemon does not dial:" << watcher->error();
++            Q_EMIT dialFailed(number, QStringLiteral("modem"));
++        }
++    });
+ }
+ 
+ void DeclarativeCallUtils::hangUp(const QString &deviceUni, const QString &callUni)
+diff --git a/modem-daemon/src/call-manager.cpp b/modem-daemon/src/call-manager.cpp
+index a0c5f8d..4d1b1bf 100644
+--- a/modem-daemon/src/call-manager.cpp
++++ b/modem-daemon/src/call-manager.cpp
+@@ -31,6 +31,7 @@ CallManager::CallManager(ModemController *modemController, CallUtils *callUtils,
+     connect(m_callUtils, &CallUtils::accepted, this, &CallManager::onUtilsAccepted);
+     connect(m_callUtils, &CallUtils::hangUpAndAcceptRequested, this, &CallManager::onUtilsHangUpAndAcceptRequested);
+     connect(m_modemController, &ModemController::acceptFinished, m_callUtils, &CallUtils::acceptFinished);
++    connect(m_modemController, &ModemController::dialFailed, m_callUtils, &CallUtils::dialFailed);
+     connect(m_callUtils, &CallUtils::hungUp, this, &CallManager::onUtilsHungUp);
+     connect(m_callUtils, &CallUtils::sentDtmf, this, &CallManager::onUtilsSentDtmf);
+ 
+diff --git a/modem-daemon/src/call-utils.h b/modem-daemon/src/call-utils.h
+index a030977..3ad15a5 100644
+--- a/modem-daemon/src/call-utils.h
++++ b/modem-daemon/src/call-utils.h
+@@ -42,6 +42,7 @@ Q_SIGNALS:
+     void accepted(const QString &deviceUni, const QString &callUni);
+     void hangUpAndAcceptRequested(const QString &deviceUni, const QString &callUni);
+     void acceptFinished(const QString &callUni, const QString &error);
++    void dialFailed(const QString &number, const QString &reason);
+     void hungUp(const QString &deviceUni, const QString &callUni);
+     void sentDtmf(const QString &deviceUni, const QString &callUni, const QString &tones);
+     void callsRequested();
+diff --git a/modem-daemon/src/mm-modem-controller.cpp b/modem-daemon/src/mm-modem-controller.cpp
+index c892c21..303933a 100644
+--- a/modem-daemon/src/mm-modem-controller.cpp
++++ b/modem-daemon/src/mm-modem-controller.cpp
+@@ -127,27 +127,65 @@ QString ModemManagerController::callNumber(const QString &deviceUni, const QStri
+     return call->number();
+ }
+ 
+-void ModemManagerController::createCall(const QString &deviceUni, const QString &callUni)
++void ModemManagerController::createCall(const QString &deviceUni, const QString &number)
+ {
+-    qDebug() << Q_FUNC_INFO << "creating call";
+     const auto modem = ModemManager::findModemDevice(deviceUni);
+-    if (modem.isNull()) {
+-        qDebug() << Q_FUNC_INFO << "deviceUni not found:" << deviceUni;
+-        return;
+-    }
+-    const auto voiceInterface = this->voiceInterface(modem);
+-    if (voiceInterface.isNull()) {
+-        qDebug() << Q_FUNC_INFO << "voiceInterface not found";
+-        return;
+-    }
+-    QDBusPendingReply<QDBusObjectPath> reply = voiceInterface->createCall(callUni);
+-    reply.waitForFinished();
+-    if (reply.isError()) {
+-        qDebug() << Q_FUNC_INFO << reply.error();
++    if (modem.isNull() || voiceInterface(modem).isNull()) {
++        // ModemManager or the modem restarts, or the modem can not be used at all
++        qWarning() << "not dialing, the modem is not ready:" << deviceUni;
++        Q_EMIT dialFailed(number, QStringLiteral("modem"));
+         return;
+     }
+-    // started when ModemManager announces it, which is handled after this
+-    m_createdCalls.insert(reply.value().path());
++    // ModemManager only creates an object here and does not ask the modem. The user waits for a call or a message:
++    // not the 25 s of D-Bus.
++    constexpr int timeout = 10 * 1000;
++    QDBusMessage message =
++        QDBusMessage::createMethodCall(QStringLiteral(MM_DBUS_SERVICE), deviceUni, QStringLiteral(MM_DBUS_INTERFACE_MODEM_VOICE), QStringLiteral("CreateCall"));
++    message << QVariantMap{{QStringLiteral("number"), number}};
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message, timeout), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, deviceUni, number](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        const QDBusPendingReply<QDBusObjectPath> reply = *watcher;
++        if (reply.isError()) {
++            qWarning() << "creating a call failed:" << reply.error();
++            Q_EMIT dialFailed(number, QStringLiteral("modem"));
++            return;
++        }
++        startCall(deviceUni, reply.value().path(), number);
++    });
++}
++
++// Only a call created here is started here. Any other one is started by the program that created it, or is under way.
++void ModemManagerController::startCall(const QString &deviceUni, const QString &callUni, const QString &number)
++{
++    // the modem may take 90 s
++    constexpr int timeout = 150 * 1000;
++    m_startingCalls.insert(callUni);
++    const QDBusMessage message =
++        QDBusMessage::createMethodCall(QStringLiteral(MM_DBUS_SERVICE), callUni, QStringLiteral(MM_DBUS_INTERFACE_CALL), QStringLiteral("Start"));
++    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(message, timeout), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, deviceUni, callUni, number](QDBusPendingCallWatcher *watcher) {
++        watcher->deleteLater();
++        const QDBusPendingReply<> reply = *watcher;
++        // not when the user hung up, or when it rang at the other side: that call was placed
++        const bool starting = m_startingCalls.remove(callUni);
++        if (!reply.isError() || !starting) {
++            return;
++        }
++        qWarning() << "starting" << callUni << "failed:" << reply.error();
++        const bool refused = reply.error().type() == QDBusError::Other;
++        CallObject *callObject = getVoiceCallObject(deviceUni, callUni);
++        if (refused && callObject && callObject->state() == DialerTypes::CallState::Dialing) {
++            // another program that starts every new call was faster
++            return;
++        }
++        if (refused && callObject && callObject->state() == DialerTypes::CallState::Unknown) {
++            // ModemManager ends a call it can not start; one it did not even try to start would stay. Without a reply it
++            // may start later: then the call has to stay, to be seen and hung up.
++            deleteCall(deviceUni, callUni);
++        }
++        Q_EMIT dialFailed(number, refused ? QStringLiteral("call") : QStringLiteral("modem"));
++    });
+ }
+ 
+ void ModemManagerController::acceptCall(const QString &deviceUni, const QString &callUni)
+@@ -214,6 +252,7 @@ void ModemManagerController::hangUp(const QString &deviceUni, const QString &cal
+         qDebug() << Q_FUNC_INFO << "call not found" << callUni;
+         return;
+     }
++    m_startingCalls.remove(callUni);
+     call->hangup();
+ }
+ 
+@@ -279,8 +318,6 @@ void ModemManagerController::onServiceDisappeared()
+     for (const QString &deviceUni : deviceUniList) {
+         removeModem(deviceUni);
+     }
+-    // the next ModemManager uses the same paths again
+-    m_createdCalls.clear();
+     updateDeviceUniList();
+ }
+ 
+@@ -625,9 +662,8 @@ void ModemManagerController::initAddedCall(const QSharedPointer<ModemManager::Mo
+     }
+     // the call object goes with the modem
+     auto voiceCallObject = this->voiceCallObject(device, call, m_modemContexts.value(device->uni(), this));
+-    // Only a call created here is started here. Any other one is started by the program that created it, or is under way.
+-    const bool createdHere = m_createdCalls.remove(call->uni());
+-    if (!createdHere && call->state() != MM_CALL_STATE_UNKNOWN && call->state() != MM_CALL_STATE_TERMINATED) {
++    // a call created here is in the state unknown, it is started after this
++    if (call->state() != MM_CALL_STATE_UNKNOWN && call->state() != MM_CALL_STATE_TERMINATED) {
+         continueLostCall(voiceCallObject);
+     }
+     m_calls.append(voiceCallObject);
+@@ -642,6 +678,9 @@ void ModemManagerController::initAddedCall(const QSharedPointer<ModemManager::Mo
+                 auto callDirection = static_cast<DialerTypes::CallDirection>(callPtr->direction());
+                 auto callState = static_cast<DialerTypes::CallState>(newState);
+                 auto callReason = static_cast<DialerTypes::CallStateReason>(reason);
++                if (newState == MM_CALL_STATE_RINGING_OUT || newState == MM_CALL_STATE_ACTIVE) {
++                    m_startingCalls.remove(callPtr->uni());
++                }
+                 voiceCallObject->onCallStateChanged(deviceUni, callPtr->uni(), callDirection, callState, callReason);
+                 Q_EMIT callStateChanged(voiceCallData(voiceCallObject));
+             });
+@@ -651,8 +690,4 @@ void ModemManagerController::initAddedCall(const QSharedPointer<ModemManager::Mo
+                      static_cast<DialerTypes::CallState>(call->state()),
+                      static_cast<DialerTypes::CallStateReason>(call->stateReason()),
+                      call->number());
+-    if (createdHere && (call->state() == MM_CALL_STATE_UNKNOWN) && call->direction() == MM_CALL_DIRECTION_OUTGOING) {
+-        qDebug() << Q_FUNC_INFO << "automatically starting outgoing call";
+-        call->start();
+-    }
+ }
+diff --git a/modem-daemon/src/mm-modem-controller.h b/modem-daemon/src/mm-modem-controller.h
+index 9c2804e..9a30713 100644
+--- a/modem-daemon/src/mm-modem-controller.h
++++ b/modem-daemon/src/mm-modem-controller.h
+@@ -39,7 +39,7 @@ public Q_SLOTS:
+     void ussdCancel(const QString &deviceUni) override;
+     // Calls
+     QString callNumber(const QString &deviceUni, const QString &callUni) override;
+-    void createCall(const QString &deviceUni, const QString &callUni) override;
++    void createCall(const QString &deviceUni, const QString &number) override;
+     void acceptCall(const QString &deviceUni, const QString &callUni) override;
+     void hangUpAndAcceptCall(const QString &deviceUni, const QString &callUni) override;
+     void hangUp(const QString &deviceUni, const QString &callUni) override;
+@@ -67,8 +67,9 @@ private:
+     // per modem path: the modem object the connections belong to
+     QHash<QString, const ModemManager::ModemDevice *> m_modemDevices;
+ 
+-    // calls created here and not started yet
+-    QSet<QString> m_createdCalls;
++    // calls created here that did not ring or get through yet, and were not hung up here
++    QSet<QString> m_startingCalls;
++    void startCall(const QString &deviceUni, const QString &callUni, const QString &number);
+ 
+     // A call whose modem went away without telling its end. It may go on: ModemManager finds it on the modem again.
+     struct LostCall {
+diff --git a/modem-daemon/src/modem-controller.h b/modem-daemon/src/modem-controller.h
+index bd668f1..90dc628 100644
+--- a/modem-daemon/src/modem-controller.h
++++ b/modem-daemon/src/modem-controller.h
+@@ -37,6 +37,8 @@ Q_SIGNALS:
+     void callDeleted(const QString &deviceUni, const QString &callUni);
+     void callStateChanged(const DialerTypes::CallData &callData);
+     void acceptFinished(const QString &callUni, const QString &error);
++    // a call asked for with createCall can not be placed; reason: see org.kde.telephony.CallUtils.xml
++    void dialFailed(const QString &number, const QString &reason);
+ 
+ public Q_SLOTS:
+     // Device
+@@ -51,7 +53,7 @@ public Q_SLOTS:
+     virtual void ussdCancel(const QString &deviceUni);
+     // Calls
+     virtual QString callNumber(const QString &deviceUni, const QString &callUni);
+-    virtual void createCall(const QString &deviceUni, const QString &callUni);
++    virtual void createCall(const QString &deviceUni, const QString &number);
+     virtual void acceptCall(const QString &deviceUni, const QString &callUni);
+     virtual void hangUpAndAcceptCall(const QString &deviceUni, const QString &callUni);
+     virtual void hangUp(const QString &deviceUni, const QString &callUni);
+diff --git a/plasma-dialer/src/plasma-dialer.notifyrc.in b/plasma-dialer/src/plasma-dialer.notifyrc.in
+index 3c61a2f..3114f12 100644
+--- a/plasma-dialer/src/plasma-dialer.notifyrc.in
++++ b/plasma-dialer/src/plasma-dialer.notifyrc.in
+@@ -126,6 +126,13 @@ Comment[zh_CN]=错过了一个来电
+ Comment[zh_TW]=有通電話沒接
+ Action=Popup
+ 
++[Event/callFailed]
++Name=Call Not Possible
++Name[de]=Anruf nicht möglich
++Comment=A dialed number could not be called
++Comment[de]=Eine gewählte Nummer konnte nicht angerufen werden
++Action=Popup
++
+ [Event/callOngoing]
+ Name=Ongoing Call
+ Name[de]=Laufendes Gespräch
+diff --git a/plasma-dialer/src/qml/Main.qml b/plasma-dialer/src/qml/Main.qml
+index 723014f..13bc7ec 100644
+--- a/plasma-dialer/src/qml/Main.qml
++++ b/plasma-dialer/src/qml/Main.qml
+@@ -469,6 +469,33 @@ Kirigami.ApplicationWindow {
+         target: ActiveCallModel
+     }
+ 
++    // Created when it is first shown. While the window is not in front, or goes away with the call over the lock
++    // screen, the telephony daemon tells it with a notification.
++    Loader {
++        id: dialFailedLoader
++
++        active: false
++
++        sourceComponent: Kirigami.PromptDialog {
++            title: i18nc("@title:window", "Call Not Possible")
++            standardButtons: Kirigami.Dialog.Close
++        }
++    }
++
++    Connections {
++        function onDialFailed(number, reason) {
++            if (!root.active || root.lockscreenMode)
++                return;
++            dialFailedLoader.active = true;
++            dialFailedLoader.item.subtitle = reason === "modem"
++                ? i18nc("@info", "The modem is not ready. Try again in a moment.")
++                : i18nc("@info", "The modem or the network did not accept the call.");
++            dialFailedLoader.item.open();
++        }
++
++        target: CallUtils
++    }
++
+     Connections {
+         // TODO: also activate on Dialing state
+ 
+diff --git a/po/de/kde-telephony-daemon.po b/po/de/kde-telephony-daemon.po
+index 995f76e..093a4db 100644
+--- a/po/de/kde-telephony-daemon.po
++++ b/po/de/kde-telephony-daemon.po
+@@ -90,3 +90,16 @@ msgstr "Beenden und annehmen"
+ msgctxt "@action:button no sound for this call, the caller is not told"
+ msgid "Silence"
+ msgstr "Stumm"
++
++msgid "Call not possible"
++msgstr "Anruf nicht möglich"
++
++msgid "The modem is not ready. Try again in a moment."
++msgstr "Das Modem ist nicht bereit. Bitte gleich noch einmal versuchen."
++
++msgid "The modem or the network did not accept the call."
++msgstr "Das Modem oder das Netz hat den Anruf abgewiesen."
++
++msgctxt "@action show the number that could not be called"
++msgid "Show"
++msgstr "Zeigen"
+diff --git a/po/de/plasma-dialer.po b/po/de/plasma-dialer.po
+index 72ff669..089562a 100644
+--- a/po/de/plasma-dialer.po
++++ b/po/de/plasma-dialer.po
+@@ -942,3 +942,15 @@ msgstr "Das hat nicht geklappt. Bitte noch einmal versuchen."
+ #, kde-format
+ msgid "Reject"
+ msgstr "Ablehnen"
++
++msgctxt "@title:window"
++msgid "Call Not Possible"
++msgstr "Anruf nicht möglich"
++
++msgctxt "@info"
++msgid "The modem is not ready. Try again in a moment."
++msgstr "Das Modem ist nicht bereit. Bitte gleich noch einmal versuchen."
++
++msgctxt "@info"
++msgid "The modem or the network did not accept the call."
++msgstr "Das Modem oder das Netz hat den Anruf abgewiesen."
