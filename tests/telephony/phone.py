@@ -182,6 +182,12 @@ class Phone(calls.Bench):
         self.log("     app: %s %s" % (method, args))
         return self.on_session(TEL + part, "/org/kde/telephony/%s/tel/mm" % part, TEL + part, method, signature, *args)
 
+    def tap(self):
+        """The speaker button, without waiting for an answer."""
+        self.log("     app: speaker")
+        self.session.call(TEL + "DialerUtils", "/org/kde/telephony/DialerUtils/tel/mm", TEL + "DialerUtils", "setSpeakerMode", GLib.Variant("(b)", (True,)),
+                          None, 0, 10000, None, None)
+
     def audio(self, name):
         return self.on_session(AUDIO, "/org/mobian_project/CallAudio", "org.freedesktop.DBus.Properties", "Get", "(ss)", AUDIO, name)[0]
 
@@ -252,7 +258,6 @@ class Phone(calls.Bench):
                    lambda: "profile in the call: " + self.profile())
         self.check(lambda: self.audio("MicState") == 1 and not self.muted(), lambda: "microphone off in the call")
         self.check(lambda: (self.audio("SpeakerState") == 1) == speaker, lambda: "callaudiod in the call: speaker %s" % self.audio("SpeakerState"))
-        # A tap while the card changes its profile is lost, callaudiod has no sink then: the next step waits, as a finger does.
         self.check(lambda: ("Voice Call: %s: sink" % ("Speaker" if speaker else "Earpiece")) in self.sinks(), lambda: "sinks in the call: " + self.sinks())
         pause(0.5)
 
@@ -393,6 +398,54 @@ def speaker_off_again(p):
     p.rest((A, OUT, True))
 
 
+def speaker_at_once(p):
+    """A tap right after the call begins, while the card changes its profile, or its sinks are not there yet."""
+    wanted = []
+    for delay in 0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4:
+        c = p.ring()
+        p.app("accept", "(ss)", p.path, p.path_of("ringing-in"))
+        p.state("active")
+        pause(delay)
+        p.app("setSpeakerMode", "(b)", True)
+        try:
+            p.in_call(speaker=True)
+        except Failed as e:
+            raise Failed("%s s after the call began: %s" % (delay, e)) from None
+        pause(1.1)
+        p.over(c)
+        wanted.append((A, IN, True))
+        p.rest(*wanted, again=False)
+    p.rest(*wanted)
+
+
+def speaker_at_once_dialing(p):
+    wanted = []
+    for delay in 0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4:
+        p.app("dial", "(ss)", p.path, A)
+        p.state("dialing")
+        pause(delay)
+        p.app("setSpeakerMode", "(b)", True)
+        try:
+            p.in_call(speaker=True)
+        except Failed as e:
+            raise Failed("%s s after the call began: %s" % (delay, e)) from None
+        p.modem.end(p.modem.calls[-1], 16)
+        wanted.append((A, OUT, False))
+        p.rest(*wanted, again=False)
+    p.rest(*wanted)
+
+
+def speaker_without_card(p):
+    """A tap while the card is gone, as WirePlumber starts again. At the end of a call such a tap is over as well."""
+    c = p.ring()
+    p.take(c)
+    p.lose("wireplumber", meanwhile=lambda: (pause(0.3), p.tap()))
+    p.in_call(speaker=True)
+    pause(1.1)
+    p.lose("wireplumber", meanwhile=lambda: (pause(0.3), p.tap(), p.over(c), pause(0.3)))
+    p.rest((A, IN, True))
+
+
 def mute(p):
     """Muted in a call: for this call only."""
     c = p.ring()
@@ -424,7 +477,8 @@ def ends_without_daemon(p):
     p.rest()
 
 
-SCENARIOS = {f.__name__: f for f in (call_in, call_out, call_missed, call_rejected, call_busy, music, music_not_answered, speaker, speaker_off_again, mute,
+SCENARIOS = {f.__name__: f for f in (call_in, call_out, call_missed, call_rejected, call_busy, music, music_not_answered, speaker, speaker_off_again, speaker_at_once,
+                                     speaker_at_once_dialing, speaker_without_card, mute,
                                      missed_after_crash, ends_without_daemon)}
 
 
