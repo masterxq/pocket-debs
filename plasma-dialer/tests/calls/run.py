@@ -605,6 +605,50 @@ def name_is_no_markup(t):
     t.expect("texts", t.texts, ["A &amp; B &lt;i&gt;"] * 2)
 
 
+def both_ring(t):
+    """A call rings on each SIM. The first one rings again when the second is over."""
+    yield from begin(t)
+    Call(t.mm, A, IN, RINGING_IN)
+    yield 0.3
+    Call(t.mm, B, IN, RINGING_IN)
+    yield 0.3
+    t.expect("ringing", t.texts, [A, B])
+    yield from end(t, B)
+    t.expect("ringing after the second", [text for note, text in zip(t.notes, t.texts) if note == "Incoming call"], [A, B, A])
+    t.app("accept", "", t.mm.call(A).path)
+    yield 1.4
+    yield from end(t, A)
+    t.expect_rows((B, IN, 0), (A, IN, 1))
+    t.expect("missed", t.notes.count("Missed call"), 1)
+
+
+def both_ring_reject(t):
+    yield from begin(t)
+    for number in A, B:
+        Call(t.mm, number, IN, RINGING_IN)
+        yield 0.3
+    t.app("hangUp", "", t.mm.call(B).path)
+    yield 0.5
+    t.expect("ringing", t.texts, [A, B, A])
+    t.app("hangUp", "", t.mm.call(A).path)
+    yield 0.5
+    t.expect("ringing after both", t.texts, [A, B, A])
+
+
+def both_ring_accept(t):
+    """No ringing into a call, only after it."""
+    yield from begin(t)
+    for number in A, B:
+        Call(t.mm, number, IN, RINGING_IN)
+        yield 0.3
+    t.app("accept", "", t.mm.call(B).path)
+    yield 0.4
+    t.expect("ringing", t.notes.count("Incoming call"), 2)
+    yield 1
+    yield from end(t, B)
+    t.expect("ringing after the call", t.notes.count("Incoming call"), 3)
+
+
 def found_unknown_at_start(t):
     """The modem daemon starts and finds an outgoing call in the state unknown: nobody asked it to dial."""
     yield from begin(t, (A, OUT, UNKNOWN))
@@ -826,7 +870,7 @@ def double_end(t):
 
 SCENARIOS = [dial_answered, dial_twice, dial_refused, dial_in_front, dial_without_service, dial_without_modem,
              dial_without_voice, dial_no_call, dial_no_answer, dial_not_allowed, dial_hung_up, dial_busy_after_ringing, lost_starting,
-             name_is_no_markup, incoming_answered, incoming_missed, missed_twice, announced_again,
+             name_is_no_markup, both_ring, both_ring_reject, both_ring_accept, incoming_answered, incoming_missed, missed_twice, announced_again,
              found_unknown_at_start, found_unknown_after_restart, other_client, modem_daemon_restarts,
              telephony_daemon_restarts, lost_active, lost_dialing, lost_ringing, lost_two, lost_modem, lost_after_end, goes_on_outgoing, goes_on_incoming, goes_on_twice,
              goes_on_two, goes_on_other_form, goes_on_answered_meanwhile, rings_on, new_call_after_loss, double_end]
