@@ -1119,6 +1119,23 @@ def network_service(b):
     b.is_true(b.ims_pdn() and b.activations() == 1 and not s.all("stop"), "bearer")
 
 
+def network_cell(b):
+    """The serving cell is in the session and in each answer; another cell alone is no message."""
+    s, m = b.running()
+    cell = lambda x: tuple(x.get(k) for k in ("access", "plmn", "tac", "cell"))
+    b.is_true(cell(m) == ("lte-fdd", "00101", "0001", "000abcd"), "session: %s" % (cell(m),))
+    for r in "+CREG", "+CGREG", "+CEREG":
+        b.slots[1].urc('%s: 1,"00A2","0123ABCF",7' % r)
+    pause(1)
+    b.is_true(not s.all("net"), "not asked for: %s" % s.all("net"))
+    s.send("net", m["generation"], id=7)
+    b.wait(lambda: s.all("net"), "answer")
+    b.is_true(cell(s.all("net")[0]) == ("lte-fdd", "00101", "00a2", "123abcf"), "net: %s" % s.all("net"))
+    b.slots[1].register(2, 0)
+    b.wait(lambda: len(s.all("net")) == 2, "net")
+    b.is_true(cell(s.all("net")[1]) == (None,) * 4, "without LTE: %s" % s.all("net"))
+
+
 def not_at_home(b):
     """Not on LTE, or in the network of another provider: no bearer."""
     b.slots[1].register(1, 2)

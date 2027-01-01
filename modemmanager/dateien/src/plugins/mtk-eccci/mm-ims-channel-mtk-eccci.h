@@ -16,6 +16,13 @@
 
 typedef struct _MMImsChannelMtkEccci MMImsChannelMtkEccci;
 
+/* The serving cell of LTE */
+typedef struct {
+    gchar  *plmn; /* of the network, NULL: not known */
+    gulong  tac;
+    gulong  cell;
+} MMImsChannelMtkEccciCell;
+
 /* One card and one bearer */
 typedef struct {
     const gchar *imsi;
@@ -27,7 +34,7 @@ typedef struct {
     const gchar *pcscf;     /* 1 to 8, separated by commas, in the order of the network */
     const gchar *emergency; /* separated by commas, NULL: none */
     guint        ebi;       /* EPS bearer identity of the bearer, 0: not known */
-    gboolean     wlan;      /* the bearer is the tunnel over WLAN */
+    const MMImsChannelMtkEccciCell *cell; /* NULL: the bearer is the tunnel over WLAN */
 } MMImsChannelMtkEccciSession;
 
 #define MM_IMS_CHANNEL_MTK_ECCCI_NAME_LEN 16
@@ -98,7 +105,7 @@ void mm_ims_channel_mtk_eccci_send_net         (MMImsChannelMtkEccci            
                                                 gboolean                           service,
                                                 guint                              ebi,
                                                 guint                              voice_ebi,
-                                                gboolean                           wlan);
+                                                const MMImsChannelMtkEccciCell    *cell); /* NULL: over WLAN */
 void mm_ims_channel_mtk_eccci_send_aka         (MMImsChannelMtkEccci              *self,
                                                 guint64                            id,
                                                 const MMMtkEccciAka               *aka);
