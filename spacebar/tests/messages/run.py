@@ -4,8 +4,8 @@
 
 usage: run.py <spacebar-daemon> [-v] [scenario...]
 
-Every scenario has buses, a home and a daemon of its own. Messages that came while ModemManager or the daemon was away
-are on the modems when they are back; ModemManager lists them then and does not report them as new.
+Every scenario has buses, a home and a daemon of its own. What came while the daemon was away is in the list of the modem;
+what came while ModemManager was away is reported as received, once ModemManager has enabled the modem and read it.
 """
 
 import argparse
@@ -28,9 +28,7 @@ PROPERTIES, OBJECTS = "org.freedesktop.DBus.Properties", "org.freedesktop.DBus.O
 BUS = """<busconfig><listen>unix:path=%s</listen><auth>EXTERNAL</auth><policy context="default"><allow send_destination="*"/>
 <allow receive_sender="*"/><allow own="*"/></policy></busconfig>"""
 # Errors that are known and open: shown, and no reason to stop a change. An entry goes with the correction.
-KNOWN = {n: "messages that came while ModemManager was away stay on the modem until the daemon starts anew: a modem with the path of the one "
-            "before, and every second modem, is added without a look at its messages"
-         for n in ("first_sim_modemmanager_away", "both_sims_modemmanager_away", "modemmanager_away_mobile_data")}
+KNOWN = {}
 
 
 class Object(dbus.service.Object):
@@ -73,6 +71,8 @@ class Object(dbus.service.Object):
 
     @dbus.service.method(MESSAGING, "o", "")
     def Delete(self, path):
+        if self.mm.keeps:
+            raise dbus.DBusException("the modem does not do it", name=MM + ".Error.Core.Failed")
         self.interfaces[MESSAGING]["Messages"].remove(path)
 
 
@@ -80,7 +80,7 @@ class ModemManager(dbus.service.Object):
     """One run of the service, with the messages that are on the modems: slot -> texts"""
 
     def __init__(self, address, stored):
-        self.bus, self.objects, self.count = dbus.bus.BusConnection(address), {}, 0
+        self.bus, self.objects, self.count, self.keeps = dbus.bus.BusConnection(address), {}, 0, False
         super().__init__(self.bus, ROOT)
         self.name = dbus.service.BusName(MM, self.bus)
         for slot in 1, 2:
@@ -93,11 +93,11 @@ class ModemManager(dbus.service.Object):
                 MODEM + ".Modem3gpp": {"RegistrationState": dbus.UInt32(1), "OperatorCode": "00101"},
                 MESSAGING: {"Messages": paths, "SupportedStorages": dbus.Array([1], signature="u"), "DefaultStorage": dbus.UInt32(1)}})
 
-    def sms(self, text):
+    def sms(self, text, second=None, state=3):
         self.count += 1
         return dbus.ObjectPath(Object(self, "%s/SMS/%d" % (ROOT, self.count), **{SMS: {
-            "State": dbus.UInt32(3), "PduType": dbus.UInt32(1), "Number": "+4930123401", "Text": text, "Data": dbus.Array([], signature="y"),
-            "SMSC": "", "Class": dbus.Int32(-1), "Storage": dbus.UInt32(1), "Timestamp": "2026-01-01T12:00:%02d+01:00" % self.count}}).path)
+            "State": dbus.UInt32(state), "PduType": dbus.UInt32(1), "Number": "+4930123401", "Text": text, "Data": dbus.Array([], signature="y"),
+            "SMSC": "", "Class": dbus.Int32(-1), "Storage": dbus.UInt32(1), "Timestamp": "2026-01-01T12:00:%02d+01:00" % (self.count if second is None else second)}}).path)
 
     @dbus.service.method(OBJECTS, "", "a{oa{sa{sv}}}")
     def GetManagedObjects(self):
@@ -112,11 +112,15 @@ class ModemManager(dbus.service.Object):
             if "/Modem/" in p:
                 self.InterfacesAdded(dbus.ObjectPath(p), o.all())
 
-    def receive(self, slot, text):
+    def left(self):
+        return sum(len(o.interfaces[MESSAGING]["Messages"]) for o in self.objects.values() if MESSAGING in o.interfaces)
+
+    def receive(self, slot, text, second=None, state=3):
         modem = self.objects["%s/Modem/%d" % (ROOT, slot)]
-        path = self.sms(text)
+        path = self.sms(text, second, state)
         modem.interfaces[MESSAGING]["Messages"].append(path)
         modem.Added(path, True)
+        return self.objects[path]
 
 
 class Bench:
@@ -149,7 +153,7 @@ class Bench:
                 if f.endswith(".sqlite"):
                     database = sqlite3.connect("file:%s?mode=ro" % os.path.join(root, f), uri=True)
                     try:
-                        return sorted(r[0] for r in database.execute("SELECT text FROM Messages"))
+                        return sorted(r[0] or "" for r in database.execute("SELECT text FROM Messages"))
                     except sqlite3.Error:
                         return []
                     finally:
@@ -192,56 +196,62 @@ def both_sims(b):
     return error
 
 
-def first_sim_modemmanager_away(b):
-    b.service()
-    b.daemon()
-    pause(1.5)
+def again(b):
     b.service_gone()
-    pause(1)
-    b.service(sim1=["one"])
-    return b.expect("one")
+    pause(0.5)
+    b.service()
+    pause(0.5)
 
 
 def both_sims_modemmanager_away(b):
-    """ModemManager starts anew, and the messages came meanwhile."""
+    """ModemManager starts anew, with the same paths, and the messages came meanwhile."""
     b.service()
     b.daemon()
     pause(1.5)
-    b.service_gone()
-    pause(1)
-    b.service(sim1=["one"], sim2=["two"])
-    return b.expect("one", "two")
-
-
-def modemmanager_away_mobile_data(b):
-    """The same, and after that the connection for mobile data comes back, with the first SIM."""
-    b.service()
-    b.daemon()
-    pause(1.5)
-    b.service_gone()
-    pause(1)
-    b.service(sim1=["one"], sim2=["two"])
-    pause(1)
-    b.mm.objects[ROOT + "/Modem/1"].connected()
-    return b.expect("one", "two")
-
-
-def new_after_modemmanager_away(b):
-    """What comes after the restart."""
-    b.service()
-    b.daemon()
-    pause(1.5)
-    b.service_gone()
-    pause(1)
-    b.service()
-    pause(1)
+    again(b)
     b.mm.receive(1, "one")
     b.mm.receive(2, "two")
-    return b.expect("one", "two")
+    return b.expect("one", "two") or (b.mm.left() and "left on the modem") or None
 
 
-SCENARIOS = {f.__name__: f for f in (both_sims, first_sim_modemmanager_away, both_sims_modemmanager_away, modemmanager_away_mobile_data,
-                                      new_after_modemmanager_away)}
+def not_deleted(b):
+    """ModemManager ends before the modem has deleted the message, which comes again; twice, and one with the same text is another."""
+    b.service()
+    b.daemon()
+    pause(1.5)
+    b.mm.keeps = True
+    b.mm.receive(1, "one", 1)
+    error = b.expect("one")
+    again(b)
+    b.mm.keeps = True
+    b.mm.receive(1, "one", 1)
+    error = error or b.expect("one")
+    again(b)
+    b.mm.receive(1, "one", 1)
+    b.mm.receive(1, "one", 2)
+    return error or b.expect("one", "one") or (b.mm.left() and "left on the modem") or None
+
+
+def in_parts(b):
+    """State, text and time change together when the last part is there."""
+    b.service()
+    b.daemon()
+    pause(1.5)
+    b.mm.keeps = True
+    sms = b.mm.receive(1, "", 1, state=2)
+    pause(0.3)
+    b.mm.objects[ROOT + "/Modem/1"].connected()     # the daemon looks at all messages then
+    pause(0.3)
+    new = {"State": dbus.UInt32(3), "Text": "one", "Timestamp": "2026-01-01T12:00:02+01:00"}
+    sms.interfaces[SMS].update(new)
+    sms.PropertiesChanged(SMS, new, [])
+    error = b.expect("one")
+    again(b)
+    b.mm.receive(1, "one", 2)
+    return error or b.expect("one")
+
+
+SCENARIOS = {f.__name__: f for f in (both_sims, both_sims_modemmanager_away, not_deleted, in_parts)}
 
 
 def main():

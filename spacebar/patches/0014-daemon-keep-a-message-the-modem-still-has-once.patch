@@ -1,0 +1,172 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 01 Jan 2027 22:00:00 +0100
+Subject: [PATCH] daemon: keep a message that the modem still has only once
+Description:
+ A received message is stored and then deleted from the modem. If
+ ModemManager ended before that was done, or the modem refused it, the
+ message was on the modem when ModemManager came back, and was stored and
+ announced a second time.
+ .
+ The daemon remembers the messages whose deletion is not confirmed, by
+ number, time and content: one that comes again is only deleted again. The
+ handlers of a message in parts are queued, so that they see the time and
+ the text that change together with the state, and store it once.
+Forwarded: no
+License: as the patched files (GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL)
+Last-Update: 2027-01-01
+---
+--- a/daemon/channellogger.cpp
++++ b/daemon/channellogger.cpp
+@@ -12,6 +12,7 @@
+ #include <QCoroFuture>
+ #include <QCoroTimer>
+ #include <QDBusConnection>
++#include <QDBusPendingCallWatcher>
+ #include <QDBusReply>
+ #include <QLocale>
+ #include <QTimer>
+@@ -195,9 +196,14 @@ QCoro::Task<void> ChannelLogger::handleIncomingMessage(ModemManager::Sms::Ptr ms
+ {
+     // If the message is still being received, handle it later when the state changes
+     if (msg->state() == MMSmsState::MM_SMS_STATE_RECEIVING) {
+-        connect(msg.get(), &ModemManager::Sms::stateChanged, this, [this, msg]() {
+-            handleIncomingMessage(msg);
+-        });
++        connect(
++            msg.get(),
++            &ModemManager::Sms::stateChanged,
++            this,
++            [this, msg]() {
++                handleIncomingMessage(msg);
++            },
++            Qt::QueuedConnection); // the text changes after the state
+         co_return;
+     }
+ 
+@@ -212,8 +218,25 @@ QCoro::Task<void> ChannelLogger::handleIncomingMessage(ModemManager::Sms::Ptr ms
+     const QByteArray data = msg->data();
+     const QString sim = ModemController::instance().simForMessage(msg->uni());
+ 
++    // Until the modem has deleted it, the message can come again, after a restart of ModemManager as another object
++    const QString key = QStringList{number, datetime.toString(Qt::ISODate), text, QString::fromLatin1(data.toHex())}.join(QChar::Null);
++    const bool known = m_undeletedMessages.contains(key);
++    m_undeletedMessages.insert(key);
++
+     // Delete message from modem
+-    ModemController::instance().deleteMessage(msg->uni());
++    if (const auto reply = ModemController::instance().deleteMessage(msg->uni())) {
++        auto watcher = new QDBusPendingCallWatcher(*reply, this);
++        connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, key](QDBusPendingCallWatcher *watcher) {
++            watcher->deleteLater();
++            if (!watcher->isError()) {
++                m_undeletedMessages.remove(key);
++            }
++        });
++    }
++
++    if (known) {
++        co_return;
++    }
+ 
+     const PhoneNumberList phoneNumberList = PhoneNumberList(number);
+ 
+--- a/daemon/channellogger.h
++++ b/daemon/channellogger.h
+@@ -7,6 +7,7 @@
+ #include <QMultiHash>
+ #include <QObject>
+ #include <QPointer>
++#include <QSet>
+ 
+ #include <optional>
+ 
+@@ -118,6 +119,8 @@ private:
+     QCoro::Task<void> sendTapbackHandler(QString numbers, QString id, QString tapback, bool isRemoved);
+ 
+     Database m_database;
++    // received messages that are stored here, and the modem has not confirmed yet that it deleted them
++    QSet<QString> m_undeletedMessages;
+ 
+     Mms m_mms;
+ 
+--- a/lib/telephonySupport/modemcontroller.cpp
++++ b/lib/telephonySupport/modemcontroller.cpp
+@@ -332,39 +332,49 @@ void ModemController::initMessaging()
+ void ModemController::handleNewMessage(ModemManager::Sms::Ptr msg)
+ {
+     if (msg->state() == MMSmsState::MM_SMS_STATE_RECEIVING) {
+-        connect(msg.get(), &ModemManager::Sms::dataChanged, this, [this, msg]() {
+-            if (msg->state() == MMSmsState::MM_SMS_STATE_RECEIVED) {
+-                if (!msg->data().isEmpty()) {
+-                    Q_EMIT messageAdded(msg);
++        // queued: the properties change one after the other, the time of the message after its text
++        connect(
++            msg.get(),
++            &ModemManager::Sms::dataChanged,
++            this,
++            [this, msg]() {
++                if (msg->state() == MMSmsState::MM_SMS_STATE_RECEIVED) {
++                    if (!msg->data().isEmpty()) {
++                        Q_EMIT messageAdded(msg);
++                    }
+                 }
+-            }
+-        });
+-        connect(msg.get(), &ModemManager::Sms::textChanged, this, [this, msg]() {
+-            if (msg->state() == MMSmsState::MM_SMS_STATE_RECEIVED) {
+-                if (!msg->text().isEmpty()) {
+-                    Q_EMIT messageAdded(msg);
++            },
++            Qt::QueuedConnection);
++        connect(
++            msg.get(),
++            &ModemManager::Sms::textChanged,
++            this,
++            [this, msg]() {
++                if (msg->state() == MMSmsState::MM_SMS_STATE_RECEIVED) {
++                    if (!msg->text().isEmpty()) {
++                        Q_EMIT messageAdded(msg);
++                    }
+                 }
+-            }
+-        });
++            },
++            Qt::QueuedConnection);
+     } else {
+         Q_EMIT messageAdded(msg);
+     }
+ }
+ 
+-void ModemController::deleteMessage(const QString &uni)
++std::optional<QDBusPendingReply<>> ModemController::deleteMessage(const QString &uni)
+ {
+     for (const auto &msgManager : std::as_const(m_msgManagers)) {
+         if (msgManager->findMessage(uni)) {
+-            msgManager->deleteMessage(uni);
+-            return;
++            return msgManager->deleteMessage(uni);
+         }
+     }
+ 
+     if (!m_msgManager) {
+-        return;
++        return {};
+     }
+ 
+-    m_msgManager->deleteMessage(uni);
++    return m_msgManager->deleteMessage(uni);
+ }
+ 
+ ModemManager::Sms::List ModemController::messages()
+--- a/lib/telephonySupport/modemcontroller.h
++++ b/lib/telephonySupport/modemcontroller.h
+@@ -25,7 +25,8 @@ public:
+     std::optional<QDBusPendingReply<QDBusObjectPath>> createMessage(ModemManager::ModemMessaging::Message m, const QString &simIdentifier = QString());
+     // whether the modem with the SIM (ICCID), with the default SIM if empty, is registered in a network
+     bool registered(const QString &simIdentifier = QString()) const;
+-    void deleteMessage(const QString &uni);
++    // the answer of the modem, nothing if no modem has the message
++    std::optional<QDBusPendingReply<>> deleteMessage(const QString &uni);
+ 
+     // messages of all modems
+     ModemManager::Sms::List messages();
