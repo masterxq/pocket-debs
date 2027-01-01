@@ -597,6 +597,14 @@ def announced_again(t):
     t.expect_rows((A, OUT, 1))
 
 
+def name_is_no_markup(t):
+    yield from begin(t)
+    Call(t.mm, "A & B <i>", IN, RINGING_IN)
+    yield 0.3
+    yield from end(t, "A & B <i>")
+    t.expect("texts", t.texts, ["A &amp; B &lt;i&gt;"] * 2)
+
+
 def found_unknown_at_start(t):
     """The modem daemon starts and finds an outgoing call in the state unknown: nobody asked it to dial."""
     yield from begin(t, (A, OUT, UNKNOWN))
@@ -818,7 +826,7 @@ def double_end(t):
 
 SCENARIOS = [dial_answered, dial_twice, dial_refused, dial_in_front, dial_without_service, dial_without_modem,
              dial_without_voice, dial_no_call, dial_no_answer, dial_not_allowed, dial_hung_up, dial_busy_after_ringing, lost_starting,
-             incoming_answered, incoming_missed, missed_twice, announced_again,
+             name_is_no_markup, incoming_answered, incoming_missed, missed_twice, announced_again,
              found_unknown_at_start, found_unknown_after_restart, other_client, modem_daemon_restarts,
              telephony_daemon_restarts, lost_active, lost_dialing, lost_ringing, lost_two, lost_modem, lost_after_end, goes_on_outgoing, goes_on_incoming, goes_on_twice,
              goes_on_two, goes_on_other_form, goes_on_answered_meanwhile, rings_on, new_call_after_loss, double_end]
