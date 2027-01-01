@@ -208,6 +208,8 @@ struct _MMBroadbandModemMtkEccciPrivate {
     guint   inband_calls;
     /* counts the progress reports that change the call list, see "Voice: call list" */
     guint   call_changes;
+    /* the call list was read at least once, see voice_adopt_running_calls() */
+    gboolean call_list_known;
     /* a command for two calls (AT+CHLD=1/2) is under way */
     gboolean call_command_busy;
     /* pending comparison of the calls with the modem */
@@ -4263,7 +4265,9 @@ voice_load_call_list_finish (MMIfaceModemVoice  *self,
 /* A call that is active or held but unknown was set up before ModemManager
  * started (a restart during the call). The generic call list handling only
  * takes new incoming calls (ringing or waiting); these get a call object too,
- * so that they can be hung up and their audio is followed. */
+ * so that they can be hung up and their audio is followed. An outgoing call
+ * that is not answered yet only from the first list: in a later one it can be
+ * a call that was just hung up. */
 typedef struct {
     MMCallDirection  direction;
     MMBaseCall      *call;
@@ -4293,7 +4297,9 @@ voice_adopt_running_calls (MMBroadbandModemMtkEccci *self,
         NoIndexContext  no_index = { info->direction, NULL };
         MMBaseCall     *call;
 
-        if ((info->state != MM_CALL_STATE_ACTIVE && info->state != MM_CALL_STATE_HELD) ||
+        if ((info->state != MM_CALL_STATE_ACTIVE && info->state != MM_CALL_STATE_HELD &&
+             (self->priv->call_list_known || info->direction != MM_CALL_DIRECTION_OUTGOING ||
+              (info->state != MM_CALL_STATE_DIALING && info->state != MM_CALL_STATE_RINGING_OUT))) ||
             info->direction == MM_CALL_DIRECTION_UNKNOWN ||
             mm_ims_calls_mtk_eccci_is_over (self, info->index) ||
             mm_call_list_get_call_by_index (calls, info->index))
@@ -4365,6 +4371,7 @@ parent_voice_load_call_list_ready (MMIfaceModemVoice *_self,
         g_clear_object (&voice);
     }
     voice_adopt_running_calls (self, list);
+    self->priv->call_list_known = TRUE;
     g_task_return_pointer (task, list, (GDestroyNotify) mm_3gpp_call_info_list_free);
     g_object_unref (task);
 }

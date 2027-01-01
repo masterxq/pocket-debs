@@ -777,6 +777,45 @@ def two_restart(b):
     b.steady(**b.states)
 
 
+def one_out_restart(b, connected=False):
+    """ModemManager starts anew while an outgoing call is not answered yet: the call goes on, and can be answered and hung up."""
+    b.dial("+" + B)
+    b.expect(call1="dialing")
+    pause(0.3)
+    b.restart()
+    b.steady(call1="dialing")
+    if b.sent("D+%s;" % B) > 1:
+        raise Failed("dialed again")
+    if connected:
+        b.modem.connect(b.modem.calls[0])
+        b.steady(call1="active")
+    b.call("call1", "Hangup")
+    b.steady()
+    if b.modem.calls:
+        raise Failed("still in the modem")
+
+
+def one_out_restart_answered(b):
+    one_out_restart(b, connected=True)
+
+
+def one_out_hung_up_still_listed(b):
+    """A call that was hung up while it was dialing is still in the modem's list for a moment: it is no new call."""
+    b.dial("+" + B)
+    b.expect(call1="dialing")
+    pause(0.3)
+    c = b.modem.calls[0]
+    b.call("call1", "Hangup")
+    b.expect()
+    b.modem.calls.append(c)
+    b.modem.urc("NO CARRIER")       # has the list read
+    pause(1)
+    b.modem.calls.remove(c)
+    b.steady()
+    if len(b.states) > 1:
+        raise Failed("a second call: %s" % b.states)
+
+
 def two_accept_twice(b):
     """A second tap while the first command is under way must not swap the calls again."""
     waiting(b)

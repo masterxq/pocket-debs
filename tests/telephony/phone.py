@@ -435,7 +435,6 @@ for _program in ["ModemManager", "pipewire", "wireplumber", "pipewire-pulse", "c
 
 # Errors that are known and open: shown, and no reason to stop a change. An entry goes with the correction.
 KNOWN = {
-    "loss_ModemManager_dialing": "ModemManager takes no outgoing call that is not answered yet from the modem's list: it can not be hung up",
     "loss_kde-telephony-daemon_ringing": "the daemon does not know its notification any more, \"Incoming call\" stays",
     "loss_kde-telephony-daemon_call": "the new daemon does not learn of the call, and leaves callaudiod in the mode for calls after it",
 }
