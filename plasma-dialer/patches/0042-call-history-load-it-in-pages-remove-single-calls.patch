@@ -1,0 +1,1131 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 16:43:22 +0100
+Subject: [PATCH] call history: load it in pages, remove single calls
+Description:
+ The whole history was sent over D-Bus and read again after every call, which took longer with every call ever made.
+ .
+ - The daemon hands out the calls before a given one, 50 at a time. The model asks for more before the end of the list
+   comes into view, without blocking. After a change only the newest page is read, the position in the list stays.
+ - The suggestions of the dial pad read the latest call with every number.
+ - A long press on a call removes it from the history, also one without a number.
+ - With a daemon that does not know the new calls yet, until the next login, the history is read as before.
+Forwarded: no
+
+diff --git a/kde-telephony-daemon/src/call-history-database.cpp b/kde-telephony-daemon/src/call-history-database.cpp
+index e71981b..263d7c6 100644
+--- a/kde-telephony-daemon/src/call-history-database.cpp
++++ b/kde-telephony-daemon/src/call-history-database.cpp
+@@ -51,38 +51,79 @@ void CallHistoryDatabase::exec(QSqlQuery &query)
+     }
+ }
+ 
+-DialerTypes::CallDataVector CallHistoryDatabase::fetchCalls()
+-{
+-    QSqlQuery fetchCalls(m_database);
+-    fetchCalls.prepare(
+-        QStringLiteral("SELECT "
+-                       "id, protocol, account, provider, "
+-                       "communicationWith, direction, state, stateReason, "
+-                       "callAttemptDuration, startedAt, duration "
+-                       "FROM History ORDER BY startedAt DESC"));
+-    exec(fetchCalls);
++static const QString CallColumns = QStringLiteral(
++    "id, protocol, account, provider, "
++    "communicationWith, direction, state, stateReason, "
++    "callAttemptDuration, startedAt, duration");
+ 
++static DialerTypes::CallDataVector readCalls(QSqlQuery &query)
++{
+     DialerTypes::CallDataVector calls;
+-    while (fetchCalls.next()) {
++    while (query.next()) {
+         DialerTypes::CallData call;
+-        call.id = fetchCalls.value(0).toString();
+-        call.protocol = fetchCalls.value(1).toString();
+-        call.account = fetchCalls.value(2).toString();
+-        call.provider = fetchCalls.value(3).toString();
+-
+-        call.communicationWith = fetchCalls.value(4).toString();
+-        call.direction = fetchCalls.value(5).value<DialerTypes::CallDirection>();
+-        call.state = fetchCalls.value(6).value<DialerTypes::CallState>();
+-        call.stateReason = fetchCalls.value(7).value<DialerTypes::CallStateReason>();
+-
+-        call.callAttemptDuration = fetchCalls.value(8).toInt();
+-        call.startedAt = QDateTime::fromString(fetchCalls.value(9).toString(), QStringLiteral("yyyy-MM-ddThh:mm:ss.zzz"));
+-        call.duration = fetchCalls.value(10).toInt();
++        call.id = query.value(0).toString();
++        call.protocol = query.value(1).toString();
++        call.account = query.value(2).toString();
++        call.provider = query.value(3).toString();
++
++        call.communicationWith = query.value(4).toString();
++        call.direction = query.value(5).value<DialerTypes::CallDirection>();
++        call.state = query.value(6).value<DialerTypes::CallState>();
++        call.stateReason = query.value(7).value<DialerTypes::CallStateReason>();
++
++        call.callAttemptDuration = query.value(8).toInt();
++        call.startedAt = QDateTime::fromString(query.value(9).toString(), QStringLiteral("yyyy-MM-ddThh:mm:ss.zzz"));
++        call.duration = query.value(10).toInt();
+         calls.append(call);
+     }
+     return calls;
+ }
+ 
++DialerTypes::CallDataVector CallHistoryDatabase::fetchCalls()
++{
++    QSqlQuery fetchCalls(m_database);
++    fetchCalls.prepare(QStringLiteral("SELECT %1 FROM History ORDER BY startedAt DESC, id DESC").arg(CallColumns));
++    exec(fetchCalls);
++    return readCalls(fetchCalls);
++}
++
++DialerTypes::CallDataVector CallHistoryDatabase::fetchCallsBefore(const QString &id, int limit)
++{
++    // The position is a call and not a number of rows: a call that is added meanwhile moves nothing.
++    QString position;
++    if (!id.isEmpty()) {
++        QSqlQuery find(m_database);
++        find.prepare(QStringLiteral("SELECT 1 FROM History WHERE id = :id"));
++        find.bindValue(QStringLiteral(":id"), id);
++        exec(find);
++        if (!find.next()) {
++            if (calledFromDBus()) {
++                sendErrorReply(QDBusError::InvalidArgs, QStringLiteral("There is no call %1").arg(id));
++            }
++            return {};
++        }
++        position = QStringLiteral("WHERE (IFNULL(startedAt, ''), id) < (SELECT IFNULL(startedAt, ''), id FROM History WHERE id = :id)");
++    }
++
++    QSqlQuery fetch(m_database);
++    fetch.prepare(QStringLiteral("SELECT %1 FROM History %2 ORDER BY IFNULL(startedAt, '') DESC, id DESC LIMIT :limit").arg(CallColumns, position));
++    if (!id.isEmpty()) {
++        fetch.bindValue(QStringLiteral(":id"), id);
++    }
++    fetch.bindValue(QStringLiteral(":limit"), qMax(0, limit));
++    exec(fetch);
++    return readCalls(fetch);
++}
++
++DialerTypes::CallDataVector CallHistoryDatabase::fetchLatestCalls()
++{
++    // with max() SQLite takes the other columns from the row that has the maximum
++    QSqlQuery fetch(m_database);
++    fetch.prepare(QStringLiteral("SELECT %1, MAX(startedAt) FROM History GROUP BY communicationWith ORDER BY startedAt DESC, id DESC").arg(CallColumns));
++    exec(fetch);
++    return readCalls(fetch);
++}
++
+ void CallHistoryDatabase::addCall(const DialerTypes::CallData &callData)
+ {
+     // A call has one entry: a later end replaces an earlier one, e.g. if the call went on after ModemManager was gone.
+diff --git a/kde-telephony-daemon/src/call-history-database.h b/kde-telephony-daemon/src/call-history-database.h
+index 870834a..4f73cdb 100644
+--- a/kde-telephony-daemon/src/call-history-database.h
++++ b/kde-telephony-daemon/src/call-history-database.h
+@@ -6,12 +6,13 @@
+ 
+ #pragma once
+ 
++#include <QDBusContext>
+ #include <QObject>
+ #include <QSqlDatabase>
+ 
+ #include <kTelephonyMetaTypes/dialer-types.h>
+ 
+-class CallHistoryDatabase : public QObject
++class CallHistoryDatabase : public QObject, protected QDBusContext
+ {
+     Q_OBJECT
+     Q_CLASSINFO("D-Bus Interface", "org.kde.telephony.CallHistoryDatabase")
+@@ -27,6 +28,10 @@ Q_SIGNALS:
+ 
+ public Q_SLOTS:
+     DialerTypes::CallDataVector fetchCalls();
++    // at most limit calls, the newest first: those before the call with this id, the newest ones if it is empty
++    DialerTypes::CallDataVector fetchCallsBefore(const QString &id, int limit);
++    // the latest call with every number, the newest first
++    DialerTypes::CallDataVector fetchLatestCalls();
+     void addCall(const DialerTypes::CallData &callData);
+     void clear();
+     // the history is on screen: the missed calls in it are known to the user
+diff --git a/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallHistoryDatabase.xml b/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallHistoryDatabase.xml
+index e413eaf..b813734 100644
+--- a/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallHistoryDatabase.xml
++++ b/kde-telephony-meta/dbus-xmls/manual/org.kde.telephony.CallHistoryDatabase.xml
+@@ -7,6 +7,16 @@
+         <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="DialerTypes::CallDataVector"/>
+         <arg name="calls" type="a(sssss(i)(i)(i)ixi)" direction="out"/>
+     </method>
++    <method name="fetchCallsBefore">
++        <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="DialerTypes::CallDataVector"/>
++        <arg name="id" type="s" direction="in"/>
++        <arg name="limit" type="i" direction="in"/>
++        <arg name="calls" type="a(sssss(i)(i)(i)ixi)" direction="out"/>
++    </method>
++    <method name="fetchLatestCalls">
++        <annotation name="org.qtproject.QtDBus.QtTypeName.Out0" value="DialerTypes::CallDataVector"/>
++        <arg name="calls" type="a(sssss(i)(i)(i)ixi)" direction="out"/>
++    </method>
+     <method name="addCall">
+       <annotation name="org.qtproject.QtDBus.QtTypeName.In0" value="DialerTypes::CallData"/>
+       <arg name="callData" type="(sssss(i)(i)(i)ixi)" direction="in"/>
+diff --git a/kde-telephony-plugin-declarative/autotests/CMakeLists.txt b/kde-telephony-plugin-declarative/autotests/CMakeLists.txt
+index 969ae9e..a89609a 100644
+--- a/kde-telephony-plugin-declarative/autotests/CMakeLists.txt
++++ b/kde-telephony-plugin-declarative/autotests/CMakeLists.txt
+@@ -1,7 +1,27 @@
+ # SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
+ # SPDX-License-Identifier: BSD-3-Clause
+ 
+-find_package(Qt6 ${QT_MIN_VERSION} CONFIG REQUIRED Test)
++find_package(Qt6 ${QT_MIN_VERSION} CONFIG REQUIRED Test Sql DBus Quick)
+ 
+ ecm_add_test(dial-search-test.cpp ../src/dial-search.cpp TEST_NAME dialsearchtest LINK_LIBRARIES Qt::Test)
+ target_include_directories(dialsearchtest PRIVATE ../src)
++
++# The model against the database of the daemon, on the session bus (ctest runs it on one of its own)
++set(historytest_SRCS
++    call-history-test.cpp
++    ../src/call-model.cpp
++    ../src/call-history-model.cpp
++    ../../kde-telephony-daemon/src/call-history-database.cpp
++)
++set(history_interface ${DBUS_INTERFACES_PATH}/org.kde.telephony.CallHistoryDatabase.xml)
++set_source_files_properties(${history_interface} PROPERTIES INCLUDE "kTelephonyMetaTypes/dialer-types.h")
++qt_add_dbus_interface(historytest_SRCS ${history_interface} callhistorydatabaseinterface)
++qt_add_dbus_adaptor(historytest_SRCS ${history_interface} call-history-database.h CallHistoryDatabase)
++find_program(DBUS_RUN_SESSION dbus-run-session)
++if (DBUS_RUN_SESSION)
++    add_executable(callhistorytest ${historytest_SRCS})
++    target_include_directories(callhistorytest PRIVATE ../src ../../kde-telephony-daemon/src)
++    target_link_libraries(callhistorytest Qt::Test Qt::Sql Qt::DBus Qt::Quick ktelephonymetatypes)
++    add_test(NAME callhistorytest COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:callhistorytest>)
++    set_tests_properties(callhistorytest PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_QUICK_BACKEND=software")
++endif()
+diff --git a/kde-telephony-plugin-declarative/autotests/call-history-test.cpp b/kde-telephony-plugin-declarative/autotests/call-history-test.cpp
+new file mode 100644
+index 0000000..c2c78f5
+--- /dev/null
++++ b/kde-telephony-plugin-declarative/autotests/call-history-test.cpp
+@@ -0,0 +1,421 @@
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
++//
++// SPDX-License-Identifier: LicenseRef-KDE-Accepted-GPL
++
++#include <QAbstractItemModelTester>
++#include <QQmlContext>
++#include <QQmlEngine>
++#include <QQuickItem>
++#include <QQuickView>
++#include <QSignalSpy>
++#include <QSqlDatabase>
++#include <QSqlQuery>
++#include <QStandardPaths>
++#include <QTest>
++
++#include <optional>
++
++#include "call-history-database.h"
++#include "call-history-model.h"
++#include "callhistorydatabaseadaptor.h"
++
++using namespace Qt::StringLiterals;
++
++// A daemon of the previous version: no pages.
++class OldDatabase : public QObject
++{
++    Q_OBJECT
++    Q_CLASSINFO("D-Bus Interface", "org.kde.telephony.CallHistoryDatabase")
++public:
++    DialerTypes::CallDataVector calls;
++Q_SIGNALS:
++    void callsChanged();
++public Q_SLOTS:
++    DialerTypes::CallDataVector fetchCalls()
++    {
++        return calls;
++    }
++};
++
++// asks for no pages itself
++class Tester : public QAbstractItemModelTester
++{
++public:
++    explicit Tester(QAbstractItemModel *model)
++        : QAbstractItemModelTester(model)
++    {
++        setUseFetchMore(false);
++    }
++};
++
++class CallHistoryTest : public QObject
++{
++    Q_OBJECT
++
++private Q_SLOTS:
++    void initTestCase();
++    void init();
++    void cleanup();
++    void nothingLoadedUnasked();
++    void pages_data();
++    void pages();
++    void sameTime();
++    void newCallWhileScrolledDown();
++    void newCallWhilePageIsLoading();
++    void removeCalls();
++    void positionRemovedElsewhere();
++    void clear();
++    void latestCalls();
++    void previousDaemon();
++    void endlessScrolling_data();
++    void endlessScrolling();
++    void manyNewCalls();
++
++private:
++    void fill(int count, int perMinute = 1);
++    static QStringList ids(const CallHistoryModel &model);
++    QStringList allIds();
++    static void load(CallHistoryModel &model, int pages);
++
++    CallHistoryDatabase *m_database = nullptr;
++};
++
++static const auto Path = u"/org/kde/telephony/CallHistoryDatabase/tel/mm"_s;
++static const auto Service = u"org.kde.telephony.CallHistoryDatabase"_s;
++
++static DialerTypes::CallData call(const QDateTime &time, const QString &number = u"+4930123401"_s)
++{
++    DialerTypes::CallData data;
++    data.protocol = u"tel"_s;
++    data.communicationWith = number;
++    data.direction = DialerTypes::CallDirection::Incoming;
++    data.state = DialerTypes::CallState::Terminated;
++    data.startedAt = time;
++    data.duration = 1;
++    return data;
++}
++
++void CallHistoryTest::initTestCase()
++{
++    QStandardPaths::setTestModeEnabled(true);
++    DialerTypes::registerMetaTypes();
++    QVERIFY(QDBusConnection::sessionBus().registerService(Service));
++}
++
++void CallHistoryTest::init()
++{
++    m_database = new CallHistoryDatabase;
++    m_database->clear();
++    new CallHistoryDatabaseAdaptor(m_database);
++    QVERIFY(QDBusConnection::sessionBus().registerObject(Path, m_database));
++}
++
++void CallHistoryTest::cleanup()
++{
++    QDBusConnection::sessionBus().unregisterObject(Path);
++    delete m_database;
++    QSqlDatabase::removeDatabase(u"calls"_s);
++}
++
++void CallHistoryTest::fill(int count, int perMinute)
++{
++    auto database = QSqlDatabase::database(u"calls"_s);
++    database.transaction();
++    QSqlQuery query(database);
++    query.prepare(u"INSERT INTO History (protocol, account, provider, communicationWith, direction, state, stateReason, callAttemptDuration, startedAt, duration) "
++                  "VALUES ('tel', '', '', ?, 1, 7, 3, 0, ?, 5)"_s);
++    const QDateTime begin(QDate(2020, 1, 1), QTime(12, 0));
++    for (int i = 0; i < count; ++i) {
++        query.addBindValue(u"+49301234%1"_s.arg(i % 80, 2, 10, u'0'));
++        query.addBindValue(begin.addSecs(i / perMinute * 60).toString(u"yyyy-MM-ddThh:mm:ss.zzz"_s));
++        QVERIFY(query.exec());
++    }
++    QVERIFY(database.commit());
++}
++
++QStringList CallHistoryTest::ids(const CallHistoryModel &model)
++{
++    QStringList ids;
++    for (int row = 0; row < model.rowCount(); ++row) {
++        ids.append(model.index(row).data(CallModel::EventRole).toString());
++    }
++    return ids;
++}
++
++QStringList CallHistoryTest::allIds()
++{
++    QStringList ids;
++    const auto calls = m_database->fetchCalls();
++    for (const auto &call : calls) {
++        ids.append(call.id);
++    }
++    return ids;
++}
++
++void CallHistoryTest::load(CallHistoryModel &model, int pages)
++{
++    for (int page = 0; page < pages && model.canFetchMore({}); ++page) {
++        const int before = model.rowCount();
++        model.fetchMore({});
++        // a second question while the first one is on its way asks for nothing
++        model.fetchMore({});
++        QTRY_VERIFY(model.rowCount() > before || !model.canFetchMore({}));
++    }
++}
++
++void CallHistoryTest::nothingLoadedUnasked()
++{
++    fill(10);
++    CallHistoryModel model;
++    m_database->addCall(call(QDateTime::currentDateTime()));
++    QTest::qWait(50);
++    QVERIFY(!model.loaded());
++    QCOMPARE(model.rowCount(), 0);
++}
++
++void CallHistoryTest::pages_data()
++{
++    QTest::addColumn<int>("count");
++    for (int count : {0, 1, 49, 50, 51, 100, 5000}) {
++        QTest::addRow("%d", count) << count;
++    }
++}
++
++void CallHistoryTest::pages()
++{
++    QFETCH(int, count);
++    fill(count);
++    CallHistoryModel model;
++    std::optional<Tester> tester;
++    // it looks at every row again after every page
++    if (count <= 100) {
++        tester.emplace(&model);
++    }
++    load(model, 1);
++    QTRY_VERIFY(model.loaded());
++    QCOMPARE(model.rowCount(), qMin(count, CallHistoryModel::PageSize));
++    load(model, 1000);
++    QCOMPARE(ids(model), allIds());
++    QCOMPARE(model.rowCount(), count);
++    QVERIFY(!model.canFetchMore({}));
++}
++
++void CallHistoryTest::sameTime()
++{
++    // more calls with the same time than fit on a page
++    fill(200, 120);
++    CallHistoryModel model;
++    load(model, 1000);
++    QCOMPARE(model.rowCount(), 200);
++    QCOMPARE(ids(model), allIds());
++}
++
++void CallHistoryTest::newCallWhileScrolledDown()
++{
++    fill(300);
++    CallHistoryModel model;
++    Tester tester(&model);
++    load(model, 3);
++    QSignalSpy reset(&model, &QAbstractItemModel::modelReset);
++    QSignalSpy inserted(&model, &QAbstractItemModel::rowsInserted);
++    m_database->addCall(call(QDateTime::currentDateTime()));
++    QTRY_COMPARE(model.rowCount(), 151);
++    QCOMPARE(reset.count(), 0);
++    QCOMPARE(inserted.count(), 1);
++    QCOMPARE(inserted.first().at(1).toInt(), 0);
++    load(model, 1000);
++    QCOMPARE(ids(model), allIds());
++}
++
++void CallHistoryTest::newCallWhilePageIsLoading()
++{
++    fill(300);
++    CallHistoryModel model;
++    Tester tester(&model);
++    load(model, 1);
++    model.fetchMore({});
++    m_database->addCall(call(QDateTime::currentDateTime()));
++    QTRY_COMPARE(model.rowCount(), 101);
++    load(model, 1000);
++    QCOMPARE(ids(model), allIds());
++}
++
++void CallHistoryTest::removeCalls()
++{
++    fill(300);
++    CallHistoryModel model;
++    Tester tester(&model);
++    load(model, 3);
++    // the first one, one far below the newest page, and the one the next page begins after
++    for (int row : {0, 120, 147}) {
++        const int count = model.rowCount();
++        model.removeCall(model.index(row).data(CallModel::EventRole).toString());
++        // a call that moves up into the newest page is not a new one
++        QTRY_COMPARE(model.rowCount(), count - 1);
++        QTest::qWait(20);
++        QCOMPARE(model.rowCount(), count - 1);
++    }
++    load(model, 1000);
++    QCOMPARE(model.rowCount(), 297);
++    QCOMPARE(ids(model), allIds());
++}
++
++void CallHistoryTest::positionRemovedElsewhere()
++{
++    fill(300);
++    CallHistoryModel model;
++    load(model, 2);
++    m_database->remove(model.index(99).data(CallModel::EventRole).toString());
++    QTest::qWait(50);
++    QTest::ignoreMessage(QtWarningMsg, QRegularExpression(u"Could not read the call history.*"_s));
++    model.fetchMore({});
++    QTest::qWait(50);
++    QVERIFY(model.rowCount() >= CallHistoryModel::PageSize);
++}
++
++void CallHistoryTest::clear()
++{
++    fill(300);
++    CallHistoryModel model;
++    Tester tester(&model);
++    load(model, 3);
++    model.clear();
++    QTRY_COMPARE(model.rowCount(), 0);
++    QVERIFY(!model.canFetchMore({}));
++    QCOMPARE(allIds().size(), 0);
++    m_database->addCall(call(QDateTime::currentDateTime()));
++    QTRY_COMPARE(model.rowCount(), 1);
++}
++
++void CallHistoryTest::latestCalls()
++{
++    fill(5000);
++    const auto latest = m_database->fetchLatestCalls();
++    QCOMPARE(latest.size(), 80);
++    // the same as the first call with every number in the whole history
++    const auto all = m_database->fetchCalls();
++    QStringList numbers;
++    QStringList wanted;
++    for (const auto &call : all) {
++        if (!numbers.contains(call.communicationWith)) {
++            numbers.append(call.communicationWith);
++            wanted.append(call.id);
++        }
++    }
++    QStringList found;
++    for (const auto &call : latest) {
++        found.append(call.id);
++    }
++    QCOMPARE(found, wanted);
++}
++
++void CallHistoryTest::previousDaemon()
++{
++    QDBusConnection::sessionBus().unregisterObject(Path);
++    OldDatabase old;
++    for (int i = 0; i < 120; ++i) {
++        auto data = call(QDateTime(QDate(2026, 1, 1), QTime(12, 0)).addSecs(-i * 60));
++        data.id = QString::number(1000 - i);
++        old.calls.append(data);
++    }
++    QVERIFY(QDBusConnection::sessionBus().registerObject(Path, &old, QDBusConnection::ExportAllSlots | QDBusConnection::ExportAllSignals));
++    CallHistoryModel model;
++    model.fetchMore({});
++    QTRY_COMPARE(model.rowCount(), 120);
++    QVERIFY(!model.canFetchMore({}));
++    old.calls.removeFirst();
++    Q_EMIT old.callsChanged();
++    QTRY_COMPARE(model.rowCount(), 119);
++}
++
++void CallHistoryTest::endlessScrolling_data()
++{
++    QTest::addColumn<int>("count");
++    QTest::addColumn<int>("step");
++    // a strong flick is about 8000 pixels per second: nobody may see that there are pages
++    QTest::newRow("flick") << 600 << 130;
++    // jumps of three screens, more than a finger can do: every call has to be there in the end
++    QTest::newRow("jumps") << 5000 << 2100;
++}
++
++// A list like the one of the history page, moved to its end
++void CallHistoryTest::endlessScrolling()
++{
++    QFETCH(int, count);
++    QFETCH(int, step);
++    fill(count);
++    CallHistoryModel model;
++    QQuickView view;
++    view.rootContext()->setContextProperty(u"history"_s, &model);
++    QQmlComponent component(view.engine());
++    component.setData(R"(
++        import QtQuick
++        ListView {
++            width: 360; height: 700
++            cacheBuffer: height
++            model: history
++            delegate: Text { required property string event; height: 60; text: event }
++        })",
++                      QUrl());
++    auto *list = qobject_cast<QQuickItem *>(component.create(view.rootContext()));
++    QVERIFY2(list, qPrintable(component.errorString()));
++    view.setContent(QUrl(), &component, list);
++    view.show();
++    QVERIFY(QTest::qWaitForWindowExposed(&view));
++
++    // at rest: what is needed to fill the list, not the whole history
++    QTRY_VERIFY(model.rowCount() > 0);
++    QTest::qWait(200);
++    qInfo() << "calls loaded at the start:" << model.rowCount() << "of" << count;
++    QVERIFY(model.rowCount() <= 2 * CallHistoryModel::PageSize);
++
++    // how often the end of the loaded calls comes into view
++    int stops = 0;
++    int steps = 0;
++    bool added = false;
++    while (true) {
++        const qreal end = list->property("contentHeight").toReal() + list->property("originY").toReal() - list->height();
++        const qreal y = list->property("contentY").toReal();
++        if (y >= end - 1) {
++            if (!model.canFetchMore({})) {
++                break;
++            }
++            ++stops;
++        }
++        list->setProperty("contentY", qMin(y + step, end));
++        QTest::qWait(16);
++        QVERIFY2(++steps < 2000, "the list does not get to the end");
++        if (!added && model.rowCount() > count / 2) {
++            added = true;
++            m_database->addCall(call(QDateTime::currentDateTime()));
++        }
++    }
++    qInfo() << steps << "steps to the end," << stops << "times at the end of the loaded calls";
++    if (step < list->height()) {
++        QCOMPARE(stops, 0);
++    }
++    QCOMPARE(model.rowCount(), count + 1);
++    QCOMPARE(ids(model), allIds());
++}
++
++void CallHistoryTest::manyNewCalls()
++{
++    fill(300);
++    CallHistoryModel model;
++    Tester tester(&model);
++    load(model, 3);
++    {
++        // more than a page at once, e.g. after the app was frozen
++        const QSignalBlocker blocker(m_database);
++        for (int i = 0; i < 70; ++i) {
++            m_database->addCall(call(QDateTime::currentDateTime().addSecs(i)));
++        }
++    }
++    Q_EMIT m_database->callsChanged();
++    QTRY_COMPARE(model.rowCount(), CallHistoryModel::PageSize);
++    load(model, 1000);
++    QCOMPARE(ids(model), allIds());
++}
++
++QTEST_MAIN(CallHistoryTest)
++#include "call-history-test.moc"
+diff --git a/kde-telephony-plugin-declarative/src/call-history-model.cpp b/kde-telephony-plugin-declarative/src/call-history-model.cpp
+index 7b50232..ce534db 100644
+--- a/kde-telephony-plugin-declarative/src/call-history-model.cpp
++++ b/kde-telephony-plugin-declarative/src/call-history-model.cpp
+@@ -5,11 +5,10 @@
+ 
+ #include "call-history-model.h"
+ 
++#include <QDBusPendingCallWatcher>
+ #include <QDateTime>
+ #include <QDebug>
+-#include <QSqlError>
+-#include <QSqlQuery>
+-#include <QStandardPaths>
++#include <QSet>
+ 
+ CallHistoryModel::CallHistoryModel(QObject *parent)
+     : CallModel(parent)
+@@ -19,99 +18,195 @@ CallHistoryModel::CallHistoryModel(QObject *parent)
+                                                                        QDBusConnection::sessionBus(),
+                                                                        this);
+ 
+-    if (!m_databaseInterface->isValid()) {
+-        qDebug() << Q_FUNC_INFO << "Could not initiate CallHistoryDatabase interface";
+-        return;
+-    }
+-
+-    beginResetModel();
+-    fetchCalls();
+-    endResetModel();
++    connect(m_databaseInterface, &org::kde::telephony::CallHistoryDatabase::callsChanged, this, &CallHistoryModel::refresh);
++}
+ 
+-    /*
+-    connect(&ContactPhoneNumberMapper::instance(), &ContactPhoneNumberMapper::contactsChanged, this, [this] {
+-        Q_EMIT dataChanged(index(0, 0), index(rowCount() - 1), {DisplayNameRole, PhotoRole});
+-    });
+-    */
++bool CallHistoryModel::loaded() const
++{
++    return m_loaded;
++}
+ 
+-    connect(m_databaseInterface, &org::kde::telephony::CallHistoryDatabase::callsChanged, this, [this] {
+-        beginResetModel();
+-        fetchCalls();
+-        endResetModel();
+-    });
++bool CallHistoryModel::canFetchMore(const QModelIndex &parent) const
++{
++    return !parent.isValid() && !m_complete;
+ }
+ 
+-void CallHistoryModel::addCall(const DialerTypes::CallData &callData)
++void CallHistoryModel::fetchMore(const QModelIndex &parent)
+ {
+-    QDBusPendingReply<int> reply = m_databaseInterface->lastId();
+-    reply.waitForFinished();
+-    int databaseLastId;
+-    if (reply.isValid()) {
+-        databaseLastId = reply.value();
+-    } else {
+-        qDebug() << Q_FUNC_INFO << reply.error();
+-        return;
++    if (canFetchMore(parent) && !m_requesting) {
++        request(m_calls.isEmpty() ? QString() : m_calls.constLast().id);
+     }
++}
+ 
+-    beginInsertRows(QModelIndex(), m_calls.size(), m_calls.size());
+-    m_databaseInterface->addCall(callData);
++void CallHistoryModel::request(const QString &beforeId)
++{
++    m_requesting = true;
++    auto *watcher = new QDBusPendingCallWatcher(m_databaseInterface->fetchCallsBefore(beforeId, PageSize), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, beforeId] {
++        watcher->deleteLater();
++        const QDBusPendingReply<DialerTypes::CallDataVector> reply = *watcher;
++        if (reply.isError() && reply.error().type() == QDBusError::UnknownMethod) {
++            // the daemon of the previous version runs until the next login
++            requestAll();
++            return;
++        }
++        if (reply.isError()) {
++            qWarning() << "Could not read the call history:" << reply.error();
++            // the call the page was to begin after is gone: begin again with the newest ones
++            if (reply.error().type() == QDBusError::InvalidArgs) {
++                m_refreshPending = true;
++            } else {
++                // no further attempts until the history changes
++                m_complete = true;
++            }
++        } else if (beforeId.isEmpty()) {
++            updateNewest(reply.value(), reply.value().size() < PageSize);
++        } else if (!m_calls.isEmpty() && m_calls.constLast().id == beforeId) {
++            m_complete = reply.value().size() < PageSize;
++            append(reply.value());
++        }
++        finishRequest();
++    });
++}
+ 
+-    DialerTypes::CallData data;
+-    data.id = QString::number(databaseLastId);
++void CallHistoryModel::requestAll()
++{
++    auto *watcher = new QDBusPendingCallWatcher(m_databaseInterface->fetchCalls(), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher] {
++        watcher->deleteLater();
++        const QDBusPendingReply<DialerTypes::CallDataVector> reply = *watcher;
++        if (reply.isError()) {
++            qWarning() << "Could not read the call history:" << reply.error();
++            m_complete = true;
++        } else {
++            updateNewest(reply.value(), true);
++        }
++        finishRequest();
++    });
++}
+ 
+-    m_calls.push_front(callData); // insert latest calls at the top of the list
++void CallHistoryModel::finishRequest()
++{
++    m_requesting = false;
++    if (!m_loaded) {
++        m_loaded = true;
++        Q_EMIT loadedChanged();
++    }
++    if (m_refreshPending) {
++        refresh();
++    }
++}
+ 
+-    endInsertRows();
++void CallHistoryModel::refresh()
++{
++    if (m_requesting) {
++        m_refreshPending = true;
++        return;
++    }
++    m_refreshPending = false;
++    // nobody has asked for the history yet
++    if (m_loaded) {
++        request(QString());
++    }
+ }
+ 
+-void CallHistoryModel::markMissedCallsSeen()
++void CallHistoryModel::append(const DialerTypes::CallDataVector &calls)
+ {
+-    m_databaseInterface->markMissedCallsSeen();
++    if (calls.isEmpty()) {
++        return;
++    }
++    beginInsertRows({}, m_calls.size(), m_calls.size() + calls.size() - 1);
++    m_calls += calls;
++    endInsertRows();
+ }
+ 
+-void CallHistoryModel::clear()
++// Takes over the newest page, isAll if there are no older calls. The rows after it stay, and so does the position of a
++// view: only calls that came or went change.
++void CallHistoryModel::updateNewest(const DialerTypes::CallDataVector &newest, bool isAll)
+ {
+-    auto reply = m_databaseInterface->clear();
+-    reply.waitForFinished();
+-    if (!reply.isValid()) {
+-        qDebug() << Q_FUNC_INFO << reply.error();
++    // the rows the page stands for
++    int covered = isAll ? m_calls.size() : rowOf(newest.constLast().id) + 1;
++    if (m_calls.isEmpty() || newest.isEmpty() || covered == 0) {
++        beginResetModel();
++        m_calls = newest;
++        m_complete = isAll;
++        endResetModel();
+         return;
+     }
+-    beginResetModel();
+-    m_calls.clear();
+-    endResetModel();
++    if (isAll) {
++        m_complete = true;
++    }
++
++    QSet<QString> ids;
++    for (const DialerTypes::CallData &call : newest) {
++        ids.insert(call.id);
++    }
++    const auto removeAt = [this, &covered](int row) {
++        beginRemoveRows({}, row, row);
++        m_calls.removeAt(row);
++        endRemoveRows();
++        --covered;
++    };
++    int row = 0;
++    for (const DialerTypes::CallData &call : newest) {
++        while (row < covered && !ids.contains(m_calls.at(row).id)) {
++            removeAt(row);
++        }
++        if (row >= covered || m_calls.at(row).id != call.id) {
++            beginInsertRows({}, row, row);
++            m_calls.insert(row, call);
++            endInsertRows();
++            ++covered;
++        }
++        ++row;
++    }
++    while (row < covered) {
++        removeAt(row);
++    }
+ }
+ 
+-bool CallHistoryModel::removeRows(int row, int count, const QModelIndex &parent)
++int CallHistoryModel::rowOf(const QString &id) const
+ {
+-    Q_UNUSED(count)
+-    auto reply = m_databaseInterface->remove(m_calls[row].id);
+-    reply.waitForFinished();
+-    if (!reply.isValid()) {
+-        qDebug() << Q_FUNC_INFO << reply.error();
+-        return false;
++    for (int row = 0; row < m_calls.size(); ++row) {
++        if (m_calls.at(row).id == id) {
++            return row;
++        }
+     }
++    return -1;
++}
+ 
+-    beginRemoveRows(parent, row, row);
+-    fetchCalls();
+-    endRemoveRows();
++void CallHistoryModel::addCall(const DialerTypes::CallData &callData)
++{
++    m_databaseInterface->addCall(callData);
++}
+ 
+-    return true;
++void CallHistoryModel::markMissedCallsSeen()
++{
++    m_databaseInterface->markMissedCallsSeen();
+ }
+ 
+-void CallHistoryModel::fetchCalls()
++void CallHistoryModel::clear()
+ {
+-    QDBusPendingReply<DialerTypes::CallDataVector> reply = m_databaseInterface->fetchCalls();
+-    reply.waitForFinished();
+-    if (reply.isError()) {
+-        qDebug() << Q_FUNC_INFO << reply.error();
+-    }
+-    m_calls = reply;
++    m_databaseInterface->clear();
+ }
+ 
+-void CallHistoryModel::remove(int index)
++void CallHistoryModel::removeCall(const QString &id)
+ {
+-    removeRow(index);
++    auto *watcher = new QDBusPendingCallWatcher(m_databaseInterface->remove(id), this);
++    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, watcher, id] {
++        watcher->deleteLater();
++        if (watcher->isError()) {
++            qWarning() << "Could not remove a call from the history:" << watcher->error();
++            return;
++        }
++        // the refresh sees only the newest page
++        const int row = rowOf(id);
++        if (row >= 0) {
++            beginRemoveRows({}, row, row);
++            m_calls.removeAt(row);
++            endRemoveRows();
++        }
++    });
+ }
+ 
+ QVariant CallHistoryModel::data(const QModelIndex &index, int role) const
+diff --git a/kde-telephony-plugin-declarative/src/call-history-model.h b/kde-telephony-plugin-declarative/src/call-history-model.h
+index d4bb650..b7dc236 100644
+--- a/kde-telephony-plugin-declarative/src/call-history-model.h
++++ b/kde-telephony-plugin-declarative/src/call-history-model.h
+@@ -1,5 +1,6 @@
+ // SPDX-FileCopyrightText: 2019 Nicolas Fella <nicolas.fella@gmx.de>
+ // SPDX-FileCopyrightText: 2021 Alexey Andreyev <aa13q@ya.ru>
++// SPDX-FileCopyrightText: 2026 masterxq <masterxq@users.noreply.github.com>
+ //
+ // SPDX-License-Identifier: LGPL-2.1-or-later
+ 
+@@ -8,24 +9,56 @@
+ #include "call-model.h"
+ #include "callhistorydatabaseinterface.h"
+ 
++/**
++ * @brief The call history, the newest call first
++ *
++ * It is loaded in pages without blocking: a view asks for the next one with
++ * fetchMore() when it gets near the end. Nothing is loaded before the first
++ * view asks.
++ */
+ class CallHistoryModel : public CallModel
+ {
+     Q_OBJECT
++    // whether the first page has arrived: before that an empty model says nothing
++    Q_PROPERTY(bool loaded READ loaded NOTIFY loadedChanged)
++
+ public:
+     CallHistoryModel(QObject *parent = nullptr);
+ 
++    static constexpr int PageSize = 50;
++
+     Q_INVOKABLE void addCall(const DialerTypes::CallData &callData);
+     Q_INVOKABLE void clear();
+     Q_INVOKABLE void markMissedCallsSeen();
+-    Q_INVOKABLE void remove(int index);
++    // id: the event role of the call
++    Q_INVOKABLE void removeCall(const QString &id);
++
++    bool loaded() const;
+ 
+     QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
+     int rowCount(const QModelIndex &parent = QModelIndex()) const override;
+-    bool removeRows(int row, int count, const QModelIndex &parent = QModelIndex()) override;
++    bool canFetchMore(const QModelIndex &parent) const override;
++    void fetchMore(const QModelIndex &parent) override;
++
++Q_SIGNALS:
++    void loadedChanged();
+ 
+ private:
++    // the page before the call with this id, the newest one if it is empty
++    void request(const QString &beforeId);
++    void requestAll();
++    void finishRequest();
++    void refresh();
++    void append(const DialerTypes::CallDataVector &calls);
++    void updateNewest(const DialerTypes::CallDataVector &newest, bool isAll);
++    int rowOf(const QString &id) const;
++
+     org::kde::telephony::CallHistoryDatabase *m_databaseInterface;
+     DialerTypes::CallDataVector m_calls;
+-
+-    void fetchCalls();
++    bool m_loaded = false;
++    // the oldest call is in the model
++    bool m_complete = false;
++    bool m_requesting = false;
++    // the history changed while a page was on its way
++    bool m_refreshPending = false;
+ };
+diff --git a/kde-telephony-plugin-declarative/src/dial-suggestions.cpp b/kde-telephony-plugin-declarative/src/dial-suggestions.cpp
+index 6bcb769..a254910 100644
+--- a/kde-telephony-plugin-declarative/src/dial-suggestions.cpp
++++ b/kde-telephony-plugin-declarative/src/dial-suggestions.cpp
+@@ -116,8 +116,13 @@ void DialSuggestions::loadHistory()
+     m_historyEntries.clear();
+     m_historyIndex.clear();
+ 
+-    QDBusPendingReply<DialerTypes::CallDataVector> reply = m_history->fetchCalls();
++    QDBusPendingReply<DialerTypes::CallDataVector> reply = m_history->fetchLatestCalls();
+     reply.waitForFinished();
++    if (reply.isError() && reply.error().type() == QDBusError::UnknownMethod) {
++        // the daemon of the previous version runs until the next login
++        reply = m_history->fetchCalls();
++        reply.waitForFinished();
++    }
+     if (reply.isError()) {
+         qWarning() << "Could not read the call history:" << reply.error();
+         return;
+diff --git a/plasma-dialer/src/qml/HistoryPage.qml b/plasma-dialer/src/qml/HistoryPage.qml
+index 7059151..5d2bcf4 100644
+--- a/plasma-dialer/src/qml/HistoryPage.qml
++++ b/plasma-dialer/src/qml/HistoryPage.qml
+@@ -2,7 +2,7 @@
+ // SPDX-License-Identifier: LGPL-2.0-or-later
+ 
+ import QtQuick
+-import QtQuick.Controls
++import QtQuick.Controls as Controls
+ import QtQuick.Layouts
+ import org.kde.kirigami as Kirigami
+ import org.kde.telephony
+@@ -61,8 +61,16 @@ Kirigami.ScrollablePage {
+     ListView {
+         id: view
+ 
++        // The next calls are asked for when the last row is built: a screen before it comes into view.
+         model: CallHistoryModel
++        cacheBuffer: Math.max(height, Kirigami.Units.gridUnit * 20)
++
++        // a new call pushes the others down; at the top it is shown
++        property bool followNewest: true
++        onMovementEnded: followNewest = atYBeginning
+         onCountChanged: {
++            if (followNewest)
++                positionViewAtBeginning();
+             if (historyPage.newestShown) {
+                 CallHistoryModel.markMissedCallsSeen();
+             }
+@@ -91,7 +99,7 @@ Kirigami.ScrollablePage {
+             anchors.centerIn: parent
+             text: i18n("No recent calls")
+             icon.name: "call-outgoing"
+-            visible: view.count == 0
++            visible: view.count == 0 && CallHistoryModel.loaded
+         }
+ 
+         transform: Translate {
+@@ -100,10 +108,27 @@ Kirigami.ScrollablePage {
+ 
+         delegate: HistoryDelegate {
+             width: ListView.view.width
++            onMenuRequested: position => {
++                callMenu.call = model.event;
++                callMenu.popup(this, position);
++            }
+         }
+ 
+     }
+ 
++    Controls.Menu {
++        id: callMenu
++
++        // id of the call
++        property string call
++
++        Controls.MenuItem {
++            text: i18nc("@action:inmenu", "Remove from Call History")
++            icon.name: "edit-delete-remove"
++            onTriggered: CallHistoryModel.removeCall(callMenu.call)
++        }
++    }
++
+     Kirigami.PromptDialog {
+         id: promptDialog
+ 
+diff --git a/plasma-dialer/src/qml/history/HistoryDelegate.qml b/plasma-dialer/src/qml/history/HistoryDelegate.qml
+index 0474566..f209ebc 100644
+--- a/plasma-dialer/src/qml/history/HistoryDelegate.qml
++++ b/plasma-dialer/src/qml/history/HistoryDelegate.qml
+@@ -27,10 +27,23 @@ Controls.ItemDelegate {
+         applicationWindow().dial(simDevice !== "" ? simDevice : applicationWindow().selectModem(), model.communicationWith);
+     }
+ 
++    // empty if the caller withheld it
++    readonly property bool hasNumber: model.communicationWith.length > 0
++
++    signal menuRequested(point position)
++
+     highlighted: false
+-    enabled: model.communicationWith.length > 0
+     // the number goes to the dial pad, only the button at the end of the row calls back
+-    onClicked: applicationWindow().call(model.communicationWith, simDevice)
++    onClicked: {
++        if (hasNumber)
++            applicationWindow().call(model.communicationWith, simDevice);
++    }
++    onPressAndHold: menuRequested(Qt.point(pressX, pressY))
++
++    TapHandler {
++        acceptedButtons: Qt.RightButton
++        onTapped: eventPoint => root.menuRequested(eventPoint.position)
++    }
+ 
+     contentItem: RowLayout {
+         spacing: Kirigami.Units.largeSpacing
+@@ -42,7 +55,7 @@ Controls.ItemDelegate {
+ 
+             Layout.preferredWidth: Kirigami.Units.gridUnit * 2.5
+             Layout.preferredHeight: Kirigami.Units.gridUnit * 2.5
+-            enabled: !applicationWindow().lockscreenMode && ContactsApp.available
++            enabled: root.hasNumber && !applicationWindow().lockscreenMode && ContactsApp.available
+             Accessible.name: root.personUri !== "" ? i18nc("@action:button", "Show contact") : i18nc("@action:button", "Add to Contacts")
+             onClicked: applicationWindow().openContact(root.personUri, root.personUri !== "" ? "" : model.communicationWith)
+ 
+@@ -128,6 +141,7 @@ Controls.ItemDelegate {
+             iconSource: simIcon !== "" ? simIcon : "call-start"
+             iconSize: Kirigami.Units.iconSizes.medium
+             text: i18nc("@action:button", "Call back")
++            enabled: root.hasNumber
+             onClicked: root.callBack()
+         }
+     }
+diff --git a/po/de/plasma-dialer.po b/po/de/plasma-dialer.po
+index f6d6fed..72ff669 100644
+--- a/po/de/plasma-dialer.po
++++ b/po/de/plasma-dialer.po
+@@ -161,6 +161,12 @@ msgstr "Dauer: %1"
+ msgid "Call History"
+ msgstr "Anrufliste"
+ 
++#: src/qml/HistoryPage.qml:125
++#, kde-format
++msgctxt "@action:inmenu"
++msgid "Remove from Call History"
++msgstr "Aus der Anrufliste entfernen"
++
+ #: src/qml/HistoryPage.qml:40
+ #, kde-format
+ msgid "Clear history"

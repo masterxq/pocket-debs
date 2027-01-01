@@ -1,0 +1,626 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 10:34:10 +0100
+Subject: [PATCH] hexagonrpcd: implement ftell and answer unsupported requests
+
+The audio DSP of SDM845 reads adsp_avs_config.acdb to learn about the
+modules it can load at run time (noise and echo suppression among them),
+and uses ftell() for it. hexagonrpcd did not know the method and exited in
+the middle of the transfer. The DSP stayed blocked in its session until the
+next reboot, without the modules.
+
+Implement ftell. Answer every other request that cannot be served with an
+error instead of leaving, so that the DSP can go on without the file.
+
+Exit with a status that tells whether the DSP could not be reached (4) or
+its session was lost (5); both were reported as success. Add -v to report
+the files the DSP reads, and write messages out line by line.
+---
+ hexagonrpcd/apps_std.c              | 81 +++++++++++++++++++++++++++--
+ hexagonrpcd/apps_std.h              |  5 +-
+ hexagonrpcd/hexagonfs.c             | 17 ++++++
+ hexagonrpcd/hexagonfs.h             |  2 +
+ hexagonrpcd/hexagonfs_mapped.c      | 23 ++++++++
+ hexagonrpcd/hexagonrpcd.1           | 11 ++++
+ hexagonrpcd/interfaces/apps_std.def |  1 +
+ hexagonrpcd/listener.c              | 48 +++++++++++------
+ hexagonrpcd/rpcd.c                  | 43 ++++++++++-----
+ tests/test_hexagonfs.c              |  3 ++
+ 10 files changed, 201 insertions(+), 33 deletions(-)
+
+diff --git a/hexagonrpcd/apps_std.c b/hexagonrpcd/apps_std.c
+index 06519f8..abbf515 100644
+--- a/hexagonrpcd/apps_std.c
++++ b/hexagonrpcd/apps_std.c
+@@ -20,8 +20,11 @@
+  */
+ 
+ #include <errno.h>
++#include <inttypes.h>
++#include <stdbool.h>
+ #include <stdio.h>
+ #include <stdint.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -37,6 +40,11 @@ struct apps_std_ctx {
+ 	int adsp_avs_cfg_dirfd;
+ 	int adsp_library_dirfd;
+ 	struct hexagonfs_fd *fds[HEXAGONFS_MAX_FD];
++	bool log_files;
++	struct {
++		char *name;
++		uint64_t bytes;
++	} log[HEXAGONFS_MAX_FD];
+ };
+ 
+ static const int apps_std_whence_table[] = {
+@@ -45,6 +53,30 @@ static const int apps_std_whence_table[] = {
+ 	SEEK_END,
+ };
+ 
++static void log_open(struct apps_std_ctx *ctx, int fd, const char *name)
++{
++	if (!ctx->log_files)
++		return;
++
++	printf("DSP opened %s\n", name);
++
++	free(ctx->log[fd].name);
++	ctx->log[fd].name = strdup(name);
++	ctx->log[fd].bytes = 0;
++}
++
++static void log_close(struct apps_std_ctx *ctx, uint32_t fd)
++{
++	if (!ctx->log_files || fd >= HEXAGONFS_MAX_FD || ctx->log[fd].name == NULL)
++		return;
++
++	printf("DSP closed %s after reading %" PRIu64 " bytes\n",
++	       ctx->log[fd].name, ctx->log[fd].bytes);
++
++	free(ctx->log[fd].name);
++	ctx->log[fd].name = NULL;
++}
++
+ /*
+  * This is a placeholder function used to complete any I/O operations.
+  * File descriptors do not have a flush operation because their reads and
+@@ -79,6 +111,8 @@ static uint32_t apps_std_fclose(void *data,
+ 		return AEE_EFAILED;
+ 	}
+ 
++	log_close(ctx, *first_in);
++
+ #ifdef HEXAGONRPC_VERBOSE
+ 	printf("close(%u)\n", *first_in);
+ #endif
+@@ -114,12 +148,40 @@ static uint32_t apps_std_fread(void *data,
+ 					ret);
+ #endif
+ 
++	if (ctx->log_files)
++		ctx->log[first_in->fd].bytes += ret;
++
+ 	first_out->written = ret;
+ 	first_out->is_eof = first_out->written < first_in->buf_size;
+ 
+ 	return 0;
+ }
+ 
++static uint32_t apps_std_ftell(void *data,
++			       const struct fastrpc_io_buffer *inbufs,
++			       struct fastrpc_io_buffer *outbufs)
++{
++	struct apps_std_ctx *ctx = data;
++	const uint32_t *first_in = inbufs[0].p;
++	uint32_t *first_out = outbufs[0].p;
++	off_t pos;
++
++	pos = hexagonfs_tell(ctx->fds, *first_in);
++	if (pos < 0) {
++		fprintf(stderr, "Could not get stream position: %s\n",
++				strerror(-pos));
++		return AEE_EFAILED;
++	}
++
++#ifdef HEXAGONRPC_VERBOSE
++	printf("ftell(%u) -> %ld\n", *first_in, (long) pos);
++#endif
++
++	*first_out = pos;
++
++	return 0;
++}
++
+ static uint32_t apps_std_fseek(void *data,
+ 			       const struct fastrpc_io_buffer *inbufs,
+ 			       struct fastrpc_io_buffer *outbufs)
+@@ -133,6 +195,10 @@ static uint32_t apps_std_fseek(void *data,
+ 	int ret;
+ 	int whence;
+ 
++	if (first_in->whence >= sizeof(apps_std_whence_table)
++			      / sizeof(*apps_std_whence_table))
++		return AEE_EBADPARM;
++
+ 	whence = apps_std_whence_table[first_in->whence];
+ 
+ 	ret = hexagonfs_lseek(ctx->fds, first_in->fd, first_in->pos, whence);
+@@ -192,7 +258,7 @@ static uint32_t apps_std_fopen_with_env(void *data,
+ 	if (fd < 0) {
+ 		fprintf(stderr, "Could not open %s: %s\n",
+ 				(const char *) inbufs[3].p,
+-				strerror(errno));
++				strerror(-fd));
+ 		return AEE_EFAILED;
+ 	}
+ 
+@@ -202,6 +268,8 @@ static uint32_t apps_std_fopen_with_env(void *data,
+ 					  fd);
+ #endif
+ 
++	log_open(ctx, fd, inbufs[3].p);
++
+ 	*out = fd;
+ 
+ 	return 0;
+@@ -350,7 +418,8 @@ static uint32_t apps_std_stat(void *data,
+ 	return 0;
+ }
+ 
+-struct fastrpc_interface *fastrpc_apps_std_init(struct hexagonfs_dirent *root)
++struct fastrpc_interface *fastrpc_apps_std_init(struct hexagonfs_dirent *root,
++						bool log_files)
+ {
+ 	struct fastrpc_interface *iface;
+ 	struct apps_std_ctx *ctx;
+@@ -365,6 +434,8 @@ struct fastrpc_interface *fastrpc_apps_std_init(struct hexagonfs_dirent *root)
+ 
+ 	memcpy(iface, &apps_std_interface, sizeof(struct fastrpc_interface));
+ 
++	ctx->log_files = log_files;
++
+ 	ctx->rootfd = hexagonfs_open_root(ctx->fds, root);
+ 	if (ctx->rootfd < 0)
+ 		goto err_free_ctx;
+@@ -398,6 +469,7 @@ void fastrpc_apps_std_deinit(struct fastrpc_interface *iface)
+ 	for (i = 0; i < HEXAGONFS_MAX_FD; i++) {
+ 		if (ctx->fds[i] != NULL)
+ 			hexagonfs_close(ctx->fds, i);
++		free(ctx->log[i].name);
+ 	}
+ 
+ 	free(iface->data);
+@@ -422,7 +494,10 @@ static const struct fastrpc_function_impl apps_std_procs[] = {
+ 	{ .def = NULL, .impl = NULL, },
+ 	{ .def = NULL, .impl = NULL, },
+ 	{ .def = NULL, .impl = NULL, },
+-	{ .def = NULL, .impl = NULL, },
++	{
++		.def = &apps_std_ftell_def,
++		.impl = apps_std_ftell,
++	},
+ 	{
+ 		.def = &apps_std_fseek_def,
+ 		.impl = apps_std_fseek,
+diff --git a/hexagonrpcd/apps_std.h b/hexagonrpcd/apps_std.h
+index 364e946..f661c4c 100644
+--- a/hexagonrpcd/apps_std.h
++++ b/hexagonrpcd/apps_std.h
+@@ -22,10 +22,13 @@
+ #ifndef APPS_STD_H
+ #define APPS_STD_H
+ 
++#include <stdbool.h>
++
+ #include "hexagonfs.h"
+ #include "listener.h"
+ 
+-struct fastrpc_interface *fastrpc_apps_std_init(struct hexagonfs_dirent *root);
++struct fastrpc_interface *fastrpc_apps_std_init(struct hexagonfs_dirent *root,
++						bool log_files);
+ void fastrpc_apps_std_deinit(struct fastrpc_interface *iface);
+ 
+ #endif
+diff --git a/hexagonrpcd/hexagonfs.c b/hexagonrpcd/hexagonfs.c
+index bd9f353..a68c4a9 100644
+--- a/hexagonrpcd/hexagonfs.c
++++ b/hexagonrpcd/hexagonfs.c
+@@ -227,6 +227,23 @@ int hexagonfs_lseek(struct hexagonfs_fd **fds, int fileno, off_t off, int whence
+ 	return fd->ops->seek(fd, off, whence);
+ }
+ 
++off_t hexagonfs_tell(struct hexagonfs_fd **fds, int fileno)
++{
++	struct hexagonfs_fd *fd;
++
++	if (fileno < 0 || fileno >= HEXAGONFS_MAX_FD)
++		return -EBADF;
++
++	fd = fds[fileno];
++	if (fd == NULL)
++		return -EBADF;
++
++	if (fd->ops->tell == NULL)
++		return -ENOSYS;
++
++	return fd->ops->tell(fd);
++}
++
+ ssize_t hexagonfs_read(struct hexagonfs_fd **fds, int fileno, size_t size, void *ptr)
+ {
+ 	struct hexagonfs_fd *fd;
+diff --git a/hexagonrpcd/hexagonfs.h b/hexagonrpcd/hexagonfs.h
+index 7682604..cb9b21b 100644
+--- a/hexagonrpcd/hexagonfs.h
++++ b/hexagonrpcd/hexagonfs.h
+@@ -42,6 +42,7 @@ struct hexagonfs_file_ops {
+ 	ssize_t (*read)(struct hexagonfs_fd *fd, size_t size, void *ptr);
+ 	int (*stat)(struct hexagonfs_fd *fd, struct stat *stats);
+ 	int (*seek)(struct hexagonfs_fd *fd, off_t off, int whence);
++	off_t (*tell)(struct hexagonfs_fd *fd);
+ };
+ 
+ struct hexagonfs_dirent {
+@@ -75,6 +76,7 @@ int hexagonfs_close(struct hexagonfs_fd **fds, int fileno);
+ 
+ int hexagonfs_fstat(struct hexagonfs_fd **fds, int fileno, struct stat *stats);
+ int hexagonfs_lseek(struct hexagonfs_fd **fds, int fileno, off_t pos, int whence);
++off_t hexagonfs_tell(struct hexagonfs_fd **fds, int fileno);
+ int hexagonfs_readdir(struct hexagonfs_fd **fds, int fileno, size_t size, char *name);
+ ssize_t hexagonfs_read(struct hexagonfs_fd **fds, int fileno, size_t size, void *ptr);
+ 
+diff --git a/hexagonrpcd/hexagonfs_mapped.c b/hexagonrpcd/hexagonfs_mapped.c
+index fd28c8c..75e4d33 100644
+--- a/hexagonrpcd/hexagonfs_mapped.c
++++ b/hexagonrpcd/hexagonfs_mapped.c
+@@ -179,6 +179,18 @@ static int mapped_seek(struct hexagonfs_fd *fd, off_t off, int whence)
+ 	return 0;
+ }
+ 
++static off_t mapped_tell(struct hexagonfs_fd *fd)
++{
++	struct mapped_ctx *ctx = fd->data;
++	off_t ret;
++
++	ret = lseek(ctx->fd, 0, SEEK_CUR);
++	if (ret == -1)
++		return -errno;
++
++	return ret;
++}
++
+ static int mapped_stat(struct hexagonfs_fd *fd, struct stat *stats)
+ {
+ 	struct mapped_ctx *ctx = fd->data;
+@@ -272,6 +284,14 @@ static int mapped_or_empty_seek(struct hexagonfs_fd *fd, off_t off, int whence)
+ 		return 0;
+ }
+ 
++static off_t mapped_or_empty_tell(struct hexagonfs_fd *fd)
++{
++	if (fd->data)
++		return mapped_tell(fd);
++	else
++		return 0;
++}
++
+ static int mapped_or_empty_stat(struct hexagonfs_fd *fd, struct stat *stats)
+ {
+ 	if (fd->data) {
+@@ -329,6 +349,7 @@ struct hexagonfs_file_ops hexagonfs_mapped_ops = {
+ 	.read = mapped_read,
+ 	.readdir = mapped_readdir,
+ 	.seek = mapped_seek,
++	.tell = mapped_tell,
+ 	.stat = mapped_stat,
+ };
+ 
+@@ -339,6 +360,7 @@ struct hexagonfs_file_ops hexagonfs_mapped_or_empty_ops = {
+ 	.read = mapped_or_empty_read,
+ 	.readdir = mapped_or_empty_readdir,
+ 	.seek = mapped_or_empty_seek,
++	.tell = mapped_or_empty_tell,
+ 	.stat = mapped_or_empty_stat,
+ };
+ 
+@@ -349,5 +371,6 @@ struct hexagonfs_file_ops hexagonfs_mapped_sysfs_ops = {
+ 	.read = mapped_read,
+ 	.readdir = mapped_readdir,
+ 	.seek = mapped_seek,
++	.tell = mapped_tell,
+ 	.stat = mapped_sysfs_stat,
+ };
+diff --git a/hexagonrpcd/hexagonrpcd.1 b/hexagonrpcd/hexagonrpcd.1
+index 54c77bb..2c2e324 100644
+--- a/hexagonrpcd/hexagonrpcd.1
++++ b/hexagonrpcd/hexagonrpcd.1
+@@ -25,6 +25,17 @@ Root directory of served files (default: /usr/share/qcom/)
+ .TP
+ \fB\-s\fP
+ Attach to sensorspd
++.TP
++\fB\-v\fP
++Report the files the DSP opens, and how much it read when it closes them
++.PP
++.SH EXIT STATUS
++.TP
++\fB4\fP
++Hexagonrpcd could not attach to the DSP or register with it
++.TP
++\fB5\fP
++The connection to the DSP was lost
+ .PP
+ .SH NOTES
+ 
+diff --git a/hexagonrpcd/interfaces/apps_std.def b/hexagonrpcd/interfaces/apps_std.def
+index 2fbbdb1..31e2ebc 100644
+--- a/hexagonrpcd/interfaces/apps_std.def
++++ b/hexagonrpcd/interfaces/apps_std.def
+@@ -28,6 +28,7 @@ HEXAGONRPC_DEFINE_REMOTE_METHOD(1, apps_std_freopen, 1, 0, 1, 1)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(2, apps_std_fflush, 8, 0, 0, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(3, apps_std_fclose, 1, 0, 0, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(4, apps_std_fread, 1, 0, 2, 1)
++HEXAGONRPC_DEFINE_REMOTE_METHOD(8, apps_std_ftell, 1, 0, 1, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(9, apps_std_fseek, 3, 0, 0, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(19, apps_std_fopen_with_env, 0, 4, 1, 0)
+ HEXAGONRPC_DEFINE_REMOTE_METHOD(26, apps_std_opendir, 0, 1, 2, 0)
+diff --git a/hexagonrpcd/listener.c b/hexagonrpcd/listener.c
+index 932c54d..ce37e0e 100644
+--- a/hexagonrpcd/listener.c
++++ b/hexagonrpcd/listener.c
+@@ -24,6 +24,7 @@
+ #include <libhexagonrpc/interfaces/remotectl.def>
+ #include <stddef.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ 
+ #include "aee_error.h"
+ #include "interfaces/adsp_listener.def"
+@@ -206,6 +207,29 @@ err_free_outbufs:
+ 	return ret;
+ }
+ 
++/*
++ * The remote processor waits for an answer to every request. Answer those that
++ * cannot be served with an error and no output, and keep serving: a remote
++ * processor that lost its server in the middle of a transfer stays blocked.
++ */
++static int reject_request(uint32_t sc, uint32_t error, uint32_t *result,
++			  struct fastrpc_io_buffer **returned)
++{
++	*result = error;
++	*returned = NULL;
++
++	if (REMOTE_SCALARS_OUTBUFS(sc) == 0)
++		return 0;
++
++	*returned = calloc(REMOTE_SCALARS_OUTBUFS(sc), sizeof(**returned));
++	if (*returned == NULL) {
++		perror("Could not allocate output buffers");
++		return -1;
++	}
++
++	return 0;
++}
++
+ static int invoke_requested_procedure(size_t n_ifaces,
+ 				      struct fastrpc_interface **ifaces,
+ 				      uint32_t handle,
+@@ -223,28 +247,24 @@ static int invoke_requested_procedure(size_t n_ifaces,
+ 	if (sc & 0xff) {
+ 		fprintf(stderr, "Handles are not supported, but got %u in, %u out\n",
+ 				(sc & 0xf0) >> 4, sc & 0xf);
+-		*result = AEE_EBADPARM;
+-		return 1;
++		return reject_request(sc, AEE_EBADPARM, result, returned);
+ 	}
+ 
+ 	if (handle >= n_ifaces) {
+-		fprintf(stderr, "Unsupported handle: %u\n", handle);
+-		*result = AEE_EUNSUPPORTED;
+-		return 1;
++		fprintf(stderr, "Unsupported handle: %u (%08x)\n", handle, sc);
++		return reject_request(sc, AEE_EUNSUPPORTED, result, returned);
+ 	}
+ 
+ 	if (method >= ifaces[handle]->n_procs) {
+ 		fprintf(stderr, "Unsupported method: %u (%08x)\n", method, sc);
+-		*result = AEE_EUNSUPPORTED;
+-		return 1;
++		return reject_request(sc, AEE_EUNSUPPORTED, result, returned);
+ 	}
+ 
+ 	impl = &ifaces[handle]->procs[method];
+ 
+ 	if (impl->def == NULL || impl->impl == NULL) {
+ 		fprintf(stderr, "Unsupported method: %u (%08x)\n", method, sc);
+-		*result = AEE_EUNSUPPORTED;
+-		return 1;
++		return reject_request(sc, AEE_EUNSUPPORTED, result, returned);
+ 	}
+ 
+ 	in_count = impl->def->in_bufs + ((impl->def->in_nums
+@@ -255,21 +275,18 @@ static int invoke_requested_procedure(size_t n_ifaces,
+ 	if (REMOTE_SCALARS_INBUFS(sc) != in_count
+ 	 || REMOTE_SCALARS_OUTBUFS(sc) != out_count) {
+ 		fprintf(stderr, "Unexpected buffer count: %08x\n", sc);
+-		*result = AEE_EBADPARM;
+-		return 1;
++		return reject_request(sc, AEE_EBADPARM, result, returned);
+ 	}
+ 
+ 	ret = check_inbuf_sizes(impl->def, decoded);
+ 	if (ret) {
+-		*result = AEE_EBADPARM;
+-		return 1;
++		return reject_request(sc, AEE_EBADPARM, result, returned);
+ 	}
+ 
+ 	*returned = allocate_outbufs(impl->def, decoded[0].p);
+ 	if (*returned == NULL && out_count > 0) {
+ 		perror("Could not allocate output buffers");
+-		*result = AEE_ENOMEMORY;
+-		return 1;
++		return reject_request(sc, AEE_ENOMEMORY, result, returned);
+ 	}
+ 
+ 	*result = impl->impl(ifaces[handle]->data, decoded, *returned);
+@@ -305,6 +322,7 @@ int run_fastrpc_listener(int fd,
+ 
+ 		if (returned != NULL)
+ 			iobuf_free(n_outbufs, returned);
++		returned = NULL;
+ 
+ 		ret = invoke_requested_procedure(n_ifaces, ifaces,
+ 						 handle, sc, &result,
+diff --git a/hexagonrpcd/rpcd.c b/hexagonrpcd/rpcd.c
+index cc1f5cf..3f3df7d 100644
+--- a/hexagonrpcd/rpcd.c
++++ b/hexagonrpcd/rpcd.c
+@@ -43,6 +43,10 @@
+ #include "localctl.h"
+ #include "rpcd_builder.h"
+ 
++/* Exit status: not (yet) attached to the DSP, and attached but lost it */
++#define EXIT_NOT_ATTACHED	4
++#define EXIT_SESSION_LOST	5
++
+ static int remotectl_open(int fd, char *name, struct fastrpc_context **ctx, void (*err_cb)(const char *err))
+ {
+ 	uint32_t handle;
+@@ -140,7 +144,8 @@ static void print_usage(const char *argv0)
+ 	       "\t-f DEVICE\tFastRPC device node to attach to\n"
+ 	       "\t-p PROGRAM\tRun client program with shared file descriptor\n"
+ 	       "\t-R DIR\t\tRoot directory of served files (default: /usr/share/qcom/)\n"
+-	       "\t-s\t\tAttach to sensorspd\n");
++	       "\t-s\t\tAttach to sensorspd\n"
++	       "\t-v\t\tReport the files the DSP reads\n");
+ }
+ 
+ static int create_shell_pd(int fd, const char *create_shell)
+@@ -250,7 +255,8 @@ static int start_clients(size_t n_progs, const char **progs, pid_t *pids)
+ 	return 0;
+ }
+ 
+-static void *start_reverse_tunnel(int fd, const char *device_dir, const char *dsp)
++static int start_reverse_tunnel(int fd, const char *device_dir, const char *dsp,
++				bool log_files)
+ {
+ 	struct fastrpc_interface **ifaces;
+ 	struct hexagonfs_dirent *root_dir;
+@@ -259,7 +265,7 @@ static void *start_reverse_tunnel(int fd, const char *device_dir, const char *ds
+ 
+ 	ifaces = malloc(sizeof(struct fastrpc_interface) * n_ifaces);
+ 	if (ifaces == NULL)
+-		return NULL;
++		return EXIT_NOT_ATTACHED;
+ 
+ 	root_dir = construct_root_dir(device_dir, dsp);
+ 
+@@ -271,25 +277,27 @@ static void *start_reverse_tunnel(int fd, const char *device_dir, const char *ds
+ 	ifaces[REMOTECTL_HANDLE] = fastrpc_localctl_init(n_ifaces, ifaces);
+ 
+ 	// Dynamic interfaces with no hardcoded handle
+-	ifaces[1] = fastrpc_apps_std_init(root_dir);
++	ifaces[1] = fastrpc_apps_std_init(root_dir, log_files);
+ 	ifaces[2] = fastrpc_apps_mem_init(fd);
+ 
+ 	ret = register_fastrpc_listener(fd);
+-	if (ret)
++	if (ret) {
++		ret = EXIT_NOT_ATTACHED;
+ 		goto err;
++	}
++
++	printf("Serving files to the DSP\n");
+ 
+ 	run_fastrpc_listener(fd, n_ifaces, ifaces);
++	fprintf(stderr, "Lost the connection to the DSP\n");
++	ret = EXIT_SESSION_LOST;
+ 
+ 	fastrpc_localctl_deinit(ifaces[REMOTECTL_HANDLE]);
+ 
+-	free(ifaces);
+-
+-	return NULL;
+-
+ err:
+ 	free(ifaces);
+ 
+-	return NULL;
++	return ret;
+ }
+ 
+ static char *read_sysfs_file(const char *path, struct stat *file_stat)
+@@ -418,6 +426,10 @@ int main(int argc, char* argv[])
+ 	size_t n_progs = 0;
+ 	int fd, ret, opt;
+ 	bool attach_sns = false;
++	bool log_files = false;
++
++	// Messages have to reach a log in time, not when the buffer is full
++	setvbuf(stdout, NULL, _IOLBF, 0);
+ 
+ 	progs = malloc(sizeof(const char *) * argc);
+ 	if (progs == NULL) {
+@@ -435,7 +447,7 @@ int main(int argc, char* argv[])
+ 	if (guessed_device_dir != NULL)
+ 		device_dir = guessed_device_dir;
+ 
+-	while ((opt = getopt(argc, argv, "c:d:f:p:R:s")) != -1) {
++	while ((opt = getopt(argc, argv, "c:d:f:p:R:sv")) != -1) {
+ 		switch (opt) {
+ 			case 'c':
+ 				create_shell = optarg;
+@@ -456,6 +468,9 @@ int main(int argc, char* argv[])
+ 			case 's':
+ 				attach_sns = true;
+ 				break;
++			case 'v':
++				log_files = true;
++				break;
+ 			default:
+ 				print_usage(argv[0]);
+ 				goto err_free_pids;
+@@ -496,7 +511,7 @@ int main(int argc, char* argv[])
+ 	if (ret)
+ 		goto err_close_dev;
+ 
+-	start_reverse_tunnel(fd, device_dir, dsp);
++	ret = start_reverse_tunnel(fd, device_dir, dsp, log_files);
+ 
+ 	terminate_clients(n_progs, pids);
+ 
+@@ -504,7 +519,7 @@ int main(int argc, char* argv[])
+ 	free(pids);
+ 	free(progs);
+ 
+-	return 0;
++	return ret;
+ 
+ err_close_dev:
+ 	close(fd);
+@@ -512,5 +527,5 @@ err_free_pids:
+ 	free(pids);
+ err_free_progs:
+ 	free(progs);
+-	return 4;
++	return EXIT_NOT_ATTACHED;
+ }
+diff --git a/tests/test_hexagonfs.c b/tests/test_hexagonfs.c
+index ae9ee7a..234fd54 100644
+--- a/tests/test_hexagonfs.c
++++ b/tests/test_hexagonfs.c
+@@ -73,6 +73,9 @@ static int test_mapped_seq_read(const char *path)
+ 	if (memcmp(buf1, buf2, 27))
+ 		return 1;
+ 
++	if (hexagonfs_mapped_ops.tell(&file) != 819 + 27)
++		return 1;
++
+ 	hexagonfs_mapped_ops.close(file.data);
+ 
+ 	close(fd);

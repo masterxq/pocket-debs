@@ -505,7 +505,13 @@ def single_answer_too_late(b):
 
 
 def single_stop_while_connecting(b):
+    """NetworkManager asks for the disconnect and exits at once, now and then before the message is out: what counts is the next start."""
     quit_while_connecting(b)
+    b.start_nm()
+    b.on(b.profile())
+    b.device_is(ON)
+    b.up(INTERNET)
+    b.off()
     b.up()
 
 

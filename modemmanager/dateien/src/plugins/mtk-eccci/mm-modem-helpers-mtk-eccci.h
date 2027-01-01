@@ -40,6 +40,7 @@ typedef struct {
     GPtrArray *pcscf4;      /* P-CSCF in the order reported, without repetitions */
     GPtrArray *pcscf6;
     gint       signalling;  /* IM CN subsystem signalling flag, -1: not reported */
+    guint      ebi;         /* EPS bearer identity, 5 to 15, 0: not reported */
 } MMMtkEccciPdnDetails;
 
 MMMtkEccciPdnDetails *mm_mtk_eccci_pdn_details_new  (const gchar          *response,
@@ -47,6 +48,23 @@ MMMtkEccciPdnDetails *mm_mtk_eccci_pdn_details_new  (const gchar          *respo
 void                  mm_mtk_eccci_pdn_details_free (MMMtkEccciPdnDetails *details);
 
 G_DEFINE_AUTOPTR_CLEANUP_FUNC (MMMtkEccciPdnDetails, mm_mtk_eccci_pdn_details_free)
+
+/* Operators the modem registers at for IMS besides the few it knows: the value of its setting
+ *   AT+ECFGSET="mncmcc_whitelist","<number of digits of n><n>{<length><MNC><length><MCC>}"
+ * for one operator, MCC and MNC as in the operator identifier of the SIM card (5 or 6 digits). NULL: it is none. */
+gchar *mm_mtk_eccci_ims_operators (const gchar *operator_identifier);
+
+/* Whether the setting has this value already, from the reply to AT+ECFGGET="mncmcc_whitelist" */
+gboolean mm_mtk_eccci_ims_operators_are_set (const gchar *response,
+                                             const gchar *operators);
+
+/* A dedicated bearer of the PDN p_cid from a +CGSCONTRDP reply:
+ *   +CGSCONTRDP: <cid>,<p_cid>,<bearer_id>[,<signalling>]
+ * cid: which one, 0: the first. FALSE: none. */
+gboolean mm_mtk_eccci_parse_dedicated_bearer (const gchar *response,
+                                              guint        p_cid,
+                                              guint       *cid,
+                                              guint       *ebi);
 
 /* The APN of a PDN as reported: the requested one, alone or with the complete operator suffix */
 gboolean mm_mtk_eccci_apn_matches (const gchar *apn,
@@ -83,5 +101,39 @@ gboolean mm_mtk_eccci_parse_cireg_response (const gchar    *response,
                                             MMMtkEccciIms  *registered,
                                             MMMtkEccciIms  *voice,
                                             GError        **error);
+
+/* What the SIM card made of a challenge of the network (AKA, 3GPP TS 31.102
+ * and TS 33.102). The values are hex digits and secret: never in the log, and
+ * cleared after use. */
+typedef enum {
+    MM_MTK_ECCCI_AKA_ERROR,
+    MM_MTK_ECCCI_AKA_OK,      /* res, ck, ik */
+    MM_MTK_ECCCI_AKA_SYNC,    /* auts */
+    MM_MTK_ECCCI_AKA_MAC,     /* not a challenge for this card */
+    MM_MTK_ECCCI_AKA_REFUSED, /* any other status word */
+    MM_MTK_ECCCI_AKA_NO_APP,
+    MM_MTK_ECCCI_AKA_LOCKED,
+    MM_MTK_ECCCI_AKA_BUSY,
+    MM_MTK_ECCCI_AKA_TIMEOUT
+} MMMtkEccciAkaResult;
+
+typedef struct {
+    MMMtkEccciAkaResult result;
+    gchar               res[2 * 16 + 1];
+    gchar               ck[2 * 16 + 1];
+    gchar               ik[2 * 16 + 1];
+    gchar               auts[2 * 14 + 1];
+} MMMtkEccciAka;
+
+/* Reply to AT+CGLA with AUTHENTICATE: "+CGLA: <digits>,\"<data><sw1><sw2>\"".
+ * more: that many bytes of the answer have still to be fetched from the card,
+ * 0: this is all. */
+void mm_mtk_eccci_parse_cgla_response (const gchar   *response,
+                                       MMMtkEccciAka *aka,
+                                       guint         *more);
+
+/* Exactly len hex digits */
+gboolean mm_mtk_eccci_is_hex (const gchar *str,
+                              gsize        len);
 
 #endif /* MM_MODEM_HELPERS_MTK_ECCCI_H */

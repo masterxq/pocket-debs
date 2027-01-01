@@ -12,11 +12,14 @@
  *                                                                   numbers of the enumerations in mm-iface-modem-ims.h
  *   AT+XIMSC=<volte>,<vowifi>      configuration chosen for a card with a wish, before the radio is on
  *                                  +CME ERROR: 14: not now; +XIMSA reports that it can be tried again
+ *   +XACCESS: <n>                  report: how the call goes, a number of MMImsCallAccess. This modem chooses the access, makes
+ *                                  the tunnel and moves calls by itself, and does Wi-Fi calling without its radio
  *   +XCALLS                        report: the calls have changed
  *   +XSIM                                                           report: the SIM card was changed
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
 
 #include <ModemManager.h>
@@ -36,7 +39,7 @@
 /*****************************************************************************/
 /* Modem */
 
-typedef struct { MMBroadbandModem parent; } MMBroadbandModemImsTest;
+typedef struct { MMBroadbandModem parent; MMImsCallAccess call_access; } MMBroadbandModemImsTest;
 typedef struct { MMBroadbandModemClass parent; } MMBroadbandModemImsTestClass;
 
 static void iface_modem_init (MMIfaceModemInterface *iface);
@@ -104,6 +107,23 @@ calls_report (MMPortSerialAt    *port,
               MMIfaceModemVoice *self)
 {
     mm_iface_modem_voice_reload_all_calls (self, NULL, NULL);
+}
+
+static void
+access_report (MMPortSerialAt          *port,
+               GMatchInfo              *match,
+               MMBroadbandModemImsTest *self)
+{
+    g_autofree gchar *field = g_match_info_fetch (match, 1);
+
+    self->call_access = atoi (field);
+    mm_iface_modem_ims_call_access_changed (MM_IFACE_MODEM_IMS (self));
+}
+
+static MMImsCallAccess
+call_access (MMIfaceModemIms *self)
+{
+    return ((MMBroadbandModemImsTest *) self)->call_access;
 }
 
 static gboolean
@@ -212,6 +232,13 @@ disable_unsolicited_events (MMIfaceModemIms     *self,
                             GAsyncReadyCallback  callback,
                             gpointer             user_data)
 {
+    if (mm_iface_modem_ims_stays_on (self)) {
+        /* ModemManager closes the ports */
+        mm_port_serial_open (MM_PORT_SERIAL (mm_base_modem_peek_port_primary (MM_BASE_MODEM (self))), NULL);
+        mm_port_serial_open (MM_PORT_SERIAL (mm_base_modem_peek_port_secondary (MM_BASE_MODEM (self))), NULL);
+        mm_base_modem_at_command (MM_BASE_MODEM (self), "", 5, FALSE, callback, user_data);
+        return;
+    }
     mm_base_modem_at_command (MM_BASE_MODEM (self), "+XIMSR=0", 5, FALSE, callback, user_data);
 }
 
@@ -260,6 +287,8 @@ iface_modem_ims_init (MMIfaceModemImsInterface *iface)
     iface->disable_unsolicited_events_finish = command_finish;
     iface->load_status = load_status;
     iface->load_status_finish = load_status_finish;
+    iface->call_access = call_access;
+    iface->wlan_without_radio = TRUE;
 }
 
 static void
@@ -290,6 +319,7 @@ setup_ports (MMBroadbandModem *self)
         add_report (self, ports[i], "\\+XIMS:" STATUS_FIELDS, (MMPortSerialAtUnsolicitedMsgFn) status_report);
         add_report (self, ports[i], "\\+XIMSA\\r\\n", (MMPortSerialAtUnsolicitedMsgFn) again_report);
         add_report (self, ports[i], "\\+XCALLS\\r\\n", (MMPortSerialAtUnsolicitedMsgFn) calls_report);
+        add_report (self, ports[i], "\\+XACCESS: (\\d)\\r\\n", (MMPortSerialAtUnsolicitedMsgFn) access_report);
         add_report (self, ports[i], "\\+XSIM\\r\\n", (MMPortSerialAtUnsolicitedMsgFn) sim_report);
     }
 }

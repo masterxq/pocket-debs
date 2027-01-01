@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 14:01:27 +0100
+Subject: [PATCH] epdg: the keepalives of the NAT sent by the WLAN chip
+
+Android's WLAN drivers have a vendor command of nl80211 for a packet the chip
+sends by itself, also while the phone sleeps. With it the phone no longer
+wakes for the tunnel. A driver without it, or IPv6, keeps the alarm.
+---
+ implementations/epdg.cpp |  41 +++++++++---
+ interfaces/ImsdXfrm.cppm | 134 +++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 165 insertions(+), 10 deletions(-)
+
+diff --git a/implementations/epdg.cpp b/implementations/epdg.cpp
+index 1b3d061..a7a4aa2 100644
+--- a/implementations/epdg.cpp
++++ b/implementations/epdg.cpp
+@@ -186,7 +186,7 @@ Got Receive(int fd, int slot, link::Message& m) {
+ 
+ class Daemon {
+ public:
+-    explicit Daemon(Options o) : o_(std::move(o)), device_(o_.slot, std::format("ims-wlan{}", o_.slot)) {}
++    explicit Daemon(Options o) : o_(std::move(o)), device_(o_.slot, std::format("ims-wlan{}", o_.slot)), chip_(o_.slot) {}
+ 
+     int Run() {
+         sigset_t set;
+@@ -201,11 +201,12 @@ public:
+         monitor_ = File(socket(AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC | SOCK_NONBLOCK, NETLINK_ROUTE));
+         sockaddr_nl a{};
+         a.nl_family = AF_NETLINK;
+-        a.nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
++        a.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
+         if (bind(monitor_, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) { Log("no word from the kernel on the network"); return 1; }
+         if (!Offer()) return 1;
+         watch_ = File(inotify_init1(IN_CLOEXEC | IN_NONBLOCK));
+         LoadBar();
++        if (const std::string dev = o_.device.empty() ? WlanDevice(AF_INET) : o_.device; !dev.empty()) chip_.Stop(dev);
+         Connect();
+         while (Turn()) {}
+         Stop("shutdown");
+@@ -256,7 +257,7 @@ private:
+         if (holdUntil_) t = std::min(t, holdUntil_);
+         if (cardBy_) t = std::min(t, cardBy_);
+         if (networkChecked_) t = std::min(t, networkChecked_);
+-        if (session_) { t = std::min(t, session_->Due()); if (session_->state == ike::State::Up && !holdUntil_) t = std::min({t, lastSent_ + o_.keepalive * std::int64_t{1000}, probeAt_}); }
++        if (session_) { t = std::min(t, session_->Due()); if (session_->state == ike::State::Up && !holdUntil_) { t = std::min(t, probeAt_); if (!chipSends_) t = std::min(t, lastSent_ + o_.keepalive * std::int64_t{1000}); } }
+         return t;
+     }
+     void Timers(std::int64_t now) {
+@@ -267,7 +268,7 @@ private:
+         if (session_) {
+             if (session_->state == ike::State::Up && !holdUntil_) {
+                 if (now >= probeAt_) { probeAt_ = now + ProbeEvery; session_->Probe(now); }
+-                if (now >= lastSent_ + o_.keepalive * std::int64_t{1000}) { const std::uint8_t one = 0xff; Put(ike::View(&one, 1), true); }
++                if (!chipSends_ && now >= lastSent_ + o_.keepalive * std::int64_t{1000}) { const std::uint8_t one = 0xff; Put(ike::View(&one, 1), true); }
+             }
+             session_->Tick(now);
+             Settle(now);
+@@ -392,10 +393,26 @@ private:
+     void SetAlarm() {
+         if (alarm_ < 0) return;
+         itimerspec t{};
+-        if (session_ && session_->state == ike::State::Up && o_.keepaliveAsleep && !holdUntil_) t.it_value.tv_sec = o_.keepaliveAsleep;
++        if (session_ && session_->state == ike::State::Up && o_.keepaliveAsleep && !holdUntil_ && !chipSends_) t.it_value.tv_sec = o_.keepaliveAsleep;
+         timerfd_settime(alarm_, 0, &t, nullptr);
+     }
+ 
++    // The keepalives to the chip if it can: then the phone need not wake for
++    // them. Again whenever the way or the link has changed.
++    void Offload() {
++        links_ = Links();
++        const int err = chip_.Start(wlan_, local_, localPort_, peer_.text, o_.portNatt, o_.keepalive);
++        if (const bool can = !err; can != chipSends_ || !offloadSaid_) {
++            offloadSaid_ = true;
++            Log(can ? "the WLAN chip sends the keepalives" : std::format("the keepalives are ours ({})", strerror(err)));
++        }
++        chipSends_ = !err;
++        SetAlarm();
++    }
++    void NoOffload() { chip_.Stop(); chipSends_ = false; }
++    // How often the link of the WLAN went and came; the chip forgets with it.
++    std::string Links() const { return ReadAll(std::format("/sys/class/net/{}/carrier_changes", wlan_)); }
++
+     void TakeSocket(std::int64_t now) {
+         std::array<std::uint8_t, 65536> buf;
+         for (int i = 0; i < 64; i++) {
+@@ -453,7 +470,7 @@ private:
+                 failures_ = 0;
+                 probeAt_ = now + ProbeEvery;
+                 SayUp();
+-                SetAlarm();
++                Offload();
+             }
+         }
+         if (session_->state == ike::State::Down) Ended(now);
+@@ -506,6 +523,7 @@ private:
+     }
+     void Down(std::string_view reason, std::int64_t retry) {
+         up_ = false;
++        NoOffload();
+         device_.Drop();
+         Say(Message("tunnel").Add("state", "down").Add("reason", reason).Add("retry", std::to_string(retry)));
+     }
+@@ -538,14 +556,14 @@ private:
+         if (session_ && up_) {
+             const std::string was = local_;
+             const bool same = any && StillThere();
+-            if (same && !holdUntil_) return;
+-            if (same) { holdUntil_ = 0; SayUp(); session_->Probe(now); Settle(now); return; }
++            if (same && !holdUntil_ && links_ == Links()) return;
++            if (same) { if (std::exchange(holdUntil_, 0)) SayUp(); session_->Probe(now); Settle(now); if (session_) Offload(); return; }
+             if (!any || !Bind()) {
+-                if (!holdUntil_) { holdUntil_ = now + Hold; SetAlarm(); Say(Message("tunnel").Add("state", "suspended")); }
++                if (!holdUntil_) { holdUntil_ = now + Hold; NoOffload(); SetAlarm(); Say(Message("tunnel").Add("state", "suspended")); }
+                 return;
+             }
+             const bool held = std::exchange(holdUntil_, 0);
+-            if (session_->Move({local_, peer_.text, localPort_}, now)) { if (held) SayUp(); Settle(now); return; }
++            if (session_->Move({local_, peer_.text, localPort_}, now)) { if (held) SayUp(); Settle(now); if (session_) Offload(); return; }
+             // a new tunnel that asks for the same addresses
+             session_.reset();
+             Down("tunnel-lost", 1);
+@@ -724,6 +742,9 @@ private:
+     std::string local_, wlan_, offeredPath_, keep4_, keep6_, imsi_, mcc_, mnc_, imei_, apn_ = "ims", barReason_ = "error", barFor_;
+     unsigned localPort_ = 0;
+     int tos_ = 0, failures_ = 0, barTurns_ = 0, adapter_ = -1;
++    imsd::kernel::WlanKeepalive chip_;
++    bool chipSends_ = false, offloadSaid_ = false;
++    std::string links_;
+     std::int64_t generation_ = 0, akaId_ = 0, cardBy_ = 0, retry_ = 0, retryOwner_ = 0, holdUntil_ = 0, networkChecked_ = 0, lastSent_ = 0, probeAt_ = 0, lastTurn_ = 0, bar_ = 0;
+     bool ownerWants_ = false, adapterWants_ = false, greeted_ = false, up_ = false;
+     std::optional<link::Message> last_;
+diff --git a/interfaces/ImsdXfrm.cppm b/interfaces/ImsdXfrm.cppm
+index 1a144dc..8c60f75 100644
+--- a/interfaces/ImsdXfrm.cppm
++++ b/interfaces/ImsdXfrm.cppm
+@@ -23,16 +23,22 @@ GLib-free, but not part of the core: it needs the kernel's headers.
+ module;
+ #include <arpa/inet.h>
+ #include <errno.h>
++#include <linux/genetlink.h>
++#include <linux/neighbour.h>
+ #include <linux/netlink.h>
++#include <linux/nl80211.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/xfrm.h>
+ #include <net/if.h>
+ #include <fcntl.h>
+ #include <linux/fib_rules.h>
+ #include <linux/if_addr.h>
++#include <net/if_arp.h>
+ #include <linux/if_link.h>
+ #include <linux/if_tun.h>
+ #include <netinet/in.h>
++#include <netinet/ip.h>
++#include <netinet/udp.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
+ #include <sys/socket.h>
+@@ -586,4 +592,132 @@ private:
+     Socket route_{NETLINK_ROUTE};
+ };
+ 
++// Keepalives of a NAT mapping (RFC 3948) sent by the WLAN chip, also while the
++// phone sleeps: the vendor command of Android's WLAN drivers for it. A driver
++// without the command, or a chip that refuses, is an error; the caller then
++// has to send them itself. IPv4 only, IPv6 has no NAT.
++class WlanKeepalive {
++public:
++    // The chips count their places from 1, two or three of them.
++    explicit WlanKeepalive(int place) : place_(static_cast<std::uint8_t>(place)) {}
++    ~WlanKeepalive() { Stop(); }
++    WlanKeepalive(const WlanKeepalive&) = delete;
++    WlanKeepalive& operator=(const WlanKeepalive&) = delete;
++
++    // 0, or the error.
++    int Start(const std::string& dev, const std::string& local, int port, const std::string& peer, int peerPort, int seconds) {
++        const auto from = ToAddress(local), to = ToAddress(peer);
++        if (!from || !to || from->family != AF_INET || to->family != AF_INET) return EAFNOSUPPORT;
++        const unsigned index = if_nametoindex(dev.c_str());
++        if (!index) return ENODEV;
++        std::array<std::uint8_t, 6> own{}, next{};
++        ifreq q{};
++        strncpy(q.ifr_name, dev.c_str(), IFNAMSIZ - 1);
++        const int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
++        const bool known = s >= 0 && ioctl(s, SIOCGIFHWADDR, &q) == 0 && q.ifr_hwaddr.sa_family == ARPHRD_ETHER;
++        if (s >= 0) close(s);
++        if (!known) return ENODEV;
++        memcpy(own.data(), q.ifr_hwaddr.sa_data, own.size());
++        if (int err = NextHop(index, *to, next)) return err;
++
++        struct { iphdr ip; udphdr udp; std::uint8_t one; } __attribute__((packed)) p{};
++        p.ip.version = 4;
++        p.ip.ihl = 5;
++        p.ip.tot_len = htons(sizeof p);
++        p.ip.ttl = 64;
++        p.ip.protocol = IPPROTO_UDP;
++        memcpy(&p.ip.saddr, &from->a, 4);
++        memcpy(&p.ip.daddr, &to->a, 4);
++        std::uint32_t sum = 0;
++        std::array<std::uint16_t, 10> words;
++        memcpy(words.data(), &p.ip, sizeof p.ip);
++        for (std::uint16_t w : words) sum += w;
++        while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
++        p.ip.check = static_cast<std::uint16_t>(~sum);
++        p.udp.source = htons(static_cast<std::uint16_t>(port));
++        p.udp.dest = htons(static_cast<std::uint16_t>(peerPort));
++        p.udp.len = htons(sizeof p.udp + 1);
++        p.one = 0xff;
++
++        std::vector<char> data;
++        Append(data, 1, place_);
++        Append(data, 2, static_cast<std::uint16_t>(sizeof p));
++        Append(data, 3, p);
++        Append(data, 4, own);
++        Append(data, 5, next);
++        Append(data, 6, static_cast<std::uint32_t>(seconds * 1000));
++        const int err = Vendor(index, 0x1600, data);
++        if (!err) index_ = index;
++        return err;
++    }
++    // Also what a killed process has left on `dev`.
++    void Stop(const std::string& dev = "") {
++        const unsigned index = dev.empty() ? std::exchange(index_, 0) : if_nametoindex(dev.c_str());
++        if (!index) return;
++        std::vector<char> data;
++        Append(data, 1, place_);
++        (void)Vendor(index, 0x1601, data);
++    }
++
++private:
++    template <class T> static void Append(std::vector<char>& to, int type, const T& t) {
++        const nlattr a{static_cast<std::uint16_t>(sizeof(nlattr) + sizeof t), static_cast<std::uint16_t>(type)};
++        to.insert(to.end(), reinterpret_cast<const char*>(&a), reinterpret_cast<const char*>(&a) + sizeof a);
++        to.insert(to.end(), reinterpret_cast<const char*>(&t), reinterpret_cast<const char*>(&t) + sizeof t);
++        while (to.size() % 4) to.push_back(0);
++    }
++    // The link address the kernel sends to on the way to `to`.
++    int NextHop(unsigned index, const Address& to, std::array<std::uint8_t, 6>& mac) {
++        in_addr hop{};
++        memcpy(&hop, &to.a, sizeof hop);
++        {
++            Request r(RTM_GETROUTE, 0);
++            rtmsg m{};
++            m.rtm_family = AF_INET;
++            m.rtm_dst_len = 32;
++            r.Body(m).Attribute(RTA_DST, &to.a, 4).Attribute(RTA_OIF, index);
++            const int err = route_.Run(r, [&](const nlmsghdr* h) {
++                if (h->nlmsg_type != RTM_NEWROUTE || h->nlmsg_len < NLMSG_LENGTH(sizeof(rtmsg))) return;
++                const auto* a = FindAttribute(static_cast<const char*>(NLMSG_DATA(h)) + NLMSG_ALIGN(sizeof(rtmsg)), h->nlmsg_len - NLMSG_LENGTH(sizeof(rtmsg)), RTA_GATEWAY);
++                if (a && RTA_PAYLOAD(a) == 4) memcpy(&hop, RTA_DATA(a), 4);
++            });
++            if (err) return err;
++        }
++        bool found = false;
++        Request r(RTM_GETNEIGH, 0);
++        ndmsg m{};
++        m.ndm_family = AF_INET;
++        m.ndm_ifindex = static_cast<int>(index);
++        r.Body(m).Attribute(NDA_DST, hop);
++        const int err = route_.Run(r, [&](const nlmsghdr* h) {
++            if (h->nlmsg_type != RTM_NEWNEIGH || h->nlmsg_len < NLMSG_LENGTH(sizeof(ndmsg))) return;
++            const auto* a = FindAttribute(static_cast<const char*>(NLMSG_DATA(h)) + NLMSG_ALIGN(sizeof(ndmsg)), h->nlmsg_len - NLMSG_LENGTH(sizeof(ndmsg)), NDA_LLADDR);
++            if (a && RTA_PAYLOAD(a) == mac.size()) { memcpy(mac.data(), RTA_DATA(a), mac.size()); found = true; }
++        });
++        return err ? err : found ? 0 : ENOENT;
++    }
++    int Family() {
++        if (family_) return 0;
++        Request r(GENL_ID_CTRL, 0);
++        r.Body(genlmsghdr{CTRL_CMD_GETFAMILY, 1, 0}).Attribute(CTRL_ATTR_FAMILY_NAME, NL80211_GENL_NAME, sizeof NL80211_GENL_NAME);
++        const int err = genl_.Run(r, [&](const nlmsghdr* h) {
++            if (h->nlmsg_type != GENL_ID_CTRL || h->nlmsg_len < NLMSG_LENGTH(GENL_HDRLEN)) return;
++            const auto* a = FindAttribute(static_cast<const char*>(NLMSG_DATA(h)) + GENL_HDRLEN, h->nlmsg_len - NLMSG_LENGTH(GENL_HDRLEN), CTRL_ATTR_FAMILY_ID);
++            if (a && RTA_PAYLOAD(a) == 2) memcpy(&family_, RTA_DATA(a), 2);
++        });
++        return err ? err : family_ ? 0 : ENOENT;
++    }
++    int Vendor(unsigned index, std::uint32_t command, const std::vector<char>& data) {
++        if (int err = Family()) return err;
++        Request r(family_, NLM_F_ACK);
++        r.Body(genlmsghdr{NL80211_CMD_VENDOR, 0, 0}).Attribute(NL80211_ATTR_IFINDEX, index).Attribute(NL80211_ATTR_VENDOR_ID, std::uint32_t{0x001A11}).Attribute(NL80211_ATTR_VENDOR_SUBCMD, command);
++        r.Attribute(NL80211_ATTR_VENDOR_DATA | NLA_F_NESTED, data.data(), data.size());
++        return genl_.Run(r);
++    }
++    const std::uint8_t place_;
++    std::uint16_t family_ = 0;
++    unsigned index_ = 0;
++    Socket route_{NETLINK_ROUTE}, genl_{NETLINK_GENERIC};
++};
++
+ }  // namespace imsd::kernel

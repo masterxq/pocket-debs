@@ -1,0 +1,422 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 00:06:42 +0100
+Subject: [PATCH] CallMachine: media that run in a modem
+
+A modem has AMR and AMR-WB with whole frames and nothing else, and needs what a description says besides address and codec:
+RTCP port, packet times, mode set, bandwidth, direction. So the call takes only formats the modem has, tells the media path
+of every new description from the first provisional response on, and before the 200 OK of a call that is accepted. What
+cannot be taken is refused with 480: the network can still try the phone another way.
+---
+ interfaces/Imsd-Engine.cppm | 83 +++++++++++++++++++++++++++++---
+ interfaces/Imsd-Sdp.cppm    | 96 ++++++++++++++++++++++++++++++++++++-
+ tests/Engine/main.cpp       | 74 ++++++++++++++++++++++++++++
+ 3 files changed, 246 insertions(+), 7 deletions(-)
+
+diff --git a/interfaces/Imsd-Engine.cppm b/interfaces/Imsd-Engine.cppm
+index ba0d742..8e0e308 100644
+--- a/interfaces/Imsd-Engine.cppm
++++ b/interfaces/Imsd-Engine.cppm
+@@ -400,6 +400,8 @@ export namespace imsd::engine {
+         std::string codec = "AMR-WB";
+         std::optional<int> dtmfPt;
+         std::optional<int> dtmfRxPt;
++        imsd::sdp::Details details;
++        bool operator==(const MediaLeg&) const = default;
+         bool Valid() const { return !remoteIp.empty() && remotePort > 0 && payloadType >= 0; }
+     };
+ 
+@@ -445,6 +447,15 @@ export namespace imsd::engine {
+         std::string_view invite;
+     };
+ 
++    // Whether an outgoing call the network refused with this final can be
++    // made circuit switched instead: refused for a reason of IMS, of the
++    // server or of the media, not by the other side and not for its number.
++    // 380 is TS 24.229 5.1.3.1's own word for it, also for an emergency
++    // number only the network knew.
++    constexpr bool OtherWay(int code) {
++        return code == 380 || code == 403 || code == 408 || code == 420 || code == 421 || code == 488 || (code >= 500 && code < 600) || code == 606;
++    }
++
+     class CallMachine {
+     public:
+         // `emergency`: the shell classified the dialled string as an
+@@ -493,6 +504,17 @@ export namespace imsd::engine {
+         const std::string& Reason() const { return reason_; }
+         bool Terminated() const { return state_ == CallState::Terminated; }
+ 
++        // The media run in a modem: only formats its codec takes (PlainAmr),
++        // from the first description on, also before the answer, and told of
++        // every change.
++        void MediaInModem() { inModem_ = true; }
++        // How the last INVITE of an outgoing call ended (0: no final), and
++        // whether the other side was told of the call: what decides if the
++        // call may go another way.
++        int FinalCode() const { return finalCode_; }
++        bool Alerted() const { return alerted_; }
++        bool UserCancelled() const { return userCancelled_; }
++
+         // Build + queue the INVITE for the current attempt and arm the ring
+         // timeout.
+         std::vector<Action> Start() {
+@@ -559,10 +581,13 @@ export namespace imsd::engine {
+         // the UI ever rings; the log line names
+         // what WAS offered, so a field journal answers "which codec did the
+         // gateway want" without a raw SIP dump.
+-        std::vector<Action> OnInvite() {
++        // `trying`: false where the shell sent the 100 before.
++        std::vector<Action> OnInvite(bool trying = true) {
+             std::vector<Action> a;
+             if (direction_ != Direction::Incoming || state_ != CallState::Incoming) return a;
+             MediaLeg leg = ParseAnswer();
++            if ((!leg.Valid() || leg.codec.empty()) && inModem_)
++                return Unavailable(std::format("no format of the modem offered: {}", imsd::sdp::OfferedCodecs(answerSdp_)));
+             if (!leg.Valid() || leg.codec.empty()) {
+                 a.push_back(Respond(imsd::msg::BuildInviteResponse(ctx_, invite_, 488, "Not Acceptable Here", d_.itag)));
+                 std::string why = !leg.Valid() ? "no usable audio line"
+@@ -570,7 +595,7 @@ export namespace imsd::engine {
+                 Append(a, Finish("error", std::format("incoming offer unusable ({}); 488 sent", why)));
+                 return a;
+             }
+-            a.push_back(Respond(imsd::msg::BuildInviteResponse(ctx_, invite_, 100, "Trying", d_.itag)));
++            if (trying) a.push_back(Trying());
+             std::string require(imsd::sip::Header(invite_, "Require").value_or(""));
+             if (require.contains("precondition")) a.push_back(LogAct("caller requires preconditions; answering without them"));
+             std::vector<std::string> extra;
+@@ -584,6 +609,19 @@ export namespace imsd::engine {
+             return a;
+         }
+ 
++        // UAS: the INVITE is on its way through the phone.
++        Action Trying() { return Respond(imsd::msg::BuildInviteResponse(ctx_, invite_, 100, "Trying", d_.itag)); }
++
++        // UAS: the call cannot be taken here, and the network may try the
++        // phone another way.
++        std::vector<Action> Unavailable(std::string_view why) {
++            std::vector<Action> a;
++            if (direction_ != Direction::Incoming || state_ != CallState::Incoming) return a;
++            a.push_back(Respond(imsd::msg::BuildInviteResponse(ctx_, invite_, 480, "Temporarily Unavailable", d_.itag)));
++            Append(a, Finish("error", std::format("{}; 480 sent", why)));
++            return a;
++        }
++
+         // UAS: the user answered. 200 OK with the SDP answer (the offer's own
+         // payload types, RFC 3264), media up, active. The caller's ACK needs
+         // no action when it arrives (OnRequest ignores ACK).
+@@ -610,8 +648,11 @@ export namespace imsd::engine {
+                 extra.push_back(std::format("Session-Expires: {}", v));
+                 extra.push_back("Require: timer");
+             }
++            if (inModem_) localSdp_ = imsd::sdp::WithDirection(std::move(localSdp_), imsd::sdp::AnswerDirection(leg.details.direction));
++            // a modem's media are there when the caller hears of the answer
++            if (inModem_) a.push_back(StartMediaAct(leg));
+             a.push_back(Respond(imsd::msg::BuildInviteResponse(ctx_, invite_, 200, "OK", d_.itag, localSdp_, extra)));
+-            a.push_back(StartMediaAct(leg));
++            if (!inModem_) a.push_back(StartMediaAct(leg));
+             state_ = CallState::Active;
+             a.push_back(StateAct("accepted"));
+             return a;
+@@ -633,7 +674,10 @@ export namespace imsd::engine {
+             if (!st) return a;
+             answered_ = true;
+             int code = *st;
++            if (code >= 200) finalCode_ = code;
+             if (code > 100 && code < 200) {
++                if (code == 180 || imsd::sip::Body(msg).contains("m=audio")) alerted_ = true;
++                if (inModem_ && imsd::sip::Body(msg).contains("m=audio")) Append(a, MediaInModemNow());
+                 if (state_ == CallState::Dialing) {
+                     state_ = CallState::Ringing;
+                     a.push_back(StateAct("outgoing"));
+@@ -669,7 +713,14 @@ export namespace imsd::engine {
+                 // attempt is answered at the wire just as the timeout fires:
+                 // BYEing an answering PSAP is the worst possible outcome.
+                 MediaLeg leg = ParseAnswer();
+-                a.push_back(StartMediaAct(leg));
++                if (inModem_ && (!leg.Valid() || leg.codec.empty())) {
++                    nextCseq_++;
++                    a.push_back(Send(imsd::msg::BuildInDialog(ctx_, d_, "BYE", nextCseq_, rng_.Token(20))));
++                    Append(a, Finish("error", "answered without a codec of the modem; BYE sent"));
++                    return a;
++                }
++                if (inModem_) Append(a, MediaInModemNow());
++                else a.push_back(StartMediaAct(leg));
+                 state_ = CallState::Active;
+                 a.push_back(StateAct("accepted"));
+                 return a;
+@@ -722,7 +773,8 @@ export namespace imsd::engine {
+                     Append(a, Finish("remote-hangup", WithReason("CANCEL before answer", msg)));
+                 } else if (method == "INVITE") {
+                     // retransmitted INVITE (our provisional got lost): repeat it
+-                    a.push_back(Respond(last180_));
++                    if (last180_.empty()) a.push_back(Trying());
++                    else a.push_back(Respond(last180_));
+                 } else {
+                     // PRACK of our reliable 180, or anything else: 200 echo
+                     a.push_back(Respond(imsd::msg::BuildResponse200(ctx_, msg)));
+@@ -750,6 +802,11 @@ export namespace imsd::engine {
+                 // or the refresher treats the session as unrefreshed. KPN's
+                 // B2BUA audits ~55 s into every call with such an UPDATE and
+                 // releases ("PT: Session timer expired") on a bare 200.
++                if (inModem_ && body.contains("m=audio")) {
++                    // hold and resume by the other side come this way
++                    if (ans) ans = imsd::sdp::WithDirection(std::move(*ans), imsd::sdp::AnswerDirection(ParseAnswer().details.direction));
++                    if (direction_ == Direction::Outgoing || state_ == CallState::Active) Append(a, MediaInModemNow());
++                }
+                 std::vector<std::string> extra;
+                 if (auto se = imsd::sip::Header(msg, "Session-Expires")) {
+                     std::string v(*se);
+@@ -920,6 +977,10 @@ export namespace imsd::engine {
+         int minSeAgain_ = 0;   // INVITEs sent again for a 422 under this Call-ID
+         std::set<std::string> pracked_;
+         std::string answerSdp_;
++        bool inModem_ = false;
++        std::optional<MediaLeg> started_;   // inModem_: what the media path was told last
++        int finalCode_ = 0;
++        bool alerted_ = false;
+         std::optional<int> dtmfPt_;    // the running leg's telephone-event pt, set at media start
+ 
+         // Fresh dialog identity for the current attempt. A fallback INVITE
+@@ -1046,14 +1107,16 @@ export namespace imsd::engine {
+         }
+ 
+         MediaLeg ParseAnswer() const {
+-            imsd::sdp::Answer ans = imsd::sdp::ParseAnswer(answerSdp_, codecs_);
++            imsd::sdp::Answer ans = imsd::sdp::ParseAnswer(answerSdp_, codecs_, inModem_);
+             MediaLeg leg;
++            leg.details = imsd::sdp::ParseDetails(answerSdp_, ans.payloadType);
+             leg.remoteIp = ans.ip;
+             leg.remotePort = ans.port < 0 ? 0 : ans.port;
+             leg.payloadType = ans.payloadType;
+             leg.octetAlign = ans.octetAlign;
+             leg.codec = ans.codec;
+             leg.dtmfPt = ans.dtmfPt;
++            if (inModem_ && !imsd::sdp::FitsModem(leg.codec, leg.details)) leg.codec.clear();
+             // the second number the leg takes events at: our offer's on a call
+             // we placed — the answer's instead when the answer gave the audio
+             // that very number, which is then the leg's audio number
+@@ -1102,10 +1165,18 @@ export namespace imsd::engine {
+         }
+         Action StartMediaAct(const MediaLeg& leg) {
+             dtmfPt_ = leg.dtmfPt;
++            started_ = leg;
+             Action a{Action::Type::StartMedia};
+             a.media = leg;
+             return a;
+         }
++        // The media path's word for a description that is new to it; nothing
++        // for one that has nothing a modem can play.
++        std::vector<Action> MediaInModemNow() {
++            const MediaLeg leg = ParseAnswer();
++            if (!leg.Valid() || leg.codec.empty() || started_ == leg) return {};
++            return {StartMediaAct(leg)};
++        }
+         Action Deadline(double s) {
+             Action a{Action::Type::SetDeadline};
+             a.seconds = s;
+diff --git a/interfaces/Imsd-Sdp.cppm b/interfaces/Imsd-Sdp.cppm
+index 5ae7f36..230e347 100644
+--- a/interfaces/Imsd-Sdp.cppm
++++ b/interfaces/Imsd-Sdp.cppm
+@@ -245,6 +245,97 @@ export namespace imsd::sdp {
+         return out.empty() ? std::string(line) : out;
+     }
+ 
++    // The value of `key` in a payload type's a=fmtp line; empty without it.
++    std::string Fmtp(std::string_view body, int pt, std::string_view key) {
++        const std::string head = std::format("a=fmtp:{} ", pt);
++        auto at = Find(body, head);
++        if (!at) return "";
++        std::string_view line = body.substr(*at + head.size());
++        line = line.substr(0, line.find_first_of("\r\n"));
++        for (auto part : std::views::split(line, ';')) {
++            std::string_view p(part);
++            while (!p.empty() && p.front() == ' ') p.remove_prefix(1);
++            while (!p.empty() && p.back() == ' ') p.remove_suffix(1);
++            const std::size_t eq = p.find('=');
++            if (eq != std::string_view::npos && std::ranges::equal(p.substr(0, eq), key, [](char a, char b) { return std::tolower(static_cast<unsigned char>(a)) == b; }))
++                return std::string(p.substr(eq + 1));
++        }
++        return "";
++    }
++
++    // Whether a format is AMR or AMR-WB with one channel and none of the
++    // extras of RFC 4867 a modem's codec does not have: CRC, robust sorting,
++    // interleaving.
++    bool PlainAmr(std::string_view body, int pt) {
++        const std::string name = CodecName(body, pt), enc = Rtpmap(body, pt);
++        if (name != "AMR" && name != "AMR-WB") return false;
++        const std::string channels = std::ranges::count(enc, '/') == 2 ? enc.substr(enc.rfind('/') + 1) : "1";
++        auto off = [&](std::string_view key) { const std::string v = Fmtp(body, pt, key); return v.empty() || v == "0"; };
++        return channels == "1" && off("crc") && off("robust-sorting") && Fmtp(body, pt, "interleaving").empty();
++    }
++
++    // What a media path has to know of the other side's description besides
++    // address, port and codec.
++    struct Details {
++        int rtcpPort = 0;                      // a=rtcp, else the port above RTP
++        std::string direction = "sendrecv";    // as the other side wrote it, from its view
++        int ptime = 20, maxptime = 240;        // milliseconds
++        int as = -1, rs = -1, rr = -1;         // b= lines: kbit/s, bit/s, bit/s; -1: none
++        std::vector<int> modeSet;              // AMR modes, in rising order; empty: all
++        int modeChangePeriod = 1;
++        bool Sends() const { return direction == "sendrecv" || direction == "sendonly"; }
++        bool operator==(const Details&) const = default;
++    };
++    Details ParseDetails(std::string_view body, int pt) {
++        Details d;
++        const auto m = Find(body, "m=audio ");
++        if (!m) return d;
++        const std::string_view session = body.substr(0, *m);
++        std::string_view media = body.substr(*m);
++        if (auto next = media.find("\nm=", 1); next != std::string_view::npos) media = media.substr(0, next + 1);
++        auto number = [&](std::string_view key) -> std::optional<int> {
++            for (std::string_view part : {media, session})
++                if (auto at = Find(part, key)) return ParseInt(TokenAt(part, *at + key.size()));
++            return std::nullopt;
++        };
++        d.rtcpPort = number("\na=rtcp:").value_or(ParseInt(TokenAt(media, 8)).value_or(-1) + 1);
++        bool found = false;
++        for (std::string_view part : {media, session})
++            for (std::string_view name : {"sendrecv", "sendonly", "recvonly", "inactive"})
++                if (!found && (part.contains(std::format("\na={}\r", name)) || part.contains(std::format("\na={}\n", name)))) { d.direction = name; found = true; }
++        d.ptime = number("\na=ptime:").value_or(20);
++        d.maxptime = number("\na=maxptime:").value_or(240);
++        d.as = number("\nb=AS:").value_or(-1);
++        d.rs = number("\nb=RS:").value_or(-1);
++        d.rr = number("\nb=RR:").value_or(-1);
++        const std::string modes = Fmtp(body, pt, "mode-set");
++        for (auto part : std::views::split(modes, ','))
++            if (auto v = ParseInt(std::string_view(part))) d.modeSet.push_back(*v);
++        std::ranges::sort(d.modeSet);
++        d.modeChangePeriod = Fmtp(body, pt, "mode-change-period") == "2" ? 2 : 1;
++        return d;
++    }
++
++    // What the codec of a modem takes: whole frames, 20 to 240 ms a packet, and
++    // modes the codec has.
++    bool FitsModem(std::string_view codec, const Details& d) {
++        return (codec == "AMR-WB" || codec == "AMR") && d.rtcpPort > 0 && d.rtcpPort < 65536 && d.ptime >= 20 && d.ptime <= 240 && d.ptime % 20 == 0 && d.maxptime >= d.ptime &&
++               std::ranges::all_of(d.modeSet, [&](int m) { return m >= 0 && m <= (codec == "AMR" ? 7 : 8); });
++    }
++
++    // Our direction in the answer to a direction of the other side (RFC 3264
++    // 6.1).
++    std::string_view AnswerDirection(std::string_view theirs) {
++        return theirs == "sendonly" ? "recvonly" : theirs == "recvonly" ? "sendonly" : theirs == "inactive" ? "inactive" : "sendrecv";
++    }
++
++    // A description of ours, which says a=sendrecv, with another direction.
++    std::string WithDirection(std::string sdp, std::string_view direction) {
++        constexpr std::string_view both = "\na=sendrecv\r\n";
++        if (auto at = sdp.rfind(both); at != std::string::npos) sdp.replace(at, both.size(), std::format("\na={}\r\n", direction));
++        return sdp;
++    }
++
+     // Payload-type preference: AMR-WB with octet-align=1 > AMR-WB > AMR with
+     // octet-align=1 > AMR > PCMA > PCMU (kCodecs order). Octet-aligned wins
+     // within a codec because it is the media leg's native, call-proven
+@@ -258,7 +349,9 @@ export namespace imsd::sdp {
+     // is the one at the chosen codec's clock (an event's rate is its rtpmap
+     // clock, RFC 4733 §2.4.1; an offer with two codec clocks lists
+     // telephone-event at each), so a tone goes out on the stream's own clock.
+-    Answer ParseAnswer(std::string_view body, std::span<const std::string> prefs = {}) {
++    // `plain`: an AMR or AMR-WB format counts only as PlainAmr has it (the
++    // media path of a modem).
++    Answer ParseAnswer(std::string_view body, std::span<const std::string> prefs = {}, bool plain = false) {
+         Answer a;
+         if (auto at = Find(body, "c=IN IP6 ")) a.ip = TokenAt(body, *at + 9);
+         else if (auto at4 = Find(body, "c=IN IP4 ")) a.ip = TokenAt(body, *at4 + 9);
+@@ -287,6 +380,7 @@ export namespace imsd::sdp {
+         for (int p : pts) {
+             std::string name = CodecName(body, p);
+             if (std::ranges::find(kCodecs, name) == kCodecs.end()) continue;
++            if (plain && !PlainAmr(body, p)) continue;
+             Seen& s = seen[name];
+             if (s.first == -1) s.first = p;
+             if (s.oa == -1 && name.starts_with("AMR") && hasOctetAlign(p)) s.oa = p;
+diff --git a/tests/Engine/main.cpp b/tests/Engine/main.cpp
+index da2c453..347f645 100644
+--- a/tests/Engine/main.cpp
++++ b/tests/Engine/main.cpp
+@@ -982,6 +982,80 @@ int main() {
+         }
+     }
+ 
++    // ================= media in a modem =====================================
++
++    // ---- outgoing: early media before the answer, told once while nothing
++    //      changes; the other side's hold and resume; every way it can end
++    {
++        imsd::util::Rng rng(71);
++        CallMachine m(c, rng, "m1", "+4930555", 50004, false);
++        m.MediaInModem();
++        (void)m.Start();
++        auto early = m.OnInviteResponse(R183(m.CallId()));
++        Check(Has(early, Action::Type::StartMedia) && m.State() == CallState::Ringing && m.Alerted(), "modem: early media with the 183, no answer");
++        auto answer = m.OnInviteResponse(R200(m.CallId()));
++        Check(m.State() == CallState::Active && !Has(answer, Action::Type::StartMedia) && m.FinalCode() == 200, "modem: the same description is not told twice");
++        const std::string hold = std::format("INVITE sip:x SIP/2.0\r\nVia: SIP/2.0/TCP [2001:db8::9];branch=z9hG4bKh\r\nFrom: <sip:1233@ims>;tag=remote7\r\nTo: <sip:me@ims>;tag=it\r\nCall-ID: {}\r\nCSeq: 9 INVITE\r\n"
++                                             "Content-Type: application/sdp\r\nContent-Length: 200\r\n\r\n{}m=audio 6004 RTP/AVP 97\r\na=rtpmap:97 AMR-WB/16000/1\r\na=sendonly\r\n", m.CallId(), SdpHead);
++        auto held = m.OnRequest(hold);
++        const Action* ok = Responded(held, "SIP/2.0 200");
++        const Action* media = Find(held, Action::Type::StartMedia);
++        Check(ok && ok->text.contains("a=recvonly\r\n") && !ok->text.contains("a=sendrecv\r\n") && media && media->media.details.direction == "sendonly", "modem: held by the other side");
++    }
++    for (auto [code, elsewhere] : std::initializer_list<std::pair<int, bool>>{{486, false}, {404, false}, {480, false}, {487, false}, {603, false}, {380, true}, {403, true}, {488, true}, {500, true}, {503, true}, {504, true}, {606, true}})
++        Check(OtherWay(code) == elsewhere, std::format("another way after {}", code));
++    {
++        imsd::util::Rng rng(72);
++        CallMachine m(c, rng, "m1", "+4930555", 50004, false);
++        m.MediaInModem();
++        (void)m.Start();
++        (void)m.OnInviteResponse(Final(m.CallId(), 503, "Service Unavailable"));
++        Check(m.Terminated() && m.FinalCode() == 503 && !m.Alerted() && !m.UserCancelled(), "modem: refused by the network");
++    }
++    {
++        // answered with a format the modem does not have
++        imsd::util::Rng rng(73);
++        CallMachine m(c, rng, "m1", "+4930555", 50004, false);
++        m.MediaInModem();
++        (void)m.Start();
++        auto a = m.OnInviteResponse(R200Sdp(m.CallId(), std::format("{}m=audio 6004 RTP/AVP 97\r\na=rtpmap:97 AMR-WB/16000/1\r\na=fmtp:97 octet-align=1;crc=1\r\n", SdpHead)));
++        Check(m.Terminated() && Sent(a, "ACK ") && Sent(a, "BYE ") && !Has(a, Action::Type::StartMedia), "modem: an answer without its codec ends the call");
++    }
++
++    // ---- incoming: the media before the 200 OK; 480 in place of 488; an
++    //      INVITE that comes again before the 180
++    {
++        imsd::util::Rng rng(74);
++        CallMachine m(c, rng, "n1", IncomingInvite{MtInvite()}, 50004);
++        m.MediaInModem();
++        Check(m.Trying().text.starts_with("SIP/2.0 100 "), "modem: 100 while the modem is asked");
++        Check(Responded(m.OnRequest(MtInvite()), "SIP/2.0 100 ") != nullptr, "modem: 100 again");
++        auto ring = m.OnInvite(false);
++        Check(Responded(ring, "SIP/2.0 180 ") && !Responded(ring, "SIP/2.0 100 ") && !Has(ring, Action::Type::StartMedia), "modem: 180 without a second 100");
++        auto a = m.OnAccept();
++        std::size_t media = 99, ok = 99;
++        for (std::size_t i = 0; i < a.size(); i++) {
++            if (a[i].type == Action::Type::StartMedia) media = i;
++            if (a[i].type == Action::Type::SendResponse && a[i].text.starts_with("SIP/2.0 200 ")) ok = i;
++        }
++        Check(media < ok && ok < 99, "modem: media before the 200 OK");
++    }
++    {
++        std::string g711 = MtInvite();
++        for (std::string_view from : {"AMR-WB/16000/1"}) g711.replace(g711.find(from), from.size(), "PCMA/8000/1   ");
++        imsd::util::Rng rng(75);
++        CallMachine m(c, rng, "n1", IncomingInvite{g711}, 50004);
++        m.MediaInModem();
++        auto a = m.OnInvite();
++        Check(m.Terminated() && Responded(a, "SIP/2.0 480 ") && !Responded(a, "SIP/2.0 180 "), "modem: no codec for it: 480, the network may come another way");
++    }
++    {
++        imsd::util::Rng rng(76);
++        CallMachine m(c, rng, "n1", IncomingInvite{MtInvite()}, 50004);
++        auto a = m.Unavailable("no media path");
++        Check(m.Terminated() && Responded(a, "SIP/2.0 480 ") && m.Unavailable("again").empty(), "unavailable once");
++    }
++
+     // ================= emergency (stage 1) ================================
+ 
+     // ---- emergency dial: the INVITE targets the sos URN over the normal

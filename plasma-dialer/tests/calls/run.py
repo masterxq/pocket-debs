@@ -21,6 +21,7 @@ import concurrent.futures
 import os
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -40,6 +41,7 @@ NOTES = "org.freedesktop.Notifications"
 UNKNOWN, DIALING, RINGING_OUT, RINGING_IN, ACTIVE, HELD, WAITING, TERMINATED = range(8)
 IN, OUT = 1, 2
 A, B = "+4930123401", "+4930123402"     # invented
+EMERGENCY = "112"       # only ever for the simulated modem
 
 BUS = """<busconfig><listen>unix:path=%s</listen><auth>EXTERNAL</auth><policy context="default"><allow send_destination="*"/>
 <allow receive_sender="*"/><allow own="*"/></policy></busconfig>"""
@@ -89,16 +91,24 @@ class Call(Properties):
         self.PropertiesChanged(CALL, {"State": dbus.Int32(state)}, [])
         self.StateChanged(old, state, 0)
 
-    @dbus.service.method(CALL)
-    def Start(self):
+    @dbus.service.method(CALL, async_callbacks=("done", "failed"))
+    def Start(self, done, failed):
+        test = self.mm.test
         self.mm.log("Start " + self.path[-6:])
-        self.mm.test.starts.append(self.number)
+        test.starts.append(self.number)
         if self.state != UNKNOWN:
-            raise Refused("This call was not in unknown state, cannot start it")
-        self.change(DIALING)
-        if self.mm.test.no_service:
-            self.change(TERMINATED)
-            raise Refused("no service")
+            failed(Refused("This call was not in unknown state, cannot start it"))
+        elif test.start == "denied":
+            failed(Refused("not allowed"))
+        else:
+            self.change(DIALING)
+            if test.no_service:
+                self.change(TERMINATED)
+                failed(Refused("no service"))
+            elif test.start == "slow":      # the modem is busy with it for as long as the network takes
+                test.started = done, failed
+            else:
+                done()
 
     @dbus.service.method(CALL)
     def Accept(self):
@@ -117,9 +127,11 @@ class Modem(Properties):
         super().__init__(mm.bus, self.PATH)
 
     def properties(self):
-        return {MODEM: {"State": dbus.Int32(8), "Device": "/simulated", "PrimaryPort": "x", "Sim": dbus.ObjectPath("/")},
-                MODEM + ".Modem3gpp": {"RegistrationState": dbus.UInt32(1)},
-                VOICE: {"Calls": dbus.Array(list(self.mm.calls), signature="o"), "EmergencyOnly": False}}
+        interfaces = {MODEM: {"State": dbus.Int32(8), "Device": "/simulated", "PrimaryPort": "x", "Sim": dbus.ObjectPath("/")},
+                      MODEM + ".Modem3gpp": {"RegistrationState": dbus.UInt32(1)}}
+        if self.mm.test.voice:
+            interfaces[VOICE] = {"Calls": dbus.Array(list(self.mm.calls), signature="o"), "EmergencyOnly": False}
+        return interfaces
 
     @dbus.service.signal(VOICE, "o")
     def CallAdded(self, path):
@@ -129,9 +141,14 @@ class Modem(Properties):
     def CallDeleted(self, path):
         pass
 
-    @dbus.service.method(VOICE, "a{sv}", "o")
-    def CreateCall(self, properties):
-        return dbus.ObjectPath(Call(self.mm, str(properties["number"]), OUT, UNKNOWN).path)
+    @dbus.service.method(VOICE, "a{sv}", "o", async_callbacks=("done", "failed"))
+    def CreateCall(self, properties, done, failed):
+        if not self.mm.test.voice:
+            failed(dbus.DBusException("no such interface", name="org.freedesktop.DBus.Error.UnknownMethod"))
+        elif self.mm.test.create == "refused":
+            failed(Refused("no call"))
+        elif self.mm.test.create != "hangs":
+            done(dbus.ObjectPath(Call(self.mm, str(properties["number"]), OUT, UNKNOWN).path))
 
     @dbus.service.method(VOICE, "o")
     def DeleteCall(self, path):
@@ -205,6 +222,7 @@ class Notifications(dbus.service.Object):
         self.count += 1
         self.test.log("notification: " + title)
         self.test.notes.append(str(title))
+        self.test.texts.append(str(text))
         return dbus.UInt32(int(replaces) or self.count)
 
     @dbus.service.method(NOTES, "u")
@@ -229,7 +247,9 @@ class Test:
         self.build, self.name, self.verbose = build, name, verbose
         self.dir, self.begin, self.processes = tempfile.mkdtemp(prefix="dialer-calls-"), time.monotonic(), {}
         self.starts, self.deleted_running, self.notes, self.problems, self.lines = [], [], [], [], []
+        self.texts, self.failures = [], []
         self.no_service = self.keeps_calls = False
+        self.voice, self.create, self.start, self.started = True, "normal", "normal", None
         self.mm = None
 
     def path(self, name):
@@ -237,6 +257,11 @@ class Test:
 
     def log(self, text):
         self.lines.append("%6.2f %s" % (time.monotonic() - self.begin, text))
+
+    def listens(self, bus):
+        """The file of the socket is there a moment before."""
+        with socket.socket(socket.AF_UNIX) as s:
+            return s.connect_ex(self.path(bus)) == 0
 
     def spawn(self, name, *command):
         env = {"PATH": os.environ["PATH"], "LANG": "C.UTF-8", "HOME": self.dir, "XDG_RUNTIME_DIR": self.dir,
@@ -314,16 +339,27 @@ class Test:
             with open(self.path(bus + ".conf"), "w") as config:
                 config.write(BUS % self.path(bus))
             self.spawn("dbus-" + bus, "dbus-daemon", "--nofork", "--config-file=" + self.path(bus + ".conf"))
-        yield lambda: os.path.exists(self.path("system")) and os.path.exists(self.path("session"))
+        yield lambda: self.listens("system") and self.listens("session")
         self.session = dbus.bus.BusConnection("unix:path=" + self.path("session"))
         self.notifications = Notifications(self, self.session)
         self.notifications_name = dbus.service.BusName(NOTES, self.session)
+        self.session.add_signal_receiver(lambda number, reason: self.failures.append((str(number), str(reason))), "dialFailed",
+                                         "org.kde.telephony.CallUtils")
         yield from self.daemon("kde-telephony-daemon")
         yield from scenario(self)
         for name in "modem-daemon", "kde-telephony-daemon":
             if name in self.processes:
                 self.expect(name + " runs", self.processes[name].poll(), None)
         self.expect("running calls deleted", self.deleted_running, [])
+        for name in "modem-daemon", "kde-telephony-daemon":
+            if os.path.exists(self.path(name + ".log")):
+                with open(self.path(name + ".log"), errors="replace") as log:
+                    self.expect("numbers in the log of " + name, [line for line in log if A[3:] in line or B[3:] in line], [])
+
+    def expect_failure(self, *wanted):
+        """(number, reason): what the daemon says, and what the user sees while the dialer is not in front"""
+        self.expect("not dialed", self.failures, list(wanted))
+        self.expect("notifications about it", self.notes.count("Call not possible"), len(wanted))
 
     def run(self, scenario):
         loop, steps, state = GLib.MainLoop(), self.steps(scenario), {"until": None, "limit": 0}
@@ -401,8 +437,126 @@ def dial_refused(t):
     yield from begin(t)
     t.no_service = True
     t.app("dial", Modem.PATH, A)
-    yield 0.8
+    yield 3
     t.expect("started", t.starts, [A])
+    t.expect_rows((A, OUT, 0))
+    t.expect_failure((A, "call"))
+
+
+def dial_in_front(t):
+    """The dialer is in front and tells it itself."""
+    yield from begin(t)
+    t.session.call_blocking("org.kde.telephony.DialerUtils", "/org/kde/telephony/DialerUtils/tel/mm",
+                            "org.kde.telephony.DialerUtils", "setCallScreenShown", "b", (True,))
+    t.no_service = True
+    t.app("dial", Modem.PATH, A)
+    yield 3
+    t.expect("not dialed", t.failures, [(A, "call")])
+    t.expect("notifications about it", t.notes.count("Call not possible"), 0)
+
+
+def dial_without_service(t):
+    """ModemManager restarts, as with an update, when the user dials. The next try works."""
+    yield from begin(t)
+    t.mm.crash()
+    yield 0.3
+    t.app("dial", Modem.PATH, EMERGENCY)
+    yield 3
+    t.expect_failure((EMERGENCY, "modem"))
+    t.mm = ModemManager(t)
+    yield 0.8
+    yield from t.dial(EMERGENCY)
+    t.expect("started", t.starts, [EMERGENCY])
+    t.expect_failure((EMERGENCY, "modem"))
+
+
+def dial_without_modem(t):
+    """No modem: the dialer names none, or one that is gone."""
+    yield from begin(t)
+    t.mm.lose_modem()
+    yield 0.3
+    for path in "", Modem.PATH:
+        t.app("dial", path, EMERGENCY)
+        yield 3
+    t.expect_failure((EMERGENCY, "modem"), (EMERGENCY, "modem"))
+
+
+def dial_without_voice(t):
+    """A modem that is not set up, as with a SIM card it can not use."""
+    t.voice = False
+    yield from begin(t)
+    t.app("dial", Modem.PATH, EMERGENCY)
+    yield 3
+    t.expect_failure((EMERGENCY, "modem"))
+
+
+def dial_no_call(t):
+    yield from begin(t)
+    t.create = "refused"
+    t.app("dial", Modem.PATH, A)
+    yield 3
+    t.expect_failure((A, "modem"))
+
+
+def dial_no_answer(t):
+    """ModemManager hangs. A call that rings meanwhile is still announced."""
+    yield from begin(t)
+    t.create = "hangs"
+    t.app("dial", Modem.PATH, A)
+    yield 0.5
+    Call(t.mm, B, IN, RINGING_IN)
+    yield 0.5
+    t.expect("ringing", t.notes.count("Incoming call"), 1)
+    yield 10.5
+    t.expect_failure((A, "modem"))
+
+
+def dial_not_allowed(t):
+    """Start fails before ModemManager looked at the call: it does not stay behind."""
+    yield from begin(t)
+    t.start = "denied"
+    t.app("dial", Modem.PATH, A)
+    yield 3
+    t.expect_failure((A, "call"))
+    t.expect("calls left", list(t.mm.calls), [])
+    t.deleted_running.clear()       # this one did not run
+
+
+def dial_hung_up(t):
+    """The user hangs up while the modem still dials: nothing to tell."""
+    yield from begin(t)
+    t.start = "slow"
+    yield from t.dial()
+    t.app("hangUp", Modem.PATH, t.mm.call().path)
+    yield 0.3
+    t.started[1](Refused("cancelled"))
+    yield 3
+    t.expect_failure()
+    t.expect_rows((A, OUT, 0))
+
+
+def dial_busy_after_ringing(t):
+    """It rang, then the other side rejected the call: that call was placed."""
+    yield from begin(t)
+    t.start = "slow"
+    yield from t.dial()
+    call = t.mm.call()
+    call.change(RINGING_OUT)
+    yield 0.3
+    call.change(TERMINATED)
+    t.started[1](Refused("busy"))
+    yield 3
+    t.expect_failure()
+
+
+def lost_starting(t):
+    """ModemManager disappears while the modem dials."""
+    yield from begin(t)
+    t.start = "slow"
+    yield from t.dial()
+    t.mm.crash()
+    yield 3
+    t.expect_failure((A, "modem"))
     t.expect_rows((A, OUT, 0))
 
 
@@ -449,6 +603,58 @@ def announced_again(t):
     t.expect_rows((A, OUT, 1))
 
 
+def name_is_no_markup(t):
+    yield from begin(t)
+    Call(t.mm, "A & B <i>", IN, RINGING_IN)
+    yield 0.3
+    yield from end(t, "A & B <i>")
+    t.expect("texts", t.texts, ["A &amp; B &lt;i&gt;"] * 2)
+
+
+def both_ring(t):
+    """A call rings on each SIM. The first one rings again when the second is over."""
+    yield from begin(t)
+    Call(t.mm, A, IN, RINGING_IN)
+    yield 0.3
+    Call(t.mm, B, IN, RINGING_IN)
+    yield 0.3
+    t.expect("ringing", t.texts, [A, B])
+    yield from end(t, B)
+    t.expect("ringing after the second", [text for note, text in zip(t.notes, t.texts) if note == "Incoming call"], [A, B, A])
+    t.app("accept", "", t.mm.call(A).path)
+    yield 1.4
+    yield from end(t, A)
+    t.expect_rows((B, IN, 0), (A, IN, 1))
+    t.expect("missed", t.notes.count("Missed call"), 1)
+
+
+def both_ring_reject(t):
+    yield from begin(t)
+    for number in A, B:
+        Call(t.mm, number, IN, RINGING_IN)
+        yield 0.3
+    t.app("hangUp", "", t.mm.call(B).path)
+    yield 0.5
+    t.expect("ringing", t.texts, [A, B, A])
+    t.app("hangUp", "", t.mm.call(A).path)
+    yield 0.5
+    t.expect("ringing after both", t.texts, [A, B, A])
+
+
+def both_ring_accept(t):
+    """No ringing into a call, only after it."""
+    yield from begin(t)
+    for number in A, B:
+        Call(t.mm, number, IN, RINGING_IN)
+        yield 0.3
+    t.app("accept", "", t.mm.call(B).path)
+    yield 0.4
+    t.expect("ringing", t.notes.count("Incoming call"), 2)
+    yield 1
+    yield from end(t, B)
+    t.expect("ringing after the call", t.notes.count("Incoming call"), 3)
+
+
 def found_unknown_at_start(t):
     """The modem daemon starts and finds an outgoing call in the state unknown: nobody asked it to dial."""
     yield from begin(t, (A, OUT, UNKNOWN))
@@ -471,7 +677,7 @@ def other_client(t):
     yield 0.5
     t.expect("started by the daemon", t.starts, [])
     if call.state == UNKNOWN:
-        call.Start()
+        call.Start(lambda: None, lambda error: None)
     call.change(ACTIVE)
     yield 1.4
     yield from end(t)
@@ -668,7 +874,9 @@ def double_end(t):
     t.expect_rows((A, OUT, 1))
 
 
-SCENARIOS = [dial_answered, dial_twice, dial_refused, incoming_answered, incoming_missed, missed_twice, announced_again,
+SCENARIOS = [dial_answered, dial_twice, dial_refused, dial_in_front, dial_without_service, dial_without_modem,
+             dial_without_voice, dial_no_call, dial_no_answer, dial_not_allowed, dial_hung_up, dial_busy_after_ringing, lost_starting,
+             name_is_no_markup, both_ring, both_ring_reject, both_ring_accept, incoming_answered, incoming_missed, missed_twice, announced_again,
              found_unknown_at_start, found_unknown_after_restart, other_client, modem_daemon_restarts,
              telephony_daemon_restarts, lost_active, lost_dialing, lost_ringing, lost_two, lost_modem, lost_after_end, goes_on_outgoing, goes_on_incoming, goes_on_twice,
              goes_on_two, goes_on_other_form, goes_on_answered_meanwhile, rings_on, new_call_after_loss, double_end]
