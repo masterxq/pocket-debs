@@ -6,9 +6,10 @@ Description:
  the call may go on in the modem. But ModemManager makes no object for such a
  call when it is back, so they stayed open until the end of the next call.
  .
- Ask for it while the devices are open for a lost call: every modem has to be
- enabled and to report 'CallAccess' as "none". The list of calls is no answer,
- it is empty in both cases. A ModemManager without this property cannot tell,
+ Ask for it while the devices are open for a lost call: the modem object of
+ its SIM slot has to be enabled and to report 'CallAccess' as "none". The
+ objects come back one after the other, the one for the other slot says nothing
+ about it. The list of calls is no answer, it is empty in both cases. A ModemManager without this property cannot tell,
  there everything stays as it was.
  .
  If the PCM devices could not be opened, the call stayed silent. Try again
@@ -18,7 +19,7 @@ License: MIT (as the patched file)
 Last-Update: 2027-01-01
 ---
 diff --git a/subprojects/q6voiced/q6voiced.c b/subprojects/q6voiced/q6voiced.c
-index 01a04cd..26e20fb 100644
+index 01a04cd..bd70cb9 100644
 --- a/subprojects/q6voiced/q6voiced.c
 +++ b/subprojects/q6voiced/q6voiced.c
 @@ -4,6 +4,7 @@
@@ -49,12 +50,21 @@ index 01a04cd..26e20fb 100644
  /* Name of the voice call PCM of the second subscription */
  #define SIM2_PCM_ID	"VoiceMMode2"
  
-@@ -49,8 +59,19 @@ struct q6voiced {
+@@ -37,6 +47,7 @@ struct call {
+ 	bool held;		/* without audio at the moment */
+ 	bool active;		/* answered */
+ 	bool narrow;		/* on a network with narrow band speech only */
++	unsigned int slot;	/* of the SIM card, 0: not known */
+ 	char path[];
+ };
+ 
+@@ -49,8 +60,20 @@ struct q6voiced {
  	struct call *calls;	/* the latest one with audio first */
  	bool active, narrow;	/* what the kernel was told */
  	bool no_active_ctl, no_band_ctl, no_mic_ctl;
 +	int open_retries;	/* left for the present call */
-+	bool lost;		/* the PCM devices are open for a call ModemManager lost */
++	unsigned int open_slot;	/* SIM slot of the call the PCM devices are open for */
++	bool lost;		/* they are open for a call ModemManager lost */
 +	long long next_ms;	/* time of the next try or question */
  };
  
@@ -69,13 +79,12 @@ index 01a04cd..26e20fb 100644
  /*
   * The voice PCM carries no data: the DSP feeds both directions. Its back
   * ends (the codec ports) only run once the PCM is started, so start it,
-@@ -281,6 +302,13 @@ enum MMCallState {
+@@ -281,6 +304,12 @@ enum MMCallState {
  	MM_CALL_STATE_TERMINATED	= 7,
  };
  
 +/* See ModemManager-enums.h */
 +enum MMModemState {
-+	MM_MODEM_STATE_FAILED		= -1,
 +	MM_MODEM_STATE_UNKNOWN		= 0,
 +	MM_MODEM_STATE_ENABLED		= 6,
 +};
@@ -83,7 +92,7 @@ index 01a04cd..26e20fb 100644
  /* The networks with narrow band speech only, see ModemManager-enums.h */
  enum MMModemAccessTechnology {
  	MM_ACCESS_TECHNOLOGY_GSM		= 1 << 1,
-@@ -382,6 +410,104 @@ static void parse_modem(DBusMessageIter *ifaces, const char *call,
+@@ -382,6 +411,108 @@ static void parse_modem(DBusMessageIter *ifaces, const char *call,
  	}
  }
  
@@ -119,12 +128,13 @@ index 01a04cd..26e20fb 100644
 +	LOST_CALL_UNKNOWN,	/* ModemManager cannot tell */
 +};
 +
-+/* What one modem (a{sa{sv}}) says about a call without an object */
-+static enum lost_call parse_lost_call(DBusMessageIter *ifaces)
++/* What one modem (a{sa{sv}}) says about a call without an object, if it has this SIM slot */
++static enum lost_call parse_lost_call(DBusMessageIter *ifaces, unsigned int slot)
 +{
 +	DBusMessageIter dict, entry, value;
 +	const char *iface, *access = NULL;
 +	dbus_int32_t state = MM_MODEM_STATE_UNKNOWN;
++	dbus_uint32_t modem_slot = 0;
 +
 +	for (dbus_message_iter_recurse(ifaces, &dict);
 +	     dbus_message_iter_get_arg_type(&dict) == DBUS_TYPE_DICT_ENTRY;
@@ -134,6 +144,7 @@ index 01a04cd..26e20fb 100644
 +		dbus_message_iter_next(&entry);
 +
 +		if (!strcmp(iface, MM_MODEM)) {
++			modem_slot = find_uint32(&entry, "PrimarySimSlot");
 +			if (find_property(&entry, "State", &value) &&
 +			    dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_INT32)
 +				dbus_message_iter_get_basic(&value, &state);
@@ -144,10 +155,8 @@ index 01a04cd..26e20fb 100644
 +		}
 +	}
 +
-+	if (state == MM_MODEM_STATE_FAILED)
-+		return LOST_CALL_OVER;	/* no SIM: no call either */
-+	if (state < MM_MODEM_STATE_ENABLED)
-+		return LOST_CALL_WAIT;	/* has not read its calls yet */
++	if (modem_slot != slot || state < MM_MODEM_STATE_ENABLED)
++		return LOST_CALL_WAIT;	/* another one, or has not read its calls yet */
 +	if (!access)
 +		return LOST_CALL_UNKNOWN;
 +	return strcmp(access, "none") ? LOST_CALL_WAIT : LOST_CALL_OVER;
@@ -155,7 +164,8 @@ index 01a04cd..26e20fb 100644
 +
 +/*
 + * ModemManager makes no object for a call that was there before it started. An
-+ * empty list of calls does not mean that there is none, so ask every modem.
++ * empty list of calls does not mean that there is none. The modem objects come
++ * back one after the other, so only the one the call was on can tell.
 + */
 +static enum lost_call mm_lost_call(struct q6voiced *v)
 +{
@@ -163,6 +173,9 @@ index 01a04cd..26e20fb 100644
 +	DBusMessageIter iter, objects, entry;
 +	DBusMessage *reply;
 +	DBusError err;
++
++	if (!v->open_slot)
++		return LOST_CALL_UNKNOWN;
 +
 +	dbus_error_init(&err);
 +	reply = mm_get_objects(v, &err);
@@ -177,8 +190,8 @@ index 01a04cd..26e20fb 100644
 +	     dbus_message_iter_next(&objects)) {
 +		dbus_message_iter_recurse(&objects, &entry);
 +		dbus_message_iter_next(&entry);
-+		ret = parse_lost_call(&entry);
-+		if (ret != LOST_CALL_OVER)
++		ret = parse_lost_call(&entry, v->open_slot);
++		if (ret != LOST_CALL_WAIT)
 +			break;
 +	}
 +	dbus_message_unref(reply);
@@ -188,26 +201,31 @@ index 01a04cd..26e20fb 100644
  /*
   * The SIM a call of ModemManager is on, and whether its network has narrow band
   * speech only. Without an answer: the first SIM, wide band.
-@@ -395,7 +521,7 @@ static void parse_modem(DBusMessageIter *ifaces, const char *call,
+@@ -393,9 +524,9 @@ static void parse_modem(DBusMessageIter *ifaces, const char *call,
+  * object for the first slot besides.
+  */
  static void mm_call_info(struct q6voiced *v, const char *call, enum sim *sim,
- 			 bool *narrow)
+-			 bool *narrow)
++			 bool *narrow, unsigned int *slot_ret)
  {
 -	DBusMessage *msg, *reply;
 +	DBusMessage *reply;
  	DBusMessageIter iter, objects, entry;
  	dbus_uint32_t slot, tech, call_slot = 0, call_tech = 0;
  	bool has_call, have_slot1 = false;
-@@ -404,26 +530,14 @@ static void mm_call_info(struct q6voiced *v, const char *call, enum sim *sim,
+@@ -403,27 +534,16 @@ static void mm_call_info(struct q6voiced *v, const char *call, enum sim *sim,
+ 
  	*sim = SIM_1;
  	*narrow = false;
- 
+-
 -	msg = dbus_message_new_method_call(MM_SERVICE, MM_PATH,
 -					   "org.freedesktop.DBus.ObjectManager",
 -					   "GetManagedObjects");
 -	if (!msg)
 -		return;
 -	dbus_message_set_auto_start(msg, FALSE);
--
++	*slot_ret = 0;
+ 
  	dbus_error_init(&err);
 -	reply = dbus_connection_send_with_reply_and_block(v->conn, msg,
 -							  MM_TIMEOUT_MS, &err);
@@ -225,19 +243,22 @@ index 01a04cd..26e20fb 100644
  	dbus_message_iter_init(reply, &iter);
  	for (dbus_message_iter_recurse(&iter, &objects);
  	     dbus_message_iter_get_arg_type(&objects) == DBUS_TYPE_DICT_ENTRY;
-@@ -439,7 +553,6 @@ static void mm_call_info(struct q6voiced *v, const char *call, enum sim *sim,
+@@ -439,8 +559,8 @@ static void mm_call_info(struct q6voiced *v, const char *call, enum sim *sim,
  			have_slot1 = true;
  	}
  
 -out:
  	dbus_message_unref(reply);
++	*slot_ret = call_slot;
  	if (call_slot == 2 && have_slot1)
  		*sim = SIM_2;
-@@ -478,9 +591,12 @@ static void q6voiced_update(struct q6voiced *v)
+ 	*narrow = call_tech && !(call_tech & ~MM_ACCESS_TECHNOLOGIES_2G);
+@@ -478,9 +598,13 @@ static void q6voiced_update(struct q6voiced *v)
  	if (!latest)
  		return;
  
 +	v->lost = false;
++	v->open_slot = latest->slot;
  	q6voiced_tell_band(v, latest->narrow);
  	if (v->open != sim)
  		q6voiced_open(v, sim);
@@ -246,7 +267,23 @@ index 01a04cd..26e20fb 100644
  
  	for (c = v->calls; c; c = c->next)
  		if (!c->held && c->sim == v->open && c->active)
-@@ -508,6 +624,7 @@ static void call_start(struct q6voiced *v, const char *path, bool mm, bool activ
+@@ -493,13 +617,14 @@ static void call_start(struct q6voiced *v, const char *path, bool mm, bool activ
+ 	struct call **p = find_call(v, path), *c = *p;
+ 	enum sim sim = c ? c->sim : SIM_1;
+ 	bool narrow = c && c->narrow;
++	unsigned int slot = c ? c->slot : 0;
+ 
+ 	/*
+ 	 * Ask again when the call is answered: without calls over LTE the modem
+ 	 * changes to another network while it sets up the call.
+ 	 */
+ 	if (mm && (!c || (active && (!c->active || c->held))))
+-		mm_call_info(v, path, &sim, &narrow);
++		mm_call_info(v, path, &sim, &narrow, &slot);
+ 
+ 	if (!c) {
+ 		c = calloc(1, sizeof(*c) + strlen(path) + 1);
+@@ -508,6 +633,7 @@ static void call_start(struct q6voiced *v, const char *path, bool mm, bool activ
  		strcpy(c->path, path);
  		c->next = v->calls;
  		v->calls = c;
@@ -254,7 +291,15 @@ index 01a04cd..26e20fb 100644
  	} else if (c->held) {
  		/* The latest one again */
  		*p = c->next;
-@@ -546,6 +663,55 @@ static void call_end(struct q6voiced *v, const char *path)
+@@ -516,6 +642,7 @@ static void call_start(struct q6voiced *v, const char *path, bool mm, bool activ
+ 	}
+ 	c->sim = sim;
+ 	c->narrow = narrow;
++	c->slot = slot;
+ 	c->active |= active;
+ 	c->held = false;
+ 
+@@ -546,6 +673,55 @@ static void call_end(struct q6voiced *v, const char *path)
  		q6voiced_tell(v, CTL_MIC, "on", &v->no_mic_ctl);
  }
  
@@ -310,7 +355,7 @@ index 01a04cd..26e20fb 100644
  static void handle_signal(struct q6voiced *v, DBusMessage *msg, DBusError *err)
  {
  	const char *path = dbus_message_get_path(msg);
-@@ -587,7 +753,8 @@ static void handle_signal(struct q6voiced *v, DBusMessage *msg, DBusError *err)
+@@ -587,7 +763,8 @@ static void handle_signal(struct q6voiced *v, DBusMessage *msg, DBusError *err)
  		/*
  		 * ModemManager went away without ending its calls, they will
  		 * not be heard of again. A call may go on in the modem, so
@@ -320,7 +365,7 @@ index 01a04cd..26e20fb 100644
  		 */
  		while (v->calls) {
  			struct call *c = v->calls;
-@@ -595,6 +762,10 @@ static void handle_signal(struct q6voiced *v, DBusMessage *msg, DBusError *err)
+@@ -595,6 +772,10 @@ static void handle_signal(struct q6voiced *v, DBusMessage *msg, DBusError *err)
  			v->calls = c->next;
  			free(c);
  		}
@@ -331,7 +376,7 @@ index 01a04cd..26e20fb 100644
  	}
  }
  
-@@ -653,7 +824,11 @@ int main(int argc, char **argv)
+@@ -653,7 +834,11 @@ int main(int argc, char **argv)
  	}
  
  	// Loop listening for signals being emmitted
