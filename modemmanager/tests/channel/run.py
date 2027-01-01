@@ -266,6 +266,7 @@ class Slot(two.Slot):
         self.legs = set()           # ids of calls over IMS that the modem has a part in
         self.change = self.shape
         self.wlan = {}              # Wi-Fi calling as the modem was told
+        self.operator_format = 0    # of AT+COPS?
 
     def command(self, ch, line):
         if line == "AT+CLCC" and any(c.idx in self.legs for c in self.calls):   # as on the device
@@ -282,6 +283,11 @@ class Slot(two.Slot):
         if m:
             key = next(k for k in ("EIMSCFG", "EWFCP", "EN", "ASC", "ADDR", "SIGLVL") if k in cmd)
             self.wlan[key] = int(m.group(1) or m.group(2) or m.group(4) or 0)
+        if cmd.startswith("+COPS=3,"):
+            self.operator_format = int(cmd[8:])
+            return ""
+        if cmd == "+COPS?":
+            return '+COPS: 0,%d,"%s",7' % (self.operator_format, "00101" if self.operator_format == 2 else "Test")
         if cmd == "+CESQ":
             return "+CESQ: 99,99,255,255,20,%d" % (self.rsrp + 141)
         if cmd == "+CIMI":
@@ -1120,8 +1126,9 @@ def network_service(b):
 
 
 def network_cell(b):
-    """The serving cell is in the session and in each answer; another cell alone is no message."""
+    """The serving cell is in the session and in each answer, also with the location interface off; another cell alone is no message."""
     s, m = b.running()
+    b.dbus(b.path, MM + ".Modem.Location", "Setup", GLib.Variant("(ub)", (0, False)))
     cell = lambda x: tuple(x.get(k) for k in ("access", "plmn", "tac", "cell"))
     b.is_true(cell(m) == ("lte-fdd", "00101", "0001", "000abcd"), "session: %s" % (cell(m),))
     for r in "+CREG", "+CGREG", "+CEREG":

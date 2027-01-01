@@ -79,7 +79,6 @@
 #include "mm-call-list.h"
 #include "mm-iface-modem.h"
 #include "mm-iface-modem-3gpp.h"
-#include "mm-iface-modem-location.h"
 #include "mm-iface-modem-voice.h"
 #include "mm-ims-access.h"
 #include "mm-ims-calls-mtk-eccci.h"
@@ -707,8 +706,14 @@ static void
 serving_cell (Ims                      *ims,
               MMImsChannelMtkEccciCell *cell)
 {
-    if (ims->service)
-        mm_iface_modem_location_3gpp_get_lte_cell (MM_IFACE_MODEM_LOCATION (ims->modem), &cell->plmn, &cell->tac, &cell->cell);
+    g_autoptr(MmGdbusModem3gppSkeleton) skeleton = NULL;
+
+    if (!ims->service || !mm_iface_modem_3gpp_get_lte_cell (MM_IFACE_MODEM_3GPP (ims->modem), &cell->tac, &cell->cell))
+        return;
+    g_object_get (ims->modem, MM_IFACE_MODEM_3GPP_DBUS_SKELETON, &skeleton, NULL);
+    /* the network it is in, not the one of the card */
+    if (skeleton && all_digits (mm_gdbus_modem3gpp_get_operator_code (MM_GDBUS_MODEM3GPP (skeleton)), 5, 6))
+        cell->plmn = g_strdup (mm_gdbus_modem3gpp_get_operator_code (MM_GDBUS_MODEM3GPP (skeleton)));
 }
 
 static void
