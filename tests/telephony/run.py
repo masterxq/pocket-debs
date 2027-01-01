@@ -44,6 +44,7 @@ if CPUS:
 # The tests mostly wait, but some measure time: on a small computer fewer suites and scenarios at the same time.
 MANY, ABREAST = min(24, 3 * CORES), 99 if CORES >= 8 else 3
 LONG = ["channel", "ussd", "calls", "phone", "q6voiced"]        # the long ones first
+ALONE = ["lisbon-wlan"]     # measures milliseconds: after all others
 # The settings and WirePlumber scripts the phone has besides the packages
 BASE = "https://github.com/masterxq/tuxling-base.git"
 LABEL = "telephony-tests=%d" % os.getpid()
@@ -76,8 +77,8 @@ SUITES = {
     "network-manager": ("modem", ["nm", "mm"], "cp -r {nm}/inst /tmp/nm && mount --bind /tmp/nm {nm}/inst && "   # its plugins have to belong to root
                         "python3 /r/network-manager/tests/bearers/run.py {nm}/inst {mm}/build -j 12", ["network-manager", "modemmanager"]),
     "imsd": ("ims", ["imsd"], "make -s -C {imsd}/build -f /r/imsd/debian/build.mk SRC={imsd}/src check", ["imsd"]),
-    "lisbon-ims": ("ims", ["lisbon-ims"], "sh -c 'cd " + LISBON + " && ./build/test-ims && ./build/test-wlan && "
-                   "python3 -B tests/service/wlan.py build/lisbon-wlan build/shim.so'", ["lisbon-ims", "imsd"]),
+    "lisbon-ims": ("ims", ["lisbon-ims"], "sh -c 'cd " + LISBON + " && ./build/test-ims && ./build/test-wlan'", ["lisbon-ims", "imsd"]),
+    "lisbon-wlan": ("ims", ["lisbon-ims"], "sh -c 'cd " + LISBON + " && python3 -B tests/service/wlan.py build/lisbon-wlan build/shim.so'", ["lisbon-ims", "imsd"]),
     "wlan-loss": ("ims", ["lisbon-ims"], "python3 /r/tests/telephony/wlan_loss.py " + LISBON, ["lisbon-ims"]),
     "q6voiced": ("modem", ["q6voiced"], "python3 /r/qcom-phone-utils/tests/q6voiced/run.py {q6voiced}/q6voiced {q6voiced}/alsa.so "
                  "--patches {q6voiced}/patches.txt", ["qcom-phone-utils", "modemmanager"]),
@@ -398,17 +399,18 @@ def main():
     print("images %.0f s, builds %.0f s" % (ready - start, time.monotonic() - ready), flush=True)
     failed, start = [], time.monotonic()
     for _ in range(a.repeat):
-        with concurrent.futures.ThreadPoolExecutor(min(ABREAST, len(names))) as pool:
-            jobs = {pool.submit(suite, n, dirs, logs): n for n in names}
-            for job in concurrent.futures.as_completed(jobs):
-                rc, took, text = job.result()
-                print("%s %-16s %.0f s" % ("FAILED" if rc else "ok    ", jobs[job], took), flush=True)
-                if not rc:
-                    print("".join("       %s\n" % l[:300] for l in text.splitlines() if re.match(r"(known|later) ", l)), end="", flush=True)
-                else:
-                    failed.append(jobs[job])
-                    lines = [l for l in text.splitlines() if re.match(r"(\S+ +FAIL|FAIL|known|Traceback|\w*Error|later|    \S)", l)] or text.splitlines()[-15:]
-                    print("\n".join("       " + l[:400] for l in lines[:25]), flush=True)
+        for some in [n for n in names if n not in ALONE], [n for n in names if n in ALONE]:
+            with concurrent.futures.ThreadPoolExecutor(min(ABREAST, len(some) or 1)) as pool:
+                jobs = {pool.submit(suite, n, dirs, logs): n for n in some}
+                for job in concurrent.futures.as_completed(jobs):
+                    rc, took, text = job.result()
+                    print("%s %-16s %.0f s" % ("FAILED" if rc else "ok    ", jobs[job], took), flush=True)
+                    if not rc:
+                        print("".join("       %s\n" % l[:300] for l in text.splitlines() if re.match(r"(known|later) ", l)), end="", flush=True)
+                    else:
+                        failed.append(jobs[job])
+                        lines = [l for l in text.splitlines() if re.match(r"(\S+ +FAIL|FAIL|known|Traceback|\w*Error|later|    \S)", l)] or text.splitlines()[-15:]
+                        print("\n".join("       " + l[:400] for l in lines[:25]), flush=True)
     print("%s, tests %.0f s, logs in %s" % ("FAILED: " + " ".join(failed) if failed else "all good", time.monotonic() - start, logs))
     return 1 if failed else 0
 
