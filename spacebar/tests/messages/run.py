@@ -30,7 +30,7 @@ BUS = """<busconfig><listen>unix:path=%s</listen><auth>EXTERNAL</auth><policy co
 # Errors that are known and open: shown, and no reason to stop a change. An entry goes with the correction.
 KNOWN = {n: "messages that came while ModemManager was away stay on the modem until the daemon starts anew: a modem with the path of the one "
             "before, and every second modem, is added without a look at its messages"
-         for n in ("first_sim_modemmanager_away", "both_sims_modemmanager_away")}
+         for n in ("first_sim_modemmanager_away", "both_sims_modemmanager_away", "modemmanager_away_mobile_data")}
 
 
 class Object(dbus.service.Object):
@@ -53,6 +53,19 @@ class Object(dbus.service.Object):
     @dbus.service.signal(MESSAGING, "ob")
     def Added(self, path, received):
         pass
+
+    @dbus.service.signal(PROPERTIES, "sa{sv}as")
+    def PropertiesChanged(self, interface, changed, invalidated):
+        pass
+
+    @dbus.service.signal(MODEM, "iiu")
+    def StateChanged(self, old, new, reason):
+        pass
+
+    def connected(self):
+        self.interfaces[MODEM]["State"] = dbus.Int32(11)
+        self.PropertiesChanged(MODEM, {"State": dbus.Int32(11)}, [])
+        self.StateChanged(8, 11, 1)
 
     @dbus.service.method(MESSAGING, "", "ao")
     def List(self):
@@ -200,7 +213,35 @@ def both_sims_modemmanager_away(b):
     return b.expect("one", "two")
 
 
-SCENARIOS = {f.__name__: f for f in (both_sims, first_sim_modemmanager_away, both_sims_modemmanager_away)}
+def modemmanager_away_mobile_data(b):
+    """The same, and after that the connection for mobile data comes back, with the first SIM."""
+    b.service()
+    b.daemon()
+    pause(1.5)
+    b.service_gone()
+    pause(1)
+    b.service(sim1=["one"], sim2=["two"])
+    pause(1)
+    b.mm.objects[ROOT + "/Modem/1"].connected()
+    return b.expect("one", "two")
+
+
+def new_after_modemmanager_away(b):
+    """What comes after the restart."""
+    b.service()
+    b.daemon()
+    pause(1.5)
+    b.service_gone()
+    pause(1)
+    b.service()
+    pause(1)
+    b.mm.receive(1, "one")
+    b.mm.receive(2, "two")
+    return b.expect("one", "two")
+
+
+SCENARIOS = {f.__name__: f for f in (both_sims, first_sim_modemmanager_away, both_sims_modemmanager_away, modemmanager_away_mobile_data,
+                                      new_after_modemmanager_away)}
 
 
 def main():
