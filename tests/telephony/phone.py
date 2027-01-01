@@ -253,6 +253,10 @@ class Phone(calls.Bench):
     def dialled(self):
         return [m.group(1) for m in (re.match(r"ATD(\+?\d+)", x) for x in self.modem.commands) if m]
 
+    def known(self):
+        """The daemon knows of the call: from then on the call screen has its buttons, which hears of the call in the same way."""
+        self.check(lambda: self.audio("AudioMode") == 1, lambda: "callaudiod when the call begins: mode %s" % self.audio("AudioMode"))
+
     def in_call(self, speaker=False):
         self.check(lambda: self.profile().startswith("Voice Call") and ("Speaker" in self.profile()) == speaker,
                    lambda: "profile in the call: " + self.profile())
@@ -405,6 +409,7 @@ def speaker_at_once(p):
         c = p.ring()
         p.app("accept", "(ss)", p.path, p.path_of("ringing-in"))
         p.state("active")
+        p.known()
         pause(delay)
         p.app("setSpeakerMode", "(b)", True)
         try:
@@ -423,6 +428,7 @@ def speaker_at_once_dialing(p):
     for delay in 0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4:
         p.app("dial", "(ss)", p.path, A)
         p.state("dialing")
+        p.known()
         pause(delay)
         p.app("setSpeakerMode", "(b)", True)
         try:
