@@ -701,17 +701,36 @@ pdn_of (Ims   *ims,
     return ims->bearer ? mm_broadband_bearer_mtk_eccci_get_pdn (MM_BROADBAND_BEARER_MTK_ECCCI (ims->bearer), ebi) : -1;
 }
 
+/* As the registration reports of the modem said it last: nothing is asked for it, and nothing sent when it changes */
+static void
+serving_cell (Ims                      *ims,
+              MMImsChannelMtkEccciCell *cell)
+{
+    g_autoptr(MmGdbusModem3gppSkeleton) skeleton = NULL;
+
+    if (!ims->service || !mm_iface_modem_3gpp_get_lte_cell (MM_IFACE_MODEM_3GPP (ims->modem), &cell->tac, &cell->cell))
+        return;
+    g_object_get (ims->modem, MM_IFACE_MODEM_3GPP_DBUS_SKELETON, &skeleton, NULL);
+    /* the network it is in, not the one of the card */
+    if (skeleton && all_digits (mm_gdbus_modem3gpp_get_operator_code (MM_GDBUS_MODEM3GPP (skeleton)), 5, 6))
+        cell->plmn = g_strdup (mm_gdbus_modem3gpp_get_operator_code (MM_GDBUS_MODEM3GPP (skeleton)));
+}
+
 static void
 send_net (Ims     *ims,
           guint64  id)
 {
-    guint ebi;
+    MMImsChannelMtkEccciCell cell = { 0 };
+    guint                    ebi;
 
     pdn_of (ims, &ebi);
     if (over_wlan (ims))
-        mm_ims_channel_mtk_eccci_send_net (ims->channel, id, ims->tunnel_carries, 0, 0, TRUE);
-    else
-        mm_ims_channel_mtk_eccci_send_net (ims->channel, id, ims->service, ebi, ims->voice_ebi, FALSE);
+        mm_ims_channel_mtk_eccci_send_net (ims->channel, id, ims->tunnel_carries, 0, 0, NULL);
+    else {
+        serving_cell (ims, &cell);
+        mm_ims_channel_mtk_eccci_send_net (ims->channel, id, ims->service, ebi, ims->voice_ebi, &cell);
+        g_free (cell.plmn);
+    }
 }
 
 typedef struct {
@@ -772,6 +791,7 @@ send_session (Ims *ims)
     g_auto(Identity)             identity = { 0 };
     g_autofree gchar            *emergency = NULL;
     MMImsChannelMtkEccciSession  session = { 0 };
+    MMImsChannelMtkEccciCell     cell = { 0 };
 
     g_object_get (ims->modem, MM_IFACE_MODEM_SIM, &sim, NULL);
     if (!load_identity (ims, sim, &identity))
@@ -786,7 +806,6 @@ send_session (Ims *ims)
         session.dev = ims->tunnel_dev;
         session.address = ims->tunnel_address;
         session.pcscf = ims->tunnel_pcscf;
-        session.wlan = TRUE;
         mm_ims_channel_mtk_eccci_send_session (ims->channel, &session, ims->tunnel_carries);
         return TRUE;
     }
@@ -794,7 +813,10 @@ send_session (Ims *ims)
     session.address = ims->address;
     session.pcscf = ims->pcscf;
     pdn_of (ims, &session.ebi);
+    serving_cell (ims, &cell);
+    session.cell = &cell;
     mm_ims_channel_mtk_eccci_send_session (ims->channel, &session, ims->service);
+    g_free (cell.plmn);
     if (ims->voice_ebi)
         send_net (ims, 0);
     return TRUE;

@@ -12,8 +12,10 @@
  *   to the service    hello
  *                     refuse      reason
  *                     session     imsi mcc mnc [imei] app dev address pcscf
- *                                 [emergency] service [ebi] [access=wlan]
- *                     net         id service [ebi] [voice-ebi] [access=wlan]
+ *                                 [emergency] service [ebi] [access]
+ *                                 [plmn tac cell]
+ *                     net         id service [ebi] [voice-ebi] [access]
+ *                                 [plmn tac cell]
  *                     aka-result  id result [res ck ik | auts]
  *                     stop        reason network limit
  *
@@ -57,6 +59,11 @@
  * cannot say any more, and does no more either.
  *
  * access=wlan: the bearer is the tunnel over WLAN. No key: it is the one of LTE.
+ * access=lte-fdd comes with the serving cell: the network it is of, four hex
+ * digits of the tracking area and seven of the cell. The service names it in the
+ * registration and in calls. Until o2 (Germany) has heard of the cell, each call
+ * ends with "unallocated number". Whether the cell is one of TDD is not known
+ * here; the network knows its cells.
  *
  * A generation stands for one card and one bearer. A message of another one is
  * dropped. A wrong one closes the connection.
@@ -361,6 +368,16 @@ mm_ims_channel_mtk_eccci_end_generation (MMImsChannelMtkEccci *self)
     mm_ims_channel_end_generation (self->channel);
 }
 
+static void
+append_cell (GString                        *text,
+             const MMImsChannelMtkEccciCell *cell)
+{
+    if (!cell)
+        g_string_append (text, "access=wlan\n");
+    else if (cell->plmn && cell->tac <= 0xffff && cell->cell <= 0xfffffff)
+        g_string_append_printf (text, "access=lte-fdd\nplmn=%s\ntac=%04lx\ncell=%07lx\n", cell->plmn, cell->tac, cell->cell);
+}
+
 void
 mm_ims_channel_mtk_eccci_send_session (MMImsChannelMtkEccci              *self,
                                        const MMImsChannelMtkEccciSession *session,
@@ -380,18 +397,17 @@ mm_ims_channel_mtk_eccci_send_session (MMImsChannelMtkEccci              *self,
         g_string_append_printf (text, "emergency=%s\n", session->emergency);
     if (session->ebi)
         g_string_append_printf (text, "ebi=%u\n", session->ebi);
-    if (session->wlan)
-        g_string_append (text, "access=wlan\n");
+    append_cell (text, session->cell);
     mm_ims_channel_send (self->channel, text);
 }
 
 void
-mm_ims_channel_mtk_eccci_send_net (MMImsChannelMtkEccci *self,
-                                   guint64               id,
-                                   gboolean              service,
-                                   guint                 ebi,
-                                   guint                 voice_ebi,
-                                   gboolean              wlan)
+mm_ims_channel_mtk_eccci_send_net (MMImsChannelMtkEccci           *self,
+                                   guint64                         id,
+                                   gboolean                        service,
+                                   guint                           ebi,
+                                   guint                           voice_ebi,
+                                   const MMImsChannelMtkEccciCell *cell)
 {
     GString *text = mm_ims_channel_message (self->channel, "net");
 
@@ -402,8 +418,7 @@ mm_ims_channel_mtk_eccci_send_net (MMImsChannelMtkEccci *self,
         g_string_append_printf (text, "ebi=%u\n", ebi);
     if (voice_ebi)
         g_string_append_printf (text, "voice-ebi=%u\n", voice_ebi);
-    if (wlan)
-        g_string_append (text, "access=wlan\n");
+    append_cell (text, cell);
     mm_ims_channel_send (self->channel, text);
 }
 

@@ -266,6 +266,7 @@ class Slot(two.Slot):
         self.legs = set()           # ids of calls over IMS that the modem has a part in
         self.change = self.shape
         self.wlan = {}              # Wi-Fi calling as the modem was told
+        self.operator_format = 0    # of AT+COPS?
 
     def command(self, ch, line):
         if line == "AT+CLCC" and any(c.idx in self.legs for c in self.calls):   # as on the device
@@ -282,6 +283,11 @@ class Slot(two.Slot):
         if m:
             key = next(k for k in ("EIMSCFG", "EWFCP", "EN", "ASC", "ADDR", "SIGLVL") if k in cmd)
             self.wlan[key] = int(m.group(1) or m.group(2) or m.group(4) or 0)
+        if cmd.startswith("+COPS=3,"):
+            self.operator_format = int(cmd[8:])
+            return ""
+        if cmd == "+COPS?":
+            return '+COPS: 0,%d,"%s",7' % (self.operator_format, "00101" if self.operator_format == 2 else "Test")
         if cmd == "+CESQ":
             return "+CESQ: 99,99,255,255,20,%d" % (self.rsrp + 141)
         if cmd == "+CIMI":
@@ -637,7 +643,8 @@ def session_values(b):
     d = device(dev)
     prefix = "2001:db8:%x:" % (0x1000 + p.id)
     want = {"imsi": imsi(1), "mcc": "001", "mnc": "01", "imei": IMEI, "app": "usim", "dev": dev, "pcscf": ",".join(PCSCF),
-            "service": "yes", "emergency": "115,123", "address": m["address"], "ebi": "5"}
+            "service": "yes", "emergency": "115,123", "address": m["address"], "ebi": "5",
+            "access": "lte-fdd", "plmn": "00101", "tac": "0001", "cell": "000abcd"}
     b.is_true({k: v for k, v in m.items() if k not in ("type", "generation")} == want, "session: %s" % m)
     b.is_true(m["address"].startswith(prefix) and m["address"] in d["addresses"], "address %s, on the device %s" % (m["address"], d))
     b.is_true(m["generation"] > 0 and m["generation"] <= time.clock_gettime(time.CLOCK_BOOTTIME) * 1000, "generation")
@@ -1117,6 +1124,24 @@ def network_service(b):
     b.wait(lambda: len(s.all("net")) == 3, "net")
     b.is_true([(x["id"], x["service"]) for x in s.all("net")[1:]] == [("0", "no"), ("0", "yes")], "net: %s" % s.all("net"))
     b.is_true(b.ims_pdn() and b.activations() == 1 and not s.all("stop"), "bearer")
+
+
+def network_cell(b):
+    """The serving cell is in the session and in each answer, also with the location interface off; another cell alone is no message."""
+    s, m = b.running()
+    b.dbus(b.path, MM + ".Modem.Location", "Setup", GLib.Variant("(ub)", (0, False)))
+    cell = lambda x: tuple(x.get(k) for k in ("access", "plmn", "tac", "cell"))
+    b.is_true(cell(m) == ("lte-fdd", "00101", "0001", "000abcd"), "session: %s" % (cell(m),))
+    for r in "+CREG", "+CGREG", "+CEREG":
+        b.slots[1].urc('%s: 1,"00A2","0123ABCF",7' % r)
+    pause(1)
+    b.is_true(not s.all("net"), "not asked for: %s" % s.all("net"))
+    s.send("net", m["generation"], id=7)
+    b.wait(lambda: s.all("net"), "answer")
+    b.is_true(cell(s.all("net")[0]) == ("lte-fdd", "00101", "00a2", "123abcf"), "net: %s" % s.all("net"))
+    b.slots[1].register(2, 0)
+    b.wait(lambda: len(s.all("net")) == 2, "net")
+    b.is_true(cell(s.all("net")[1]) == (None,) * 4, "without LTE: %s" % s.all("net"))
 
 
 def not_at_home(b):

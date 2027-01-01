@@ -1,0 +1,227 @@
+From ecf6df7983b99508b30b700e0d1c8d1fc4cb9dbc Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 18:22:23 +0100
+Subject: [PATCH] Offer both forms of AMR
+
+With the octet-aligned form alone o2 (Germany) passes the offer on as it is:
+a line without AMR refuses the call (488, or Q.850 cause 65 behind a PBX).
+With the bandwidth-efficient form next to it, as phones have it, the network
+adds G.711 and G.722 for the far side.
+
+A later description in the call keeps the form the answer took.
+---
+ interfaces/Imsd-Engine.cppm |  8 +++++---
+ interfaces/Imsd-Sdp.cppm    | 34 ++++++++++++++++++++++------------
+ tests/Engine/main.cpp       | 16 ++++++++++++++++
+ tests/Messages/main.cpp     | 14 +++++++++++---
+ tests/Sdp/main.cpp          | 12 +++++++++---
+ 5 files changed, 63 insertions(+), 21 deletions(-)
+
+diff --git a/interfaces/Imsd-Engine.cppm b/interfaces/Imsd-Engine.cppm
+index e584e12..860c8e5 100644
+--- a/interfaces/Imsd-Engine.cppm
++++ b/interfaces/Imsd-Engine.cppm
+@@ -585,8 +585,8 @@ export namespace imsd::engine {
+             const bool ours = direction_ == Direction::Outgoing;   // the formats' numbers: our offer's
+             const int rate = imsd::sdp::CodecRate(started_->codec);
+             imsd::sdp::AnswerSpec spec;
+-            spec.payloadType = ours ? imsd::sdp::OfferedPt(started_->codec) : started_->payloadType;
+-            spec.octetAlign = ours || started_->octetAlign;
++            spec.octetAlign = started_->octetAlign;
++            spec.payloadType = ours ? imsd::sdp::OfferedPt(started_->codec, spec.octetAlign) : started_->payloadType;
+             spec.codec = started_->codec;
+             spec.dtmfPt = !started_->dtmfPt ? std::nullopt : std::optional<int>(ours ? imsd::sdp::OfferedTelephoneEventPt(rate) : *started_->dtmfPt);
+             change_ = Change{nextCseq_, rng_.Token(20), on, false};
+@@ -1545,7 +1545,9 @@ export namespace imsd::engine {
+             leg.remoteIp = ans.ip;
+             leg.remotePort = ans.port < 0 ? 0 : ans.port;
+             leg.payloadType = ans.payloadType;
+-            leg.octetAlign = ans.octetAlign;
++            // the form of AMR the answer took: it says so, or its number is
++            // the one our offer gave the octet-aligned form
++            leg.octetAlign = ans.octetAlign || (direction_ == Direction::Outgoing && ans.codec.starts_with("AMR") && ans.payloadType == imsd::sdp::OfferedPt(ans.codec));
+             leg.codec = ans.codec;
+             leg.dtmfPt = ans.dtmfPt;
+             if (inModem_ && !imsd::sdp::FitsModem(leg.codec, leg.details)) leg.codec.clear();
+diff --git a/interfaces/Imsd-Sdp.cppm b/interfaces/Imsd-Sdp.cppm
+index 4317301..fd8c89f 100644
+--- a/interfaces/Imsd-Sdp.cppm
++++ b/interfaces/Imsd-Sdp.cppm
+@@ -88,15 +88,23 @@ export namespace imsd::sdp {
+     // renumbered ours to.
+     int OfferedTelephoneEventPt(int clockRate) { return clockRate == 16000 ? 98 : 100; }
+     // … and a codec.
+-    int OfferedPt(std::string_view codec) { return codec == "AMR-WB" ? 97 : codec == "AMR" ? 99 : codec == "PCMA" ? 8 : 0; }
++    int OfferedPt(std::string_view codec, bool octetAlign = true) {
++        if (codec == "AMR-WB") return octetAlign ? 97 : 104;
++        if (codec == "AMR") return octetAlign ? 99 : 102;
++        return codec == "PCMA" ? 8 : 0;
++    }
+ 
+-    // Our offer: AMR-WB (octet-aligned) first, AMR narrowband second — the
++    // Our offer: AMR-WB first, AMR narrowband second — the
+     // 3GPP-mandatory codec every IMS core and PSTN gateway can answer, so a
+     // call we place TO a landline no longer depends on the far side
+     // transcoding up to wideband — each with telephone-event at its own
+-    // clock. Byte layout is pinned by tests/Sdp. An explicit `codecs` list
+-    // offers exactly those, in that order, with fixed payload types (97
+-    // AMR-WB, 99 AMR, 8 PCMA, 0 PCMU) and telephone-event only at the clocks
++    // clock. Each AMR codec is there twice, bandwidth-efficient and then
++    // octet-aligned, as phones have it: with the second form alone o2
++    // (Germany) passes the offer on as it is and a line without AMR refuses
++    // the call; with both it adds G.711 and G.722 for the far side.
++    // Byte layout is pinned by tests/Sdp. An explicit `codecs` list
++    // offers exactly those, in that order, with fixed payload types
++    // (OfferedPt) and telephone-event only at the clocks
+     // in use. G.711 is not offered by default: a VoLTE UE offering PCMA
+     // deviates from stock shapes for no gain.
+     std::string BuildOffer(const Offer& o) {
+@@ -114,7 +122,10 @@ export namespace imsd::sdp {
+         s += std::format("c=IN {} {}\r\n", ipver, o.local);
+         s += "t=0 0\r\n";
+         std::string pts;
+-        for (const auto& c : codecs) pts += std::format(" {}", pt(c));
++        for (const auto& c : codecs) {
++            if (c.starts_with("AMR")) pts += std::format(" {}", OfferedPt(c, false));
++            pts += std::format(" {}", pt(c));
++        }
+         if (wb) pts += std::format(" {}", OfferedTelephoneEventPt(16000));
+         if (nb) pts += std::format(" {}", OfferedTelephoneEventPt(8000));
+         s += std::format("m=audio {} RTP/AVP{}\r\n", o.rtpPort, pts);
+@@ -122,12 +133,11 @@ export namespace imsd::sdp {
+         s += "b=RS:512\r\n";
+         s += "b=RR:1536\r\n";
+         for (const auto& c : codecs) {
+-            if (c == "AMR-WB") {
+-                s += "a=rtpmap:97 AMR-WB/16000/1\r\n";
+-                s += "a=fmtp:97 octet-align=1;mode-change-capability=2;max-red=0\r\n";
+-            } else if (c == "AMR") {
+-                s += "a=rtpmap:99 AMR/8000/1\r\n";
+-                s += "a=fmtp:99 octet-align=1;mode-change-capability=2;max-red=0\r\n";
++            if (c.starts_with("AMR")) {
++                for (bool aligned : {false, true}) {
++                    s += std::format("a=rtpmap:{} {}/{}/1\r\n", OfferedPt(c, aligned), c, c == "AMR-WB" ? 16000 : 8000);
++                    s += std::format("a=fmtp:{} octet-align={};mode-change-capability=2;max-red=0\r\n", OfferedPt(c, aligned), aligned ? 1 : 0);
++                }
+             } else {
+                 s += std::format("a=rtpmap:{} {}/8000/1\r\n", pt(c), c);
+             }
+diff --git a/tests/Engine/main.cpp b/tests/Engine/main.cpp
+index 4f78aa2..0b84585 100644
+--- a/tests/Engine/main.cpp
++++ b/tests/Engine/main.cpp
+@@ -1115,6 +1115,22 @@ int main() {
+         a = m.Hold(true);
+         auto gone = m.OnInviteResponse(to(Sent(a, "INVITE "), 481));
+         Check(m.Terminated() && Sent(gone, "ACK ") && Sent(gone, "BYE "), "hold: 481: the call is over, with a BYE");
++        // a later description has the form of AMR the answer took, at the number our offer gave it
++        struct Form { std::string_view answer, audio; bool aligned; };
++        for (const Form& f : {Form{"104\r\na=rtpmap:104 AMR-WB/16000/1\r\na=fmtp:104 octet-align=0;mode-change-capability=2\r\n", "104", false},
++                              Form{"97\r\na=rtpmap:97 AMR-WB/16000/1\r\na=fmtp:97 octet-align=1\r\n", "97", true},
++                              Form{"97\r\na=rtpmap:97 AMR-WB/16000/1\r\n", "97", true},
++                              Form{"102\r\na=rtpmap:102 AMR/8000/1\r\n", "102", false}}) {
++            CallMachine x(c, rng, "m1", "+4930555", 50004, false);
++            x.MediaInModem();
++            (void)x.Start();
++            auto up = x.OnInviteResponse(R200Sdp(x.CallId(), std::format("{}m=audio 6004 RTP/AVP {}", SdpHead, f.answer)));
++            const Action* sound = Find(up, Action::Type::StartMedia);
++            Check(sound && sound->media.octetAlign == f.aligned, std::format("the media have the form of AMR of the answer ({})", f.audio));
++            auto h = x.Hold(true);
++            const Action* sent = Sent(h, "INVITE ");
++            Check(sent && sent->text.contains(std::format("m=audio 50004 RTP/AVP {}\r\n", f.audio)) && sent->text.contains("octet-align=1") == f.aligned, std::format("hold: the form of AMR stays ({})", f.audio));
++        }
+     }
+ 
+     // ---- the session timer (RFC 4028): who refreshes, when and with what,
+diff --git a/tests/Messages/main.cpp b/tests/Messages/main.cpp
+index fbf93c8..cd85bc5 100644
+--- a/tests/Messages/main.cpp
++++ b/tests/Messages/main.cpp
+@@ -111,12 +111,16 @@ namespace {
+         "s=-\r\n"
+         "c=IN IP6 2001:db8::db43\r\n"
+         "t=0 0\r\n"
+-        "m=audio 50004 RTP/AVP 97 99 98 100\r\n"
++        "m=audio 50004 RTP/AVP 104 97 102 99 98 100\r\n"
+         "b=AS:41\r\n"
+         "b=RS:512\r\n"
+         "b=RR:1536\r\n"
++        "a=rtpmap:104 AMR-WB/16000/1\r\n"
++        "a=fmtp:104 octet-align=0;mode-change-capability=2;max-red=0\r\n"
+         "a=rtpmap:97 AMR-WB/16000/1\r\n"
+         "a=fmtp:97 octet-align=1;mode-change-capability=2;max-red=0\r\n"
++            "a=rtpmap:102 AMR/8000/1\r\n"
++            "a=fmtp:102 octet-align=0;mode-change-capability=2;max-red=0\r\n"
+             "a=rtpmap:99 AMR/8000/1\r\n"
+             "a=fmtp:99 octet-align=1;mode-change-capability=2;max-red=0\r\n"
+         "a=rtpmap:98 telephone-event/16000\r\n"
+@@ -148,19 +152,23 @@ namespace {
+         "Session-Expires: 1800;refresher=uac\r\n"
+         "Min-SE: 90\r\n"
+         "Content-Type: application/sdp\r\n"
+-        "Content-Length: 466\r\n"
++        "Content-Length: 650\r\n"
+         "\r\n"
+         "v=0\r\n"
+         "o=- 7777777 7777777 IN IP6 2001:db8::db43\r\n"
+         "s=-\r\n"
+         "c=IN IP6 2001:db8::db43\r\n"
+         "t=0 0\r\n"
+-        "m=audio 50004 RTP/AVP 97 99 98 100\r\n"
++        "m=audio 50004 RTP/AVP 104 97 102 99 98 100\r\n"
+         "b=AS:41\r\n"
+         "b=RS:512\r\n"
+         "b=RR:1536\r\n"
++        "a=rtpmap:104 AMR-WB/16000/1\r\n"
++        "a=fmtp:104 octet-align=0;mode-change-capability=2;max-red=0\r\n"
+         "a=rtpmap:97 AMR-WB/16000/1\r\n"
+         "a=fmtp:97 octet-align=1;mode-change-capability=2;max-red=0\r\n"
++            "a=rtpmap:102 AMR/8000/1\r\n"
++            "a=fmtp:102 octet-align=0;mode-change-capability=2;max-red=0\r\n"
+             "a=rtpmap:99 AMR/8000/1\r\n"
+             "a=fmtp:99 octet-align=1;mode-change-capability=2;max-red=0\r\n"
+         "a=rtpmap:98 telephone-event/16000\r\n"
+diff --git a/tests/Sdp/main.cpp b/tests/Sdp/main.cpp
+index ed3fa19..745c0d8 100644
+--- a/tests/Sdp/main.cpp
++++ b/tests/Sdp/main.cpp
+@@ -36,12 +36,16 @@ int main() {
+             "s=-\r\n"
+             "c=IN IP6 2001:db8:29e9:a05f::1\r\n"
+             "t=0 0\r\n"
+-            "m=audio 22222 RTP/AVP 97 99 98 100\r\n"
++            "m=audio 22222 RTP/AVP 104 97 102 99 98 100\r\n"
+             "b=AS:41\r\n"
+             "b=RS:512\r\n"
+             "b=RR:1536\r\n"
++            "a=rtpmap:104 AMR-WB/16000/1\r\n"
++            "a=fmtp:104 octet-align=0;mode-change-capability=2;max-red=0\r\n"
+             "a=rtpmap:97 AMR-WB/16000/1\r\n"
+             "a=fmtp:97 octet-align=1;mode-change-capability=2;max-red=0\r\n"
++            "a=rtpmap:102 AMR/8000/1\r\n"
++            "a=fmtp:102 octet-align=0;mode-change-capability=2;max-red=0\r\n"
+             "a=rtpmap:99 AMR/8000/1\r\n"
+             "a=fmtp:99 octet-align=1;mode-change-capability=2;max-red=0\r\n"
+             "a=rtpmap:98 telephone-event/16000\r\n"
+@@ -80,6 +84,8 @@ int main() {
+             "c=IN IP6 2001:db8::307\r\n"
+             "t=0 0\r\n"
+             "m=audio 35868 RTP/AVP 97 98\r\n"
++            "a=rtpmap:104 AMR-WB/16000/1\r\n"
++            "a=fmtp:104 octet-align=0;mode-change-capability=2;max-red=0\r\n"
+             "a=rtpmap:97 AMR-WB/16000/1\r\n"
+             "a=fmtp:97 octet-align=1;mode-change-capability=2\r\n"
+             "a=rtpmap:98 telephone-event/16000\r\n"
+@@ -378,10 +384,10 @@ int main() {
+         Check(sdp == expected, "G.711-only offer byte-exact");
+     }
+ 
+-    // ---- BuildOffer, AMR narrowband only: pt 99, narrowband DTMF only, AS 30
++    // ---- BuildOffer, AMR narrowband only: its two forms, narrowband DTMF only, AS 30
+     {
+         std::string sdp = BuildOffer({.local = "2001:db8::1", .rtpPort = 50004, .sessionId = 7, .codecs = {"AMR"}});
+-        Check(sdp.contains("m=audio 50004 RTP/AVP 99 100\r\n"), "AMR-only offer m-line");
++        Check(sdp.contains("m=audio 50004 RTP/AVP 102 99 100\r\n"), "AMR-only offer m-line");
+         Check(sdp.contains("b=AS:30\r\n"), "AMR-only offer bandwidth");
+         Check(sdp.contains("a=rtpmap:99 AMR/8000/1\r\na=fmtp:99 octet-align=1;mode-change-capability=2;max-red=0\r\n"), "AMR-only offer rtpmap+fmtp");
+         Check(!sdp.contains("16000"), "no wideband telephone-event without AMR-WB");
