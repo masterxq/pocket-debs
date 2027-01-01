@@ -1827,6 +1827,9 @@ set_desired (MMIfaceModemIms     *self,
     wish->vowifi = vowifi;
     g_task_set_task_data (task, wish, g_free);
 
+    /* The other modem object may have gone during its call, without a word about the end */
+    if (get_private (self)->reinit == REINIT_WAITS)
+        reinit_when_possible (self);
     if (return_for_reinit (task))
         return;
     imsi = dup_imsi (self);
