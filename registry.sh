@@ -35,12 +35,19 @@
 # Hat der Lauf kein Paket der Architektur (z. B. das letzte arch:all-Paket wurde entfernt), hilft ein Hilfspaket
 # tuxling-index in zwei Architekturen: Forgejo erzeugt den Index auch dann neu, wenn eine Datei geloescht wird und
 # die Fassung noch eine zweite Datei hat. Das Hilfspaket wird danach ganz geloescht.
+#
+# Stimmigkeit: bricht die Verbindung beim Hochladen ab, kann Forgejo Packages schon erneuert haben, Release und InRelease
+# aber nicht. apt lehnt den Index dann auf allen Geraeten ab (beobachtet am 01.01.2027), und ein neuer Lauf aendert
+# nichts daran, weil das Paket schon da ist (409). Deshalb vergleichen hochladen, aufraeumen, entfernen und auffrischen am
+# Ende die Pruefsummen und lassen den Index sonst einmal neu erzeugen (auffrischen); hilft das nicht, endet der Lauf mit
+# Fehler. REG_WARTEN: Sekunden zwischen den Versuchen (ein anderer Lauf kann gerade hochladen).
 set -eu
 
 REGISTRY=${REGISTRY:-https://codeberg.org/api/packages/tuxling/debian}
 REG_SUITE=${REG_SUITE:-testing}
 REG_KOMPONENTE=${REG_KOMPONENTE:-main}
 REG_OHNE=${REG_OHNE:-*-dbgsym *-tests *-examples}
+REG_WARTEN=${REG_WARTEN:-10}
 
 ende() { echo "registry.sh: $*" >&2; exit 1; }
 zeile() { [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "$*" >> "$GITHUB_STEP_SUMMARY"; }
@@ -93,9 +100,10 @@ auffrischen() {
 	code=$(curl -sS -m 120 -o /dev/null -w '%{http_code}' -X DELETE -H "Authorization: token $CODEBERG_TOKEN" \
 		"$REGISTRY/pool/$REG_SUITE/$REG_KOMPONENTE/$4/$5/$2") || code=000
 	case $code in 204|404) ;; *) meldung error "auffrischen $2: loeschen von $4 HTTP $code"; return 1 ;; esac
-	code=$(curl -sS -m 600 --retry 3 -o /dev/null -w '%{http_code}' -H "Authorization: token $CODEBERG_TOKEN" \
+	code=$(curl -sS -m 600 --retry 3 --retry-all-errors -o /dev/null -w '%{http_code}' -H "Authorization: token $CODEBERG_TOKEN" \
 		--upload-file "$6" "$REGISTRY/pool/$REG_SUITE/$REG_KOMPONENTE/upload") || code=000
-	[ "$code" = 201 ] || { meldung error "auffrischen $2: hochladen von $4 HTTP $code"; return 1; }
+	# 409: ein abgebrochener Versuch kam doch an
+	case $code in 201|409) ;; *) meldung error "auffrischen $2: hochladen von $4 HTTP $code"; return 1 ;; esac
 	echo "Index $2 aufgefrischt (ueber $4 $5)"
 }
 
@@ -134,6 +142,42 @@ index_erneuern() {
 	done
 }
 
+# Passt jede Paketliste zu den Pruefsummen in Release und InRelease? 0 = ja, 1 = nein, 2 = nicht lesbar
+stimmig() {
+	for f in InRelease Release; do
+		curl -fsS -m 60 -o "$T/$f" "$REGISTRY/dists/$REG_SUITE/$f" || return 2
+	done
+	for a in $(sed -n 's/^Architectures: //p' "$T/Release"); do
+		for x in '' .gz .xz; do
+			l=$REG_KOMPONENTE/binary-$a/Packages$x
+			grep -q " $l\$" "$T/Release" || continue
+			curl -fsS -m 120 -o "$T/liste" "$REGISTRY/dists/$REG_SUITE/$l" || return 2
+			h=$(sha256sum < "$T/liste" | cut -d' ' -f1)
+			for f in InRelease Release; do
+				grep -q "^ $h [0-9]* $l\$" "$T/$f" || { echo "$l passt nicht zu $f"; return 1; }
+			done
+		done
+	done
+}
+
+# Stimmigkeit sicherstellen, notfalls den Index neu erzeugen lassen; $1 = Standdatei des Laufs
+index_sichern() {
+	for runde in pruefen nachpruefen; do
+		for versuch in 1 2 3; do
+			[ $versuch = 1 ] || sleep "$REG_WARTEN"
+			rc=0; stimmig || rc=$?
+			[ $rc != 0 ] || { echo "Index der Registry ist stimmig"; return 0; }
+		done
+		[ $rc = 1 ] || { meldung error "Index der Registry nicht lesbar, Stimmigkeit ungeprueft"; return 1; }
+		[ $runde = pruefen ] || break
+		meldung warning "Index der Registry ist nicht stimmig, apt lehnt ihn ab: er wird neu erzeugt"
+		# Jedes Hochladen erneuert Release fuer alle Architekturen
+		auffrischen "$1" "$(awk 'NR == 1 {print $3}' "$1")" || return 1
+	done
+	meldung error "Index der Registry ist auch nach dem Auffrischen nicht stimmig, apt lehnt ihn ab"
+	return 1
+}
+
 [ $# -ge 2 ] || ende "Aufruf: registry.sh hochladen|pruefen|aufraeumen|auffrischen|entfernen <ordner> [--probe|<arch>|<quelle>]"
 B=$1 O=$2 PROBE=${3:-}
 [ -d "$O" ] || ende "$O ist kein Ordner"
@@ -146,7 +190,7 @@ hochladen)
 	zeile '| package | upload |'; zeile '|---|---|'
 	fehler=0
 	for d in $(debs "$O"); do
-		code=$(curl -sS -m 600 --retry 3 -o /dev/null -w '%{http_code}' -H "Authorization: token $CODEBERG_TOKEN" \
+		code=$(curl -sS -m 600 --retry 3 --retry-all-errors -o /dev/null -w '%{http_code}' -H "Authorization: token $CODEBERG_TOKEN" \
 			--upload-file "$d" "$REGISTRY/pool/$REG_SUITE/$REG_KOMPONENTE/upload") || code=000
 		case $code in
 		201) erg=published ;;
@@ -155,6 +199,8 @@ hochladen)
 		esac
 		echo "$(basename "$d"): $erg"; zeile "| $(basename "$d") | $erg |"
 	done
+	stand "$O" > "$T/lauf"
+	index_sichern "$T/lauf" || fehler=1
 	exit $fehler
 	;;
 pruefen)
@@ -210,6 +256,7 @@ aufraeumen)
 				|| { fehler=1; meldung error "$p $v $a fehlt nach dem Aufraeumen im Index"; }
 		done < "$T/lauf"
 	fi
+	[ "$PROBE" = --probe ] || index_sichern "$T/lauf" || fehler=1
 	exit $fehler
 	;;
 entfernen)
@@ -231,6 +278,7 @@ entfernen)
 	[ $n != 0 ] || ende "kein Paket der Quelle $PROBE im Index"
 	index_erneuern "$T/lauf" "$T/archs" || fehler=1
 	[ $fehler != 0 ] || { index > "$T/index2"; ! awk -v q="$PROBE" '$4 == q {f = 1} END {exit !f}' "$T/index2" || { fehler=1; meldung error "$PROBE steht noch im Index"; }; }
+	index_sichern "$T/lauf" || fehler=1
 	exit $fehler
 	;;
 auffrischen)
@@ -238,6 +286,7 @@ auffrischen)
 	[ -n "$PROBE" ] || ende "Aufruf: registry.sh auffrischen <ordner> <arch>"
 	stand "$O" > "$T/lauf"
 	auffrischen "$T/lauf" "$PROBE"
+	index_sichern "$T/lauf"
 	;;
 *) ende "unbekannter Befehl $B" ;;
 esac

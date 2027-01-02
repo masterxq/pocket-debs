@@ -307,6 +307,10 @@ the index, every package. The packages themselves carry no signature (as in Debi
 in every run that the signed index describes exactly the files this run built, and warns when the registry holds a
 different build of the same version (for example after a rebuild without the cache).
 
+An upload that breaks off can leave new package lists next to an old `InRelease`; apt then refuses the index on every
+device. `registry.sh` compares the two after every change, has the index rebuilt if they differ, and fails if that does
+not help.
+
     sudo curl -o /etc/apt/keyrings/forgejo-tuxling.asc https://codeberg.org/api/packages/tuxling/debian/repository.key
     echo "deb [signed-by=/etc/apt/keyrings/forgejo-tuxling.asc] https://codeberg.org/api/packages/tuxling/debian testing main" \
         | sudo tee /etc/apt/sources.list.d/tuxling.list
