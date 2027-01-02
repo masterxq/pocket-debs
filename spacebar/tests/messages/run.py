@@ -52,6 +52,10 @@ class Object(dbus.service.Object):
     def Added(self, path, received):
         pass
 
+    @dbus.service.signal(MESSAGING, "o")
+    def Deleted(self, path):
+        pass
+
     @dbus.service.signal(PROPERTIES, "sa{sv}as")
     def PropertiesChanged(self, interface, changed, invalidated):
         pass
@@ -73,19 +77,22 @@ class Object(dbus.service.Object):
     def Delete(self, path):
         if self.mm.keeps:
             raise dbus.DBusException("the modem does not do it", name=MM + ".Error.Core.Failed")
+        if path not in self.interfaces[MESSAGING]["Messages"]:
+            raise dbus.DBusException("no such message", name=MM + ".Error.Core.NotFound")
         self.interfaces[MESSAGING]["Messages"].remove(path)
+        self.Deleted(path)
 
 
 class ModemManager(dbus.service.Object):
     """One run of the service, with the messages that are on the modems: slot -> texts"""
 
-    def __init__(self, address, stored):
-        self.bus, self.objects, self.count, self.keeps = dbus.bus.BusConnection(address), {}, 0, False
+    def __init__(self, address, stored, slots, identifier):
+        self.bus, self.objects, self.count, self.keeps, self.slots = dbus.bus.BusConnection(address), {}, 0, False, set(slots)
         super().__init__(self.bus, ROOT)
         self.name = dbus.service.BusName(MM, self.bus)
         for slot in 1, 2:
             sim = "%s/SIM/%d" % (ROOT, slot)
-            Object(self, sim, **{SIM: {"SimIdentifier": "890010000000000000%d" % slot, "Imsi": "00101000000000%d" % slot, "OperatorName": "Test"}})
+            Object(self, sim, **{SIM: {"SimIdentifier": identifier and identifier % slot, "Imsi": "00101000000000%d" % slot, "OperatorName": "Test"}})
             paths = dbus.Array([self.sms(t) for t in stored.get(slot, [])], signature="o")
             Object(self, "%s/Modem/%d" % (ROOT, slot), **{
                 MODEM: {"State": dbus.Int32(8), "Device": "/simulated%d" % slot, "Sim": dbus.ObjectPath(sim), "PrimarySimSlot": dbus.UInt32(1),
@@ -103,15 +110,17 @@ class ModemManager(dbus.service.Object):
 
     @dbus.service.method(OBJECTS, "", "a{oa{sa{sv}}}")
     def GetManagedObjects(self):
-        return dbus.Dictionary({dbus.ObjectPath(p): o.all() for p, o in self.objects.items() if "/Modem/" in p}, signature="oa{sa{sv}}")
+        return dbus.Dictionary({dbus.ObjectPath(p): o.all() for p, o in self.objects.items()
+                                if "/Modem/" in p and int(p[-1]) in self.slots}, signature="oa{sa{sv}}")
 
     @dbus.service.signal(OBJECTS, "oa{sa{sv}}")
     def InterfacesAdded(self, path, interfaces):
         pass
 
-    def publish(self):
+    def publish(self, *slots):
+        self.slots.update(slots)
         for p, o in list(self.objects.items()):
-            if "/Modem/" in p:
+            if "/Modem/" in p and int(p[-1]) in slots:
                 self.InterfacesAdded(dbus.ObjectPath(p), o.all())
 
     def left(self):
@@ -135,9 +144,9 @@ class Bench:
             p.stdout.readline()
             self.processes[bus] = p
 
-    def service(self, **stored):
-        self.mm = ModemManager("unix:path=" + self.dir + "/system", {int(k[3:]): v for k, v in stored.items()})
-        self.mm.publish()
+    def service(self, slots=(1, 2), identifier="890010000000000000%d", **stored):
+        self.mm = ModemManager("unix:path=" + self.dir + "/system", {int(k[3:]): v for k, v in stored.items()}, slots, identifier)
+        self.mm.publish(*slots)
 
     def service_gone(self):
         self.mm.bus.close()
@@ -198,10 +207,10 @@ def both_sims(b):
     return error
 
 
-def again(b):
+def again(b, *slots):
     b.service_gone()
     pause(0.5)
-    b.service()
+    b.service(slots or (1, 2))
     pause(0.5)
 
 
@@ -235,17 +244,59 @@ def not_deleted(b):
 
 
 def deleted(b):
-    """The modem confirms that it deleted the message, and has it all the same when ModemManager starts anew."""
+    """The modem confirms that it deleted the message, and has it all the same when ModemManager starts anew. The paths of
+    messages start anew as well, and that of a sent message on the other SIM, which stays, is used again."""
+    b.service()
+    b.daemon()
+    pause(1.5)
+    b.mm.receive(1, "sent", state=5)
+    b.mm.receive(2, "one", 1)
+    error = b.expect("one") or (b.mm.left() != 1 and "not deleted") or None
+    for first, second in (2, 1), (1, 2):
+        again(b, first)
+        if first == 2:
+            b.mm.receive(2, "one", 1)
+            pause(1)
+        b.mm.publish(second)
+        pause(0.5)
+        if first == 1:
+            b.mm.receive(2, "one", 1)
+        error = error or b.expect("one") or (b.mm.left() and "left on the modem") or None
+    return error
+
+
+def sim_after_restart(b):
+    """A message that comes while only its modem is there again, and later ones, have their own SIM."""
+    b.service()
+    b.daemon()
+    pause(1.5)
+    b.mm.receive(1, "sent", state=5)
+    pause(0.3)
+    again(b, 2)
+    b.mm.receive(2, "one")
+    pause(0.5)
+    b.mm.publish(1)
+    pause(0.5)
+    b.mm.receive(1, "two")
+    b.mm.receive(2, "three")
+    error = b.expect("one/2", "two/1", "three/2", column="text || '/' || substr(sim, -1)")
+    return error or (b.mm.left() and "left on the modem") or None
+
+
+def sim_not_read(b):
+    """The SIM has no identifier after the restart: the message is the same."""
     b.service()
     b.daemon()
     pause(1.5)
     b.mm.receive(1, "one", 1)
-    error = b.expect("one") or (b.mm.left() and "left on the modem") or None
-    for _ in range(2):
-        again(b)
-        b.mm.receive(1, "one", 1)
-        error = error or b.expect("one") or (b.mm.left() and "left on the modem") or None
-    return error
+    error = b.expect("one")
+    b.service_gone()
+    pause(0.5)
+    b.service(identifier="")
+    pause(0.5)
+    b.mm.receive(1, "one", 1)
+    b.mm.receive(1, "one", 2)
+    return error or b.expect("one", "one") or (b.mm.left() and "left on the modem") or None
 
 
 def others(b):
@@ -298,7 +349,7 @@ def in_parts(b):
     return error or b.expect("one")
 
 
-SCENARIOS = {f.__name__: f for f in (both_sims, both_sims_modemmanager_away, not_deleted, deleted, others, mms, in_parts)}
+SCENARIOS = {f.__name__: f for f in (both_sims, both_sims_modemmanager_away, not_deleted, deleted, sim_after_restart, sim_not_read, others, mms, in_parts)}
 
 
 def main():
