@@ -1,0 +1,101 @@
+From 16842fdbbbba2d64895c0ab844668bf4c365adba Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 19:50:57 +0100
+Subject: [PATCH] Sdp: nothing of a description breaks the channel to the media
+ path
+
+The list of AMR modes and the connection address went from the other side's
+description into the message to the media path as they were. A mode-set of some
+thousand entries, or an address with bytes the channel does not allow, made a
+message the media path cannot read: it closes the channel, and that ends every
+call, not only the one the description is for.
+
+Each mode counts once now. A description whose address has not the form of one
+is refused like one without a codec of the modem.
+---
+ interfaces/Imsd-Engine.cppm |  2 +-
+ interfaces/Imsd-Sdp.cppm    |  7 +++++++
+ tests/Engine/main.cpp       | 13 +++++++++++++
+ tests/Media/main.cpp        | 10 ++++++++++
+ 4 files changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/interfaces/Imsd-Engine.cppm b/interfaces/Imsd-Engine.cppm
+index 860c8e5..6daca3a 100644
+--- a/interfaces/Imsd-Engine.cppm
++++ b/interfaces/Imsd-Engine.cppm
+@@ -1550,7 +1550,7 @@ export namespace imsd::engine {
+             leg.octetAlign = ans.octetAlign || (direction_ == Direction::Outgoing && ans.codec.starts_with("AMR") && ans.payloadType == imsd::sdp::OfferedPt(ans.codec));
+             leg.codec = ans.codec;
+             leg.dtmfPt = ans.dtmfPt;
+-            if (inModem_ && !imsd::sdp::FitsModem(leg.codec, leg.details)) leg.codec.clear();
++            if (inModem_ && !(imsd::sdp::FitsModem(leg.codec, leg.details) && imsd::sdp::NumericAddress(leg.remoteIp))) leg.codec.clear();
+             leg.held = held_;
+             // the second number the leg takes events at: our offer's on a call
+             // we placed — the answer's instead when the answer gave the audio
+diff --git a/interfaces/Imsd-Sdp.cppm b/interfaces/Imsd-Sdp.cppm
+index fd8c89f..5b54cac 100644
+--- a/interfaces/Imsd-Sdp.cppm
++++ b/interfaces/Imsd-Sdp.cppm
+@@ -324,10 +324,17 @@ export namespace imsd::sdp {
+         for (auto part : std::views::split(modes, ','))
+             if (auto v = ParseInt(std::string_view(part))) d.modeSet.push_back(*v);
+         std::ranges::sort(d.modeSet);
++        d.modeSet.erase(std::ranges::unique(d.modeSet).begin(), d.modeSet.end());
+         d.modeChangePeriod = Fmtp(body, pt, "mode-change-period") == "2" ? 2 : 1;
+         return d;
+     }
+ 
++    // Whether a connection address has the form of one. The other side can
++    // write anything there, also a name, which is nothing for a modem.
++    bool NumericAddress(std::string_view a) {
++        return !a.empty() && a.size() < 46 && std::ranges::all_of(a, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.'; });
++    }
++
+     // What the codec of a modem takes: whole frames, 20 to 240 ms a packet, and
+     // modes the codec has.
+     bool FitsModem(std::string_view codec, const Details& d) {
+diff --git a/tests/Engine/main.cpp b/tests/Engine/main.cpp
+index 0b84585..e5ba035 100644
+--- a/tests/Engine/main.cpp
++++ b/tests/Engine/main.cpp
+@@ -1049,6 +1049,19 @@ int main() {
+         auto a = m.OnInvite();
+         Check(m.Terminated() && Responded(a, "SIP/2.0 480 ") && !Responded(a, "SIP/2.0 180 "), "modem: no codec for it: 480, the network may come another way");
+     }
++    {
++        // an address that is none would close the channel to the media path, and with it end every other call
++        for (std::string_view address : {"host.example", "2001:db8::\xff", "1111111111111111111111111111111111111111111111"}) {
++            std::string odd = MtInvite();
++            const std::size_t at = odd.find("\r\nc=IN IP6 ") + 11;
++            odd.replace(at, odd.find("\r\n", at) - at, address);
++            imsd::util::Rng rng(77);
++            CallMachine m(c, rng, "n1", IncomingInvite{odd}, 50004);
++            m.MediaInModem();
++            auto a = m.OnInvite();
++            Check(m.Terminated() && Responded(a, "SIP/2.0 480 ") && !Has(a, Action::Type::StartMedia), "modem: an address that is none: only this call is refused");
++        }
++    }
+     {
+         imsd::util::Rng rng(76);
+         CallMachine m(c, rng, "n1", IncomingInvite{MtInvite()}, 50004);
+diff --git a/tests/Media/main.cpp b/tests/Media/main.cpp
+index c898124..2a245fb 100644
+--- a/tests/Media/main.cpp
++++ b/tests/Media/main.cpp
+@@ -79,6 +79,16 @@ int main() {
+         const std::string sdp = Offer("m=audio 6004 RTP/AVP 97 98\r\na=rtpmap:97 AMR-WB/16000\r\na=fmtp:97 octet-align=1;crc=1\r\na=rtpmap:98 AMR-WB/16000\r\na=fmtp:98 octet-align=0\r\n");
+         Check(imsd::sdp::ParseAnswer(sdp, {}, true).payloadType == 98 && imsd::sdp::ParseAnswer(sdp).payloadType == 97, "the plain format");
+     }
++    {
++        // what the other side repeats does not make a message longer than the channel takes
++        std::string modes = "0";
++        for (int i = 0; i < 2500; i++) modes += i % 2 ? ",8" : ",0";
++        const std::string sdp = Offer(std::format("m=audio 6004 RTP/AVP 97\r\na=rtpmap:97 AMR-WB/16000\r\na=fmtp:97 mode-set={}\r\n", modes));
++        const auto a = imsd::sdp::ParseAnswer(sdp, {}, true);
++        const Leg leg{a.ip, a.codec, a.port, a.payloadType, a.octetAlign, a.dtmfPt, imsd::sdp::ParseDetails(sdp, a.payloadType)};
++        const std::string text = imsd::link::Format(MediaMessage(1, 7, "n1", "2001:db8::1", 50004, leg), Magic);
++        Check(text.size() <= imsd::link::MaxMessage && text.contains("\nmode-set=0,8\n"), "a mode-set with the same modes again and again");
++    }
+     using D = imsd::sdp::Details;
+     Check(!imsd::sdp::FitsModem("PCMA", D{.rtcpPort = 5}) && !imsd::sdp::FitsModem("AMR", D{.rtcpPort = 5, .ptime = 30}) && !imsd::sdp::FitsModem("AMR", D{.rtcpPort = 5, .modeSet = {8}}) &&
+           imsd::sdp::FitsModem("AMR-WB", D{.rtcpPort = 5, .modeSet = {8}}) && !imsd::sdp::FitsModem("AMR", D{}), "what does not fit");

@@ -1,0 +1,121 @@
+From 85faca9cfec736df19c2116d425d1adb50fcfee8 Mon Sep 17 00:00:00 2001
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 21:03:18 +0100
+Subject: [PATCH] epdg: what the operator did not say bars one WLAN, not all
+
+A wrong certificate, an answer that makes no sense and a refusal in the
+first exchange come from whatever answers in a WLAN, e.g. a captive portal
+or a stranger. They kept the calls out of every WLAN for 20 minutes and
+more. Keep them out of the WLAN where it happened, recognized by our
+address in it. What the operator refuses counts everywhere, as before.
+---
+ implementations/epdg.cpp | 53 +++++++++++++++++++++++++++++++++-------
+ 1 file changed, 44 insertions(+), 9 deletions(-)
+
+diff --git a/implementations/epdg.cpp b/implementations/epdg.cpp
+index 16c435e..dcc7cdc 100644
+--- a/implementations/epdg.cpp
++++ b/implementations/epdg.cpp
+@@ -63,6 +63,7 @@ namespace link = imsd::link;
+ namespace ike = imsd::ike;
+ constexpr std::string_view Magic = "imsd-tunnel";
+ constexpr int Mtu = 1280;                         // the least of IPv6, and what fits any way in
++constexpr std::string_view Anywhere = "-";        // instead of a WLAN: a refusal that counts in all of them
+ constexpr std::int64_t Never = std::numeric_limits<std::int64_t>::max();
+ 
+ void Log(std::string_view s) { std::println("{}", s); std::fflush(stdout); }
+@@ -288,7 +289,7 @@ private:
+ 
+     void Begin(std::int64_t now) {
+         if (!Wanted() || session_ || lookup_.Busy()) return;
+-        if (bar_ > now) { retry_ = bar_; Down(barReason_, (bar_ - now) / 1000); return; }
++        if (Barred(now)) { retry_ = bar_; Down(barReason_, (bar_ - now) / 1000); return; }
+         if (o_.device.empty() && WlanDevice(AF_INET).empty() && WlanDevice(AF_INET6).empty()) { Down("no-network", 0); return; }
+         Say(Message("tunnel").Add("state", "connecting"));
+         if (candidates_.empty()) lookup_.Ask(Gateway());
+@@ -470,7 +471,7 @@ private:
+                 NoWish();
+                 failures_ = 0;
+                 // the operator takes us: a refusal later on is the first one again
+-                if (barTurns_) { barTurns_ = 0; unlink(BarPath().c_str()); }
++                if (barTurns_) { bar_ = barTurns_ = 0; unlink(BarPath().c_str()); }
+                 probeAt_ = now + ProbeEvery;
+                 SayUp();
+                 Offload();
+@@ -513,10 +514,15 @@ private:
+             retry_ = now + 1;
+             return;
+         }
+-        const char* reason = why == W::Unreachable ? "epdg-unreachable" : why == W::NotProvisioned ? "not-provisioned" : why == W::Card ? "sim-rejected" : why == W::Rejected ? "registration-rejected" : "error";
+-        const bool refused = why == W::NotProvisioned || why == W::Card || why == W::Rejected || why == W::Certificate || why == W::Protocol;
++        const char* reason = why == W::Unreachable ? "epdg-unreachable" : why == W::NotProvisioned ? "not-provisioned" : why == W::Card ? "sim-rejected" : why == W::Rejected || why == W::Unproven ? "registration-rejected" : "error";
++        // Nothing says that it was the operator: something in this WLAN may answer in its place. Another WLAN is not held to it
++        const bool here = why == W::Unproven || why == W::Certificate || why == W::Protocol;
++        const bool refused = here || why == W::NotProvisioned || why == W::Card || why == W::Rejected;
+         if (!refused) { Failed(reason, now); return; }
+-        // The operator has said no, or it is not the operator: seldom again, whatever changes here meanwhile
++        // Seldom again. Where the operator has said no: whatever changes here meanwhile
++        const std::string place = here ? Place(local_) : std::string(Anywhere);
++        if (place != barPlace_) barTurns_ = 0;
++        barPlace_ = place;
+         const std::int64_t wait = std::max<std::int64_t>(asked, std::min<std::int64_t>(1200LL << std::min(barTurns_, 5), 21'600));
+         barTurns_++;
+         bar_ = now + wait * 1000;
+@@ -552,8 +558,37 @@ private:
+     // A refusal outlives a restart of the process, so that no loop of
+     // restarts asks the operator again and again. Not the phone's restart.
+     std::string BarPath() const { return std::format("{}/refused{}", o_.state, o_.slot); }
+-    void SaveBar() { std::ofstream(BarPath()) << bar_ << ' ' << barTurns_ << ' ' << barReason_ << ' ' << mcc_ << mnc_ << '\n'; }
+-    void LoadBar() { std::ifstream f(BarPath()); if (!(f >> bar_ >> barTurns_ >> barReason_ >> barFor_)) bar_ = barTurns_ = 0; }
++    void SaveBar() { std::ofstream(BarPath()) << bar_ << ' ' << barTurns_ << ' ' << barReason_ << ' ' << mcc_ << mnc_ << ' ' << barPlace_ << '\n'; }
++    void LoadBar() {
++        std::ifstream f(BarPath());
++        if (!(f >> bar_ >> barTurns_ >> barReason_ >> barFor_)) bar_ = barTurns_ = 0;
++        if (!(f >> barPlace_)) barPlace_ = Anywhere;
++    }
++    bool Barred(std::int64_t now) const { return bar_ > now && (barPlace_ == Anywhere || Places().contains(barPlace_)); }
++    // What a WLAN is recognized by: our IPv4 address, or the network of the IPv6 address.
++    static std::string Place(const std::string& address) {
++        in6_addr a{};
++        if (inet_pton(AF_INET6, address.c_str(), &a) != 1) return address;
++        std::fill_n(a.s6_addr + 8, 8, std::uint8_t{0});
++        char t[INET6_ADDRSTRLEN] = {};
++        inet_ntop(AF_INET6, &a, t, sizeof t);
++        return t;
++    }
++    std::set<std::string> Places() const {
++        std::set<std::string> out;
++        ifaddrs* list = nullptr;
++        if (getifaddrs(&list) != 0) return out;
++        const std::string four = o_.device.empty() ? WlanDevice(AF_INET) : o_.device, six = o_.device.empty() ? WlanDevice(AF_INET6) : o_.device;
++        for (const ifaddrs* i = list; i; i = i->ifa_next) {
++            const int family = i->ifa_addr ? i->ifa_addr->sa_family : AF_UNSPEC;
++            if ((family != AF_INET || four != i->ifa_name) && (family != AF_INET6 || six != i->ifa_name)) continue;
++            char t[INET6_ADDRSTRLEN] = {};
++            inet_ntop(family, family == AF_INET6 ? static_cast<const void*>(&reinterpret_cast<const sockaddr_in6*>(i->ifa_addr)->sin6_addr) : &reinterpret_cast<const sockaddr_in*>(i->ifa_addr)->sin_addr, t, sizeof t);
++            out.insert(Place(t));
++        }
++        freeifaddrs(list);
++        return out;
++    }
+ 
+     // ---- the network
+ 
+@@ -584,7 +619,7 @@ private:
+         }
+         if (session_ && !(any && StillThere())) { session_.reset(); socket_ = File(); candidates_.clear(); Down("no-network", 0); }
+         // a network is there again: not what the operator refused, but what did not come through
+-        if (!session_ && any && !lookup_.Busy() && bar_ <= now) { failures_ = 0; retry_ = now + 1; candidates_.clear(); }
++        if (!session_ && any && !lookup_.Busy() && !Barred(now)) { failures_ = 0; retry_ = now + 1; candidates_.clear(); }
+     }
+     // The device named for the bench has to be up; a phone has its WLAN.
+     bool DeviceUp() const { return ReadAll(std::format("/sys/class/net/{}/operstate", o_.device)).starts_with("up"); }
+@@ -754,7 +789,7 @@ private:
+     std::unique_ptr<ike::Session> session_;
+     std::vector<Address> candidates_;
+     Address peer_;
+-    std::string local_, wlan_, offeredPath_, keep4_, keep6_, imsi_, mcc_, mnc_, imei_, apn_ = "ims", barReason_ = "error", barFor_;
++    std::string local_, wlan_, offeredPath_, keep4_, keep6_, imsi_, mcc_, mnc_, imei_, apn_ = "ims", barReason_ = "error", barFor_, barPlace_{Anywhere};
+     unsigned localPort_ = 0;
+     int tos_ = 0, failures_ = 0, barTurns_ = 0, adapter_ = -1;
+     imsd::kernel::WlanKeepalive chip_;
