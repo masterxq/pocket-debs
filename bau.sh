@@ -36,6 +36,9 @@
 #                                                  heben, GIT_DATUM, GIT_FASSUNG und REVISION=1 setzen; Rezepte mit
 #                                                  UPSTREAM_GIT: UPSTREAM_COMMIT und UPSTREAM_DATUM, REVISION + 1;
 #                                                  Rezepte, die darauf bauen (BAUT_AUF), bekommen eine neue REVISION
+#   ./bau.sh refresh <quelle>                     after anheben, for recipes with UPSTREAM_GIT: rewrite the patches that
+#                                                  apply only with fuzz (no build); rc 3: a patch conflicts or is
+#                                                  already contained, nothing is changed
 #   ./bau.sh nachziehen <quelle> [<fassung>] [--suite <suite>] [--uebernehmen]
 #                                                  neue Debian-Fassung holen, Patches darauf anwenden (ohne Bau);
 #                                                  --uebernehmen schreibt paket.conf und aufgefrischte Patches
@@ -876,6 +879,35 @@ nachziehen() {   # nachziehen <quelle> [<fassung>] [--suite <s>] [--uebernehmen]
 	fi
 }
 
+# refresh <quelle>: the patches of a recipe with upstream paths against its current pin, on the same Debian version.
+# Only patches that need fuzz are rewritten; an offset is fine for the build, which itself stays without fuzz.
+refresh() {
+	lade_conf "$1"
+	[ "$ART" = debian ] && [ -n "$UPSTREAM_GIT" ] || fehler "$1 has no upstream paths (UPSTREAM_GIT)"
+	images
+	quelle_holen
+	local N=$O/refresh/$QUELLE rc=0 n fuzzy
+	rm -rf "$N"; mkdir -p "$N/out" "$N/dateien"
+	upstream_holen "$N/dateien"
+	dateien_kopieren "$N/dateien"
+	docker run --rm -e QUELLE -e DEBIAN -e FASSUNG -e MODUS=nachziehen -e DATEIEN_KOPF -e HUID="$(id -u)" -e HGID="$(id -g)" \
+		-v "$M:/pakete:ro" -v "$R/$QUELLE:/rezept:ro" -v "$D:/dl:ro" -v "$N/dateien:/dateien:ro" -v "$N/out:/out" \
+		"$REPOIMG" sh /pakete/bau-innen.sh > "$N/lauf.log" 2>&1 || rc=$?
+	[ -s "$N/out/patches.txt" ] || { tail -20 "$N/lauf.log"; fehler "$QUELLE: refresh failed ($N/lauf.log)"; }
+	if grep -qE '^[^ ]+ (konflikt|enthalten)' "$N/out/patches.txt"; then
+		cat "$N/out/patches.txt"
+		echo "$QUELLE: patches not refreshed, adapt them by hand"
+		return 3
+	fi
+	[ $rc = 0 ] || { tail -20 "$N/lauf.log"; fehler "$QUELLE: refresh failed ($N/lauf.log)"; }
+	fuzzy=$(sed -n 's|^[^ ]*/\([^ /]*\) unschaerfe.*|\1|p' "$N/out/patches.txt")
+	[ -n "$fuzzy" ] || { echo "$QUELLE: no patch needs a refresh"; return 0; }
+	for n in $fuzzy; do
+		cp "$N/out/patches-neu/$n" "$R/$QUELLE/patches/$n"
+		echo "refreshed: $n"
+	done
+}
+
 anlegen() {   # anlegen <quelle> [<fassung>]: Rezept-Geruest mit Fassung und .dsc-Pruefsumme aus den signierten Quellen
 	local q=$1 ziel=${2:-}
 	[ ! -e "$R/$q/paket.conf" ] || fehler "$R/$q/paket.conf gibt es schon"
@@ -952,6 +984,7 @@ case "$CMD" in
 	pruefen) pruefen ;;
 	nachziehen) [ $# -ge 1 ] || hilfe; nachziehen "$@" ;;
 	anheben) [ $# -ge 1 ] || hilfe; anheben "$@" ;;
+	refresh) [ $# = 1 ] || hilfe; refresh "$1" ;;
 	veraltet) veraltet "$@" ;;
 	neubau) [ $# -ge 1 ] || hilfe; for q in "$@"; do lade_conf "$q"; done; neubau "$@" ;;
 	liste) liste ;;

@@ -155,6 +155,8 @@ One entry point, non-interactive (comments and messages of the scripts are in Ge
                               # also the head of the upstream branch (no exit 3)
     ./bau.sh anheben <source...>|alle [<commit>]   # git recipes and upstream paths: move the pin to the
                                                    # branch head or <commit>
+    ./bau.sh refresh <source>   # upstream paths: rewrite the patches that apply only with fuzz on the pin
+                              # (no build); exit 3 on a conflict, nothing is changed then
     ./bau.sh veraltet [--ergebnis <folder>] [<source...>]   # published packages (or the .deb files of a build)
                               # against the current suite: a dependency nothing satisfies, or a library that
                               # Debian's rebuild of the same version renamed; exit 3 if a recipe needs a rebuild
@@ -261,8 +263,9 @@ repositories in the registry are only listed (`FREMD`).
 ### Following upstream
 
 `.github/workflows/upstream.yml` runs twice a week (and on request) for the active recipes with `UPSTREAM_GIT`. When
-the upstream branch has moved, it raises the pin (`./bau.sh anheben <source>`) and builds the package, which runs the
-unit tests the recipe enables. If both succeed, the raised recipe is committed to `main` without review and the
+the upstream branch has moved, it raises the pin (`./bau.sh anheben <source>`), rewrites the patches that apply only
+with fuzz (`./bau.sh refresh <source>`; the commit names them) and builds the package, which takes no fuzz and runs the
+unit tests the recipe enables. If all succeed, the raised recipe is committed to `main` without review and the
 workflow `bau` is started; it finds the build in the cache and publishes it. If not, `main` stays as it is and the
 issue `upstream: <source>` reports the commit and the log (a comment for every further failing commit); the run that
 raises the pin next closes it. A recipe whose `ENTFAELLT_AB` Debian has reached is not raised; the issue
