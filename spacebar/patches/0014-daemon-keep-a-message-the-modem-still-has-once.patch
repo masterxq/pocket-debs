@@ -1,0 +1,177 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 01 Jan 2027 22:00:00 +0100
+Subject: [PATCH] daemon: store a message once that the modem reports again
+Description:
+ A received message is stored and then deleted from the modem. The modem can
+ have it all the same when ModemManager starts anew: because ModemManager
+ ended before the deletion, because the modem refused it, or although it was
+ confirmed, which happened with a message the modem had handed over directly.
+ The message was then stored and announced a second time.
+ .
+ The daemon remembers the latest 100 messages by number, time, SIM and
+ content: one that comes again is only deleted from the modem. A SIM that
+ could not be read matches every SIM. A message without a valid time is always
+ stored. The handlers of a message in parts are queued, so that they see the
+ time and the text that change together with the state, and store it once.
+ .
+ The lists of messages of the modems are dropped when ModemManager ends. The
+ next ModemManager uses the paths again, so that a message could be taken for
+ one of another modem: it was stored with no SIM or the wrong one, and the
+ wrong modem was asked to delete it.
+Forwarded: no
+License: as the patched files (GPL-2.0-only OR GPL-3.0-only OR LicenseRef-KDE-Accepted-GPL)
+Last-Update: 2027-01-02
+---
+--- a/daemon/channellogger.cpp
++++ b/daemon/channellogger.cpp
+@@ -195,9 +195,14 @@ QCoro::Task<void> ChannelLogger::handleIncomingMessage(ModemManager::Sms::Ptr ms
+ {
+     // If the message is still being received, handle it later when the state changes
+     if (msg->state() == MMSmsState::MM_SMS_STATE_RECEIVING) {
+-        connect(msg.get(), &ModemManager::Sms::stateChanged, this, [this, msg]() {
+-            handleIncomingMessage(msg);
+-        });
++        connect(
++            msg.get(),
++            &ModemManager::Sms::stateChanged,
++            this,
++            [this, msg]() {
++                handleIncomingMessage(msg);
++            },
++            Qt::QueuedConnection); // the text changes after the state
+         co_return;
+     }
+ 
+@@ -215,6 +220,22 @@ QCoro::Task<void> ChannelLogger::handleIncomingMessage(ModemManager::Sms::Ptr ms
+     // Delete message from modem
+     ModemController::instance().deleteMessage(msg->uni());
+ 
++    // The modem can still have a message that is stored here, even one it has confirmed to be deleted, and
++    // ModemManager reports it again after a restart. Without a time it cannot be told from another message.
++    if (datetime.isValid()) {
++        const QString key = QStringList{number, QString::number(datetime.toSecsSinceEpoch()), text, QString::fromLatin1(data.toHex())}.join(QChar::Null);
++        // the same message to two SIMs is two messages; a SIM that could not be read can be either
++        for (const auto &[latestKey, latestSim] : std::as_const(m_latestMessages)) {
++            if (latestKey == key && (latestSim == sim || latestSim.isEmpty() || sim.isEmpty())) {
++                co_return;
++            }
++        }
++        m_latestMessages.append({key, sim});
++        if (m_latestMessages.size() > 100) {
++            m_latestMessages.removeFirst();
++        }
++    }
++
+     const PhoneNumberList phoneNumberList = PhoneNumberList(number);
+ 
+     // TODO check if blocked number
+--- a/daemon/channellogger.h
++++ b/daemon/channellogger.h
+@@ -118,6 +118,8 @@ private:
+     QCoro::Task<void> sendTapbackHandler(QString numbers, QString id, QString tapback, bool isRemoved);
+ 
+     Database m_database;
++    // the latest received messages, the oldest first: number, time and content; SIM
++    QList<std::pair<QString, QString>> m_latestMessages;
+ 
+     Mms m_mms;
+ 
+--- a/lib/telephonySupport/modemcontroller.cpp
++++ b/lib/telephonySupport/modemcontroller.cpp
+@@ -37,10 +37,17 @@ ModemController::ModemController()
+         init(udi);
+     });
+     connect(ModemManager::notifier(), &ModemManager::Notifier::modemRemoved, this, [this](const QString &udi) {
+-        m_msgManagers.remove(udi);
+-        m_slots.remove(udi);
++        dropMessaging(udi);
+         Q_EMIT simsChanged();
+     });
++    // no modemRemoved comes for its modems; the next ModemManager gives the paths of modems and messages anew
++    connect(ModemManager::notifier(), &ModemManager::Notifier::serviceDisappeared, this, [this]() {
++        const auto devices = m_msgManagers.keys();
++        for (const auto &device : devices) {
++            dropMessaging(device);
++        }
++        m_slots.clear();
++    });
+     connect(SimIdentities::instance(), &SimIdentities::changed, this, &ModemController::simsChanged);
+ }
+ 
+@@ -130,9 +137,22 @@ void ModemController::initAllMessaging()
+                 handleNewMessage(msg);
+             }
+         });
++        // what was reported before the interface was there
++        const auto messages = msgManager->messages();
++        for (const auto &msg : messages) {
++            handleNewMessage(msg);
++        }
+     }
+ }
+ 
++void ModemController::dropMessaging(const QString &deviceUni)
++{
++    if (const auto msgManager = m_msgManagers.take(deviceUni)) {
++        disconnect(msgManager.get(), nullptr, this, nullptr);
++    }
++    m_slots.remove(deviceUni);
++}
++
+ void ModemController::loadSimSlot(const QString &deviceUni)
+ {
+     // ModemManagerQt does not expose the SIM slots of a modem yet
+@@ -332,20 +352,31 @@ void ModemController::initMessaging()
+ void ModemController::handleNewMessage(ModemManager::Sms::Ptr msg)
+ {
+     if (msg->state() == MMSmsState::MM_SMS_STATE_RECEIVING) {
+-        connect(msg.get(), &ModemManager::Sms::dataChanged, this, [this, msg]() {
+-            if (msg->state() == MMSmsState::MM_SMS_STATE_RECEIVED) {
+-                if (!msg->data().isEmpty()) {
+-                    Q_EMIT messageAdded(msg);
++        // queued: the properties change one after the other, the time of the message after its text
++        connect(
++            msg.get(),
++            &ModemManager::Sms::dataChanged,
++            this,
++            [this, msg]() {
++                if (msg->state() == MMSmsState::MM_SMS_STATE_RECEIVED) {
++                    if (!msg->data().isEmpty()) {
++                        Q_EMIT messageAdded(msg);
++                    }
+                 }
+-            }
+-        });
+-        connect(msg.get(), &ModemManager::Sms::textChanged, this, [this, msg]() {
+-            if (msg->state() == MMSmsState::MM_SMS_STATE_RECEIVED) {
+-                if (!msg->text().isEmpty()) {
+-                    Q_EMIT messageAdded(msg);
++            },
++            Qt::QueuedConnection);
++        connect(
++            msg.get(),
++            &ModemManager::Sms::textChanged,
++            this,
++            [this, msg]() {
++                if (msg->state() == MMSmsState::MM_SMS_STATE_RECEIVED) {
++                    if (!msg->text().isEmpty()) {
++                        Q_EMIT messageAdded(msg);
++                    }
+                 }
+-            }
+-        });
++            },
++            Qt::QueuedConnection);
+     } else {
+         Q_EMIT messageAdded(msg);
+     }
+--- a/lib/telephonySupport/modemcontroller.h
++++ b/lib/telephonySupport/modemcontroller.h
+@@ -58,6 +58,7 @@ private:
+ 
+     void initMessaging();
+     void initAllMessaging();
++    void dropMessaging(const QString &deviceUni);
+     void loadSimSlot(const QString &deviceUni);
+     ModemController();
+ 
