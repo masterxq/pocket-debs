@@ -96,8 +96,10 @@ class ModemManager(dbus.service.Object):
     def sms(self, text, second=None, state=3):
         self.count += 1
         return dbus.ObjectPath(Object(self, "%s/SMS/%d" % (ROOT, self.count), **{SMS: {
-            "State": dbus.UInt32(state), "PduType": dbus.UInt32(1), "Number": "+4930123401", "Text": text, "Data": dbus.Array([], signature="y"),
-            "SMSC": "", "Class": dbus.Int32(-1), "Storage": dbus.UInt32(1), "Timestamp": "2026-01-01T12:00:%02d+01:00" % (self.count if second is None else second)}}).path)
+            "State": dbus.UInt32(state), "PduType": dbus.UInt32(1), "Number": "+4930123401",
+            "Text": "" if isinstance(text, bytes) else text, "Data": dbus.Array(text if isinstance(text, bytes) else b"", signature="y"),
+            "SMSC": "", "Class": dbus.Int32(-1), "Storage": dbus.UInt32(1),
+            "Timestamp": second if isinstance(second, str) else "2026-01-01T12:00:%02d+01:00" % (self.count if second is None else second)}}).path)
 
     @dbus.service.method(OBJECTS, "", "a{oa{sa{sv}}}")
     def GetManagedObjects(self):
@@ -147,29 +149,29 @@ class Bench:
             "QT_FORCE_STDERR_LOGGING": "1", "DBUS_SYSTEM_BUS_ADDRESS": "unix:path=" + self.dir + "/system",
             "DBUS_SESSION_BUS_ADDRESS": "unix:path=" + self.dir + "/session"})
 
-    def texts(self):
+    def texts(self, column="text"):
         for root, _, files in os.walk(self.dir + "/.local/share"):
             for f in files:
                 if f.endswith(".sqlite"):
                     database = sqlite3.connect("file:%s?mode=ro" % os.path.join(root, f), uri=True)
                     try:
-                        return sorted(r[0] or "" for r in database.execute("SELECT text FROM Messages"))
+                        return sorted(r[0] or "" for r in database.execute("SELECT %s FROM Messages" % column))
                     except sqlite3.Error:
                         return []
                     finally:
                         database.close()
         return []
 
-    def expect(self, *texts, seconds=8):
+    def expect(self, *texts, seconds=8, column="text"):
         end = time.monotonic() + seconds
-        while self.texts() != sorted(texts):
+        while self.texts(column) != sorted(texts):
             if self.processes["daemon"].poll() is not None:
                 return "the daemon ended (%s)" % self.processes["daemon"].returncode
             if time.monotonic() > end:
-                return "messages: %s, expected %s" % (self.texts(), sorted(texts))
+                return "messages: %s, expected %s" % (self.texts(column), sorted(texts))
             pause(0.05)
         pause(0.5)
-        return None if self.texts() == sorted(texts) else "messages: %s, expected %s" % (self.texts(), sorted(texts))
+        return None if self.texts(column) == sorted(texts) else "messages: %s, expected %s" % (self.texts(column), sorted(texts))
 
     def close(self):
         for p in reversed(list(self.processes.values())):
@@ -232,6 +234,51 @@ def not_deleted(b):
     return error or b.expect("one", "one") or (b.mm.left() and "left on the modem") or None
 
 
+def deleted(b):
+    """The modem confirms that it deleted the message, and has it all the same when ModemManager starts anew."""
+    b.service()
+    b.daemon()
+    pause(1.5)
+    b.mm.receive(1, "one", 1)
+    error = b.expect("one") or (b.mm.left() and "left on the modem") or None
+    for _ in range(2):
+        again(b)
+        b.mm.receive(1, "one", 1)
+        error = error or b.expect("one") or (b.mm.left() and "left on the modem") or None
+    return error
+
+
+def others(b):
+    """Messages that are alike and not the same: another time, another SIM, no time or none that can be read."""
+    b.service()
+    b.daemon()
+    pause(1.5)
+    sent = []
+    for slot, time_sent in (1, 1), (1, 2), (2, 1), (1, ""), (1, ""), (1, "unknown"), (1, "unknown"):
+        b.mm.receive(slot, "one", time_sent)
+        sent.append("one")
+    return b.expect(*sent) or (b.mm.left() and "left on the modem") or None
+
+
+def mms(b):
+    """Two notifications of an MMS in the same second are two messages, and each of them stays one."""
+    def notification(n):
+        return b"\x01\x06\x03\xbe\xaf\x84\x8c\x82\x98t%d\0\x8d\x90\x83http://mms.invalid/%d\0" % (n, n)
+
+    both = ["http://mms.invalid/1", "http://mms.invalid/2"]
+    b.service()
+    b.daemon()
+    pause(1.5)
+    for n in 1, 2:
+        b.mm.receive(1, notification(n), 1)
+    error = b.expect(*both, seconds=15, column="contentLocation")      # without mobile data the daemon waits 10 s
+    again(b)
+    for n in 1, 2:
+        b.mm.receive(1, notification(n), 1)
+    pause(10)
+    return error or b.expect(*both, column="contentLocation") or (b.mm.left() and "left on the modem") or None
+
+
 def in_parts(b):
     """State, text and time change together when the last part is there."""
     b.service()
@@ -251,7 +298,7 @@ def in_parts(b):
     return error or b.expect("one")
 
 
-SCENARIOS = {f.__name__: f for f in (both_sims, both_sims_modemmanager_away, not_deleted, in_parts)}
+SCENARIOS = {f.__name__: f for f in (both_sims, both_sims_modemmanager_away, not_deleted, deleted, others, mms, in_parts)}
 
 
 def main():
