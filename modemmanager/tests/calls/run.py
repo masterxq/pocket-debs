@@ -783,6 +783,45 @@ def two_restart(b):
     b.steady(**b.states)
 
 
+def one_out_restart(b, connected=False):
+    """ModemManager starts anew while an outgoing call is not answered yet: the call goes on, and can be answered and hung up."""
+    b.dial("+" + B)
+    b.expect(call1="dialing")
+    pause(0.3)
+    b.restart()
+    b.steady(call1="dialing")
+    if b.sent("D+%s;" % B) > 1:
+        raise Failed("dialed again")
+    if connected:
+        b.modem.connect(b.modem.calls[0])
+        b.steady(call1="active")
+    b.call("call1", "Hangup")
+    b.steady()
+    if b.modem.calls:
+        raise Failed("still in the modem")
+
+
+def one_out_restart_answered(b):
+    one_out_restart(b, connected=True)
+
+
+def one_out_hung_up_still_listed(b):
+    """A call that was hung up while it was dialing is still in the modem's list for a moment: it is no new call."""
+    b.dial("+" + B)
+    b.expect(call1="dialing")
+    pause(0.3)
+    c = b.modem.calls[0]
+    b.call("call1", "Hangup")
+    b.expect()
+    b.modem.calls.append(c)
+    b.modem.urc("NO CARRIER")       # has the list read
+    pause(1)
+    b.modem.calls.remove(c)
+    b.steady()
+    if len(b.states) > 1:
+        raise Failed("a second call: %s" % b.states)
+
+
 def two_accept_twice(b):
     """A second tap while the first command is under way must not swap the calls again."""
     waiting(b)
@@ -917,6 +956,28 @@ def two_caller_gone_before_accept(b):
     b.steady(call1="active")
 
 
+def two_started_during_list(b):
+    """A call is started after AT+CLCC was sent, the answer without it is read after that."""
+    m = b.modem
+    held(b)
+    m.hold.add("+CLCC")
+    b.wait(lambda: m.held, "call list asked")
+    r = b.dial(B)
+    b.expect(call1="held", call2="dialing")
+    m.release()
+    b.steady(call1="held", call2="dialing")
+    if r != ["ok"]:
+        raise Failed("start: %s" % r)
+
+
+def two_from_the_number_to_call(b):
+    """Someone calls while a call to the same number is created and not started: two calls."""
+    path = b.dbus(b.path, MM + ".Modem.Voice", "CreateCall", GLib.Variant("(a{sv})", ({"number": GLib.Variant("s", "+" + A)},)))[0]
+    b.name_of(path)
+    b.modem.call_in(A)
+    b.steady(call1="unknown", call2="ringing-in")
+
+
 def two_outdated_list(b, together=False):
     """AT+CLCC was answered before the second call, the answer is read after its progress report."""
     m = b.modem
@@ -965,7 +1026,7 @@ def two_created_during_list(b):
     b.wait(lambda: r, "answer")
 
 
-LATER = {"two_created_during_list": "open: it is ended as missing in the list, \"Call not possible\" for who calls back at once"}
+LATER = {}
 
 
 def run_one(build, name, verbose, keep):

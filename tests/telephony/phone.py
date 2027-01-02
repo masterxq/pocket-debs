@@ -71,7 +71,7 @@ class Phone(calls.Bench):
     def __init__(self, build, name, verbose, keep):
         super().__init__(build, name, verbose, keep)
         self.running, self.logs, self.wanted, self.ended = {}, {}, [], []
-        self.notes, self.count, self.player = {}, 0, "Stopped"
+        self.notes, self.senders, self.count, self.player = {}, {}, 0, "Stopped"
         self.cardlog = os.path.join(self.dir, "card")
         open(self.cardlog, "w").close()
 
@@ -89,6 +89,8 @@ class Phone(calls.Bench):
             self.session.register_object(path, Gio.DBusNodeInfo.new_for_xml(SHELL).interfaces[interface], self.shell, self.playing, None)
         for name in "org.freedesktop.Notifications", "org.mpris.MediaPlayer2.test":
             self.session.call_sync("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "RequestName", GLib.Variant("(su)", (name, 0)), None, 0, -1, None)
+        self.session.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus", None,
+                                      Gio.DBusSignalFlags.NONE, self.left)
         super().begin()     # the system bus and ModemManager
         os.makedirs(self.dir + "/.local/share")
         plugins = self.dir + "/spa/alsa"
@@ -113,7 +115,7 @@ class Phone(calls.Bench):
                 self.wait(lambda: self.on_session("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "NameHasOwner", "(s)", NAMES[n])[0], n)
         pause(0.5)
 
-    def lose(self, name, seconds=0.5):
+    def lose(self, name, seconds=0.5, meanwhile=lambda: None):
         """A program crashes, and is started anew as systemd or D-Bus do it."""
         if name == "ModemManager":
             self.restart()
@@ -127,16 +129,27 @@ class Phone(calls.Bench):
         for s in ("/pipewire-0", "/pipewire-0.lock", "/pulse/native") if name == "pipewire" else ("/pulse/native",) if name == "pipewire-pulse" else ():
             if os.path.exists(self.dir + s):
                 os.unlink(self.dir + s)
+        meanwhile()
         pause(seconds)
         self.launch(*names)
 
     # the session
-    def shell(self, _c, _sender, _path, _iface, method, args, reply):
+    def left(self, _c, _sender, _path, _iface, _signal, args):
+        """Plasma closes the notification of a call when its program is gone (plasma-workspace 0031). It keeps all others."""
+        name, _old, new = args.unpack()
+        for n in [n for n, sender in self.senders.items() if sender == name and not new]:
+            del self.senders[n]
+            if n in self.notes:
+                self.log("     gone with its program: " + self.notes.pop(n))
+
+    def shell(self, _c, sender, _path, _iface, method, args, reply):
         args = args.unpack()
         if method == "Notify":
             self.count += 1
             n = args[1] or self.count
             self.notes[n] = args[3]
+            if args[6].get("category") in ("x-kde.incoming-call", "call.incoming") or args[6].get("category") == "call" and args[7] == 0:
+                self.senders[n] = sender
             self.log("     notification: %s, %s" % (args[3], args[4]))
             reply.return_value(GLib.Variant("(u)", (n,)))
         elif method == "CloseNotification":
@@ -168,6 +181,12 @@ class Phone(calls.Bench):
         part = "DialerUtils" if method.startswith("set") else "CallUtils"
         self.log("     app: %s %s" % (method, args))
         return self.on_session(TEL + part, "/org/kde/telephony/%s/tel/mm" % part, TEL + part, method, signature, *args)
+
+    def tap(self):
+        """The speaker button, without waiting for an answer."""
+        self.log("     app: speaker")
+        self.session.call(TEL + "DialerUtils", "/org/kde/telephony/DialerUtils/tel/mm", TEL + "DialerUtils", "setSpeakerMode", GLib.Variant("(b)", (True,)),
+                          None, 0, 10000, None, None)
 
     def audio(self, name):
         return self.on_session(AUDIO, "/org/mobian_project/CallAudio", "org.freedesktop.DBus.Properties", "Get", "(ss)", AUDIO, name)[0]
@@ -234,12 +253,15 @@ class Phone(calls.Bench):
     def dialled(self):
         return [m.group(1) for m in (re.match(r"ATD(\+?\d+)", x) for x in self.modem.commands) if m]
 
+    def known(self):
+        """The daemon knows of the call: from then on the call screen has its buttons, which hears of the call in the same way."""
+        self.check(lambda: self.audio("AudioMode") == 1, lambda: "callaudiod when the call begins: mode %s" % self.audio("AudioMode"))
+
     def in_call(self, speaker=False):
         self.check(lambda: self.profile().startswith("Voice Call") and ("Speaker" in self.profile()) == speaker,
                    lambda: "profile in the call: " + self.profile())
         self.check(lambda: self.audio("MicState") == 1 and not self.muted(), lambda: "microphone off in the call")
         self.check(lambda: (self.audio("SpeakerState") == 1) == speaker, lambda: "callaudiod in the call: speaker %s" % self.audio("SpeakerState"))
-        # A tap while the card changes its profile is lost, callaudiod has no sink then: the next step waits, as a finger does.
         self.check(lambda: ("Voice Call: %s: sink" % ("Speaker" if speaker else "Earpiece")) in self.sinks(), lambda: "sinks in the call: " + self.sinks())
         pause(0.5)
 
@@ -272,9 +294,6 @@ class Phone(calls.Bench):
         if ended:
             raise Failed("ended: %s" % ended)
         if again:
-            # ModemManager compares its calls with the modem after an end, and takes a call that is created meanwhile for
-            # ended: two_created_during_list in modemmanager/tests/calls
-            pause(0.7)
             c = self.dial(B)
             self.answered(c)
             pause(1.1)
@@ -383,6 +402,70 @@ def speaker_off_again(p):
     p.rest((A, OUT, True))
 
 
+def speaker_at_once(p):
+    """A tap right after the call begins, while the card changes its profile, or its sinks are not there yet."""
+    wanted = []
+    for delay in 0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4:
+        c = p.ring()
+        p.app("accept", "(ss)", p.path, p.path_of("ringing-in"))
+        p.state("active")
+        p.known()
+        pause(delay)
+        p.app("setSpeakerMode", "(b)", True)
+        try:
+            p.in_call(speaker=True)
+        except Failed as e:
+            raise Failed("%s s after the call began: %s" % (delay, e)) from None
+        pause(1.1)
+        p.over(c)
+        wanted.append((A, IN, True))
+        p.rest(*wanted, again=False)
+    p.rest(*wanted)
+
+
+def speaker_at_once_dialing(p):
+    wanted = []
+    for delay in 0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4:
+        p.app("dial", "(ss)", p.path, A)
+        p.state("dialing")
+        p.known()
+        pause(delay)
+        p.app("setSpeakerMode", "(b)", True)
+        try:
+            p.in_call(speaker=True)
+        except Failed as e:
+            raise Failed("%s s after the call began: %s" % (delay, e)) from None
+        p.modem.end(p.modem.calls[-1], 16)
+        wanted.append((A, OUT, False))
+        p.rest(*wanted, again=False)
+    p.rest(*wanted)
+
+
+def buttons_in_next_call(p):
+    """Calls follow closely, and the card goes from one profile to the next but one in no time. The speaker and mute buttons work in each."""
+    for _ in range(4):
+        c = p.dial()
+        p.app("setSpeakerMode", "(b)", True)
+        p.in_call(speaker=True)
+        p.app("setMute", "(b)", True)
+        p.check(p.muted, lambda: "not muted")
+        p.modem.end(c, 16)
+        # so long WirePlumber keeps the profile, the next call comes in this moment
+        pause(1)
+    p.rest(*[(A, OUT, False)] * 4)
+
+
+def speaker_without_card(p):
+    """A tap while the card is gone, as WirePlumber starts again. At the end of a call such a tap is over as well."""
+    c = p.ring()
+    p.take(c)
+    p.lose("wireplumber", meanwhile=lambda: (pause(0.3), p.tap()))
+    p.in_call(speaker=True)
+    pause(1.1)
+    p.lose("wireplumber", meanwhile=lambda: (pause(0.3), p.tap(), p.over(c), pause(0.3)))
+    p.rest((A, IN, True))
+
+
 def mute(p):
     """Muted in a call: for this call only."""
     c = p.ring()
@@ -396,7 +479,27 @@ def mute(p):
     p.rest((A, IN, True))
 
 
-SCENARIOS = {f.__name__: f for f in (call_in, call_out, call_missed, call_rejected, call_busy, music, music_not_answered, speaker, speaker_off_again, mute)}
+def missed_after_crash(p):
+    """The telephony daemon crashes while it rings, and nobody answers."""
+    c = p.ring()
+    p.lose("kde-telephony-daemon")
+    p.note("Incoming call")
+    p.over(c)
+    p.note("Missed call")
+    p.rest((A, IN, False))
+
+
+def ends_without_daemon(p):
+    """The call ends before the telephony daemon is back. Nobody writes the call to the list."""
+    c = p.ring()
+    p.take(c)
+    p.lose("kde-telephony-daemon", meanwhile=lambda: p.over(c))
+    p.rest()
+
+
+SCENARIOS = {f.__name__: f for f in (call_in, call_out, call_missed, call_rejected, call_busy, music, music_not_answered, speaker, speaker_off_again, speaker_at_once,
+                                     speaker_at_once_dialing, buttons_in_next_call, speaker_without_card, mute,
+                                     missed_after_crash, ends_without_daemon)}
 
 
 def loss(program, stage):
@@ -437,11 +540,7 @@ for _program in ["ModemManager", "pipewire", "wireplumber", "pipewire-pulse", "c
 
 
 # Errors that are known and open: shown, and no reason to stop a change. An entry goes with the correction.
-KNOWN = {
-    "loss_ModemManager_dialing": "ModemManager takes no outgoing call that is not answered yet from the modem's list: it can not be hung up",
-    "loss_kde-telephony-daemon_ringing": "the daemon does not know its notification any more, \"Incoming call\" stays",
-    "loss_kde-telephony-daemon_call": "the new daemon does not learn of the call, and leaves callaudiod in the mode for calls after it",
-}
+KNOWN = {}
 
 
 def one(build, name, verbose, keep, good, card):

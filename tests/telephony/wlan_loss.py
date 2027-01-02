@@ -16,7 +16,7 @@ import sys
 import time
 
 # Errors that are known and open: shown, and no reason to stop a change. An entry goes with the correction.
-KNOWN = {"IPv6": "the socket is bound to the address of the tunnel, not to its device: the packets take the default route"}
+KNOWN = {}
 TUNNEL, WLAN = "ims-wlan0", "wlan0"
 
 

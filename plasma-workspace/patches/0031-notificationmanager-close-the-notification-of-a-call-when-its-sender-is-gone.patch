@@ -1,0 +1,134 @@
+From: masterxq <masterxq@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 20:53:13 +0100
+Subject: [PATCH] notificationmanager: close the notification of a call when its sender is gone
+Description:
+ When an application with a call crashed, its notification stayed: it went on
+ ringing and vibrating, its buttons were gone, and the application that was
+ started again could not close it. Close it when the sender leaves the bus:
+ an incoming call (call.incoming, x-kde.incoming-call), and a call that goes
+ on (call, without a timeout). Messages about a call, e.g. a missed one, stay.
+Forwarded: no
+License: LGPL-2.0-or-later, LGPL-2.1-only OR LGPL-3.0-only OR LicenseRef-KDE-Accepted-LGPL (as the patched files)
+Last-Update: 2027-01-01
+---
+diff --git a/libnotificationmanager/abstractnotificationsmodel.cpp b/libnotificationmanager/abstractnotificationsmodel.cpp
+index ec93d9d35e..59986526ef 100644
+--- a/libnotificationmanager/abstractnotificationsmodel.cpp
++++ b/libnotificationmanager/abstractnotificationsmodel.cpp
+@@ -28,6 +28,7 @@
+ #include <chrono>
+ #include <functional>
+ 
++using namespace Qt::StringLiterals;
+ using namespace std::chrono_literals;
+ 
+ static constexpr int s_notificationsLimit = 1000;
+@@ -65,8 +66,16 @@ AbstractNotificationsModel::Private::Private(AbstractNotificationsModel *q)
+     });
+ }
+ 
++// A call that rings or goes on, as opposed to a message about one (a missed call, a number that can not be called)
++static bool showsCall(const Notification &notification)
++{
++    const QString category = notification.category();
++    return category == "call.incoming"_L1 || category == "x-kde.incoming-call"_L1 || (category == "call"_L1 && notification.timeout() == 0);
++}
++
+ void AbstractNotificationsModel::Private::onSenderGone(const QString &serviceName)
+ {
++    QList<uint> calls;
+     {
+         for (int row = 0; row < notifications.size(); ++row) {
+             Notification &notification = notifications[row];
+@@ -89,6 +98,11 @@ void AbstractNotificationsModel::Private::onSenderGone(const QString &serviceNam
+                 notification.setActions(QStringList());
+             }
+ 
++            // It would ring until the user dismisses it, and nobody is there to answer or end the call
++            if (showsCall(notification)) {
++                calls.append(notification.id());
++            }
++
+             const QModelIndex idx = q->index(row);
+             Q_EMIT q->dataChanged(idx,
+                                   idx,
+@@ -103,6 +117,9 @@ void AbstractNotificationsModel::Private::onSenderGone(const QString &serviceNam
+ 
+         notificationWatcher.removeWatchedService(serviceName);
+     }
++    for (uint id : std::as_const(calls)) {
++        q->close(id);
++    }
+ }
+ 
+ AbstractNotificationsModel::Private::~Private()
+diff --git a/libnotificationmanager/autotests/lifetime_test.cpp b/libnotificationmanager/autotests/lifetime_test.cpp
+index 6492b16703..c05f305e98 100644
+--- a/libnotificationmanager/autotests/lifetime_test.cpp
++++ b/libnotificationmanager/autotests/lifetime_test.cpp
+@@ -45,11 +45,13 @@ private Q_SLOTS:
+     void senderGoneKeepsDefaultActionOfApplication();
+     void senderGoneDropsActionsOfBackgroundService();
+     void defaultActionOfGoneSenderStartsApplication();
++    void callOfGoneSenderCloses_data();
++    void callOfGoneSenderCloses();
+     void dismissedByUserRemoved();
+ 
+ private:
+     uint notify(QDBusConnection &sender, const QString &summary, const QStringList &actions, const QVariantMap &hints, int timeout, uint replacesId = 0);
+-    uint notifyAndLeave(const QString &name, const QStringList &actions, const QVariantMap &hints);
++    uint notifyAndLeave(const QString &name, const QStringList &actions, const QVariantMap &hints, int timeout = -1);
+     int row(uint id) const;
+     QVariant data(uint id, int role) const;
+     void writeDesktopFile(const QString &name, bool noDisplay);
+@@ -117,12 +119,12 @@ uint LifetimeTest::notify(QDBusConnection &sender, const QString &summary, const
+ }
+ 
+ // Sends from a connection of its own and leaves the bus, like an application that exits
+-uint LifetimeTest::notifyAndLeave(const QString &name, const QStringList &actions, const QVariantMap &hints)
++uint LifetimeTest::notifyAndLeave(const QString &name, const QStringList &actions, const QVariantMap &hints, int timeout)
+ {
+     uint id = 0;
+     {
+         QDBusConnection sender = QDBusConnection::connectToBus(QDBusConnection::SessionBus, name);
+-        id = notify(sender, name, actions, hints, -1);
++        id = notify(sender, name, actions, hints, timeout);
+     }
+     // the connection closes with its last reference
+     QDBusConnection::disconnectFromBus(name);
+@@ -260,6 +262,35 @@ void LifetimeTest::defaultActionOfGoneSenderStartsApplication()
+     QTRY_COMPARE(row(id), -1);
+ }
+ 
++void LifetimeTest::callOfGoneSenderCloses_data()
++{
++    QTest::addColumn<QString>("category");
++    QTest::addColumn<int>("timeout");
++    QTest::addColumn<bool>("closes");
++
++    QTest::newRow("rings") << u"call.incoming"_s << -1 << true;
++    QTest::newRow("rings, KDE") << u"x-kde.incoming-call"_s << 0 << true;
++    QTest::newRow("call goes on") << u"call"_s << 0 << true;
++    QTest::newRow("message about a call") << u"call"_s << -1 << false;
++    QTest::newRow("missed call") << u"call.unanswered"_s << 0 << false;
++}
++
++// An application with a call crashes: nobody can answer the call in its notification, and nobody would end the ringing
++void LifetimeTest::callOfGoneSenderCloses()
++{
++    QFETCH(QString, category);
++    QFETCH(int, timeout);
++    QFETCH(bool, closes);
++    const uint id = notifyAndLeave(u"lifetimetest-call-"_s + QString::fromLatin1(QTest::currentDataTag()),
++                                   {u"default"_s, QString(), u"1"_s, u"Accept"_s},
++                                   {{u"desktop-entry"_s, u"org.kde.lifetimetest.app"_s}, {u"category"_s, category}, {u"resident"_s, true}},
++                                   timeout);
++    QVERIFY(id > 0);
++
++    QTRY_COMPARE(data(id, Notifications::ActionNamesRole).toStringList(), QStringList());
++    QTRY_COMPARE(row(id) == -1, closes);
++}
++
+ void LifetimeTest::dismissedByUserRemoved()
+ {
+     const uint id = notify(m_client, u"dismissed"_s, m_openAction, {}, -1);
