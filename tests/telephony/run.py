@@ -246,7 +246,8 @@ def packages(commits, given):
             sh("docker", "build", "-q", "-t", name, d)
         finally:
             shutil.rmtree(d, ignore_errors=True)
-        old = sh("docker", "images", "-q", "pocket-debs-telephony-packages").splitlines()[4:]
+        # the new one can be the oldest in the list: from the cache it has the date of its first build
+        old = [i for i in sh("docker", "images", "--format", "{{.Repository}}:{{.Tag}}", "pocket-debs-telephony-packages").splitlines() if i != name][3:]
         subprocess.run(["docker", "rmi", *old], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return name
 
